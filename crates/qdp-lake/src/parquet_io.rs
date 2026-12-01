@@ -58,7 +58,7 @@ pub async fn write_data_file(
     opts: &ParquetWriteOptions,
 ) -> Result<DataFileMeta, LakeError> {
     let schema = arrow_schema(table.current_schema());
-    // Rebinding the columns to the Iceberg-derived schema pins every field id and type.
+    // Positional rebind (columns must follow `arrow_schema` order) pins every field id and type.
     let batch = RecordBatch::try_new(schema.clone(), batch.columns().to_vec())?;
     if let Some((event_col, avail_col)) = &opts.bitemporal {
         let event: &TimestampMicrosecondArray = batch_column(&batch, event_col)?.as_primitive();
