@@ -114,6 +114,16 @@
 - **[四态同构交易生命周期、漂移归因与零信任执行安全](./docs/architecture/trading-lifecycle-and-zero-trust.md)**
 - **[多云轻快部署蓝图与 M0–M5 演进路线图](./docs/architecture/deployment-and-roadmap.md)**
 
+### 分阶段可编码级工程规格书（`docs/specs/`）
+
+- **[M0-1：Workspace 编译基线、`qdp-core` 时态类型与 `qdp-lake` 原子提交器](./docs/specs/2026-12-01-m0-core-and-iceberg-committer.md)**
+- **[M0-2：Quant Unity Catalog 11 表完整 DDL 与 `qdp-query` DataFusion 引擎](./docs/specs/2026-12-01-m0-unity-catalog-and-datafusion.md)**
+- **[M0-3：`qdp-cleanroom` 统计免疫审判与 `qdp-bt` 确定性回测原语](./docs/specs/2026-12-01-m0-cleanroom-and-backtest-kernel.md)**
+- **[M1：`qdp-runner` 7×24 权威封存、`DATA_DEGRADED` 状态机与冷热压实](./docs/specs/2026-12-01-m1-streaming-seal-and-ops.md)**
+- **[M2：单一 `fold` 指标内核、`Causal-IR v2` 编译器与双轨模拟盘](./docs/specs/2026-12-01-m2-causal-ir-and-paper-trading.md)**
+- **[M3：金融日历 DAG 调度、纯血批 ETL 不变量、Typestate 质量门与 `qdp-exec`](./docs/specs/2026-12-01-m3-batch-etl-and-zero-trust-exec.md)**
+- **[M4：控制面 REST/MCP 契约、Web 五工作面、`qdp demo` 合成流与双云打包](./docs/specs/2026-12-01-m4-web-mcp-and-cloud-packaging.md)**
+
 ---
 
 ## 开源许可与数据合规
