@@ -3,10 +3,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use arrow::array::{Array, AsArray, RecordBatch, TimestampMicrosecondArray};
-use arrow::compute::kernels::cmp::lt;
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, Scalar, TimestampMicrosecondArray};
+use arrow::compute::kernels::cmp::eq;
 use arrow::datatypes::{
     DataType, Date32Type, Field, Int32Type, Int64Type, Schema, SchemaRef, TimeUnit,
+    TimestampMicrosecondType,
 };
 use arrow::temporal_conversions::date32_to_datetime;
 use parquet::arrow::AsyncArrowWriter;
@@ -57,22 +58,32 @@ pub async fn write_data_file(
     batch: &RecordBatch,
     opts: &ParquetWriteOptions,
 ) -> Result<DataFileMeta, LakeError> {
-    let schema = arrow_schema(table.current_schema());
-    // Positional rebind (columns must follow `arrow_schema` order) pins every field id and type.
-    let batch = RecordBatch::try_new(schema.clone(), batch.columns().to_vec())?;
+    if batch.num_rows() == 0 {
+        return Err(LakeError::InvalidBatch("empty batch".to_owned()));
+    }
     if let Some((event_col, avail_col)) = &opts.bitemporal {
-        let event: &TimestampMicrosecondArray = batch_column(&batch, event_col)?.as_primitive();
-        let avail: &TimestampMicrosecondArray = batch_column(&batch, avail_col)?.as_primitive();
-        let early = lt(avail, event)?;
-        if let Some(row) = (0..early.len()).find(|&i| early.is_valid(i) && early.value(i)) {
+        let (event, avail) = (ts_column(batch, event_col)?, ts_column(batch, avail_col)?);
+        let bad = |i| event.is_null(i) || avail.is_null(i) || avail.value(i) < event.value(i);
+        if let Some(row) = (0..batch.num_rows()).find(|&i| bad(i)) {
             return Err(LakeError::TemporalViolation { row });
         }
     }
+    // Rebind by column name so every field id and type is pinned regardless of input order.
+    let schema = arrow_schema(table.current_schema());
+    let columns = (schema.fields().iter())
+        .map(|f| batch_column(batch, f.name()).cloned())
+        .collect::<Result<_, _>>()?;
+    let batch = RecordBatch::try_new(schema.clone(), columns)?;
 
     let mut partition = BTreeMap::new();
     let mut dirs = Vec::new();
     for (name, ty) in table.partition_types() {
         let col = batch_column(&batch, &name)?;
+        let same = eq(col, &Scalar::new(col.slice(0, 1)))?;
+        if col.null_count() > 0 || same.true_count() != col.len() {
+            let msg = format!("partition column `{name}` must hold one non-null value");
+            return Err(LakeError::InvalidBatch(msg));
+        }
         let (value, label) = match ty {
             IcebergType::Int => {
                 let v = col.as_primitive::<Int32Type>().value(0);
@@ -87,10 +98,11 @@ pub async fn write_data_file(
                 let v = col.as_string::<i32>().value(0).to_owned();
                 (Value::String(v.clone()), v)
             }
-            _ => {
+            IcebergType::Long => {
                 let v = col.as_primitive::<Int64Type>().value(0);
                 (Value::Long(v), v.to_string())
             }
+            _ => return Err(LakeError::UnsupportedPartitionType(name)),
         };
         dirs.push(format!("{name}={label}"));
         partition.insert(name, value);
@@ -122,7 +134,15 @@ pub async fn write_data_file(
     })
 }
 
-fn batch_column<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a dyn Array, LakeError> {
+fn batch_column<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a ArrayRef, LakeError> {
     let idx = batch.schema().index_of(name)?;
-    Ok(batch.column(idx).as_ref())
+    Ok(batch.column(idx))
+}
+
+fn ts_column<'a>(
+    batch: &'a RecordBatch,
+    name: &str,
+) -> Result<&'a TimestampMicrosecondArray, LakeError> {
+    (batch_column(batch, name)?.as_primitive_opt::<TimestampMicrosecondType>())
+        .ok_or_else(|| LakeError::InvalidBatch(format!("`{name}` is not a timestamptz column")))
 }

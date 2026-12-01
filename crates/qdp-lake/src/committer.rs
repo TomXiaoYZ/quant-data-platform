@@ -241,6 +241,13 @@ async fn write_metadata(meta: &TableMetadata) -> Result<String, LakeError> {
     Ok(location)
 }
 
+/// Boundary check: refs may only point at snapshots recorded in `meta`.
+fn require_snapshot(meta: &TableMetadata, id: i64) -> Result<(), LakeError> {
+    meta.snapshot(id)
+        .map(|_| ())
+        .ok_or(LakeError::SnapshotNotFound(id))
+}
+
 /// Current manifests minus DELETED-only ones, which belong solely to the snapshot that wrote them.
 async fn current_manifests(meta: &TableMetadata) -> Result<Vec<ManifestFile>, LakeError> {
     let Some(s) = meta.current_snapshot() else {
@@ -309,6 +316,10 @@ async fn apply(
             snapshot_id,
             max_ref_age_ms,
         } => {
+            if tag_name.is_empty() || tag_name == "main" {
+                return Err(LakeError::InvalidRefName(tag_name.clone()));
+            }
+            require_snapshot(&meta, *snapshot_id)?;
             meta.refs.insert(
                 tag_name.clone(),
                 SnapshotRef {
@@ -329,6 +340,7 @@ async fn apply(
                     actual: meta.current_snapshot_id,
                 });
             }
+            require_snapshot(&meta, *target_snapshot_id)?;
             meta.set_main(*target_snapshot_id);
             Ok(meta)
         }

@@ -54,23 +54,24 @@ const MANIFEST_LIST_SCHEMA: &str = r#"{"type":"record","name":"manifest_file","f
 {"name":"existing_rows_count","type":"long","field-id":513},
 {"name":"deleted_rows_count","type":"long","field-id":514}]}"#;
 
-fn manifest_schema(table: &TableMetadata) -> String {
+fn manifest_schema(table: &TableMetadata) -> Result<String, LakeError> {
     let parts: Vec<String> = (table.default_spec().fields.iter())
         .zip(table.partition_types())
         .map(|(pf, (name, ty))| {
             let avro_ty = match ty {
                 IcebergType::Int => r#""int""#,
+                IcebergType::Long => r#""long""#,
                 IcebergType::Date => r#"{"type":"int","logicalType":"date"}"#,
                 IcebergType::String => r#""string""#,
-                _ => r#""long""#,
+                _ => return Err(LakeError::UnsupportedPartitionType(name)),
             };
             let id = pf.field_id;
-            format!(
+            Ok(format!(
                 r#"{{"name":"{name}","type":["null",{avro_ty}],"default":null,"field-id":{id}}}"#
-            )
+            ))
         })
-        .collect();
-    format!(
+        .collect::<Result<_, _>>()?;
+    Ok(format!(
         r#"{{"type":"record","name":"manifest_entry","fields":[
 {{"name":"status","type":"int","field-id":0}},
 {{"name":"snapshot_id","type":["null","long"],"default":null,"field-id":1}},
@@ -84,7 +85,7 @@ fn manifest_schema(table: &TableMetadata) -> String {
 {{"name":"record_count","type":"long","field-id":103}},
 {{"name":"file_size_in_bytes","type":"long","field-id":104}}]}},"field-id":2}}]}}"#,
         parts.join(",")
-    )
+    ))
 }
 
 /// Serializes `rows` through schema resolution (which fills field defaults) and returns the file length.
@@ -131,8 +132,11 @@ pub async fn write_manifest(
         ),
         partition_spec_id: spec.spec_id,
         sequence_number,
-        min_sequence_number: (entries.iter().map(|e| e.sequence_number).min())
-            .unwrap_or(sequence_number),
+        // Spec field 516: minimum over live (non-DELETED) entries, 0 when none are live.
+        min_sequence_number: (entries.iter().filter(|e| e.status != STATUS_DELETED))
+            .map(|e| e.sequence_number)
+            .min()
+            .unwrap_or(0),
         added_snapshot_id: snapshot_id,
         ..ManifestFile::default()
     };
@@ -153,7 +157,7 @@ pub async fn write_manifest(
         ("format-version", "2".to_owned()),
         ("content", "data".to_owned()),
     ];
-    let schema = manifest_schema(table);
+    let schema = manifest_schema(table)?;
     mf.manifest_length = write_avro(&mf.manifest_path, &schema, &metadata, entries).await?;
     Ok(mf)
 }

@@ -6,11 +6,15 @@ use std::process::Command;
 use std::sync::Arc;
 
 use arrow::array::{
-    Date32Array, Float64Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    ArrayRef, Date32Array, Float64Array, Int64Array, RecordBatch, StringArray,
+    TimestampMicrosecondArray,
 };
+use arrow::datatypes::Schema;
 use parquet::basic::Compression;
 use parquet::file::reader::{FileReader, SerializedFileReader};
-use qdp_lake::manifest::{ManifestEntry, STATUS_DELETED, read_manifest, read_manifest_list};
+use qdp_lake::manifest::{
+    ManifestEntry, STATUS_ADDED, STATUS_DELETED, read_manifest, read_manifest_list,
+};
 use qdp_lake::{
     CommitOp, DataFileMeta, IcebergType, LakeCommitter, LakeError, ParquetWriteOptions,
     PartitionPredicate, SqlLakeCommitter, TableMetadata, TableSchema, Value, WriterRole,
@@ -339,6 +343,127 @@ async fn fast_append_and_partition_overwrite_produce_zero_delete_files() {
         .find(|(_, e)| e.status == STATUS_DELETED)
         .expect("deleted entry");
     assert_eq!(Some(deleted.1.snapshot_id), meta.current_snapshot_id);
+
+    // A second overwrite of D1 retires the first overwrite's DELETED-only manifest.
+    let d1_newest = write(&meta, &rows(D1, 200..202, 500.0)).await;
+    lake.committer
+        .commit(
+            WriterRole::Worker,
+            TABLE,
+            CommitOp::OverwritePartitions {
+                partition_filter: day_filter(D1),
+                replacement_files: vec![d1_newest.clone()],
+                properties_patch: BTreeMap::new(),
+            },
+        )
+        .await
+        .expect("second overwrite");
+    let meta = lake.committer.load_table(TABLE).await.expect("load").1;
+    assert_eq!(summary(&meta, "total-delete-files"), "0");
+    assert_eq!(summary(&meta, "total-records"), "5");
+    let all = entries(&meta).await;
+    let status_of = |path: &str| -> Vec<i32> {
+        all.iter()
+            .filter(|(_, e)| e.file.file_path == path)
+            .map(|(_, e)| e.status)
+            .collect()
+    };
+    assert!(
+        status_of(&d1_old.file_path).is_empty(),
+        "stale manifest dropped"
+    );
+    assert_eq!(status_of(&d1_new.file_path), vec![STATUS_DELETED]);
+    assert_eq!(status_of(&d1_newest.file_path), vec![STATUS_ADDED]);
+    let list = meta
+        .current_snapshot()
+        .expect("snapshot")
+        .manifest_list
+        .clone();
+    for mf in read_manifest_list(&list).await.expect("manifest list") {
+        if mf.added_files_count + mf.existing_files_count == 0 {
+            assert_eq!(mf.min_sequence_number, 0, "no live entries");
+            assert_eq!(mf.added_snapshot_id, meta.current_snapshot_id.expect("id"));
+        }
+    }
+}
+
+fn with_columns(batch: &RecordBatch, order: &[usize]) -> RecordBatch {
+    let schema = batch.schema();
+    let fields: Vec<_> = order.iter().map(|&i| schema.field(i).clone()).collect();
+    let cols: Vec<ArrayRef> = order.iter().map(|&i| batch.column(i).clone()).collect();
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).expect("reordered batch")
+}
+
+#[tokio::test]
+async fn write_data_file_rejects_invalid_batches() {
+    let lake = lake().await;
+    let meta = create(&lake).await;
+    let opts = write_opts();
+    let invalid = |r: Result<DataFileMeta, LakeError>| matches!(r, Err(LakeError::InvalidBatch(_)));
+
+    // Columns bind by name: swapping the two timestamp columns must not swap their field ids.
+    let good = batch(&rows(D1, 0..3, 1.0));
+    let swapped = with_columns(&good, &[6, 5, 4, 3, 2, 1, 0]);
+    let file = write_data_file(&meta, &swapped, &opts)
+        .await
+        .expect("name-bound");
+    let local = file.file_path.trim_start_matches("file://");
+    let reader = SerializedFileReader::new(std::fs::File::open(local).expect("open")).expect("rd");
+    let fields = reader
+        .metadata()
+        .file_metadata()
+        .schema_descr()
+        .root_schema()
+        .get_fields()
+        .to_vec();
+    let named: Vec<_> = fields
+        .iter()
+        .map(|f| (f.name().to_owned(), f.get_basic_info().id()))
+        .collect();
+    let want: Vec<_> = table_schema()
+        .fields
+        .iter()
+        .map(|f| (f.name.clone(), f.id))
+        .collect();
+    assert_eq!(named, want);
+
+    // Null `available_at` is a temporal violation, not a silent pass.
+    let two_rows = rows(D1, 0..2, 1.0);
+    let null_avail =
+        TimestampMicrosecondArray::from(vec![Some(two_rows[0].avail), None]).with_timezone("UTC");
+    let two = batch(&two_rows);
+    let mut cols = two.columns().to_vec();
+    cols[4] = Arc::new(null_avail);
+    let mut fields: Vec<_> = two
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone())
+        .collect();
+    fields[4] = fields[4].clone().with_nullable(true);
+    let nulls = RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).expect("null batch");
+    let err = write_data_file(&meta, &nulls, &opts).await;
+    assert!(matches!(err, Err(LakeError::TemporalViolation { row: 1 })));
+
+    let wrong_type = ParquetWriteOptions {
+        bitemporal: Some(("id".to_owned(), "available_at".to_owned())),
+        ..write_opts()
+    };
+    assert!(invalid(write_data_file(&meta, &good, &wrong_type).await));
+    assert!(invalid(
+        write_data_file(&meta, &good.slice(0, 0), &opts).await
+    ));
+    let mixed = [rows(D1, 0..2, 1.0), rows(D2, 2..3, 1.0)].concat();
+    assert!(invalid(write_data_file(&meta, &batch(&mixed), &opts).await));
+
+    // Nullable and unsupported partition sources are rejected without panicking.
+    let loc = format!("{}/adhoc", lake.warehouse);
+    let by = |col: &str| TableMetadata::new(loc.clone(), table_schema(), &[col], BTreeMap::new());
+    assert!(invalid(
+        write_data_file(&by("raw_json"), &good, &opts).await
+    ));
+    let err = write_data_file(&by("close"), &batch(&rows(D1, 0..1, 1.0)), &opts).await;
+    assert!(matches!(err, Err(LakeError::UnsupportedPartitionType(c)) if c == "close"));
 }
 
 #[tokio::test]
@@ -411,6 +536,33 @@ async fn cas_contention_retries_and_snapshot_tag_rollback_succeed() {
         lake.committer.load_table(TABLE).await.expect("load").0,
         pointer
     );
+
+    // Dangling snapshot ids and reserved / empty tag names never reach the catalog.
+    let tag_op = |name: &str, id: i64| CommitOp::SetSnapshotTag {
+        tag_name: name.to_owned(),
+        snapshot_id: id,
+        max_ref_age_ms: 1,
+    };
+    let rollback_to = |target: i64| CommitOp::RollbackMainToSnapshot {
+        expected_current_snapshot_id: head_id,
+        target_snapshot_id: target,
+    };
+    let missing = i64::MAX - 7;
+    for (op, want) in [
+        (tag_op("eod", missing), Some(missing)),
+        (rollback_to(missing), Some(missing)),
+        (tag_op("main", s1_id), None),
+        (tag_op("", s1_id), None),
+    ] {
+        match lake.committer.commit(WriterRole::Worker, TABLE, op).await {
+            Err(LakeError::SnapshotNotFound(id)) => assert_eq!(Some(id), want),
+            Err(LakeError::InvalidRefName(_)) => assert_eq!(want, None),
+            other => panic!("must be rejected: {other:?}"),
+        }
+    }
+    let (unmoved, unchanged) = lake.committer.load_table(TABLE).await.expect("load");
+    assert_eq!(unmoved, pointer);
+    assert_eq!(unchanged.refs.len(), 1, "only main");
 
     let tag = CommitOp::SetSnapshotTag {
         tag_name: "eod-2026-11-30".to_owned(),
@@ -580,9 +732,50 @@ async fn external_iceberg_readers_match_rows_and_hashes() {
         )
         .await
         .expect("tag");
-    let (pointer, meta) = lake.committer.load_table(TABLE).await.expect("load");
+    let pointer = lake.committer.load_table(TABLE).await.expect("load").0;
     assert_eq!(pointer, tagged.metadata_location);
 
+    let current: Vec<Row> = d2_rows.iter().chain(&d1_new).cloned().collect();
+    let before: Vec<Row> = d1_old.iter().chain(&d2_rows).cloned().collect();
+    let tag_id = appended.snapshot_id.expect("snapshot");
+    assert_external_view(
+        &lake,
+        &digest(&current),
+        &digest(&before),
+        tag_id,
+        d2_rows.len(),
+    )
+    .await;
+
+    // Roll main back to the tagged append; external readers must follow the moved pointer.
+    let head = tagged.snapshot_id.expect("head");
+    let rollback = CommitOp::RollbackMainToSnapshot {
+        expected_current_snapshot_id: head,
+        target_snapshot_id: tag_id,
+    };
+    lake.committer
+        .commit(WriterRole::Worker, TABLE, rollback)
+        .await
+        .expect("rollback");
+    assert_external_view(
+        &lake,
+        &digest(&before),
+        &digest(&before),
+        tag_id,
+        d2_rows.len(),
+    )
+    .await;
+}
+
+/// Runs PyIceberg (static + SQL catalog) and DuckDB on the live pointer and checks every view.
+async fn assert_external_view(
+    lake: &Lake,
+    want_current: &serde_json::Value,
+    want_tag: &serde_json::Value,
+    tag_id: i64,
+    pruned_rows: usize,
+) {
+    let (pointer, meta) = lake.committer.load_table(TABLE).await.expect("load");
     let output = Command::new("uv")
         .args([
             "run",
@@ -610,23 +803,18 @@ async fn external_iceberg_readers_match_rows_and_hashes() {
         String::from_utf8_lossy(&output.stderr)
     );
     let got: serde_json::Value = serde_json::from_slice(&output.stdout).expect("reader json");
-
-    let current: Vec<Row> = d2_rows.iter().chain(&d1_new).cloned().collect();
-    let before: Vec<Row> = d1_old.iter().chain(&d2_rows).cloned().collect();
-    let (want_current, want_tag) = (digest(&current), digest(&before));
-    let tag_id = appended.snapshot_id.expect("snapshot");
     for reader in ["static", "sql_catalog"] {
         let view = &got[reader];
-        assert_eq!(view["current"], want_current, "{reader} current");
-        assert_eq!(view["tag"], want_tag, "{reader} tag time travel");
+        assert_eq!(&view["current"], want_current, "{reader} current");
+        assert_eq!(&view["tag"], want_tag, "{reader} tag time travel");
         assert_eq!(view["tag_ref"], json!([tag_id, "tag", 86_400_000]));
         assert_eq!(view["pruned_files"], 1, "{reader} partition pruning");
-        assert_eq!(view["pruned_rows"], d2_rows.len());
+        assert_eq!(view["pruned_rows"], pruned_rows);
         assert_eq!(view["total_delete_files"], "0");
         assert_eq!(view["current_snapshot_id"], json!(meta.current_snapshot_id));
         assert_eq!(view["properties"], json!(meta.properties));
         assert_eq!(view["properties"]["qdp.compaction"], "d1-rewritten");
     }
-    assert_eq!(got["duckdb"]["current"], want_current, "duckdb current");
-    assert_eq!(got["duckdb"]["tag"], want_tag, "duckdb tag snapshot");
+    assert_eq!(&got["duckdb"]["current"], want_current, "duckdb current");
+    assert_eq!(&got["duckdb"]["tag"], want_tag, "duckdb tag snapshot");
 }

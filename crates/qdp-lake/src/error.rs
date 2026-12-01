@@ -5,8 +5,16 @@ use thiserror::Error;
 pub enum LakeError {
     #[error("role `{role}` is not the registered single writer of `{table}`")]
     UnauthorizedWriter { table: String, role: String },
-    #[error("bitemporal violation: `available_at` < `event_time` at row {row}")]
+    #[error("bitemporal violation: null or `available_at` < `event_time` at row {row}")]
     TemporalViolation { row: usize },
+    #[error("invalid batch: {0}")]
+    InvalidBatch(String),
+    #[error("partition column `{0}` has a type outside int/long/date/string")]
+    UnsupportedPartitionType(String),
+    #[error("snapshot {0} does not exist")]
+    SnapshotNotFound(i64),
+    #[error("`{0}` is not a valid tag name (empty or reserved branch)")]
+    InvalidRefName(String),
     #[error("rollback precondition failed: expected current snapshot {expected}, found {actual:?}")]
     SnapshotMismatch { expected: i64, actual: Option<i64> },
     #[error("optimistic CAS on `{0}` lost after all retries")]
