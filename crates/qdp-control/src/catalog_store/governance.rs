@@ -1,5 +1,6 @@
 //! 单写者所有权、连接器注册、有向血缘图与 KillOrder 单向熔断审计。
 
+use std::collections::HashSet;
 use std::str::FromStr;
 
 use chrono::Utc;
@@ -15,23 +16,43 @@ use super::{
 
 /// KillOrder 有效期上限：10 分钟。
 pub const MAX_KILL_TTL_US: i64 = 600_000_000;
-/// 键名（小写、`-` 归一为 `_`）包含这些片段即视为明文密钥；以 `_ref` 结尾的 Secret 引用名放行。
-const SECRET_KEY_MARKERS: [&str; 7] = [
+/// 键名按驼峰与 `-`/`_`/`.`/空白拆词并转小写后，去分隔拼接的串含这些片段即视为明文密钥。
+const SECRET_KEY_MARKERS: [&str; 6] = [
     "secret",
-    "api_key",
-    "apikey",
     "password",
     "passwd",
-    "private_key",
-    "access_token",
+    "apikey",
+    "privatekey",
+    "accesstoken",
 ];
+
+/// 拆词后出现独立的 `token` 词即敏感（`auth_token`、`bearerToken`）；复数配额词 `max_tokens` 不受影响；
+/// 末词为 `ref` 的 Secret 引用名（`api_key_ref`、`tokenRef`）放行。
+fn is_plaintext_secret_key(key: &str) -> bool {
+    let mut words: Vec<String> = Vec::new();
+    let mut prev_lower = false;
+    for ch in key.chars() {
+        if ch == '-' || ch == '_' || ch == '.' || ch.is_whitespace() {
+            words.push(String::new());
+        } else if words.is_empty() || (ch.is_uppercase() && prev_lower) {
+            words.push(ch.to_lowercase().collect());
+        } else if let Some(word) = words.last_mut() {
+            word.extend(ch.to_lowercase());
+        }
+        prev_lower = ch.is_lowercase() || ch.is_ascii_digit();
+    }
+    words.retain(|w| !w.is_empty());
+    if words.last().is_some_and(|w| w == "ref") {
+        return false;
+    }
+    let joined = words.concat();
+    words.iter().any(|w| w == "token") || SECRET_KEY_MARKERS.iter().any(|m| joined.contains(m))
+}
 
 fn find_plaintext_secret(v: &Value) -> Option<String> {
     match v {
         Value::Object(map) => map.iter().find_map(|(k, child)| {
-            let key = k.to_ascii_lowercase().replace('-', "_");
-            let sensitive = SECRET_KEY_MARKERS.iter().any(|m| key.contains(m));
-            if sensitive && !key.ends_with("_ref") {
+            if is_plaintext_secret_key(k) {
                 Some(k.clone())
             } else {
                 find_plaintext_secret(child)
@@ -60,7 +81,7 @@ impl UnityCatalogStore {
             .bind(&owner.table_owner)
             .bind(&owner.pit_time_col)
             .bind(owner.license_class.as_str())
-            .bind(c::ts(now()))
+            .bind(c::ts(now())?)
             .execute(pool)
             .await?
             .rows_affected()
@@ -127,7 +148,7 @@ impl UnityCatalogStore {
             .bind(reg.export_allowed)
             .bind(Json(&reg.config_json))
             .bind(reg.enabled)
-            .bind(c::ts(now()))
+            .bind(c::ts(now())?)
             .execute(pool)
             .await?;
         });
@@ -150,7 +171,7 @@ impl UnityCatalogStore {
             .bind(&edge.relation)
             .bind(&edge.run_id)
             .bind(Json(&edge.metadata_json))
-            .bind(c::ts(now()))
+            .bind(c::ts(now())?)
             .execute(pool)
             .await?
             .rows_affected()
@@ -180,7 +201,8 @@ impl UnityCatalogStore {
             .await
     }
 
-    /// 递归 CTE 遍历；`UNION` 去重加深度上限保证在异常环上也会终止。
+    /// 按层 BFS：`visited` 预置起点，环上已访问节点（含起点）不再入队，最多 `max_depth` 跳；
+    /// 每层结果按 `(kind, id)` 排序，`max_depth <= 0` 返回空。
     async fn trace(
         &self,
         workspace_id: Uuid,
@@ -189,30 +211,41 @@ impl UnityCatalogStore {
         (near, far): (&str, &str),
     ) -> Result<Vec<LineageHop>, CatalogError> {
         let sql = format!(
-            "WITH RECURSIVE walk(kind, id, depth) AS ( \
-             SELECT {far}_kind, {far}_id, 1 FROM lineage_edges \
-             WHERE workspace_id = $1 AND {near}_kind = $2 AND {near}_id = $3 \
-             UNION SELECT e.{far}_kind, e.{far}_id, w.depth + 1 FROM lineage_edges e \
-             JOIN walk w ON e.{near}_kind = w.kind AND e.{near}_id = w.id \
-             WHERE e.workspace_id = $1 AND w.depth < $4) \
-             SELECT kind, id, MIN(depth) AS depth FROM walk GROUP BY kind, id ORDER BY depth, kind, id"
+            "SELECT {far}_kind, {far}_id FROM lineage_edges \
+             WHERE workspace_id = $1 AND {near}_kind = $2 AND {near}_id = $3"
         );
-        let rows: Vec<(String, String, i32)> = with_backend!(self, |pool, c| {
-            sqlx::query_as(&sql)
-                .bind(c::uid(workspace_id))
-                .bind(&start.kind)
-                .bind(&start.id)
-                .bind(max_depth)
-                .fetch_all(pool)
-                .await?
-        });
-        Ok(rows
-            .into_iter()
-            .map(|(kind, id, depth)| LineageHop {
-                node: LineageNode { kind, id },
+        let mut visited = HashSet::from([start.clone()]);
+        let mut frontier = vec![start.clone()];
+        let mut hops = Vec::new();
+        for depth in 1..=max_depth {
+            let mut layer = Vec::new();
+            for node in &frontier {
+                let rows: Vec<(String, String)> = with_backend!(self, |pool, c| {
+                    sqlx::query_as(&sql)
+                        .bind(c::uid(workspace_id))
+                        .bind(&node.kind)
+                        .bind(&node.id)
+                        .fetch_all(pool)
+                        .await?
+                });
+                for (kind, id) in rows {
+                    let next = LineageNode { kind, id };
+                    if visited.insert(next.clone()) {
+                        layer.push(next);
+                    }
+                }
+            }
+            if layer.is_empty() {
+                break;
+            }
+            layer.sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
+            hops.extend(layer.iter().map(|node| LineageHop {
+                node: node.clone(),
                 depth,
-            })
-            .collect())
+            }));
+            frontier = layer;
+        }
+        Ok(hops)
     }
 
     /// 追加 KillOrder：`action` 只允许 `HALT_NEW` / `FLATTEN`，有效期须在 (0, 10 分钟]，
@@ -231,7 +264,7 @@ impl UnityCatalogStore {
             )));
         }
         with_backend!(self, |pool, c| {
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_with(c::BEGIN_WRITE).await?;
             if let Some(lock) = c::LOCK_KILL_LOG {
                 sqlx::query(lock).execute(&mut *tx).await?;
             }
@@ -256,8 +289,8 @@ impl UnityCatalogStore {
             .bind(&k.signer_method)
             .bind(&k.credential_id)
             .bind(&k.signature_b64)
-            .bind(c::ts(k.issued_at))
-            .bind(c::ts(k.expires_at))
+            .bind(c::ts(k.issued_at)?)
+            .bind(c::ts(k.expires_at)?)
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;

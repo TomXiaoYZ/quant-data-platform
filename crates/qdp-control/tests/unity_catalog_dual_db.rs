@@ -4,7 +4,8 @@
 use std::str::FromStr;
 
 use qdp_control::catalog_store::{
-    ConnectorRegistration, InstrumentVersion, KillOrder, LineageEdge, LineageNode, TableOwner,
+    ConnectorRegistration, InstrumentMapping, InstrumentVersion, KillOrder, LineageEdge,
+    LineageNode, TableOwner,
 };
 use qdp_control::{CatalogError, UnityCatalogStore};
 use qdp_core::{InstrumentId, LicenseClass, TimestampUs};
@@ -80,8 +81,16 @@ fn aapl(id: i64, from: i64, available: i64, tick: &str) -> InstrumentVersion {
         tick_size: dec(tick),
         qty_step: dec("1"),
         min_order_qty: dec("1"),
+        min_notional_usd: dec("0"),
+        max_leverage: dec("1.0"),
+        funding_interval_h: None,
+        copy_trading_eligible: None,
+        margin_tiers_json: json!([]),
+        fee_tiers_json: json!([{"tier": 0, "taker_bps": 1.5}]),
         status: "active".into(),
         license_class: LicenseClass::SyntheticPublic,
+        listed_at: Some(TimestampUs(-315_619_200_000_000)), // 1960-01-01：早于 Unix 纪元也可往返
+        delisted_at: None,
         effective_from: TimestampUs(from),
         effective_to: None,
         available_at: TimestampUs(available),
@@ -189,7 +198,81 @@ async fn scd2_instrument_evolution_closes_prior_version_atomically() {
             asset_class, symbol, calendar_id, status, license_class, effective_from, available_at, source_batch) \
             VALUES ('{WS}', 9, 'xnas', 'equity', 'MSFT', 'XNYS', 'active', 'leaked_vendor', {TS}, {TS}, 'b')");
         assert!(s.execute_sql(&bad_license).await.is_err());
+        // 部分唯一索引：同一标的或同一 (venue, symbol) 不允许出现第二条活跃版本（兜住首次并发写入）。
+        for (id, symbol) in [(7, "AAPL.X"), (99, "AAPL")] {
+            let second_active = format!("INSERT INTO instrument_master_scd2 (workspace_id, instrument_id, venue, \
+                asset_class, symbol, calendar_id, status, effective_from, available_at, source_batch) \
+                VALUES ('{WS}', {id}, 'xnas', 'equity', '{symbol}', 'XNYS', 'active', \
+                '2030-01-01T00:00:00.000000Z', '2030-01-01T00:00:00.000000Z', 'race')");
+            assert!(s.execute_sql(&second_active).await.is_err(), "{id}/{symbol}");
+        }
         assert_eq!(count(s, "instrument_master_scd2").await, 3);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn scd2_symbol_rename_hides_superseded_ticker_once_known() {
+    on_every_backend("scd2_rename", async |s| {
+        let perp = |symbol: &str, from: i64, available: i64| InstrumentVersion {
+            venue: "binance".into(),
+            asset_class: "linear_perp".into(),
+            symbol: symbol.into(),
+            base_asset: Some(symbol.trim_end_matches("USDT").into()),
+            quote_asset: "USDT".into(),
+            settle_asset: "USDT".into(),
+            calendar_id: "CRYPTO_24X7".into(),
+            min_notional_usd: dec("5"),
+            max_leverage: dec("50"),
+            funding_interval_h: Some(8),
+            copy_trading_eligible: Some(true),
+            margin_tiers_json: json!([{"notional_usd": 50000, "mmr": "0.01"}]),
+            ..aapl(31, from, available, "0.0001")
+        };
+        let rename_at = T0 + 24 * HOUR;
+        let matic = perp("MATICUSDT", T0, T0);
+        s.upsert_instrument_version(&matic)
+            .await
+            .expect("MATIC listed");
+        // 改代码提前 2h 公告：同一 instrument_id 从 MATICUSDT 演进为 POLUSDT。
+        let pol = perp("POLUSDT", rename_at, rename_at - 2 * HOUR);
+        s.upsert_instrument_version(&pol)
+            .await
+            .expect("rename to POL");
+
+        let as_of = |symbol: &'static str, t: i64| {
+            s.get_instrument_as_of(WS, "binance", symbol, TimestampUs(t))
+        };
+        let before_notice = as_of("MATICUSDT", rename_at - 3 * HOUR)
+            .await
+            .expect("query");
+        assert_eq!(
+            before_notice,
+            Some(matic.clone()),
+            "perp fields round-trip; closure not yet known"
+        );
+        let announced = as_of("MATICUSDT", rename_at - HOUR)
+            .await
+            .expect("query")
+            .expect("MATIC still live");
+        assert_eq!(announced.effective_to, Some(TimestampUs(rename_at)));
+        assert_eq!(
+            as_of("MATICUSDT", rename_at).await.expect("query"),
+            None,
+            "superseded ticker"
+        );
+        assert_eq!(
+            as_of("MATICUSDT", rename_at + 48 * HOUR)
+                .await
+                .expect("query"),
+            None
+        );
+        assert_eq!(
+            as_of("POLUSDT", rename_at - HOUR).await.expect("query"),
+            None,
+            "not yet effective"
+        );
+        assert_eq!(as_of("POLUSDT", rename_at).await.expect("query"), Some(pol));
     })
     .await;
 }
@@ -255,6 +338,53 @@ async fn lineage_graph_idempotent_upsert_and_multi_hop_traversal() {
             down.last().map(|h| (h.node.id.as_str(), h.depth)),
             Some(("acct-paper", 5))
         );
+        // 含环图（trial -> promotion -> trial）：起点不混入结果、环上节点只出现一次、遍历在大深度下也会终止。
+        let looped = LineageEdge {
+            workspace_id: WS,
+            src: LineageNode::new("promotion", "pkg-1"),
+            dst: LineageNode::new("trial", "trial-1"),
+            relation: "retrial".into(),
+            run_id: None,
+            metadata_json: json!({}),
+        };
+        assert!(s.record_lineage_edge(&looped).await.expect("cycle edge"));
+        let trial = LineageNode::new("trial", "trial-1");
+        let cyc_down = s
+            .trace_downstream(WS, &trial, i32::MAX)
+            .await
+            .expect("cyclic down");
+        assert_eq!(
+            hops(cyc_down),
+            [("promotion".to_owned(), 1), ("account".to_owned(), 2)]
+        );
+        let cyc_up = s
+            .trace_upstream(WS, &trial, i32::MAX)
+            .await
+            .expect("cyclic up");
+        assert_eq!(
+            hops(cyc_up),
+            [
+                ("promotion", 1),
+                ("receipt", 1),
+                ("indicator", 2),
+                ("snapshot", 3)
+            ]
+            .map(|(k, d)| (k.to_owned(), d))
+        );
+        for depth in [0, -1] {
+            assert!(
+                s.trace_upstream(WS, &account, depth)
+                    .await
+                    .expect("non-positive depth")
+                    .is_empty()
+            );
+            assert!(
+                s.trace_downstream(WS, &trial, depth)
+                    .await
+                    .expect("non-positive depth")
+                    .is_empty()
+            );
+        }
         let other_ws = s
             .trace_upstream(Uuid::nil(), &account, 16)
             .await
@@ -319,6 +449,13 @@ async fn kill_order_log_enforces_monotonic_nonce_and_ten_minute_ttl() {
             Err(CatalogError::Database(_))
         ));
 
+        let mut ancient = order(11, "FLATTEN", 1_000);
+        (ancient.issued_at, ancient.expires_at) =
+            (TimestampUs(i64::MIN), TimestampUs(i64::MIN + 1_000));
+        assert!(matches!(
+            s.append_kill_order(&ancient).await,
+            Err(CatalogError::TimestampOutOfRange(i64::MIN))
+        ));
         s.append_kill_order(&order(11, "FLATTEN", 1_000))
             .await
             .expect("next nonce accepted");
@@ -369,23 +506,62 @@ async fn owners_connectors_and_mappings_respect_boundaries() {
         let safe = json!({"region": "global", "auth": {"api_key_ref": "keychain:binance"}});
         s.register_connector(&connector(safe.clone())).await.expect("secret reference accepted");
         s.register_connector(&connector(safe)).await.expect("re-register upserts");
-        for leaked in [json!({"api_key": "x"}), json!({"auth": {"Client-Secret": "x"}}), json!({"l": [{"password": "x"}]})] {
+        let allowed = json!({"max_tokens": 4096, "tokenizer": "bpe", "auth": {"tokenRef": "k", "privateKeyRef": "k"}});
+        s.register_connector(&connector(allowed)).await.expect("quota words and camelCase refs accepted");
+        for (leaked, key) in [
+            (json!({"api_key": "x"}), "api_key"),
+            (json!({"auth": {"Client-Secret": "x"}}), "Client-Secret"),
+            (json!({"l": [{"password": "x"}]}), "password"),
+            (json!({"privateKey": "x"}), "privateKey"),
+            (json!({"accessToken": "x"}), "accessToken"),
+            (json!({"apiKey": "x"}), "apiKey"),
+            (json!({"APIKey": "x"}), "APIKey"),
+            (json!({"privatekey": "x"}), "privatekey"),
+            (json!({"accesstoken": "x"}), "accesstoken"),
+            (json!({"auth": {"bearer_token": "x"}}), "bearer_token"),
+            (json!({"refresh-token": "x"}), "refresh-token"),
+            (json!({"token": "x"}), "token"),
+            (json!({"db": {"Passwd": "x"}}), "Passwd"),
+        ] {
             let r = s.register_connector(&connector(leaked)).await;
-            assert!(matches!(r, Err(CatalogError::PlaintextSecret(_))));
+            assert!(matches!(r, Err(CatalogError::PlaintextSecret(k)) if k == key), "{key}");
         }
         assert_eq!(count(s, "connector_registry").await, 1);
 
         let (spy, perp) = (InstrumentId(100), InstrumentId(200));
-        let insert = |exec: i64, from: &str, to: &str| format!("INSERT INTO instrument_mappings (workspace_id, \
-            research_inst_id, exec_inst_id, conversion_mode, fixed_multiplier, effective_from, effective_to, available_at) \
-            VALUES ('{WS}', {}, {exec}, 'fixed_multiplier', '0.1', '{from}', {to}, '{from}')", spy.0);
-        s.execute_sql(&insert(perp.0, "2024-01-01T00:00:00.000000Z", "'2024-02-01T00:00:00.000000Z'")).await.expect("m1");
-        s.execute_sql(&insert(201, "2024-02-01T00:00:00.000000Z", "NULL")).await.expect("m2");
+        let feb_1 = TimestampUs(T0 + 31 * 24 * HOUR);
+        let mapping = |exec: InstrumentId, from: TimestampUs, to: Option<TimestampUs>| InstrumentMapping {
+            research_inst_id: spy,
+            exec_inst_id: exec,
+            conversion_mode: "fixed_multiplier".into(),
+            fixed_multiplier: Some(dec("0.1")),
+            price_ratio_basis: None,
+            effective_from: from,
+            effective_to: to,
+            available_at: from,
+        };
+        s.upsert_instrument_mapping(WS, &mapping(perp, TimestampUs(T0), None)).await.expect("m1");
+        // 同键再写覆盖：补上 effective_to 关闭 1 月规则。
+        s.upsert_instrument_mapping(WS, &mapping(perp, TimestampUs(T0), Some(feb_1))).await.expect("m1 closed");
+        s.upsert_instrument_mapping(WS, &mapping(InstrumentId(201), feb_1, None)).await.expect("m2");
+        assert_eq!(count(s, "instrument_mappings").await, 2);
         let jan = s.get_mapping_as_of(WS, spy, TimestampUs(T0 + HOUR)).await.expect("jan");
         assert_eq!(jan.len(), 1);
         assert_eq!((jan[0].exec_inst_id, jan[0].fixed_multiplier), (perp, Some(dec("0.1"))));
         let feb = s.get_mapping_as_of(WS, spy, TimestampUs(T0 + 40 * 24 * HOUR)).await.expect("feb");
         assert_eq!(feb.iter().map(|m| m.exec_inst_id.0).collect::<Vec<_>>(), [201]);
+        // 可落库时间范围的两端在双后端都能往返；越界写入返回强类型错误而非 panic。
+        let max_ts = TimestampUs(253_402_300_799_999_999); // 9999-12-31T23:59:59.999999Z
+        let year_zero = TimestampUs(-62_167_219_200_000_000); // 0000-01-01T00:00:00Z
+        let edge = mapping(InstrumentId(300), year_zero, Some(max_ts));
+        s.upsert_instrument_mapping(WS, &edge).await.expect("range edges");
+        let at_edge = s.get_mapping_as_of(WS, spy, TimestampUs(T0 - HOUR)).await.expect("edge query");
+        assert_eq!(at_edge, [edge]);
+        let beyond = mapping(InstrumentId(301), TimestampUs(max_ts.0 + 1), None);
+        assert!(matches!(
+            s.upsert_instrument_mapping(WS, &beyond).await,
+            Err(CatalogError::TimestampOutOfRange(_))
+        ));
     })
     .await;
 }

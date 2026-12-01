@@ -45,6 +45,8 @@ pub enum CatalogError {
     PlaintextSecret(String),
     #[error("kill order rejected: {0}")]
     KillOrderRejected(String),
+    #[error("timestamp {0}us outside storable range 0000-01-01..=9999-12-31T23:59:59.999999Z")]
+    TimestampOutOfRange(i64),
     #[error("stored value cannot be decoded: {0}")]
     Decode(String),
     #[error(transparent)]

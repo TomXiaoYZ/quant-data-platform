@@ -7,6 +7,10 @@ fn decode_err(what: &str, raw: &str) -> CatalogError {
     CatalogError::Decode(format!("{what}: {raw}"))
 }
 
+/// 可落库时间范围 `[0000-01-01T00:00:00Z, 9999-12-31T23:59:59.999999Z]`：4 位年份保证 SQLite 定长串字典序即时间序。
+const MIN_TS_US: i64 = -62_167_219_200_000_000;
+const MAX_TS_US: i64 = 253_402_300_799_999_999;
+
 /// PostgreSQL 16：`UUID` / `TIMESTAMPTZ` / `NUMERIC` 原生类型。
 pub(crate) mod pg {
     use chrono::{DateTime, Utc};
@@ -15,6 +19,7 @@ pub(crate) mod pg {
     use uuid::Uuid;
 
     use super::super::CatalogError;
+    use super::{MAX_TS_US, MIN_TS_US};
 
     pub type Ts = DateTime<Utc>;
     pub type Uid = Uuid;
@@ -23,13 +28,24 @@ pub(crate) mod pg {
     pub const FOR_UPDATE: &str = " FOR UPDATE";
     /// `kill_orders_log` 读 `max(nonce)` 前持有的表锁，防止并发事务读到同一最大值。
     pub const LOCK_KILL_LOG: Option<&str> = Some("LOCK TABLE kill_orders_log IN EXCLUSIVE MODE");
+    /// 写事务起始语句：PostgreSQL 靠行锁/表锁串行化，普通 `BEGIN` 即可。
+    pub const BEGIN_WRITE: &str = "BEGIN";
 
-    pub fn ts(t: TimestampUs) -> Ts {
-        t.to_datetime_utc()
-            .expect("TimestampUs within chrono range")
+    pub fn ts(t: TimestampUs) -> Result<Ts, CatalogError> {
+        (MIN_TS_US..=MAX_TS_US)
+            .contains(&t.0)
+            .then(|| t.to_datetime_utc())
+            .flatten()
+            .ok_or(CatalogError::TimestampOutOfRange(t.0))
     }
     pub fn from_ts(v: Ts) -> Result<TimestampUs, CatalogError> {
         Ok(TimestampUs::from_datetime_utc(v))
+    }
+    pub fn opt_ts(t: Option<TimestampUs>) -> Result<Option<Ts>, CatalogError> {
+        t.map(ts).transpose()
+    }
+    pub fn from_opt_ts(v: Option<Ts>) -> Result<Option<TimestampUs>, CatalogError> {
+        v.map(from_ts).transpose()
     }
     pub fn uid(u: Uuid) -> Uid {
         u
@@ -60,19 +76,27 @@ pub(crate) mod sqlite {
     pub type Ts = String;
     pub type Uid = String;
     pub type Dec = String;
-    /// SQLite 写事务天然串行（升级写锁冲突即报 BUSY），无需行锁语法。
+    /// SQLite 无行锁语法：写事务以 `BEGIN IMMEDIATE` 开启，读前即持写锁，
+    /// 避免 WAL 下先读后写的快照升级冲突（`SQLITE_BUSY_SNAPSHOT`）。
     pub const FOR_UPDATE: &str = "";
     pub const LOCK_KILL_LOG: Option<&str> = None;
+    pub const BEGIN_WRITE: &str = "BEGIN IMMEDIATE";
 
-    pub fn ts(t: TimestampUs) -> Ts {
-        super::pg::ts(t)
+    pub fn ts(t: TimestampUs) -> Result<Ts, CatalogError> {
+        Ok(super::pg::ts(t)?
             .format("%Y-%m-%dT%H:%M:%S%.6fZ")
-            .to_string()
+            .to_string())
     }
     pub fn from_ts(v: Ts) -> Result<TimestampUs, CatalogError> {
         DateTime::parse_from_rfc3339(&v)
             .map(|dt| TimestampUs::from_micros(dt.timestamp_micros()))
             .map_err(|_| decode_err("timestamp", &v))
+    }
+    pub fn opt_ts(t: Option<TimestampUs>) -> Result<Option<Ts>, CatalogError> {
+        t.map(ts).transpose()
+    }
+    pub fn from_opt_ts(v: Option<Ts>) -> Result<Option<TimestampUs>, CatalogError> {
+        v.map(from_ts).transpose()
     }
     pub fn uid(u: Uuid) -> Uid {
         u.hyphenated().to_string()

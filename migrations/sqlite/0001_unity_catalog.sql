@@ -55,6 +55,9 @@ CREATE TABLE instrument_master_scd2 (
     UNIQUE (workspace_id, instrument_id, effective_from)
 );
 CREATE INDEX idx_inst_scd2_lookup ON instrument_master_scd2 (workspace_id, venue, symbol, available_at DESC);
+-- 每个标的、每个 (venue, symbol) 同一时刻至多一条活跃版本，兜住首次并发写入的竞态
+CREATE UNIQUE INDEX uq_inst_scd2_active_id ON instrument_master_scd2 (workspace_id, instrument_id) WHERE effective_to IS NULL;
+CREATE UNIQUE INDEX uq_inst_scd2_active_symbol ON instrument_master_scd2 (workspace_id, venue, symbol) WHERE effective_to IS NULL;
 
 -- 2. 研究标的至执行标的折算映射表（如 ETF 代理信号映射至永续合约）
 CREATE TABLE instrument_mappings (
