@@ -1,0 +1,9 @@
+.worktrees/
+.DS_Store
+.env*
+target/
+node_modules/
+dist/
+warehouse/
+*.parquet
+*.ipc
