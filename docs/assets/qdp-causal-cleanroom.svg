@@ -1,100 +1,178 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 750" width="1280" height="750" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
   <defs>
-    <marker id="a-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    <pattern id="bp-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.85" fill="#E2DFD7"/>
+    </pattern>
+    <pattern id="airgap-hatch" width="10" height="10" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
+      <rect width="10" height="10" fill="#FEF2F2"/>
+      <line x1="0" y1="0" x2="0" y2="10" stroke="#FCA5A5" stroke-width="2.5"/>
+    </pattern>
+    <pattern id="vault-hatch" width="8" height="8" patternTransform="rotate(-45 0 0)" patternUnits="userSpaceOnUse">
+      <rect width="8" height="8" fill="#F4F3EE"/>
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#D6D3CD" stroke-width="2"/>
+    </pattern>
+    <filter id="card-elev" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2" flood-color="#18181B" flood-opacity="0.045"/>
+    </filter>
+    <marker id="mk-ink" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#52525B" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
-    <marker id="a-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#10b981"/>
+    <marker id="mk-accent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#C2410C" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
-    <marker id="a-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b"/>
+    <marker id="mk-ok" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#15803D" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="mk-warn" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#B91C1C" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
   </defs>
 
-  <rect width="1200" height="580" rx="14" fill="#0b1120"/>
-  <rect x="1" y="1" width="1198" height="578" rx="13" fill="none" stroke="#1e293b" stroke-width="2"/>
+  <!-- Drafting Sheet Frame -->
+  <rect width="1280" height="750" rx="12" fill="#F7F6F2"/>
+  <rect x="12" y="12" width="1256" height="726" rx="8" fill="url(#bp-grid)" stroke="#DCD8D0" stroke-width="1"/>
+  <rect x="1" y="1" width="1278" height="748" rx="11" fill="none" stroke="#DCD8D0" stroke-width="1.5"/>
 
-  <text x="36" y="42" fill="#f8fafc" font-size="19" font-weight="700">Dual-Tier Causal Indicator Compiler &amp; Read-Metered Epistemic Cleanroom</text>
-  <text x="36" y="64" fill="#94a3b8" font-size="13">Eliminates Lookahead Bias at Compile Time &amp; Prevents AI p-Hacking via Mandatory Data-Gate Trial Accounting</text>
-
-  <!-- Column 1: Indicator Authoring -->
-  <rect x="36" y="96" width="266" height="220" rx="10" fill="#111827" stroke="#38bdf8" stroke-width="1.5"/>
-  <text x="52" y="122" fill="#38bdf8" font-size="13.5" font-weight="700">1. Dual Authoring Tiers</text>
-
-  <rect x="52" y="136" width="234" height="76" rx="7" fill="#172033" stroke="#283548"/>
-  <text x="64" y="156" fill="#f8fafc" font-size="12" font-weight="700">Tier 1: NL → Causal-IR v2 DSL</text>
-  <text x="64" y="175" fill="#94a3b8" font-size="11">Natural language compiles ONLY to</text>
-  <text x="64" y="191" fill="#94a3b8" font-size="11">typed AST (never arbitrary Python)</text>
-
-  <rect x="52" y="224" width="234" height="76" rx="7" fill="#172033" stroke="#283548"/>
-  <text x="64" y="244" fill="#fbbf24" font-size="12" font-weight="700">Tier 2: Stateful Rust UDF Trait</text>
-  <text x="64" y="263" fill="#94a3b8" font-size="11">Multi-field scalar + discrete Tag</text>
-  <text x="64" y="279" fill="#94a3b8" font-size="11">regime state machines (ClosedBar)</text>
-
-  <line x1="302" y1="206" x2="340" y2="206" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#a-blue)"/>
-
-  <!-- Column 2: Dual-Lock Anti-Lookahead Gate -->
-  <rect x="342" y="96" width="388" height="220" rx="10" fill="#111827" stroke="#10b981" stroke-width="1.6"/>
-  <text x="358" y="122" fill="#34d399" font-size="13.5" font-weight="700">2. Dual-Lock Causal Verification Gate</text>
-
-  <rect x="358" y="136" width="356" height="80" rx="7" fill="#0f2922" stroke="#10b981"/>
-  <text x="370" y="155" fill="#6ee7b7" font-size="12" font-weight="700">Lock A — Static Causal Type Rules (Compile-Time)</text>
-  <text x="370" y="173" fill="#d1fae5" font-size="11">• Rejects negative lag(-k) &amp; unbounded global zscore/mean</text>
-  <text x="370" y="189" fill="#d1fae5" font-size="11">• Cross-sectional cs_rank requires temporal PitUniverse</text>
-  <text x="370" y="205" fill="#d1fae5" font-size="11">• Enforces resample_closed() &amp; asof(filed_at) joins</text>
-
-  <rect x="358" y="224" width="356" height="78" rx="7" fill="#0f2922" stroke="#10b981"/>
-  <text x="370" y="243" fill="#6ee7b7" font-size="12" font-weight="700">Lock B — 3-Axis Dynamic Invariance Audit</text>
-  <text x="370" y="261" fill="#d1fae5" font-size="11">• Axis 1: Prefix truncation &amp; ±50% future price perturbation</text>
-  <text x="370" y="277" fill="#d1fae5" font-size="11">• Axis 2: Post-cutoff constituent delist/addition invariance</text>
-  <text x="370" y="293" fill="#d1fae5" font-size="11">• Axis 3: Fundamental filing delay shift invariance</text>
-
-  <line x1="730" y1="206" x2="768" y2="206" stroke="#10b981" stroke-width="1.8" marker-end="url(#a-green)"/>
-
-  <!-- Column 3: 3-Stage Materialization -->
-  <rect x="770" y="96" width="394" height="220" rx="10" fill="#111827" stroke="#f59e0b" stroke-width="1.5"/>
-  <text x="786" y="122" fill="#fbbf24" font-size="13.5" font-weight="700">3. Single Rust Fold · 3-Stage Lifecycle</text>
-
-  <rect x="786" y="136" width="362" height="50" rx="6" fill="#1e293b"/>
-  <text x="798" y="155" fill="#f8fafc" font-size="12" font-weight="700">Stage 1: draft (&lt;300ms In-Memory Chart Overlay)</text>
-  <text x="798" y="173" fill="#94a3b8" font-size="11">Zero lake write · Holdout gray-masked · Issues visual_check receipt</text>
-
-  <rect x="786" y="194" width="362" height="52" rx="6" fill="#1e293b"/>
-  <text x="798" y="213" fill="#f8fafc" font-size="12" font-weight="700">Stage 2: registered (Zero-DDL Long Table)</text>
-  <text x="798" y="231" fill="#94a3b8" font-size="11">Writes feature.custom_indicators_long · Binds nl_session family</text>
-
-  <rect x="786" y="254" width="362" height="48" rx="6" fill="#1e293b"/>
-  <text x="798" y="273" fill="#f8fafc" font-size="12" font-weight="700">Stage 3: promoted (Production Wide Table + Checkpoint)</text>
-  <text x="798" y="290" fill="#94a3b8" font-size="11">Scheduled backfill + serialized State for hot stream resume</text>
-
-  <!-- Bottom Wide Panel: Read-Metered Epistemic Cleanroom -->
-  <line x1="967" y1="316" x2="967" y2="354" stroke="#f59e0b" stroke-width="1.8" marker-end="url(#a-amber)"/>
-
-  <rect x="36" y="356" width="1128" height="190" rx="11" fill="#101d2c" stroke="#38bdf8" stroke-width="1.6"/>
-  <text x="54" y="382" fill="#38bdf8" font-size="14" font-weight="700">4. READ-METERED EPISTEMIC CLEANROOM — "THE DATA GATE COUNTS YOUR TRIALS, NOT THE AGENT"</text>
-
-  <rect x="54" y="398" width="346" height="130" rx="8" fill="#0f172a" stroke="#1e293b"/>
-  <text x="68" y="420" fill="#34d399" font-size="12.5" font-weight="700">GuardedMarketReader &amp; ReadReceipt v2</text>
-  <text x="68" y="441" fill="#cbd5e1" font-size="11.5">• Parquet footer pre-check blocks holdout reads</text>
-  <text x="68" y="460" fill="#cbd5e1" font-size="11.5">• Pins exact Iceberg snapshot_id &amp; query hash</text>
-  <text x="68" y="479" fill="#cbd5e1" font-size="11.5">• Signs Ed25519 ReadReceipt capability token</text>
-  <text x="68" y="498" fill="#94a3b8" font-size="11">• Holdout unlock requires one-time signed ceremony</text>
-
-  <line x1="400" y1="463" x2="426" y2="463" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#a-blue)"/>
-
-  <rect x="428" y="398" width="364" height="130" rx="8" fill="#0f172a" stroke="#1e293b"/>
-  <text x="442" y="420" fill="#fbbf24" font-size="12.5" font-weight="700">MeteredTrialLedger &amp; Online FDR Judge</text>
-  <text x="442" y="441" fill="#cbd5e1" font-size="11.5">• Every IC / screen / backtest increments hash-chained ledger</text>
-  <text x="442" y="460" fill="#cbd5e1" font-size="11.5">• Eigenvalue effective trials (N_eff) + DSR / PSR within family</text>
-  <text x="442" y="479" fill="#cbd5e1" font-size="11.5">• Cross-family LORD++ online α-wealth controller</text>
-  <text x="442" y="498" fill="#cbd5e1" font-size="11.5">• Exact BigRational Gram orthogonal portfolio increment gate</text>
-
-  <line x1="792" y1="463" x2="818" y2="463" stroke="#10b981" stroke-width="1.6" marker-end="url(#a-green)"/>
-
-  <rect x="820" y="398" width="326" height="130" rx="8" fill="#0f2922" stroke="#10b981"/>
-  <text x="834" y="420" fill="#6ee7b7" font-size="12.5" font-weight="700">Verifiable Verdict &amp; Proof Bundle</text>
-  <text x="834" y="442" fill="#d1fae5" font-size="11.5">• SURVIVOR → Unlocks PromotionPackage</text>
-  <text x="834" y="462" fill="#fde68a" font-size="11.5">• REDUNDANT_WITH_INCUMBENT (Overlap ρ)</text>
-  <text x="834" y="482" fill="#fda4af" font-size="11.5">• REJECTED (Quantifies live weeks saved)</text>
-  <text x="834" y="504" fill="#a7f3d0" font-size="11" font-family="ui-monospace, monospace">qdp verify proof-bundle.json (Zero PnL Leak)</text>
+  <!-- Architectural Title Block -->
+  <rect x="12" y="12" width="1256" height="72" rx="8" fill="#FFFFFF" stroke="#DCD8D0" stroke-width="1"/>
+  <line x1="12" y1="84" x2="1268" y2="84" stroke="#DCD8D0" stroke-width="1"/>
+  <rect x="28" y="26" width="84" height="20" rx="4" fill="#F1EFEA" stroke="#DCD8D0" stroke-width="1"/>
+  <text x="70" y="40" text-anchor="middle" fill="#C2410C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">PLATE 04</text>
+  <text x="124" y="42" fill="#18181B" font-size="18" font-weight="600" letter-spacing="-0.01em">Dual-Tier Causal Indicator Compiler &amp; Read-Metered Cleanroom</text>
+  <text x="28" y="66" fill="#52525B" font-size="12.5" font-weight="400">Compile-time anti-lookahead verification + mandatory data-gate trial accounting against AI agent overfitting</text>
+  <rect x="1068" y="26" width="184" height="24" rx="5" fill="#FFF7ED" stroke="#EA580C" stroke-width="1"/>
+  <text x="1160.0" y="42" text-anchor="middle" fill="#C2410C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="500">Data Gate Counts Trials</text>
+  <rect x="28" y="100" width="1224" height="280" rx="10" fill="#F1EFEA" stroke="#DCD8D0" stroke-width="1"/>
+  <text x="44" y="122" fill="#52525B" font-size="12" font-weight="600">1. Dual-tier causal compiler &amp; single Rust fold materialization (qdp-causal-ir + qdp-indicators)</text>
+  <text x="1236" y="122" text-anchor="end" fill="#78716C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">Zero Python in prod loop</text>
+  <rect x="48" y="140" width="244" height="92" rx="8" fill="#FFFFFF" stroke="#DCD8D0" stroke-width="1" filter="url(#card-elev)"/>
+  <g transform="translate(60,151) scale(0.68)" fill="none" stroke="#52525B" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></g>
+  <rect x="227" y="150" width="55" height="18" rx="4" fill="#F1EFEA" stroke="#DCD8D0" stroke-width="0.8"/>
+  <text x="254.5" y="162.5" text-anchor="middle" fill="#52525B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="500">DSL AST</text>
+  <text x="81" y="163.5" fill="#18181B" font-size="12.5" font-weight="600">Tier 1: Causal-IR</text>
+  <text x="62" y="183" fill="#52525B" font-size="11" font-weight="400">LLM translates NL prompt strictly</text>
+  <text x="62" y="198" fill="#52525B" font-size="11" font-weight="400">to typed AST (never raw Python)</text>
+  <rect x="48" y="254" width="244" height="92" rx="8" fill="#FFFFFF" stroke="#EA580C" stroke-width="1.5" filter="url(#card-elev)"/>
+  <g transform="translate(60,265) scale(0.68)" fill="none" stroke="#C2410C" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></g>
+  <rect x="208" y="264" width="74" height="18" rx="4" fill="#FFF7ED" stroke="#EA580C" stroke-width="0.8"/>
+  <text x="245.0" y="276.5" text-anchor="middle" fill="#C2410C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="500">Rust Trait</text>
+  <text x="81" y="277.5" fill="#C2410C" font-size="12.5" font-weight="600">Tier 2: Rust UDF</text>
+  <text x="62" y="297" fill="#52525B" font-size="11" font-weight="400">Multi-field scalar + discrete Tag</text>
+  <text x="62" y="312" fill="#52525B" font-size="11" font-weight="400">regime state machines</text>
+  <polygon points="428,195.0 534.0,238 428,281.0 322.0,238" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.5" filter="url(#card-elev)"/>
+  <text x="428" y="235" text-anchor="middle" fill="#C2410C" font-size="11.5" font-weight="600">Lock A: Static Rules</text>
+  <text x="428" y="250" text-anchor="middle" fill="#52525B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">7 type checks</text>
+  <polygon points="668,195.0 774.0,238 668,281.0 562.0,238" fill="#F0FDF4" stroke="#16A34A" stroke-width="1.5" filter="url(#card-elev)"/>
+  <text x="668" y="235" text-anchor="middle" fill="#15803D" font-size="11.5" font-weight="600">Lock B: 3-Axis Audit</text>
+  <text x="668" y="250" text-anchor="middle" fill="#52525B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">Prefix invariance</text>
+  <text x="428" y="348" text-anchor="middle" fill="#78716C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">Blocks lag(-k), global zscore, period_end</text>
+  <text x="668" y="348" text-anchor="middle" fill="#78716C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">Truncate · Universe · Filing delay</text>
+  <rect x="804" y="190" width="198" height="96" rx="8" fill="#FFFFFF" stroke="#EA580C" stroke-width="1.5" filter="url(#card-elev)"/>
+  <g transform="translate(816,201) scale(0.68)" fill="none" stroke="#C2410C" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></g>
+  <rect x="937" y="200" width="55" height="18" rx="4" fill="#FFF7ED" stroke="#EA580C" stroke-width="0.8"/>
+  <text x="964.5" y="212.5" text-anchor="middle" fill="#C2410C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="500">1 Truth</text>
+  <text x="837" y="213.5" fill="#C2410C" font-size="12.5" font-weight="600">Single Fold</text>
+  <text x="818" y="233" fill="#52525B" font-size="11" font-weight="400">Indicator::update(&amp;mut S,</text>
+  <text x="818" y="248" fill="#52525B" font-size="11" font-weight="400">&amp;ClosedBar, &amp;AsOfCtx)</text>
+  <rect x="1044" y="140" width="188" height="48" rx="24.0" fill="#FFFFFF" stroke="#27272A" stroke-width="1.4" filter="url(#card-elev)"/>
+  <text x="1138.0" y="161.0" text-anchor="middle" fill="#18181B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">1. draft (&lt;300ms)</text>
+  <text x="1138.0" y="176.0" text-anchor="middle" fill="#52525B" font-size="10">In-memory · Holdout gray</text>
+  <rect x="1044" y="214" width="188" height="48" rx="24.0" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.4" filter="url(#card-elev)"/>
+  <text x="1138.0" y="235.0" text-anchor="middle" fill="#C2410C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">2. registered</text>
+  <text x="1138.0" y="250.0" text-anchor="middle" fill="#52525B" font-size="10">Zero-DDL long table</text>
+  <rect x="1044" y="288" width="188" height="48" rx="24.0" fill="#F0FDF4" stroke="#16A34A" stroke-width="1.4" filter="url(#card-elev)"/>
+  <text x="1138.0" y="309.0" text-anchor="middle" fill="#15803D" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">3. promoted</text>
+  <text x="1138.0" y="324.0" text-anchor="middle" fill="#52525B" font-size="10">Wide table + checkpoint</text>
+  <path d="M 292 186 L 303.0 186.0 Q 310 186 310.0 193.0 L 310.0 232.0 Q 310 238 316.0 238.0 L 322 238" fill="none" stroke="#52525B" stroke-width="1.5" marker-end="url(#mk-ink)"/>
+  <circle cx="292" cy="186" r="2.8" fill="#FFFFFF" stroke="#52525B" stroke-width="1.5"/>
+  <path d="M 292 300 L 303.0 300.0 Q 310 300 310.0 293.0 L 310.0 244.0 Q 310 238 316.0 238.0 L 322 238" fill="none" stroke="#C2410C" stroke-width="1.5" marker-end="url(#mk-accent)"/>
+  <circle cx="292" cy="300" r="2.8" fill="#FFFFFF" stroke="#C2410C" stroke-width="1.5"/>
+  <path d="M 534 238 L 562 238" fill="none" stroke="#C2410C" stroke-width="1.5" marker-end="url(#mk-accent)"/>
+  <circle cx="534" cy="238" r="2.8" fill="#FFFFFF" stroke="#C2410C" stroke-width="1.5"/>
+  <path d="M 774 238 L 804 238" fill="none" stroke="#15803D" stroke-width="1.5" marker-end="url(#mk-ok)"/>
+  <circle cx="774" cy="238" r="2.8" fill="#FFFFFF" stroke="#15803D" stroke-width="1.5"/>
+  <path d="M 1002 238 L 1015.0 238.0 Q 1022 238 1022.0 231.0 L 1022.0 171.0 Q 1022 164 1029.0 164.0 L 1044 164" fill="none" stroke="#52525B" stroke-width="1.5" marker-end="url(#mk-ink)"/>
+  <path d="M 1002 238 L 1044 238" fill="none" stroke="#C2410C" stroke-width="1.5" marker-end="url(#mk-accent)"/>
+  <circle cx="1002" cy="238" r="2.8" fill="#FFFFFF" stroke="#C2410C" stroke-width="1.5"/>
+  <path d="M 1022 238 L 1022.0 305.0 Q 1022 312 1029.0 312.0 L 1044 312" fill="none" stroke="#15803D" stroke-width="1.5" marker-end="url(#mk-ok)"/>
+  <rect x="28" y="398" width="1224" height="288" rx="10" fill="#F1EFEA" stroke="#DCD8D0" stroke-width="1"/>
+  <text x="44" y="420" fill="#52525B" font-size="12" font-weight="600">2. Read-Metered Epistemic Cleanroom (qdp-cleanroom) — mandatory gate on every return-bearing read</text>
+  <text x="1236" y="420" text-anchor="end" fill="#78716C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">Cryptographic anti-p-hacking</text>
+  <rect x="48" y="440" width="236" height="104" rx="8" fill="#F0FDF4" stroke="#16A34A" stroke-width="1.3"/>
+  <text x="64" y="464" fill="#15803D" font-size="12.5" font-weight="600">Discovery &amp; Validation Split</text>
+  <text x="64" y="484" fill="#52525B" font-size="11">Open to metered agent &amp; IDE queries</text>
+  <text x="64" y="504" fill="#78716C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">Parquet row-group min/max ≤ T_val</text>
+  <text x="64" y="524" fill="#15803D" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="600">Auto-metered per ReadReceipt</text>
+  <rect x="48" y="558" width="236" height="104" rx="8" fill="url(#vault-hatch)" stroke="#DC2626" stroke-width="1.4"/>
+  <rect x="58" y="568" width="216" height="84" rx="5" fill="#FFFFFF" fill-opacity="0.94"/>
+  <g transform="translate(66,576) scale(0.68)" fill="none" stroke="#B91C1C" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></g>
+  <text x="88" y="590" fill="#B91C1C" font-size="12.5" font-weight="600">Physical Holdout Vault</text>
+  <text x="68" y="610" fill="#52525B" font-size="11">Blocked at Parquet footer pre-check</text>
+  <text x="68" y="632" fill="#B91C1C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="500">1-shot Ed25519 unlock ceremony</text>
+  <rect x="336" y="456" width="224" height="168" rx="8" fill="#FFFFFF" stroke="#EA580C" stroke-width="1.5" filter="url(#card-elev)"/>
+  <g transform="translate(348,467) scale(0.68)" fill="none" stroke="#C2410C" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></g>
+  <rect x="482" y="466" width="68" height="18" rx="4" fill="#FFF7ED" stroke="#EA580C" stroke-width="0.8"/>
+  <text x="516.0" y="478.5" text-anchor="middle" fill="#C2410C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="500">Turnstile</text>
+  <text x="369" y="479.5" fill="#C2410C" font-size="12.5" font-weight="600">GuardedReader</text>
+  <text x="350" y="499" fill="#52525B" font-size="11" font-weight="400">Only return-bearing API entry:</text>
+  <text x="350" y="532" fill="#18181B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">1. Pins snapshot_id</text>
+  <text x="350" y="554" fill="#18181B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">2. Hashes spec &amp; family</text>
+  <text x="350" y="576" fill="#C2410C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600">3. Signs ReadReceipt v2</text>
+  <text x="350" y="598" fill="#52525B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">4. Appends TrialLedger</text>
+  <path d="M 284 492 L 336 492" fill="none" stroke="#15803D" stroke-width="1.5" marker-end="url(#mk-ok)"/>
+  <circle cx="284" cy="492" r="2.8" fill="#FFFFFF" stroke="#15803D" stroke-width="1.5"/>
+  <path d="M 284 610 L 305.0 610.0 Q 312 610 312.0 603.0 L 312.0 593.0 Q 312 586 319.0 586.0 L 336 586" fill="none" stroke="#B91C1C" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#mk-warn)"/>
+  <circle cx="284" cy="610" r="2.8" fill="#FFFFFF" stroke="#B91C1C" stroke-width="1.5"/>
+  <rect x="608" y="440" width="380" height="102" rx="8" fill="#FFFFFF" stroke="#DCD8D0" stroke-width="1" filter="url(#card-elev)"/>
+  <g transform="translate(620,451) scale(0.68)" fill="none" stroke="#52525B" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></g>
+  <rect x="885" y="450" width="93" height="18" rx="4" fill="#F1EFEA" stroke="#DCD8D0" stroke-width="0.8"/>
+  <text x="931.5" y="462.5" text-anchor="middle" fill="#52525B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="500">SHA-256 Chain</text>
+  <text x="641" y="463.5" fill="#18181B" font-size="12.5" font-weight="600">MeteredTrialLedger</text>
+  <text x="622" y="483" fill="#52525B" font-size="11" font-weight="400">Immutable append-only chain (no omitted runs)</text>
+  <rect x="624" y="498" width="102" height="32" rx="4" fill="#F1EFEA" stroke="#27272A" stroke-width="1"/>
+  <text x="675" y="512" text-anchor="middle" fill="#18181B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="600">Trial #41</text>
+  <text x="675" y="525" text-anchor="middle" fill="#78716C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="8.5">prev: 8a3f..</text>
+  <path d="M 726 514 L 746 514" fill="none" stroke="#C2410C" stroke-width="1.5" marker-end="url(#mk-accent)"/>
+  <rect x="746" y="498" width="102" height="32" rx="4" fill="#F1EFEA" stroke="#27272A" stroke-width="1"/>
+  <text x="797" y="512" text-anchor="middle" fill="#18181B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="600">Trial #42</text>
+  <text x="797" y="525" text-anchor="middle" fill="#78716C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="8.5">prev: c19d..</text>
+  <path d="M 848 514 L 868 514" fill="none" stroke="#C2410C" stroke-width="1.5" marker-end="url(#mk-accent)"/>
+  <rect x="868" y="498" width="102" height="32" rx="4" fill="#F1EFEA" stroke="#27272A" stroke-width="1"/>
+  <text x="919" y="512" text-anchor="middle" fill="#18181B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="600">Trial #43</text>
+  <text x="919" y="525" text-anchor="middle" fill="#78716C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="8.5">prev: 4e02..</text>
+  <rect x="608" y="558" width="380" height="106" rx="8" fill="#FFFFFF" stroke="#EA580C" stroke-width="1.5" filter="url(#card-elev)"/>
+  <g transform="translate(620,569) scale(0.68)" fill="none" stroke="#C2410C" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></g>
+  <rect x="885" y="568" width="93" height="18" rx="4" fill="#FFF7ED" stroke="#EA580C" stroke-width="0.8"/>
+  <text x="931.5" y="580.5" text-anchor="middle" fill="#C2410C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="500">LORD++ / Gram</text>
+  <text x="641" y="581.5" fill="#C2410C" font-size="12.5" font-weight="600">Ledger Judge v2</text>
+  <text x="622" y="601" fill="#52525B" font-size="11" font-weight="400">Eigenvalue N_eff + DSR/PSR within family · LORD++ online</text>
+  <text x="622" y="616" fill="#52525B" font-size="11" font-weight="400">α-wealth across families · Exact BigRational Gram</text>
+  <text x="622" y="631" fill="#52525B" font-size="11" font-weight="400">increment gate</text>
+  <path d="M 560 492 L 608 492" fill="none" stroke="#C2410C" stroke-width="1.5" marker-end="url(#mk-accent)"/>
+  <circle cx="560" cy="492" r="2.8" fill="#FFFFFF" stroke="#C2410C" stroke-width="1.5"/>
+  <path d="M 798 542 L 798 558" fill="none" stroke="#C2410C" stroke-width="1.5" marker-end="url(#mk-accent)"/>
+  <rect x="1036" y="440" width="196" height="44" rx="22.0" fill="#F0FDF4" stroke="#16A34A" stroke-width="1.4" filter="url(#card-elev)"/>
+  <text x="1134.0" y="459.0" text-anchor="middle" fill="#15803D" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">SURVIVOR ✓</text>
+  <text x="1134.0" y="474.0" text-anchor="middle" fill="#52525B" font-size="10">Unlocks PromotionPkg</text>
+  <rect x="1036" y="498" width="196" height="44" rx="22.0" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.4" filter="url(#card-elev)"/>
+  <text x="1134.0" y="517.0" text-anchor="middle" fill="#C2410C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">REDUNDANT</text>
+  <text x="1134.0" y="532.0" text-anchor="middle" fill="#52525B" font-size="10">High ρ with incumbents</text>
+  <rect x="1036" y="556" width="196" height="44" rx="22.0" fill="#FEF2F2" stroke="#DC2626" stroke-width="1.4" filter="url(#card-elev)"/>
+  <text x="1134.0" y="575.0" text-anchor="middle" fill="#B91C1C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">REJECTED ✗</text>
+  <text x="1134.0" y="590.0" text-anchor="middle" fill="#52525B" font-size="10">Quantifies weeks saved</text>
+  <rect x="1036" y="616" width="196" height="44" rx="6" fill="#FFFFFF" stroke="#27272A" stroke-width="1.2"/>
+  <text x="1134" y="634" text-anchor="middle" fill="#18181B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="600">qdp verify bundle.json</text>
+  <text x="1134" y="650" text-anchor="middle" fill="#78716C" font-size="9.5">Public audit · 0 Alpha leak</text>
+  <path d="M 988 610 L 1005.0 610.0 Q 1012 610 1012.0 603.0 L 1012.0 469.0 Q 1012 462 1019.0 462.0 L 1036 462" fill="none" stroke="#15803D" stroke-width="1.5" marker-end="url(#mk-ok)"/>
+  <path d="M 1012 520 L 1036 520" fill="none" stroke="#C2410C" stroke-width="1.5" marker-end="url(#mk-accent)"/>
+  <path d="M 988 610 L 1005.0 610.0 Q 1012 610 1012.0 603.0 L 1012.0 585.0 Q 1012 578 1019.0 578.0 L 1036 578" fill="none" stroke="#B91C1C" stroke-width="1.5" marker-end="url(#mk-warn)"/>
+  <circle cx="988" cy="610" r="2.8" fill="#FFFFFF" stroke="#B91C1C" stroke-width="1.5"/>
+  <line x1="28" y1="706" x2="1252" y2="706" stroke="#DCD8D0" stroke-width="1"/>
+  <circle cx="1096" cy="720" r="4" fill="#B91C1C"/>
+  <text x="1105" y="724" fill="#52525B" font-size="11">Holdout lock / Rejected</text>
+  <circle cx="945" cy="720" r="4" fill="#15803D"/>
+  <text x="954" y="724" fill="#52525B" font-size="11">Verified / Survivor</text>
+  <circle cx="782" cy="720" r="4" fill="#C2410C"/>
+  <text x="791" y="724" fill="#52525B" font-size="11">Causal / metered gate</text>
+  <text x="28" y="724" fill="#78716C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">EPISTEMIC RULE: Every IC check or backtest increments N_total before data read</text>
 </svg>

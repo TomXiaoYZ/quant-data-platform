@@ -1,94 +1,177 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
   <defs>
-    <marker id="arr-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    <pattern id="bp-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.85" fill="#E2DFD7"/>
+    </pattern>
+    <pattern id="airgap-hatch" width="10" height="10" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
+      <rect width="10" height="10" fill="#FEF2F2"/>
+      <line x1="0" y1="0" x2="0" y2="10" stroke="#FCA5A5" stroke-width="2.5"/>
+    </pattern>
+    <pattern id="vault-hatch" width="8" height="8" patternTransform="rotate(-45 0 0)" patternUnits="userSpaceOnUse">
+      <rect width="8" height="8" fill="#F4F3EE"/>
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#D6D3CD" stroke-width="2"/>
+    </pattern>
+    <filter id="card-elev" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2" flood-color="#18181B" flood-opacity="0.045"/>
+    </filter>
+    <marker id="mk-ink" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#52525B" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
-    <marker id="arr-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#10b981"/>
+    <marker id="mk-accent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#C2410C" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
-    <marker id="arr-w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b"/>
+    <marker id="mk-ok" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#15803D" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
-    <marker id="arr-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f43f5e"/>
+    <marker id="mk-warn" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#B91C1C" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
   </defs>
 
-  <rect width="1200" height="540" rx="14" fill="#0b1120"/>
-  <rect x="1" y="1" width="1198" height="538" rx="13" fill="none" stroke="#1e293b" stroke-width="2"/>
+  <!-- Drafting Sheet Frame -->
+  <rect width="1280" height="720" rx="12" fill="#F7F6F2"/>
+  <rect x="12" y="12" width="1256" height="696" rx="8" fill="url(#bp-grid)" stroke="#DCD8D0" stroke-width="1"/>
+  <rect x="1" y="1" width="1278" height="718" rx="11" fill="none" stroke="#DCD8D0" stroke-width="1.5"/>
 
-  <text x="36" y="42" fill="#f8fafc" font-size="19" font-weight="700">7×24 Streaming Ingestion, Authoritative Seal &amp; Fail-Closed State Machine</text>
-  <text x="36" y="64" fill="#94a3b8" font-size="13">Guarantees Bit-Exact Batch/Stream Equivalence &amp; Prevents Recursive Indicator Corruption Across Network Outages</text>
-
-  <!-- Step 1: Exchange Feeds -->
-  <rect x="36" y="100" width="220" height="190" rx="10" fill="#111827" stroke="#334155" stroke-width="1.5"/>
-  <text x="52" y="126" fill="#38bdf8" font-size="13.5" font-weight="700">1. Multi-Venue Feeds</text>
-  <rect x="52" y="140" width="188" height="60" rx="6" fill="#1e293b"/>
-  <text x="64" y="160" fill="#f8fafc" font-size="12" font-weight="600">WebSocket Live Stream</text>
-  <text x="64" y="177" fill="#94a3b8" font-size="11">MarkPrice / BBO (1–5s)</text>
-  <text x="64" y="192" fill="#94a3b8" font-size="11">Kline Confirm &amp; Funding</text>
-  <rect x="52" y="212" width="188" height="62" rx="6" fill="#1e293b"/>
-  <text x="64" y="232" fill="#f8fafc" font-size="12" font-weight="600">Authoritative REST API</text>
-  <text x="64" y="249" fill="#94a3b8" font-size="11">Close + δ (30–60s) Check</text>
-  <text x="64" y="264" fill="#94a3b8" font-size="11">Bounded-Backoff Gap Fill</text>
-
-  <line x1="256" y1="170" x2="300" y2="170" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arr-c)"/>
-  <line x1="256" y1="242" x2="300" y2="242" stroke="#10b981" stroke-width="1.8" marker-end="url(#arr-g)"/>
-
-  <!-- Step 2: Seal Coordinator -->
-  <rect x="302" y="100" width="276" height="190" rx="10" fill="#111827" stroke="#10b981" stroke-width="1.5"/>
-  <text x="318" y="126" fill="#34d399" font-size="13.5" font-weight="700">2. Seal &amp; Watermark Engine</text>
-  <text x="318" y="148" fill="#e2e8f0" font-size="12">Seal Invariant per (venue, symbol, tf):</text>
-  <text x="318" y="169" fill="#94a3b8" font-size="11.5">• Previous bar must already be sealed</text>
-  <text x="318" y="188" fill="#94a3b8" font-size="11.5">• Reconcile WS vs REST at close + δ</text>
-  <text x="318" y="207" fill="#94a3b8" font-size="11.5">• Append to Arrow IPC segment + fsync</text>
-  <rect x="318" y="222" width="244" height="52" rx="6" fill="#0f2922" stroke="#10b981"/>
-  <text x="330" y="242" fill="#6ee7b7" font-size="12" font-weight="700" font-family="ui-monospace, monospace">sealed_upto = T_k (Monotonic)</text>
-  <text x="330" y="260" fill="#a7f3d0" font-size="11">Advances ONLY on contiguous verified bars</text>
-
-  <!-- Branch A: Healthy Path -->
-  <line x1="578" y1="165" x2="632" y2="165" stroke="#10b981" stroke-width="1.8" marker-end="url(#arr-g)"/>
-
-  <rect x="634" y="96" width="530" height="128" rx="10" fill="#0f241f" stroke="#10b981" stroke-width="1.5"/>
-  <text x="652" y="122" fill="#34d399" font-size="13.5" font-weight="700">3A. Healthy Path — Deterministic Fold &amp; Rebalance</text>
-  <text x="652" y="145" fill="#e2e8f0" font-size="12">1. Feeds verified ClosedBar into Rust Indicator::update(&amp;mut state, &amp;bar, &amp;asof_ctx)</text>
-  <text x="652" y="166" fill="#e2e8f0" font-size="12">2. Cross-sectional barrier verifies ALL universe members have sealed_upto ≥ decision_time</text>
-  <text x="652" y="187" fill="#a7f3d0" font-size="12" font-weight="600">3. Emits TargetPortfolio → Identical bit-for-bit to historical batch backfill</text>
-
-  <!-- Branch B: Gap / Outage Path -->
-  <line x1="440" y1="290" x2="440" y2="338" stroke="#f43f5e" stroke-width="1.8" marker-end="url(#arr-r)"/>
-  <text x="450" y="320" fill="#fda4af" font-size="11" font-weight="600">Seq Gap / Disconnect Detected</text>
-
-  <rect x="302" y="340" width="862" height="164" rx="10" fill="#231219" stroke="#f43f5e" stroke-width="1.6"/>
-  <text x="320" y="366" fill="#fb7185" font-size="13.5" font-weight="700">3B. Outage &amp; Revision Path — DATA_DEGRADED Hard Decision Gate (Zero Dirty State)</text>
-
-  <rect x="320" y="380" width="262" height="106" rx="7" fill="#18121e" stroke="#4c1d2e"/>
-  <text x="334" y="401" fill="#fda4af" font-size="12" font-weight="700">1. Freeze Watermark &amp; State</text>
-  <text x="334" y="421" fill="#cbd5e1" font-size="11.5">• sealed_upto halts at last valid bar</text>
-  <text x="334" y="440" fill="#cbd5e1" font-size="11.5">• Indicator::update() is NOT called</text>
-  <text x="334" y="459" fill="#cbd5e1" font-size="11.5">• Recursive EMA/Regime state stays clean</text>
-
-  <rect x="598" y="380" width="268" height="106" rx="7" fill="#18121e" stroke="#4c1d2e"/>
-  <text x="612" y="401" fill="#fbbf24" font-size="12" font-weight="700">2. Rebalance Decision Gate</text>
-  <text x="612" y="421" fill="#cbd5e1" font-size="11.5">• Wait up to retry budget (e.g., 15m)</text>
-  <text x="612" y="440" fill="#cbd5e1" font-size="11.5">• If still unsealed → Force HOLD</text>
-  <text x="612" y="459" fill="#cbd5e1" font-size="11.5">• Server-side MarkPrice stops remain active</text>
-
-  <rect x="882" y="380" width="264" height="106" rx="7" fill="#18121e" stroke="#4c1d2e"/>
-  <text x="896" y="401" fill="#38bdf8" font-size="12" font-weight="700">3. Late Revision Replay</text>
-  <text x="896" y="421" fill="#cbd5e1" font-size="11.5">• Late exchange edit → bar_revisions log</text>
-  <text x="896" y="440" fill="#cbd5e1" font-size="11.5">• Rewind to prior State Checkpoint (&lt;1ms)</text>
-  <text x="896" y="459" fill="#cbd5e1" font-size="11.5">• Past trades attributed as L4 Drift</text>
-
-  <!-- Cold Path Box bottom-left -->
-  <rect x="36" y="340" width="220" height="164" rx="10" fill="#111827" stroke="#f59e0b" stroke-width="1.5"/>
-  <text x="52" y="366" fill="#fbbf24" font-size="13.5" font-weight="700">4. Cold Lake Compaction</text>
-  <text x="52" y="390" fill="#cbd5e1" font-size="11.5">• Single-writer table ownership</text>
-  <text x="52" y="411" fill="#cbd5e1" font-size="11.5">• Hourly FastAppend to</text>
-  <text x="62" y="428" fill="#38bdf8" font-size="11.5" font-family="ui-monospace, monospace">stream_bronze.*</text>
-  <text x="52" y="450" fill="#cbd5e1" font-size="11.5">• Daily 00:30 UTC Compaction:</text>
-  <text x="62" y="468" fill="#94a3b8" font-size="11">24 segments → 1 Parquet file</text>
-  <text x="62" y="485" fill="#94a3b8" font-size="11">(365 files/table/year · 0 bloat)</text>
-
-  <line x1="302" y1="265" x2="146" y2="338" stroke="#f59e0b" stroke-width="1.6" marker-end="url(#arr-w)"/>
+  <!-- Architectural Title Block -->
+  <rect x="12" y="12" width="1256" height="72" rx="8" fill="#FFFFFF" stroke="#DCD8D0" stroke-width="1"/>
+  <line x1="12" y1="84" x2="1268" y2="84" stroke="#DCD8D0" stroke-width="1"/>
+  <rect x="28" y="26" width="84" height="20" rx="4" fill="#F1EFEA" stroke="#DCD8D0" stroke-width="1"/>
+  <text x="70" y="40" text-anchor="middle" fill="#C2410C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">PLATE 03</text>
+  <text x="124" y="42" fill="#18181B" font-size="18" font-weight="600" letter-spacing="-0.01em">7×24 Authoritative Stream Seal &amp; Fail-Closed Gap State Machine</text>
+  <text x="28" y="66" fill="#52525B" font-size="12.5" font-weight="400">Monotonic sealed_upto watermark prevents recursive EMA/regime state corruption across WebSocket disconnects</text>
+  <rect x="1054" y="26" width="198" height="24" rx="5" fill="#FFF7ED" stroke="#EA580C" stroke-width="1"/>
+  <text x="1153.0" y="42" text-anchor="middle" fill="#C2410C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="500">Bit-Exact Stream == Batch</text>
+  <rect x="28" y="100" width="1224" height="250" rx="10" fill="#F1EFEA" stroke="#DCD8D0" stroke-width="1"/>
+  <text x="44" y="122" fill="#52525B" font-size="12" font-weight="600">Visual bar-seal timeline per (venue, symbol, interval)</text>
+  <text x="1236" y="122" text-anchor="end" fill="#78716C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">Indicator::update() consumes bars ≤ sealed_upto</text>
+  <line x1="64" y1="274" x2="1212" y2="274" stroke="#27272A" stroke-width="1.4"/>
+  <line x1="136" y1="178" x2="136" y2="274" stroke="#15803D" stroke-width="2"/>
+  <rect x="92" y="198" width="88" height="56" rx="5" fill="#F0FDF4" stroke="#16A34A" stroke-width="1.5"/>
+  <text x="136" y="222" text-anchor="middle" fill="#15803D" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600">SEALED ✓</text>
+  <text x="136" y="240" text-anchor="middle" fill="#52525B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">WS == REST</text>
+  <text x="136" y="294" text-anchor="middle" fill="#18181B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">Bar T-3</text>
+  <text x="136" y="310" text-anchor="middle" fill="#78716C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">04:00 UTC</text>
+  <line x1="316" y1="162" x2="316" y2="274" stroke="#15803D" stroke-width="2"/>
+  <rect x="272" y="184" width="88" height="68" rx="5" fill="#F0FDF4" stroke="#16A34A" stroke-width="1.5"/>
+  <text x="316" y="208" text-anchor="middle" fill="#15803D" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600">SEALED ✓</text>
+  <text x="316" y="226" text-anchor="middle" fill="#52525B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">WS == REST</text>
+  <text x="316" y="294" text-anchor="middle" fill="#18181B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">Bar T-2</text>
+  <text x="316" y="310" text-anchor="middle" fill="#78716C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">08:00 UTC</text>
+  <line x1="496" y1="150" x2="496" y2="274" stroke="#15803D" stroke-width="2"/>
+  <rect x="452" y="175" width="88" height="74" rx="5" fill="#F0FDF4" stroke="#16A34A" stroke-width="1.5"/>
+  <text x="496" y="199" text-anchor="middle" fill="#15803D" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600">SEALED ✓</text>
+  <text x="496" y="217" text-anchor="middle" fill="#52525B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">WS == REST</text>
+  <text x="496" y="294" text-anchor="middle" fill="#18181B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">Bar T-1</text>
+  <text x="496" y="310" text-anchor="middle" fill="#78716C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">12:00 UTC</text>
+  <rect x="686" y="164" width="100" height="104" rx="6" fill="#FEF2F2" stroke="#DC2626" stroke-width="1.6" stroke-dasharray="5 4"/>
+  <text x="736" y="204" text-anchor="middle" fill="#B91C1C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">SEQ GAP !</text>
+  <text x="736" y="222" text-anchor="middle" fill="#B91C1C" font-size="10">WS dropped</text>
+  <text x="736" y="294" text-anchor="middle" fill="#18181B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">Bar T_0</text>
+  <text x="736" y="310" text-anchor="middle" fill="#78716C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">16:00 UTC</text>
+  <line x1="928" y1="168" x2="928" y2="274" stroke="#78716C" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <rect x="884" y="192" width="88" height="58" rx="5" fill="#F1EFEA" stroke="#DCD8D0" stroke-width="1.3"/>
+  <text x="928" y="214" text-anchor="middle" fill="#52525B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="500">BUFFERED</text>
+  <text x="928" y="230" text-anchor="middle" fill="#78716C" font-size="9.5">Hold in ring</text>
+  <text x="928" y="294" text-anchor="middle" fill="#18181B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">Bar T+1</text>
+  <text x="928" y="310" text-anchor="middle" fill="#78716C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">20:00 UTC</text>
+  <line x1="1104" y1="156" x2="1104" y2="274" stroke="#78716C" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <rect x="1060" y="182" width="88" height="66" rx="5" fill="#F1EFEA" stroke="#DCD8D0" stroke-width="1.3"/>
+  <text x="1104" y="204" text-anchor="middle" fill="#52525B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="500">BUFFERED</text>
+  <text x="1104" y="220" text-anchor="middle" fill="#78716C" font-size="9.5">Hold in ring</text>
+  <text x="1104" y="294" text-anchor="middle" fill="#18181B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">Bar T+2</text>
+  <text x="1104" y="310" text-anchor="middle" fill="#78716C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">00:00 UTC</text>
+  <path d="M 180 328 L 272 328" fill="none" stroke="#15803D" stroke-width="1.5" marker-end="url(#mk-ok)"/>
+  <circle cx="180" cy="328" r="2.8" fill="#FFFFFF" stroke="#15803D" stroke-width="1.5"/>
+  <rect x="195.5" y="319" width="61" height="18" rx="4" fill="#FFFFFF" stroke="#DCD8D0" stroke-width="1"/>
+  <text x="226" y="331.5" text-anchor="middle" fill="#15803D" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="500">fold S_1</text>
+  <path d="M 360 328 L 452 328" fill="none" stroke="#15803D" stroke-width="1.5" marker-end="url(#mk-ok)"/>
+  <circle cx="360" cy="328" r="2.8" fill="#FFFFFF" stroke="#15803D" stroke-width="1.5"/>
+  <rect x="375.5" y="319" width="61" height="18" rx="4" fill="#FFFFFF" stroke="#DCD8D0" stroke-width="1"/>
+  <text x="406" y="331.5" text-anchor="middle" fill="#15803D" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="500">fold S_2</text>
+  <rect x="496" y="318" width="112" height="20" rx="4" fill="#F0FDF4" stroke="#16A34A" stroke-width="1"/>
+  <text x="552" y="332" text-anchor="middle" fill="#15803D" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="600">State S_3 Clean</text>
+  <rect x="700" y="318" width="388" height="20" rx="4" fill="#FEF2F2" stroke="#DC2626" stroke-width="1"/>
+  <text x="894" y="332" text-anchor="middle" fill="#B91C1C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="600">Indicator::update() HALTED — zero dirty recursive state</text>
+  <line x1="622" y1="132" x2="622" y2="342" stroke="#C2410C" stroke-width="2.4" stroke-dasharray="6 3"/>
+  <rect x="546" y="130" width="152" height="22" rx="4" fill="#C2410C" stroke="#C2410C" stroke-width="1"/>
+  <text x="622" y="145" text-anchor="middle" fill="#FFFFFF" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600">sealed_upto = T-1</text>
+  <rect x="28" y="368" width="924" height="288" rx="10" fill="#F1EFEA" stroke="#DCD8D0" stroke-width="1"/>
+  <text x="44" y="390" fill="#52525B" font-size="12" font-weight="600">Stream seal &amp; rebalance decision state machine (qdp-runner)</text>
+  <text x="936" y="390" text-anchor="end" fill="#78716C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">Deterministic transition rules</text>
+  <rect x="48" y="414" width="176" height="54" rx="27.0" fill="#FFFFFF" stroke="#27272A" stroke-width="1.4" filter="url(#card-elev)"/>
+  <text x="136.0" y="438.0" text-anchor="middle" fill="#18181B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">1. WS_COLLECT</text>
+  <text x="136.0" y="453.0" text-anchor="middle" fill="#52525B" font-size="10">MarkPrice / BBO / Kline</text>
+  <rect x="268" y="414" width="196" height="54" rx="27.0" fill="#F0FDF4" stroke="#16A34A" stroke-width="1.4" filter="url(#card-elev)"/>
+  <text x="366.0" y="438.0" text-anchor="middle" fill="#15803D" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">2. SEAL_VERIFY</text>
+  <text x="366.0" y="453.0" text-anchor="middle" fill="#52525B" font-size="10">REST check at close + δ</text>
+  <rect x="512" y="414" width="196" height="54" rx="27.0" fill="#F0FDF4" stroke="#16A34A" stroke-width="1.4" filter="url(#card-elev)"/>
+  <text x="610.0" y="438.0" text-anchor="middle" fill="#15803D" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">3. IPC_COMMIT</text>
+  <text x="610.0" y="453.0" text-anchor="middle" fill="#52525B" font-size="10">fsync segment + advance</text>
+  <path d="M 224 441 L 268 441" fill="none" stroke="#15803D" stroke-width="1.5" marker-end="url(#mk-ok)"/>
+  <circle cx="224" cy="441" r="2.8" fill="#FFFFFF" stroke="#15803D" stroke-width="1.5"/>
+  <path d="M 464 441 L 512 441" fill="none" stroke="#15803D" stroke-width="1.5" marker-end="url(#mk-ok)"/>
+  <circle cx="464" cy="441" r="2.8" fill="#FFFFFF" stroke="#15803D" stroke-width="1.5"/>
+  <rect x="268" y="520" width="196" height="54" rx="27.0" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.4" filter="url(#card-elev)"/>
+  <text x="366.0" y="544.0" text-anchor="middle" fill="#C2410C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">4. BACKFILLING</text>
+  <text x="366.0" y="559.0" text-anchor="middle" fill="#52525B" font-size="10">Bounded REST gap pull</text>
+  <polygon points="596,512.0 694.0,547 596,582.0 498.0,547" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.5" filter="url(#card-elev)"/>
+  <text x="596" y="544" text-anchor="middle" fill="#C2410C" font-size="11.5" font-weight="600">Rebalance due?</text>
+  <text x="596" y="559" text-anchor="middle" fill="#52525B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">Wait ≤ budget</text>
+  <rect x="728" y="506" width="208" height="82" rx="8" fill="#FFFFFF" stroke="#DC2626" stroke-width="1.4" filter="url(#card-elev)"/>
+  <g transform="translate(740,517) scale(0.68)" fill="none" stroke="#B91C1C" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></g>
+  <rect x="889" y="516" width="37" height="18" rx="4" fill="#FEF2F2" stroke="#DC2626" stroke-width="0.8"/>
+  <text x="907.5" y="528.5" text-anchor="middle" fill="#B91C1C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="500">HOLD</text>
+  <text x="761" y="529.5" fill="#B91C1C" font-size="12.5" font-weight="600">DATA_DEGRADED</text>
+  <text x="742" y="549" fill="#52525B" font-size="11" font-weight="400">Emit forced HOLD; server</text>
+  <text x="742" y="564" fill="#52525B" font-size="11" font-weight="400">MarkPrice stops stay live</text>
+  <path d="M 366 468 L 366 520" fill="none" stroke="#B91C1C" stroke-width="1.5" marker-end="url(#mk-warn)"/>
+  <circle cx="366" cy="468" r="2.8" fill="#FFFFFF" stroke="#B91C1C" stroke-width="1.5"/>
+  <rect x="348.0" y="485" width="36" height="18" rx="4" fill="#FFFFFF" stroke="#DCD8D0" stroke-width="1"/>
+  <text x="366" y="497.5" text-anchor="middle" fill="#B91C1C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="500">Gap!</text>
+  <path d="M 464 547 L 498 547" fill="none" stroke="#C2410C" stroke-width="1.5" marker-end="url(#mk-accent)"/>
+  <circle cx="464" cy="547" r="2.8" fill="#FFFFFF" stroke="#C2410C" stroke-width="1.5"/>
+  <path d="M 694 547 L 728 547" fill="none" stroke="#B91C1C" stroke-width="1.5" marker-end="url(#mk-warn)"/>
+  <circle cx="694" cy="547" r="2.8" fill="#FFFFFF" stroke="#B91C1C" stroke-width="1.5"/>
+  <rect x="683.5" y="513" width="55" height="18" rx="4" fill="#FFFFFF" stroke="#DCD8D0" stroke-width="1"/>
+  <text x="711" y="525.5" text-anchor="middle" fill="#B91C1C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="500">Timeout</text>
+  <path d="M 416 520 L 416.0 499.0 Q 416 492 423.0 492.0 L 603.0 492.0 Q 610 492 610.0 485.0 L 610 468" fill="none" stroke="#15803D" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#mk-ok)"/>
+  <circle cx="416" cy="520" r="2.8" fill="#FFFFFF" stroke="#15803D" stroke-width="1.5"/>
+  <rect x="483.5" y="483" width="73" height="18" rx="4" fill="#FFFFFF" stroke="#DCD8D0" stroke-width="1"/>
+  <text x="520" y="495.5" text-anchor="middle" fill="#15803D" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="500">Gap filled</text>
+  <rect x="48" y="608" width="888" height="32" rx="5" fill="#FFFFFF" stroke="#DCD8D0" stroke-width="1"/>
+  <text x="64" y="628" fill="#52525B" font-size="11.5"><tspan fill="#C2410C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="600">LATE REST REVISION:</tspan> Appends diff to <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">bar_revisions</tspan> → rewinds prior <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">State</tspan> checkpoint (&lt;1 ms) → attributes trade delta to <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="600">L4 Drift</tspan></text>
+  <rect x="968" y="368" width="284" height="288" rx="10" fill="#FFFFFF" stroke="#DCD8D0" stroke-width="1"/>
+  <text x="984" y="390" fill="#52525B" font-size="12" font-weight="600">Cold lake compaction</text>
+  <text x="1236" y="390" text-anchor="end" fill="#78716C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">0 file bloat</text>
+  <rect x="986" y="404" width="248" height="76" rx="8" fill="#FFFFFF" stroke="#DCD8D0" stroke-width="1" filter="url(#card-elev)"/>
+  <g transform="translate(998,415) scale(0.68)" fill="none" stroke="#52525B" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></g>
+  <rect x="1156" y="414" width="68" height="18" rx="4" fill="#F1EFEA" stroke="#DCD8D0" stroke-width="0.8"/>
+  <text x="1190.0" y="426.5" text-anchor="middle" fill="#52525B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="500">24x / day</text>
+  <text x="1019" y="427.5" fill="#18181B" font-size="12.5" font-weight="600">Hourly Append</text>
+  <text x="1000" y="447" fill="#52525B" font-size="11" font-weight="400">Flushes verified Arrow IPC segments</text>
+  <text x="1000" y="462" fill="#52525B" font-size="11" font-weight="400">to stream_bronze.*</text>
+  <rect x="986" y="494" width="248" height="82" rx="8" fill="#FFFFFF" stroke="#16A34A" stroke-width="1.4" filter="url(#card-elev)"/>
+  <g transform="translate(998,505) scale(0.68)" fill="none" stroke="#15803D" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></g>
+  <rect x="1162" y="504" width="62" height="18" rx="4" fill="#F0FDF4" stroke="#16A34A" stroke-width="0.8"/>
+  <text x="1193.0" y="516.5" text-anchor="middle" fill="#15803D" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="500">365 / yr</text>
+  <text x="1019" y="517.5" fill="#18181B" font-size="12.5" font-weight="600">Daily Compact</text>
+  <text x="1000" y="537" fill="#52525B" font-size="11" font-weight="400">00:30 UTC rewrites 24 segments into</text>
+  <text x="1000" y="552" fill="#52525B" font-size="11" font-weight="400">1 sorted ZSTD Parquet</text>
+  <rect x="986" y="590" width="248" height="50" rx="6" fill="#F0FDF4" stroke="#16A34A" stroke-width="1"/>
+  <text x="1110" y="611" text-anchor="middle" fill="#15803D" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">Single-Writer Ownership</text>
+  <text x="1110" y="629" text-anchor="middle" fill="#52525B" font-size="10.5">qdp-runner owns stream_bronze.*</text>
+  <path d="M 708 441 L 986 441" fill="none" stroke="#C2410C" stroke-width="1.5" marker-end="url(#mk-accent)"/>
+  <circle cx="708" cy="441" r="2.8" fill="#FFFFFF" stroke="#C2410C" stroke-width="1.5"/>
+  <rect x="796.5" y="432" width="103" height="18" rx="4" fill="#FFFFFF" stroke="#DCD8D0" stroke-width="1"/>
+  <text x="848" y="444.5" text-anchor="middle" fill="#C2410C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="500">Sealed segments</text>
+  <path d="M 1110 480 L 1110 494" fill="none" stroke="#15803D" stroke-width="1.5" marker-end="url(#mk-ok)"/>
+  <line x1="28" y1="676" x2="1252" y2="676" stroke="#DCD8D0" stroke-width="1"/>
+  <circle cx="1133" cy="690" r="4" fill="#B91C1C"/>
+  <text x="1142" y="694" fill="#52525B" font-size="11">Gap freeze / HOLD</text>
+  <circle cx="963" cy="690" r="4" fill="#15803D"/>
+  <text x="972" y="694" fill="#52525B" font-size="11">Contiguous sealed flow</text>
+  <circle cx="818" cy="690" r="4" fill="#C2410C"/>
+  <text x="827" y="694" fill="#52525B" font-size="11">Watermark boundary</text>
+  <text x="28" y="694" fill="#78716C" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">SAFETY: Outages freeze alpha to HOLD while exchange MarkPrice stops stay live</text>
 </svg>
