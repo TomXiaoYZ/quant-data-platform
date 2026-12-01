@@ -1,0 +1,51 @@
+name: Docs & Clean-Room Guard
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-docs-and-svgs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate SVG XML & Markdown Local Links
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys, xml.etree.ElementTree as ET
+
+          root = pathlib.Path(".")
+          svgs = list(root.glob("docs/assets/*.svg"))
+          assert len(svgs) >= 4, f"Expected >= 4 SVG diagrams, found {len(svgs)}"
+          for svg in svgs:
+              ET.parse(svg)
+              print(f"OK SVG: {svg}")
+
+          link_re = re.compile(r"!?\[[^\]]*\]\(([^)#]+)(?:#[^)]*)?\)")
+          for md in list(root.glob("*.md")) + list(root.glob("docs/**/*.md")):
+              text = md.read_text(encoding="utf-8")
+              for m in link_re.finditer(text):
+                  target = m.group(1).strip()
+                  if target.startswith(("http://", "https://", "mailto:")):
+                      continue
+                  resolved = (md.parent / target).resolve()
+                  if not resolved.exists():
+                      print(f"BROKEN LINK in {md}: {target} -> {resolved}", file=sys.stderr)
+                      sys.exit(1)
+              print(f"OK MD: {md}")
+          PY
+
+      - name: Secret Scan (gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

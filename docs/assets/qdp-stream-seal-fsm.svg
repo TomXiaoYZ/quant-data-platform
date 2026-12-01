@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arr-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arr-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#10b981"/>
+    </marker>
+    <marker id="arr-w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b"/>
+    </marker>
+    <marker id="arr-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f43f5e"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="540" rx="14" fill="#0b1120"/>
+  <rect x="1" y="1" width="1198" height="538" rx="13" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <text x="36" y="42" fill="#f8fafc" font-size="19" font-weight="700">7×24 Streaming Ingestion, Authoritative Seal &amp; Fail-Closed State Machine</text>
+  <text x="36" y="64" fill="#94a3b8" font-size="13">Guarantees Bit-Exact Batch/Stream Equivalence &amp; Prevents Recursive Indicator Corruption Across Network Outages</text>
+
+  <!-- Step 1: Exchange Feeds -->
+  <rect x="36" y="100" width="220" height="190" rx="10" fill="#111827" stroke="#334155" stroke-width="1.5"/>
+  <text x="52" y="126" fill="#38bdf8" font-size="13.5" font-weight="700">1. Multi-Venue Feeds</text>
+  <rect x="52" y="140" width="188" height="60" rx="6" fill="#1e293b"/>
+  <text x="64" y="160" fill="#f8fafc" font-size="12" font-weight="600">WebSocket Live Stream</text>
+  <text x="64" y="177" fill="#94a3b8" font-size="11">MarkPrice / BBO (1–5s)</text>
+  <text x="64" y="192" fill="#94a3b8" font-size="11">Kline Confirm &amp; Funding</text>
+  <rect x="52" y="212" width="188" height="62" rx="6" fill="#1e293b"/>
+  <text x="64" y="232" fill="#f8fafc" font-size="12" font-weight="600">Authoritative REST API</text>
+  <text x="64" y="249" fill="#94a3b8" font-size="11">Close + δ (30–60s) Check</text>
+  <text x="64" y="264" fill="#94a3b8" font-size="11">Bounded-Backoff Gap Fill</text>
+
+  <line x1="256" y1="170" x2="300" y2="170" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arr-c)"/>
+  <line x1="256" y1="242" x2="300" y2="242" stroke="#10b981" stroke-width="1.8" marker-end="url(#arr-g)"/>
+
+  <!-- Step 2: Seal Coordinator -->
+  <rect x="302" y="100" width="276" height="190" rx="10" fill="#111827" stroke="#10b981" stroke-width="1.5"/>
+  <text x="318" y="126" fill="#34d399" font-size="13.5" font-weight="700">2. Seal &amp; Watermark Engine</text>
+  <text x="318" y="148" fill="#e2e8f0" font-size="12">Seal Invariant per (venue, symbol, tf):</text>
+  <text x="318" y="169" fill="#94a3b8" font-size="11.5">• Previous bar must already be sealed</text>
+  <text x="318" y="188" fill="#94a3b8" font-size="11.5">• Reconcile WS vs REST at close + δ</text>
+  <text x="318" y="207" fill="#94a3b8" font-size="11.5">• Append to Arrow IPC segment + fsync</text>
+  <rect x="318" y="222" width="244" height="52" rx="6" fill="#0f2922" stroke="#10b981"/>
+  <text x="330" y="242" fill="#6ee7b7" font-size="12" font-weight="700" font-family="ui-monospace, monospace">sealed_upto = T_k (Monotonic)</text>
+  <text x="330" y="260" fill="#a7f3d0" font-size="11">Advances ONLY on contiguous verified bars</text>
+
+  <!-- Branch A: Healthy Path -->
+  <line x1="578" y1="165" x2="632" y2="165" stroke="#10b981" stroke-width="1.8" marker-end="url(#arr-g)"/>
+
+  <rect x="634" y="96" width="530" height="128" rx="10" fill="#0f241f" stroke="#10b981" stroke-width="1.5"/>
+  <text x="652" y="122" fill="#34d399" font-size="13.5" font-weight="700">3A. Healthy Path — Deterministic Fold &amp; Rebalance</text>
+  <text x="652" y="145" fill="#e2e8f0" font-size="12">1. Feeds verified ClosedBar into Rust Indicator::update(&amp;mut state, &amp;bar, &amp;asof_ctx)</text>
+  <text x="652" y="166" fill="#e2e8f0" font-size="12">2. Cross-sectional barrier verifies ALL universe members have sealed_upto ≥ decision_time</text>
+  <text x="652" y="187" fill="#a7f3d0" font-size="12" font-weight="600">3. Emits TargetPortfolio → Identical bit-for-bit to historical batch backfill</text>
+
+  <!-- Branch B: Gap / Outage Path -->
+  <line x1="440" y1="290" x2="440" y2="338" stroke="#f43f5e" stroke-width="1.8" marker-end="url(#arr-r)"/>
+  <text x="450" y="320" fill="#fda4af" font-size="11" font-weight="600">Seq Gap / Disconnect Detected</text>
+
+  <rect x="302" y="340" width="862" height="164" rx="10" fill="#231219" stroke="#f43f5e" stroke-width="1.6"/>
+  <text x="320" y="366" fill="#fb7185" font-size="13.5" font-weight="700">3B. Outage &amp; Revision Path — DATA_DEGRADED Hard Decision Gate (Zero Dirty State)</text>
+
+  <rect x="320" y="380" width="262" height="106" rx="7" fill="#18121e" stroke="#4c1d2e"/>
+  <text x="334" y="401" fill="#fda4af" font-size="12" font-weight="700">1. Freeze Watermark &amp; State</text>
+  <text x="334" y="421" fill="#cbd5e1" font-size="11.5">• sealed_upto halts at last valid bar</text>
+  <text x="334" y="440" fill="#cbd5e1" font-size="11.5">• Indicator::update() is NOT called</text>
+  <text x="334" y="459" fill="#cbd5e1" font-size="11.5">• Recursive EMA/Regime state stays clean</text>
+
+  <rect x="598" y="380" width="268" height="106" rx="7" fill="#18121e" stroke="#4c1d2e"/>
+  <text x="612" y="401" fill="#fbbf24" font-size="12" font-weight="700">2. Rebalance Decision Gate</text>
+  <text x="612" y="421" fill="#cbd5e1" font-size="11.5">• Wait up to retry budget (e.g., 15m)</text>
+  <text x="612" y="440" fill="#cbd5e1" font-size="11.5">• If still unsealed → Force HOLD</text>
+  <text x="612" y="459" fill="#cbd5e1" font-size="11.5">• Server-side MarkPrice stops remain active</text>
+
+  <rect x="882" y="380" width="264" height="106" rx="7" fill="#18121e" stroke="#4c1d2e"/>
+  <text x="896" y="401" fill="#38bdf8" font-size="12" font-weight="700">3. Late Revision Replay</text>
+  <text x="896" y="421" fill="#cbd5e1" font-size="11.5">• Late exchange edit → bar_revisions log</text>
+  <text x="896" y="440" fill="#cbd5e1" font-size="11.5">• Rewind to prior State Checkpoint (&lt;1ms)</text>
+  <text x="896" y="459" fill="#cbd5e1" font-size="11.5">• Past trades attributed as L4 Drift</text>
+
+  <!-- Cold Path Box bottom-left -->
+  <rect x="36" y="340" width="220" height="164" rx="10" fill="#111827" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="52" y="366" fill="#fbbf24" font-size="13.5" font-weight="700">4. Cold Lake Compaction</text>
+  <text x="52" y="390" fill="#cbd5e1" font-size="11.5">• Single-writer table ownership</text>
+  <text x="52" y="411" fill="#cbd5e1" font-size="11.5">• Hourly FastAppend to</text>
+  <text x="62" y="428" fill="#38bdf8" font-size="11.5" font-family="ui-monospace, monospace">stream_bronze.*</text>
+  <text x="52" y="450" fill="#cbd5e1" font-size="11.5">• Daily 00:30 UTC Compaction:</text>
+  <text x="62" y="468" fill="#94a3b8" font-size="11">24 segments → 1 Parquet file</text>
+  <text x="62" y="485" fill="#94a3b8" font-size="11">(365 files/table/year · 0 bloat)</text>
+
+  <line x1="302" y1="265" x2="146" y2="338" stroke="#f59e0b" stroke-width="1.6" marker-end="url(#arr-w)"/>
+</svg>
