@@ -116,6 +116,16 @@ Modern quantitative teams and solo researchers face a painful structural split:
 - **[Isomorphic Trading Lifecycle & Zero-Trust Execution Security](./docs/architecture/trading-lifecycle-and-zero-trust.md)**
 - **[Cloud-Portable Deployment & M0–M5 Engineering Roadmap](./docs/architecture/deployment-and-roadmap.md)**
 
+### Phased Implementation Specifications (`docs/specs/`)
+
+- **[M0-1: Workspace Baseline, `qdp-core` Types & `qdp-lake` Atomic Committer](./docs/specs/2026-12-01-m0-core-and-iceberg-committer.md)**
+- **[M0-2: Quant Unity Catalog 11-Table DDL & `qdp-query` DataFusion Engine](./docs/specs/2026-12-01-m0-unity-catalog-and-datafusion.md)**
+- **[M0-3: `qdp-cleanroom` Epistemic Judge & `qdp-bt` Accounting Primitives](./docs/specs/2026-12-01-m0-cleanroom-and-backtest-kernel.md)**
+- **[M1: `qdp-runner` 7×24 Authoritative Seal, `DATA_DEGRADED` FSM & Compaction](./docs/specs/2026-12-01-m1-streaming-seal-and-ops.md)**
+- **[M2: Single `fold` Indicator Kernel, `Causal-IR v2` Compiler & Paper Engines](./docs/specs/2026-12-01-m2-causal-ir-and-paper-trading.md)**
+- **[M3: Calendar DAG Scheduler, Batch ETL Oracles, Typestate Gate & `qdp-exec`](./docs/specs/2026-12-01-m3-batch-etl-and-zero-trust-exec.md)**
+- **[M4: Control Plane API, Native MCP Server, 5-Workspace Web & Zero-Docker Demo](./docs/specs/2026-12-01-m4-web-mcp-and-cloud-packaging.md)**
+
 ---
 
 ## License
