@@ -33,6 +33,7 @@ review_by: 2027-03-01
 | 图表主题 | 文件路径 |
 |---|---|
 | QDP 单二进制全景系统与存储/执行拓扑图 | [`assets/qdp-system-architecture.svg`](./assets/qdp-system-architecture.svg) |
+| 五层时态湖仓、Typestate 质量门与 Quant Unity Catalog 治理图 | [`assets/qdp-lakehouse-unity-catalog.svg`](./assets/qdp-lakehouse-unity-catalog.svg) |
 | 7×24 流采集权威封存与 `DATA_DEGRADED` 状态机图 | [`assets/qdp-stream-seal-fsm.svg`](./assets/qdp-stream-seal-fsm.svg) |
 | 双层因果指标编译与读取计量式 Cleanroom 流程图 | [`assets/qdp-causal-cleanroom.svg`](./assets/qdp-causal-cleanroom.svg) |
 | 四态同构交易生命周期、漂移归因与公私隔离边界图 | [`assets/qdp-isomorphic-lifecycle.svg`](./assets/qdp-isomorphic-lifecycle.svg) |

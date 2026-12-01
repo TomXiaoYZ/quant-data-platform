@@ -11,6 +11,8 @@ review_by: 2027-03-01
 
 本文面向存储与数据工程研发者，定义 QDP 的五层 Apache Iceberg v2 湖仓物理契约、`qdp-lake` 单写者分区原子提交协议、`qdp-query` DataFusion 查询引擎配置以及 Quant Unity Catalog 的 11 张核心元数据表结构。
 
+![五层开放湖仓、Typestate 质量门与 Quant Unity Catalog](../assets/qdp-lakehouse-unity-catalog.svg)
+
 ## 一、五层时态湖仓模型（Medallion + Feature）
 
 所有湖表统一采用 **Apache Iceberg Format v2**（ZSTD Parquet 列存），强制区分事件发生时刻 `event_time` 与研究端法定可知时刻 `available_at`（写前硬断言 `available_at >= event_time`）：

@@ -34,6 +34,8 @@
 - **有界内存极速查询**：内嵌 100% 纯 Rust **Apache DataFusion**，配 `FairSpillPool` 字节级内存上限与 SSD 溢出保护、快照锁定视图与只读词法门禁。
 - **Quant Unity Catalog**：单一 PostgreSQL 16（零 Docker 演示模式自动切换内嵌 SQLite）统一纳管 Iceberg `SqlCatalog` 乐观 CAS 指针、SCD2 时态标的主数据与跨标的折算映射、自然语言指标溯源及从原始批次穿透至实盘账户的完整血缘图。
 
+![五层时态湖仓与 Quant Unity Catalog](./docs/assets/qdp-lakehouse-unity-catalog.svg)
+
 ### 2. 7×24 权威封存流采集与断流防脏状态机（`qdp-runner`）
 - **收盘权威封存（Authoritative Seal）**：融合实时 WebSocket 流（标记价、盘口、K 线收盘信号）与收盘后 `close + δ` 秒权威 REST 核验，单调推进 `sealed_upto` 水位线并落盘 Arrow IPC 热段、每小时提交 `stream_bronze`、每日自动压实合并小文件。
 - **断流零脏状态**：网络中断产生缺口时，`sealed_upto` 原地冻结，递归状态指标绝不吃进残缺 Bar；调仓时刻由 `DATA_DEGRADED` 硬决策门接管（超时未封存强制输出 `HOLD`，交易所服务端 `MarkPrice` 保护止损照常生效）。

@@ -34,6 +34,8 @@ Modern quantitative teams and solo researchers face a painful structural split:
 - **Bounded-Memory SQL & Analytics**: Embedded pure-Rust **Apache DataFusion** with `FairSpillPool` byte-exact memory caps and SSD spill, snapshot-pinned SQL execution, and zero-copy Arrow integration.
 - **Quant Unity Catalog**: Single PostgreSQL 16 (or embedded SQLite in Zero-Docker mode) schema managing Iceberg `SqlCatalog` pointers, SCD2 temporal Instrument Master, symbol conversion mappings, NL indicator provenance, and end-to-end lineage from raw ingestion batches down to live accounts.
 
+![5-Layer Lakehouse & Quant Unity Catalog](./docs/assets/qdp-lakehouse-unity-catalog.svg)
+
 ### 2. 7×24 Authoritative Stream Seal & Fail-Closed Ingestion (`qdp-runner`)
 - **Authoritative Bar Sealing**: Combines real-time WebSocket feeds (MarkPrice, BBO, kline confirm) with `close + δ` authoritative REST verification to advance a monotonic `sealed_upto` watermark.
 - **Zero Dirty Recursive State**: During network disconnects, `sealed_upto` halts in place so stateful recursive indicators never ingest partial or gapped bars. A `DATA_DEGRADED` hard decision gate at rebalance time forces `HOLD` until gaps are backfilled while server-side `MarkPrice` stops remain active.
