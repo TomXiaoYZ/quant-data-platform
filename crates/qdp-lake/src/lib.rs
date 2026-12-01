@@ -10,10 +10,7 @@ pub use committer::{
     CommitOp, CommittedSnapshot, LakeCommitter, PartitionPredicate, SqlLakeCommitter, WriterRole,
 };
 pub use error::LakeError;
-pub use metadata::{
-    DataFileMeta, IcebergType, PartitionField, PartitionSpec, SchemaField, Snapshot, SnapshotRef,
-    TableMetadata, TableSchema, Value,
-};
+pub use metadata::{DataFileMeta, IcebergType, TableMetadata, TableSchema, Value};
 pub use parquet_io::{ParquetWriteOptions, arrow_schema, write_data_file};
 
 use bytes::Bytes;

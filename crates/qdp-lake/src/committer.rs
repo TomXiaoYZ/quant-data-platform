@@ -241,11 +241,14 @@ async fn write_metadata(meta: &TableMetadata) -> Result<String, LakeError> {
     Ok(location)
 }
 
+/// Current manifests minus DELETED-only ones, which belong solely to the snapshot that wrote them.
 async fn current_manifests(meta: &TableMetadata) -> Result<Vec<ManifestFile>, LakeError> {
-    match meta.current_snapshot() {
-        Some(s) => read_manifest_list(&s.manifest_list).await,
-        None => Ok(Vec::new()),
-    }
+    let Some(s) = meta.current_snapshot() else {
+        return Ok(Vec::new());
+    };
+    let mut manifests = read_manifest_list(&s.manifest_list).await?;
+    manifests.retain(|m| m.added_files_count + m.existing_files_count > 0);
+    Ok(manifests)
 }
 
 /// Builds the next metadata version for `op` on top of `meta` (pure apart from new files).
