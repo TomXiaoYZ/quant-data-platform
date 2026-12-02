@@ -480,7 +480,8 @@ impl SqlLakeCommitter {
     }
 
     /// Fails if any snapshot after `from` (the whole lineage when `None`) up to `head` added or
-    /// deleted a file `matches` selects, or if `from` is not an ancestor of `head` at all.
+    /// deleted a file `matches` selects, if `from` is not an ancestor of `head`, or if expired
+    /// snapshots leave an empty base unprovable.
     async fn validate_unchanged_since(
         &self,
         meta: &TableMetadata,
@@ -488,7 +489,9 @@ impl SqlLakeCommitter {
         from: Option<i64>,
         matches: impl Fn(i32, &DataFile) -> bool,
     ) -> Result<(), LakeError> {
+        let mut oldest = head;
         for snap in lineage(meta, head.map(Snapshot::snapshot_id)) {
+            oldest = Some(snap);
             let id = snap.snapshot_id();
             if from == Some(id) {
                 return Ok(());
@@ -509,9 +512,12 @@ impl SqlLakeCommitter {
                 }
             }
         }
-        match from {
-            None => Ok(()),
-            Some(from) => Err(LakeError::SemanticConflict(format!(
+        match (from, oldest.and_then(Snapshot::parent_snapshot_id)) {
+            (None, None) => Ok(()),
+            (None, Some(gone)) => Err(LakeError::SemanticConflict(format!(
+                "branch history is truncated at expired snapshot {gone}; an empty base is unprovable"
+            ))),
+            (Some(from), _) => Err(LakeError::SemanticConflict(format!(
                 "base snapshot {from} is not an ancestor of the branch head"
             ))),
         }

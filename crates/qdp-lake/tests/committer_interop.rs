@@ -1547,6 +1547,37 @@ async fn concurrent_same_partition_overwrite_rejects_stale_writer_without_data_l
     assert!(now.contains_key(first.file_path()) && now.contains_key(fresh.file_path()));
     assert!(!now.contains_key(blind.file_path()));
 
+    // Expired history cannot prove an empty base: S1 (D1) expires while its manifest lives on in S2.
+    let other = lake_at(None, None).await;
+    let (m, oc) = (create(&other).await, &other.committer);
+    let d1 = write(&m, &rows(D1, 0..2, 1.0)).await;
+    let s1 = run(oc, append(vec![d1.clone()], &[])).await.expect("s1");
+    let d2 = write(&m, &rows(D2, 2..4, 1.0)).await;
+    run(oc, append(vec![d2], &[])).await.expect("s2");
+    let (loc, head) = oc.load_table(TABLE).await.expect("load");
+    let expired = (head.clone().into_builder(Some(loc.clone())))
+        .remove_snapshots(&[s1.snapshot_id.expect("s1 id")])
+        .build()
+        .expect("expire s1")
+        .metadata;
+    let next = (loc.parse::<MetadataLocation>())
+        .and_then(|l| l.try_with_new_metadata(&expired))
+        .expect("location")
+        .with_next_version();
+    expired.write_to(oc.file_io(), &next).await.expect("write");
+    sqlx::query("UPDATE iceberg_tables SET metadata_location = $1 WHERE metadata_location = $2")
+        .bind(next.to_string())
+        .bind(&loc)
+        .execute(oc.pool())
+        .await
+        .expect("swing");
+    let err = run(oc, overwrite(D1, None, vec![])).await;
+    assert!(
+        matches!(err, Err(LakeError::SemanticConflict(_))),
+        "{err:?}"
+    );
+    assert!(live(&other, MAIN_BRANCH).await.contains_key(d1.file_path()));
+
     let seed = vec![
         write(&meta, &rows(D1, 0..4, 1.0)).await,
         write(&meta, &rows(D2, 4..8, 2.0)).await,
