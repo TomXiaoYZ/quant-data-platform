@@ -17,6 +17,7 @@ unwrap_used = "deny"
 [workspace.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 chrono-tz = "0.10"
+qdp-catalog = { path = "crates/qdp-catalog", version = "0.1.0" }
 qdp-core = { path = "crates/qdp-core", version = "0.1.0" }
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }

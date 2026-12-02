@@ -2,4 +2,4 @@
 
 pub mod catalog_store;
 
-pub use catalog_store::{CatalogError, UnityCatalogStore};
+pub use catalog_store::{CatalogError, QuantAppsError, UnityCatalogStore};

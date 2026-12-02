@@ -1,9 +1,13 @@
-//! Unity Catalog 强类型领域模型；枚举类列以 `String` 承载，由迁移脚本的 `CHECK` 约束兜底。
+//! 平台目录强类型领域模型；枚举类列多以 `String` 承载，由迁移脚本的 `CHECK` 约束兜底。
+
+use std::str::FromStr;
 
 use qdp_core::{InstrumentId, LicenseClass, TimestampUs};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use uuid::Uuid;
+
+use crate::CatalogError;
 
 /// `instrument_master_scd2` 的一个版本。写入时 `effective_to` 被忽略，由仓储在关闭旧版本时维护。
 #[derive(Debug, Clone, PartialEq)]
@@ -38,26 +42,48 @@ pub struct InstrumentVersion {
     pub source_batch: String,
 }
 
-/// `instrument_mappings`：研究标的到执行标的的折算规则。
-#[derive(Debug, Clone, PartialEq)]
-pub struct InstrumentMapping {
-    pub research_inst_id: InstrumentId,
-    pub exec_inst_id: InstrumentId,
-    pub conversion_mode: String,
-    pub fixed_multiplier: Option<Decimal>,
-    pub price_ratio_basis: Option<String>,
-    pub effective_from: TimestampUs,
-    pub effective_to: Option<TimestampUs>,
-    pub available_at: TimestampUs,
-}
-
 /// `catalog_table_owners`：湖表唯一写者登记。
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableOwner {
     pub table_fqn: String,
     pub table_owner: String,
+    pub access_class: AccessClass,
     pub pit_time_col: String,
     pub license_class: LicenseClass,
+}
+
+/// 三级表访问分类：`open` 直读、`metered` 经读计量网关、`protected` 仅受控评估可读。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccessClass {
+    Open,
+    #[default]
+    Metered,
+    Protected,
+}
+
+impl AccessClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Metered => "metered",
+            Self::Protected => "protected",
+        }
+    }
+}
+
+impl FromStr for AccessClass {
+    type Err = CatalogError;
+
+    fn from_str(s: &str) -> Result<Self, CatalogError> {
+        match s {
+            "open" => Ok(Self::Open),
+            "metered" => Ok(Self::Metered),
+            "protected" => Ok(Self::Protected),
+            other => Err(CatalogError::InvalidArgument(format!(
+                "access_class `{other}` (expected open | metered | protected)"
+            ))),
+        }
+    }
 }
 
 /// `connector_registry`：`config_json` 只允许 Secret 引用名（如 `api_key_ref`），禁止明文密钥。
@@ -107,16 +133,18 @@ pub struct LineageHop {
     pub depth: i32,
 }
 
-/// 待追加的 KillOrder；`action` 保留原始字符串以便在边界校验并拒收非法值。
-#[derive(Debug, Clone, PartialEq)]
-pub struct KillOrder {
-    pub nonce: i64,
-    pub workspace_id: Uuid,
-    pub target_scope: String,
-    pub action: String,
-    pub signer_method: String,
-    pub credential_id: String,
-    pub signature_b64: String,
-    pub issued_at: TimestampUs,
-    pub expires_at: TimestampUs,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineageDirection {
+    /// 沿入边反向遍历祖先。
+    Upstream,
+    /// 沿出边正向遍历后代。
+    Downstream,
+}
+
+/// 有界遍历结果：`truncated` 表示达到 `max_nodes` 后仍有未收录节点，`round_trips` 为实际 SQL 往返数。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LineageTrace {
+    pub hops: Vec<LineageHop>,
+    pub truncated: bool,
+    pub round_trips: usize,
 }

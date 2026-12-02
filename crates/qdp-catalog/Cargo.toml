@@ -6,3 +6,19 @@ rust-version.workspace = true
 license.workspace = true
 [lints]
 workspace = true
+[features]
+# 放开裸 SQL 辅助方法（`execute_sql` / `query_i64`），仅供集成测试与下游测试夹具使用。
+test-utils = []
+[dependencies]
+arrow = { version = "58.4", default-features = false }
+chrono.workspace = true
+qdp-core.workspace = true
+rust_decimal.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+[dev-dependencies]
+qdp-catalog = { path = ".", features = ["test-utils"] }
+tempfile = "3"
+tokio.workspace = true

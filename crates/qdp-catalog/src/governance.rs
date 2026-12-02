@@ -1,4 +1,4 @@
-//! 单写者所有权、连接器注册、有向血缘图与 KillOrder 单向熔断审计。
+//! 写者身份、单写者所有权与三级访问分类、连接器注册与有界批量血缘遍历。
 
 use std::collections::HashSet;
 use std::str::FromStr;
@@ -9,13 +9,13 @@ use serde_json::Value;
 use sqlx::types::Json;
 use uuid::Uuid;
 
-use super::{
-    CatalogError, ConnectorRegistration, KillOrder, LineageEdge, LineageHop, LineageNode,
-    TableOwner, UnityCatalogStore, with_backend,
+use crate::{
+    AccessClass, CatalogError, CatalogStore, ConnectorRegistration, LineageDirection, LineageEdge,
+    LineageHop, LineageNode, LineageTrace, TableOwner, with_backend,
 };
 
-/// KillOrder 有效期上限：10 分钟。
-pub const MAX_KILL_TTL_US: i64 = 600_000_000;
+/// 单次血缘遍历可收录节点数的硬上限，同时约束单层 `IN` 绑定参数个数（SQLite 上限 32766）。
+pub const MAX_LINEAGE_NODES: usize = 10_000;
 /// 键名按驼峰与 `-`/`_`/`.`/空白拆词并转小写后，去分隔拼接的串含这些片段即视为明文密钥。
 const SECRET_KEY_MARKERS: [&str; 6] = [
     "secret",
@@ -67,18 +67,39 @@ fn now() -> TimestampUs {
     TimestampUs::from_datetime_utc(Utc::now())
 }
 
-impl UnityCatalogStore {
-    /// 登记湖表唯一写者；同一表已被其他写者持有时拒绝（同一写者重复登记则更新 PIT 列与许可）。
+impl CatalogStore {
+    /// 幂等登记写入身份（`kind` 为 `internal` / `external`），使新写者无需改迁移即可持有湖表。
+    pub async fn register_writer_identity(
+        &self,
+        writer_id: &str,
+        kind: &str,
+    ) -> Result<(), CatalogError> {
+        with_backend!(self, |pool| {
+            sqlx::query(
+                "INSERT INTO writer_identities (writer_id, kind) VALUES ($1, $2) \
+                 ON CONFLICT (writer_id) DO NOTHING",
+            )
+            .bind(writer_id)
+            .bind(kind)
+            .execute(pool)
+            .await?;
+        });
+        Ok(())
+    }
+
+    /// 登记湖表唯一写者；同一表已被其他写者持有时拒绝（同一写者重复登记则更新访问分类、PIT 列与许可）。
     pub async fn register_table_owner(&self, owner: &TableOwner) -> Result<(), CatalogError> {
         let affected = with_backend!(self, |pool, c| {
             sqlx::query(
-                "INSERT INTO catalog_table_owners (table_fqn, table_owner, pit_time_col, license_class, updated_at) \
-                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (table_fqn) DO UPDATE SET \
-                 pit_time_col = excluded.pit_time_col, license_class = excluded.license_class, \
-                 updated_at = excluded.updated_at WHERE catalog_table_owners.table_owner = excluded.table_owner",
+                "INSERT INTO catalog_table_owners (table_fqn, table_owner, access_class, pit_time_col, \
+                 license_class, updated_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (table_fqn) DO UPDATE SET \
+                 access_class = excluded.access_class, pit_time_col = excluded.pit_time_col, \
+                 license_class = excluded.license_class, updated_at = excluded.updated_at \
+                 WHERE catalog_table_owners.table_owner = excluded.table_owner",
             )
             .bind(&owner.table_fqn)
             .bind(&owner.table_owner)
+            .bind(owner.access_class.as_str())
             .bind(&owner.pit_time_col)
             .bind(owner.license_class.as_str())
             .bind(c::ts(now())?)
@@ -100,19 +121,20 @@ impl UnityCatalogStore {
         &self,
         table_fqn: &str,
     ) -> Result<Option<TableOwner>, CatalogError> {
-        let row: Option<(String, String, String, String)> = with_backend!(self, |pool| {
+        let row: Option<(String, String, String, String, String)> = with_backend!(self, |pool| {
             sqlx::query_as(
-                "SELECT table_fqn, table_owner, pit_time_col, license_class FROM catalog_table_owners \
-                 WHERE table_fqn = $1",
+                "SELECT table_fqn, table_owner, access_class, pit_time_col, license_class \
+                 FROM catalog_table_owners WHERE table_fqn = $1",
             )
             .bind(table_fqn)
             .fetch_optional(pool)
             .await?
         });
-        row.map(|(table_fqn, table_owner, pit_time_col, license)| {
+        row.map(|(table_fqn, table_owner, access, pit_time_col, license)| {
             Ok(TableOwner {
                 table_fqn,
                 table_owner,
+                access_class: AccessClass::from_str(&access)?,
                 pit_time_col,
                 license_class: LicenseClass::from_str(&license)
                     .map_err(|e| CatalogError::Decode(e.to_string()))?,
@@ -179,122 +201,98 @@ impl UnityCatalogStore {
         Ok(affected == 1)
     }
 
-    /// 沿入边反向遍历：返回 `start` 的全部祖先及最短跳数，最多 `max_depth` 跳。
+    /// 沿入边反向遍历：返回 `start` 的祖先及最短跳数，最多 `max_depth` 跳、[`MAX_LINEAGE_NODES`] 个节点。
     pub async fn trace_upstream(
         &self,
         workspace_id: Uuid,
         start: &LineageNode,
         max_depth: i32,
     ) -> Result<Vec<LineageHop>, CatalogError> {
-        self.trace(workspace_id, start, max_depth, ("dst", "src"))
-            .await
+        let dir = LineageDirection::Upstream;
+        let trace = self.trace_lineage(workspace_id, start, dir, max_depth, MAX_LINEAGE_NODES);
+        Ok(trace.await?.hops)
     }
 
-    /// 沿出边正向遍历：返回 `start` 的全部后代及最短跳数，最多 `max_depth` 跳。
+    /// 沿出边正向遍历：返回 `start` 的后代及最短跳数，最多 `max_depth` 跳、[`MAX_LINEAGE_NODES`] 个节点。
     pub async fn trace_downstream(
         &self,
         workspace_id: Uuid,
         start: &LineageNode,
         max_depth: i32,
     ) -> Result<Vec<LineageHop>, CatalogError> {
-        self.trace(workspace_id, start, max_depth, ("src", "dst"))
-            .await
+        let dir = LineageDirection::Downstream;
+        let trace = self.trace_lineage(workspace_id, start, dir, max_depth, MAX_LINEAGE_NODES);
+        Ok(trace.await?.hops)
     }
 
-    /// 按层 BFS：`visited` 预置起点，环上已访问节点（含起点）不再入队，最多 `max_depth` 跳；
-    /// 每层结果按 `(kind, id)` 排序，`max_depth <= 0` 返回空。
-    async fn trace(
+    /// 按层 BFS，每层只发一条 `(kind, id) IN (...)` 批量查询，SQL 往返数不超过 `max_depth`；
+    /// `visited` 预置起点，环上已访问节点不再入队。每层新节点按 `(kind, id)` 排序后收录，
+    /// 收满 `max_nodes` 即停止并置 `truncated`；恰好收满时下一层只发 `LIMIT 1` 探测是否仍有出边
+    /// （保守标记：出边指向已访问节点时也会置位）。`max_depth <= 0` 或 `max_nodes == 0` 返回空结果，
+    /// `max_nodes` 超过 [`MAX_LINEAGE_NODES`] 返回 [`CatalogError::InvalidArgument`]。
+    pub async fn trace_lineage(
         &self,
         workspace_id: Uuid,
         start: &LineageNode,
+        direction: LineageDirection,
         max_depth: i32,
-        (near, far): (&str, &str),
-    ) -> Result<Vec<LineageHop>, CatalogError> {
-        let sql = format!(
-            "SELECT {far}_kind, {far}_id FROM lineage_edges \
-             WHERE workspace_id = $1 AND {near}_kind = $2 AND {near}_id = $3"
-        );
+        max_nodes: usize,
+    ) -> Result<LineageTrace, CatalogError> {
+        if max_nodes > MAX_LINEAGE_NODES {
+            return Err(CatalogError::InvalidArgument(format!(
+                "max_nodes {max_nodes} exceeds {MAX_LINEAGE_NODES}"
+            )));
+        }
+        let (near, far) = match direction {
+            LineageDirection::Upstream => ("dst", "src"),
+            LineageDirection::Downstream => ("src", "dst"),
+        };
+        let mut trace = LineageTrace::default();
         let mut visited = HashSet::from([start.clone()]);
         let mut frontier = vec![start.clone()];
-        let mut hops = Vec::new();
         for depth in 1..=max_depth {
-            let mut layer = Vec::new();
-            for node in &frontier {
-                let rows: Vec<(String, String)> = with_backend!(self, |pool, c| {
-                    sqlx::query_as(&sql)
-                        .bind(c::uid(workspace_id))
-                        .bind(&node.kind)
-                        .bind(&node.id)
-                        .fetch_all(pool)
-                        .await?
-                });
-                for (kind, id) in rows {
-                    let next = LineageNode { kind, id };
-                    if visited.insert(next.clone()) {
-                        layer.push(next);
-                    }
-                }
-            }
-            if layer.is_empty() {
+            if frontier.is_empty() || max_nodes == 0 {
                 break;
             }
+            let pairs: Vec<String> = (0..frontier.len())
+                .map(|i| format!("(${}, ${})", 2 * i + 2, 2 * i + 3))
+                .collect();
+            let room = max_nodes - trace.hops.len();
+            let sql = format!(
+                "SELECT {far}_kind, {far}_id FROM lineage_edges \
+                 WHERE workspace_id = $1 AND ({near}_kind, {near}_id) IN ({}){}",
+                pairs.join(", "),
+                if room == 0 { " LIMIT 1" } else { "" }
+            );
+            let rows: Vec<(String, String)> = with_backend!(self, |pool, c| {
+                let mut query = sqlx::query_as(&sql).bind(c::uid(workspace_id));
+                for node in &frontier {
+                    query = query.bind(&node.kind).bind(&node.id);
+                }
+                query.fetch_all(pool).await?
+            });
+            trace.round_trips += 1;
+            if room == 0 {
+                trace.truncated = !rows.is_empty();
+                break;
+            }
+            let mut layer: Vec<LineageNode> = rows
+                .into_iter()
+                .map(|(kind, id)| LineageNode { kind, id })
+                .filter(|node| visited.insert(node.clone()))
+                .collect();
             layer.sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
-            hops.extend(layer.iter().map(|node| LineageHop {
+            trace.truncated = layer.len() > room;
+            layer.truncate(room);
+            trace.hops.extend(layer.iter().map(|node| LineageHop {
                 node: node.clone(),
                 depth,
             }));
+            if trace.truncated {
+                break;
+            }
             frontier = layer;
         }
-        Ok(hops)
-    }
-
-    /// 追加 KillOrder：`action` 只允许 `HALT_NEW` / `FLATTEN`，有效期须在 (0, 10 分钟]，
-    /// 并在同一事务内（PostgreSQL 先持表锁）校验 `nonce` 严格大于已记录最大值。
-    pub async fn append_kill_order(&self, k: &KillOrder) -> Result<(), CatalogError> {
-        if !matches!(k.action.as_str(), "HALT_NEW" | "FLATTEN") {
-            return Err(CatalogError::KillOrderRejected(format!(
-                "illegal action `{}`",
-                k.action
-            )));
-        }
-        let ttl = k.expires_at.0.saturating_sub(k.issued_at.0);
-        if ttl <= 0 || ttl > MAX_KILL_TTL_US {
-            return Err(CatalogError::KillOrderRejected(format!(
-                "ttl {ttl}us outside (0, {MAX_KILL_TTL_US}]us"
-            )));
-        }
-        with_backend!(self, |pool, c| {
-            let mut tx = pool.begin_with(c::BEGIN_WRITE).await?;
-            if let Some(lock) = c::LOCK_KILL_LOG {
-                sqlx::query(lock).execute(&mut *tx).await?;
-            }
-            let max: Option<i64> = sqlx::query_scalar("SELECT MAX(nonce) FROM kill_orders_log")
-                .fetch_one(&mut *tx)
-                .await?;
-            if let Some(max) = max.filter(|m| k.nonce <= *m) {
-                return Err(CatalogError::KillOrderRejected(format!(
-                    "nonce {} not greater than recorded max {max}",
-                    k.nonce
-                )));
-            }
-            sqlx::query(
-                "INSERT INTO kill_orders_log (nonce, workspace_id, target_scope, action, signer_method, \
-                 credential_id, signature_b64, issued_at, expires_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-            )
-            .bind(k.nonce)
-            .bind(c::uid(k.workspace_id))
-            .bind(&k.target_scope)
-            .bind(&k.action)
-            .bind(&k.signer_method)
-            .bind(&k.credential_id)
-            .bind(&k.signature_b64)
-            .bind(c::ts(k.issued_at)?)
-            .bind(c::ts(k.expires_at)?)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-        });
-        Ok(())
+        Ok(trace)
     }
 }
