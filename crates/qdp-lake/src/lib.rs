@@ -5,15 +5,23 @@
 
 mod committer;
 mod error;
+pub mod maintenance;
 mod storage;
 mod writer;
 
 pub use committer::{
     CommitOp, CommittedSnapshot, LakeCommitter, MAX_CAS_RETRIES, OverwriteValidation,
     PartitionPredicate, SqlLakeCommitter, WriterRole, full_jitter_backoff, table_metadata,
+    table_metadata_with_sort_order,
 };
 pub use error::LakeError;
 pub use iceberg;
+pub use maintenance::{
+    DEFAULT_ORPHAN_RETENTION, ExpireSnapshotsOptions, ExpireSnapshotsReport, LakeMaintainer,
+    MIN_ORPHAN_RETENTION, RemoveOrphanFilesOptions, RemoveOrphanFilesReport,
+    RewriteDataFilesOptions, RewriteDataFilesReport, RewriteManifestsOptions,
+    RewriteManifestsReport,
+};
 pub use storage::ObjectStoreRegistry;
 pub use writer::{ParquetWriteOptions, RollingPartitionedWriter, arrow_schema, write_data_file};
 

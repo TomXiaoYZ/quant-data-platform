@@ -9,13 +9,16 @@ license.workspace = true
 arrow = { version = "58.4", default-features = false }
 async-trait = "0.1"
 bytes = "1"
+chrono.workspace = true
 futures = "0.3"
 iceberg = "=0.11.0"
 object_store = { version = "0.13", features = ["fs", "aws", "gcp"] }
 parquet = { version = "58.4", default-features = false, features = ["arrow", "zstd"] }
+qdp-catalog.workspace = true
+qdp-core.workspace = true
 serde.workspace = true
 serde_json = "1"
-sqlx = { version = "0.8", default-features = false, features = ["any", "postgres", "runtime-tokio", "sqlite", "tls-rustls"] }
+sqlx.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", features = ["time", "io-util"] }
 typetag = "0.2"
@@ -23,6 +26,7 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+qdp-catalog = { path = "../qdp-catalog", features = ["test-utils"] }
 sha2.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

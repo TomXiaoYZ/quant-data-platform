@@ -21,6 +21,8 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::basic::Compression;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::serialized_reader::ReadOptionsBuilder;
+use qdp_catalog::{AccessClass, CatalogStore, TableOwner};
+use qdp_core::LicenseClass;
 use qdp_lake::iceberg::expr::Reference;
 use qdp_lake::iceberg::io::FileIO;
 use qdp_lake::iceberg::spec::{
@@ -46,17 +48,6 @@ const WS: &str = "ws-synthetic";
 const D1: i32 = 20_787;
 const D2: i32 = 20_788;
 
-const DDL: [&str; 3] = [
-    "CREATE TABLE iceberg_tables (catalog_name VARCHAR(255) NOT NULL, table_namespace VARCHAR(255) NOT NULL, \
-     table_name VARCHAR(255) NOT NULL, metadata_location VARCHAR(1000), previous_metadata_location VARCHAR(1000), \
-     iceberg_type VARCHAR(5), PRIMARY KEY (catalog_name, table_namespace, table_name))",
-    "CREATE TABLE catalog_table_owners (table_fqn TEXT PRIMARY KEY, table_owner TEXT NOT NULL \
-     CHECK (table_owner IN ('qdp-runner','qdp-worker')), pit_time_col TEXT NOT NULL DEFAULT 'available_at', \
-     license_class TEXT NOT NULL DEFAULT 'unknown', updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
-    "INSERT INTO catalog_table_owners (table_fqn, table_owner) VALUES \
-     ('silver.equity_bar_1d', 'qdp-worker'), ('stream_bronze.perp_kline_1m', 'qdp-runner')",
-];
-
 struct Lake {
     _tmp: TempDir,
     db_path: PathBuf,
@@ -79,11 +70,22 @@ async fn lake_at(db_url: Option<&str>, warehouse: Option<String>) -> Lake {
     let committer = SqlLakeCommitter::connect(url, "qdp", &warehouse)
         .await
         .expect("connect");
-    for ddl in DDL {
-        sqlx::query(ddl)
-            .execute(committer.pool())
+    let store = CatalogStore::from_pool(committer.pool().clone());
+    store.run_migrations().await.expect("platform migrations");
+    for (fqn, owner) in [
+        ("silver.equity_bar_1d", "qdp-worker"),
+        ("stream_bronze.perp_kline_1m", "qdp-runner"),
+    ] {
+        store
+            .register_table_owner(&TableOwner {
+                table_fqn: fqn.to_owned(),
+                table_owner: owner.to_owned(),
+                access_class: AccessClass::Metered,
+                pit_time_col: "available_at".to_owned(),
+                license_class: LicenseClass::SyntheticPublic,
+            })
             .await
-            .expect("ddl");
+            .expect("register owner");
     }
     Lake {
         _tmp: tmp,
@@ -93,20 +95,16 @@ async fn lake_at(db_url: Option<&str>, warehouse: Option<String>) -> Lake {
     }
 }
 
-/// A fresh PostgreSQL 16 database for `test` when `QDP_TEST_PG_URL` is set: `(admin pool, url)`.
-async fn pg_database(test: &str) -> Option<(sqlx::AnyPool, String)> {
+/// A fresh PostgreSQL 16 database for `test` when `QDP_TEST_PG_URL` is set: `(admin store, url)`.
+async fn pg_database(test: &str) -> Option<(CatalogStore, String)> {
     let url = std::env::var("QDP_TEST_PG_URL").ok()?;
-    sqlx::any::install_default_drivers();
-    let admin = sqlx::AnyPool::connect(&url).await.expect("pg admin");
+    let admin = CatalogStore::connect(&url).await.expect("pg admin");
     let db = format!("qdp_lake_{test}");
     for sql in [
         format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"),
         format!("CREATE DATABASE {db}"),
     ] {
-        sqlx::query(&sql)
-            .execute(&admin)
-            .await
-            .expect("pg database");
+        admin.execute_sql(&sql).await.expect("pg database");
     }
     let (base, _) = url
         .rsplit_once('/')
@@ -114,12 +112,9 @@ async fn pg_database(test: &str) -> Option<(sqlx::AnyPool, String)> {
     Some((admin, format!("{base}/{db}")))
 }
 
-async fn drop_pg(admin: sqlx::AnyPool, test: &str) {
+async fn drop_pg(admin: CatalogStore, test: &str) {
     let sql = format!("DROP DATABASE IF EXISTS qdp_lake_{test} WITH (FORCE)");
-    sqlx::query(&sql)
-        .execute(&admin)
-        .await
-        .expect("drop pg database");
+    admin.execute_sql(&sql).await.expect("drop pg database");
     admin.close().await;
 }
 
@@ -545,7 +540,7 @@ async fn write_data_file_rejects_invalid_batches() {
 async fn cas_contention_retries_and_snapshot_tag_rollback_succeed() {
     let lake = lake().await;
     let meta = create(&lake).await;
-    let pool = lake.committer.pool();
+    let store = CatalogStore::from_pool(lake.committer.pool().clone());
     // A trigger that skips the UPDATE row makes the CAS report 0 affected rows, exactly like losing a race.
     for sql in [
         "CREATE TABLE cas_contention (remaining INTEGER NOT NULL)",
@@ -554,10 +549,7 @@ async fn cas_contention_retries_and_snapshot_tag_rollback_succeed() {
          WHEN (SELECT remaining FROM cas_contention) > 0 BEGIN \
          UPDATE cas_contention SET remaining = remaining - 1; SELECT RAISE(IGNORE); END",
     ] {
-        sqlx::query(sql)
-            .execute(pool)
-            .await
-            .expect("contention fixture");
+        store.execute_sql(sql).await.expect("contention fixture");
     }
     let first = write(&meta, &rows(D1, 0..3, 10.0)).await;
     let s1 = lake
@@ -587,8 +579,8 @@ async fn cas_contention_retries_and_snapshot_tag_rollback_succeed() {
     assert!(Some(head_id) == ra.snapshot_id || Some(head_id) == rb.snapshot_id);
 
     // Exhausted retries surface a typed conflict and leave the pointer untouched.
-    sqlx::query("UPDATE cas_contention SET remaining = 100")
-        .execute(pool)
+    store
+        .execute_sql("UPDATE cas_contention SET remaining = 100")
         .await
         .expect("arm");
     let blocked = lake
@@ -596,8 +588,8 @@ async fn cas_contention_retries_and_snapshot_tag_rollback_succeed() {
         .commit(WriterRole::Worker, TABLE, append(vec![], &[]))
         .await;
     assert!(matches!(blocked, Err(LakeError::CommitConflict(_))));
-    let remaining: i64 = sqlx::query_scalar("SELECT remaining FROM cas_contention")
-        .fetch_one(pool)
+    let remaining = store
+        .query_i64("SELECT remaining FROM cas_contention")
         .await
         .expect("remaining");
     let attempts = 1 + i64::from(MAX_CAS_RETRIES);
@@ -606,8 +598,8 @@ async fn cas_contention_retries_and_snapshot_tag_rollback_succeed() {
         100 - attempts,
         "exactly 1 + MAX_CAS_RETRIES CAS attempts"
     );
-    sqlx::query("UPDATE cas_contention SET remaining = 0")
-        .execute(pool)
+    store
+        .execute_sql("UPDATE cas_contention SET remaining = 0")
         .await
         .expect("disarm");
     assert_eq!(
@@ -1416,16 +1408,19 @@ async fn metadata_preserves_unknown_v2_fields_and_compact_json() {
         .await
         .expect("write external");
     let ext_loc = ext_loc.to_string();
-    let moved = sqlx::query(
-        "UPDATE iceberg_tables SET metadata_location = $1, previous_metadata_location = $2 \
-         WHERE table_name = 'equity_bar_1d' AND metadata_location = $2",
-    )
-    .bind(&ext_loc)
-    .bind(&base_loc)
-    .execute(lake.committer.pool())
-    .await
-    .expect("external swing");
-    assert_eq!(moved.rows_affected(), 1);
+    let moved = qdp_catalog::with_backend!(lake.committer, |pool| {
+        sqlx::query(
+            "UPDATE iceberg_tables SET metadata_location = $1, previous_metadata_location = $2 \
+             WHERE table_name = 'equity_bar_1d' AND metadata_location = $2",
+        )
+        .bind(&ext_loc)
+        .bind(&base_loc)
+        .execute(pool)
+        .await
+        .expect("external swing")
+        .rows_affected()
+    });
+    assert_eq!(moved, 1);
 
     let mut pointers = vec![first.metadata_location.clone(), ext_loc];
     for (k, day) in [(10_i64, D1), (20, D2)] {
@@ -1565,12 +1560,16 @@ async fn concurrent_same_partition_overwrite_rejects_stale_writer_without_data_l
         .expect("location")
         .with_next_version();
     expired.write_to(oc.file_io(), &next).await.expect("write");
-    sqlx::query("UPDATE iceberg_tables SET metadata_location = $1 WHERE metadata_location = $2")
+    qdp_catalog::with_backend!(oc, |pool| {
+        sqlx::query(
+            "UPDATE iceberg_tables SET metadata_location = $1 WHERE metadata_location = $2",
+        )
         .bind(next.to_string())
         .bind(&loc)
-        .execute(oc.pool())
+        .execute(pool)
         .await
         .expect("swing");
+    });
     let err = run(oc, overwrite(D1, None, vec![])).await;
     assert!(
         matches!(err, Err(LakeError::SemanticConflict(_))),
@@ -1700,7 +1699,7 @@ async fn sixteen_disjoint_partition_writers_converge_under_cas_contention() {
         // 16 seeds x 2 rows, minus 8 overwritten seeds, plus 16 writers x 5 rows.
         assert_eq!(summary(&head, "total-records"), "96");
         assert_eq!(live(&lake, MAIN_BRANCH).await.values().sum::<u64>(), 96);
-        lake.committer.pool().close().await;
+        lake.committer.close().await;
     }
     if let Some((admin, _)) = pg {
         drop_pg(admin, "sixteen_writers").await;
@@ -1994,7 +1993,7 @@ async fn s3_object_store_multipart_and_idempotent_delete_roundtrip() {
         let (store, root) = registry.resolve(&lake.warehouse).expect("resolve");
         let left: Vec<_> = store.list(Some(&root)).try_collect().await.expect("list");
         assert!(left.is_empty(), "zero residue: {left:?}");
-        lake.committer.pool().close().await;
+        lake.committer.close().await;
     }
     if let Some((admin, _)) = pg {
         drop_pg(admin, "s3_roundtrip").await;

@@ -88,6 +88,15 @@ impl RollingPartitionedWriter {
         table: &TableMetadata,
         opts: &ParquetWriteOptions,
     ) -> Result<Self, LakeError> {
+        Self::try_new_with_sorting(registry, table, opts, None)
+    }
+
+    pub(crate) fn try_new_with_sorting(
+        registry: &ObjectStoreRegistry,
+        table: &TableMetadata,
+        opts: &ParquetWriteOptions,
+        sorting: Option<Vec<(String, bool, bool)>>,
+    ) -> Result<Self, LakeError> {
         let schema = table.current_schema().clone();
         let arrow = arrow_schema(&schema)?;
         let spec = table.default_partition_spec().clone();
@@ -99,7 +108,7 @@ impl RollingPartitionedWriter {
                 )
             })
             .transpose()?;
-        let parquet = ParquetWriterBuilder::new(writer_properties(&arrow, opts)?, schema);
+        let parquet = ParquetWriterBuilder::new(writer_properties(&arrow, opts, sorting)?, schema);
         let prefix = uuid::Uuid::new_v4().to_string();
         let builder = RollingFileWriterBuilder::new(
             parquet,
@@ -225,6 +234,7 @@ pub async fn write_data_file(
 fn writer_properties(
     arrow: &SchemaRef,
     opts: &ParquetWriteOptions,
+    sorting_override: Option<Vec<(String, bool, bool)>>,
 ) -> Result<WriterProperties, LakeError> {
     let mut props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
@@ -242,18 +252,25 @@ fn writer_properties(
     for col in &opts.bloom_filter_columns {
         props = props.set_column_bloom_filter_enabled(leaf(col), true);
     }
-    if !opts.sort_columns.is_empty() {
+    let sort_specs: Vec<(String, bool, bool)> = sorting_override.unwrap_or_else(|| {
+        opts.sort_columns
+            .iter()
+            .map(|c| (c.clone(), false, true))
+            .collect()
+    });
+    if !sort_specs.is_empty() {
         let descr = ArrowSchemaConverter::new().convert(arrow)?;
         let leaves: Vec<String> = descr.columns().iter().map(|c| c.path().string()).collect();
-        let sorting = (opts.sort_columns.iter())
-            .map(|name| {
+        let sorting = sort_specs
+            .iter()
+            .map(|(name, descending, nulls_first)| {
                 let idx = leaves.iter().position(|l| l == name).ok_or_else(|| {
                     LakeError::InvalidBatch(format!("sort column `{name}` is not a leaf column"))
                 })?;
                 Ok(SortingColumn {
                     column_idx: idx as i32,
-                    descending: false,
-                    nulls_first: true,
+                    descending: *descending,
+                    nulls_first: *nulls_first,
                 })
             })
             .collect::<Result<Vec<_>, LakeError>>()?;
@@ -298,7 +315,7 @@ fn rebind(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch, LakeEr
 }
 
 /// Write boundary: Decimal128 precision / scale must match the table and every value must fit.
-fn conform(field: &Field, col: &ArrayRef) -> Result<ArrayRef, LakeError> {
+pub(crate) fn conform(field: &Field, col: &ArrayRef) -> Result<ArrayRef, LakeError> {
     let (want, got) = (field.data_type(), col.data_type());
     match (want, got) {
         (DataType::Decimal128(p, s), DataType::Decimal128(gp, gs)) => {
