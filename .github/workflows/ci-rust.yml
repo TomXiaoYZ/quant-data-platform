@@ -27,6 +27,15 @@ jobs:
     env:
       # Unity Catalog 双后端集成测试：未设置时只跑 SQLite，CI 必须两端都跑。
       QDP_TEST_PG_URL: postgres://postgres:qdp_test@localhost:5432/qdp_test
+      # S3 兼容对象存储基线：临时无状态 MinIO，供 S3 后端测试读取以下变量。
+      # 官方 minio/minio 镜像已停止在 Docker Hub 发布，这里用社区维护的同源构建，
+      # 并钉死多架构 OCI index 的不可变摘要，防止上游 tag 被覆盖。
+      QDP_TEST_MINIO_IMAGE: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+      QDP_TEST_S3_ENDPOINT: http://127.0.0.1:9000
+      QDP_TEST_S3_BUCKET: qdp-ci-lake
+      AWS_ACCESS_KEY_ID: qdpci
+      AWS_SECRET_ACCESS_KEY: qdpci-ephemeral
+      AWS_DEFAULT_REGION: us-east-1
     steps:
       - uses: actions/checkout@v4
       # 与 rust-toolchain.toml 同步；iceberg 0.11 要求 MSRV 1.95。
@@ -35,6 +44,23 @@ jobs:
           toolchain: 1.96.1
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Start ephemeral MinIO (S3-compatible)
+        run: |
+          docker run -d --rm --name qdp-minio -p 9000:9000 \
+            -e MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" -e MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" \
+            "$QDP_TEST_MINIO_IMAGE" server /data
+          for _ in $(seq 1 30); do curl -fsS "$QDP_TEST_S3_ENDPOINT/minio/health/ready" && break; sleep 1; done
+          curl -fsS "$QDP_TEST_S3_ENDPOINT/minio/health/ready"
+      - name: S3 bucket round-trip smoke
+        run: |
+          s3() { aws --endpoint-url "$QDP_TEST_S3_ENDPOINT" "$@"; }
+          s3 s3api create-bucket --bucket "$QDP_TEST_S3_BUCKET"
+          head -c 1048576 /dev/urandom > "$RUNNER_TEMP/smoke.bin"
+          s3 s3 cp "$RUNNER_TEMP/smoke.bin" "s3://$QDP_TEST_S3_BUCKET/smoke/part-0.bin"
+          s3 s3 ls "s3://$QDP_TEST_S3_BUCKET/smoke/" | grep -q part-0.bin
+          s3 s3 cp "s3://$QDP_TEST_S3_BUCKET/smoke/part-0.bin" "$RUNNER_TEMP/smoke.out"
+          cmp "$RUNNER_TEMP/smoke.bin" "$RUNNER_TEMP/smoke.out"
+          s3 s3 rm "s3://$QDP_TEST_S3_BUCKET/smoke/part-0.bin"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # G0 interop gate: PyIceberg (StaticTable + SqlCatalog) and DuckDB iceberg_scan read our commits.
@@ -55,3 +81,20 @@ jobs:
             echo "opendal found in Cargo.lock; storage must stay on object_store" >&2
             exit 1
           fi
+
+  layer-and-license-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # 与 rust-toolchain.toml 同步，才能解析 rust-version = 1.95 的 workspace。
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.96.1
+      # Prebuilt cargo-deny binary, cached by the action; policy lives in deny.toml.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.2
+      - name: Layer gate (crates/* must not depend on apps/*)
+        run: python3 scripts/check_layer_deps.py
+      - name: License and banned-crate gate (cargo-deny)
+        run: cargo deny check licenses bans
