@@ -9,11 +9,14 @@ pub mod codec;
 mod governance;
 mod instruments;
 mod model;
+mod rest;
+mod sql_catalog;
 
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::time::Duration;
 
+pub use iceberg;
 use sqlx::migrate::{MigrateError, Migrator};
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
@@ -24,6 +27,8 @@ pub use model::{
     AccessClass, ConnectorRegistration, InstrumentVersion, LineageDirection, LineageEdge,
     LineageHop, LineageNode, LineageTrace, TableOwner,
 };
+pub use rest::{FLIGHT_SQL_ENDPOINT_HEADER, RestCatalogConfig, rest_catalog_router};
+pub use sql_catalog::{CatalogAccessMode, IcebergSqlCatalog, ObjectStoreResolver};
 
 /// SQLite 写锁等待上限：同进程多个连接池并发写同一库文件时排队而非立即 `SQLITE_BUSY`。
 pub const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -70,6 +75,8 @@ pub enum CatalogError {
     TimestampOutOfRange(i64),
     #[error("stored value cannot be decoded: {0}")]
     Decode(String),
+    #[error("object storage error: {0}")]
+    Storage(String),
     #[error(transparent)]
     Database(#[from] sqlx::Error),
     #[error(transparent)]
@@ -79,7 +86,7 @@ pub enum CatalogError {
 }
 
 /// 唯一连接池工厂产出的连接池；`Clone` 只复制句柄，多个组件共享同一池。
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum CatalogPool {
     Postgres(PgPool),
     Sqlite(SqlitePool),
@@ -162,6 +169,7 @@ macro_rules! with_backend {
     };
 }
 
+#[derive(Debug, Clone)]
 pub struct CatalogStore {
     pool: CatalogPool,
 }
