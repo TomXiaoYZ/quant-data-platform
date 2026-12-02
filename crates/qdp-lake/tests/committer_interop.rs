@@ -1775,11 +1775,15 @@ async fn replace_files_validates_live_set_and_branch_wap_fast_forwards_atomicall
     let drop = |name: &str| CommitOp::DropBranch {
         branch: name.to_owned(),
     };
-    let main = run(c, drop(MAIN_BRANCH)).await;
-    assert!(
-        matches!(main, Err(LakeError::InvalidRefName(_))),
-        "{main:?}"
-    );
+    // Tags are immutable history: neither a fast-forward nor a branch drop may touch them.
+    for op in [
+        drop(MAIN_BRANCH),
+        drop("pre-overwrite"),
+        ff("pre-overwrite", MAIN_BRANCH),
+    ] {
+        let r = run(c, op).await;
+        assert!(matches!(r, Err(LakeError::InvalidRefName(_))), "{r:?}");
+    }
     run(c, drop(audit)).await.expect("drop branch");
     let refs = refs(&c.load_table(TABLE).await.expect("load").1);
     let names: HashSet<&str> = refs

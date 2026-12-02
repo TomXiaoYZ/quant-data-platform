@@ -406,6 +406,9 @@ impl SqlLakeCommitter {
                 let to = (refs.get(source))
                     .ok_or_else(|| LakeError::RefNotFound(source.clone()))?
                     .snapshot_id;
+                if refs.get(target).is_some_and(|r| !r.is_branch()) {
+                    return Err(LakeError::InvalidRefName(target.clone()));
+                }
                 if let Some(from) = refs.get(target)
                     && !lineage(&base, Some(to)).any(|s| s.snapshot_id() == from.snapshot_id)
                 {
@@ -418,7 +421,8 @@ impl SqlLakeCommitter {
                 return Ok(builder(base).set_ref(target, moved)?.build()?.metadata);
             }
             CommitOp::DropBranch { branch } => {
-                if branch == MAIN_BRANCH {
+                let tag = refs(&base)?.get(branch).is_some_and(|r| !r.is_branch());
+                if branch == MAIN_BRANCH || tag {
                     return Err(LakeError::InvalidRefName(branch.clone()));
                 }
                 return Ok(builder(base).remove_ref(branch).build()?.metadata);

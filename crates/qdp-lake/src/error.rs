@@ -17,7 +17,9 @@ pub enum LakeError {
     InvalidDecimal(String),
     #[error("snapshot {0} does not exist")]
     SnapshotNotFound(i64),
-    #[error("`{0}` is not a valid ref name here (empty, reserved `main` or already exists)")]
+    #[error(
+        "`{0}` is not a valid ref name here (empty, reserved `main`, already exists, or a tag)"
+    )]
     InvalidRefName(String),
     #[error("ref `{0}` does not exist")]
     RefNotFound(String),
