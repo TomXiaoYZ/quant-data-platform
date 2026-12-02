@@ -247,6 +247,13 @@ async fn protected_holdout_clipping_and_unowned_table_fail_closed() {
         let mut r_lic = req.clone();
         r_lic.allowed_licenses = Some(vec![LicenseClass::SyntheticPublic]);
         assert!(matches!(gw.plan_query(&r_lic, "SELECT id FROM silver.protected_bars").await, Err(AccessError::LicenseDenied { .. })));
+        let mut rcfg = GatewayConfig::new("qdp", key(0x11), [0x42; 32]);
+        (rcfg.default_allowed_licenses, rcfg.holdout_cutoff_us) = (vec![LicenseClass::SyntheticPublic], Some(HOLDOUT_US));
+        let rgw = AccessGateway::new(store.clone(), QueryEngine::try_new(QueryEngineConfig::with_spill_dir(tmp.path().join("sp2")), ObjectStoreResolver::new()).expect("e"), rcfg);
+        assert!(matches!(rgw.plan_query(&req, "SELECT id FROM silver.protected_bars").await, Err(AccessError::LicenseDenied { .. })));
+        let mut r_ok = req.clone();
+        r_ok.allowed_licenses = Some(vec![LicenseClass::InternalResearchOnly]);
+        assert_eq!(ids(&rgw, &r_ok, "SELECT id FROM silver.protected_bars ORDER BY id").await.1, vec![1, 2]);
         assert!(matches!(gw.plan_query(&req, "SELECT id FROM silver.protected_no_pit").await, Err(AccessError::MissingPitColumn { .. })));
 
         // Unbypassable holdout + NULL clipping across direct, COUNT(*), hostile WHERE, CTE, JOIN, subquery, ScanTask.
@@ -281,11 +288,13 @@ async fn protected_holdout_clipping_and_unowned_table_fail_closed() {
         let ebs: Vec<RecordBatch> = gw.execute_signed_ticket("alice", &pe.signed_ticket, Some(NOW_US)).await.expect("ex").try_collect().await.expect("c");
         assert_eq!(ebs.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
 
-        // Upgrading Open -> Metered or loosening Protected -> Metered after plan_query fails closed.
+        // Upgrading Open -> Metered or loosening Protected -> Metered fails closed for Query & ScanTask.
         let po = gw.plan_query(&req, "SELECT id FROM silver.open_ref").await.expect("po");
+        let ps = gw.plan_scan_tasks(&req, "silver.open_ref", Some(&[0])).await.expect("ps");
         assert!(po.receipt.ledger_entry_sha256.is_none());
         store.register_table_owner(&TableOwner { table_fqn: "silver.open_ref".into(), table_owner: "qdp-worker".into(), access_class: AccessClass::Metered, pit_time_col: "available_at".into(), license_class: LicenseClass::SyntheticPublic }).await.expect("upg");
         assert!(matches!(gw.execute_signed_ticket("alice", &po.signed_ticket, Some(NOW_US)).await, Err(AccessError::PermissionDenied(_))));
+        assert!(matches!(gw.execute_signed_ticket("alice", &ps.signed_tickets[0], Some(NOW_US)).await, Err(AccessError::PermissionDenied(_))));
         let pp = gw.plan_query(&req, "SELECT id FROM silver.protected_bars").await.expect("pp");
         store.register_table_owner(&TableOwner { table_fqn: "silver.protected_bars".into(), table_owner: "qdp-worker".into(), access_class: AccessClass::Metered, pit_time_col: "available_at".into(), license_class: LicenseClass::InternalResearchOnly }).await.expect("dn");
         assert!(matches!(gw.execute_signed_ticket("alice", &pp.signed_ticket, Some(NOW_US)).await, Err(AccessError::PermissionDenied(_))));

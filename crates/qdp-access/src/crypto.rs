@@ -8,7 +8,7 @@ use datafusion::sql::sqlparser::{
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hmac::{Hmac, Mac};
-use qdp_core::TimestampUs;
+use qdp_core::{LicenseClass, TimestampUs};
 use qdp_query::ScanTask;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -225,22 +225,17 @@ impl ReadReceiptV2 {
         serde_json::from_slice(b).map_err(|_| AE::InvalidReceipt("json".into()))
     }
 }
+pub type QPinMap = BTreeMap<String, (OStr, Option<i64>)>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MetaKind {
     Catalogs,
     DbSchemas(OStr, OStr),
-    Tables(OStr, OStr, OStr, Vec<String>, bool),
+    Tables((OStr, OStr, OStr), Vec<String>, bool),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TicketKind {
-    Query(
-        String,
-        BTreeMap<String, (OStr, Option<i64>)>,
-        Option<i64>,
-        OStr,
-        bool,
-    ),
-    ScanTask(ScanTask, OStr, Vec<usize>),
+    Query(String, QPinMap, Option<i64>, OStr, bool),
+    ScanTask(ScanTask, OStr, Vec<usize>, String, bool),
     Metadata(MetaKind),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +247,7 @@ pub struct TicketPayload {
     pub expires_at_us: i64,
     pub effective_cutoff_us: Option<i64>,
     pub holdout_unlocked: bool,
+    pub allowed_licenses: Option<Vec<LicenseClass>>,
     pub policy_version: String,
     pub receipt_sha256: String,
     pub kind: TicketKind,

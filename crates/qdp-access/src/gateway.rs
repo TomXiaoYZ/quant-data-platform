@@ -2,39 +2,31 @@
 
 use crate::crypto::*;
 use crate::{AccessError as AE, TrialLedger};
-use arrow::{
-    array::RecordBatch,
-    datatypes::{DataType as DT, Schema, SchemaRef, TimeUnit as TU},
-};
+use arrow::array::RecordBatch;
+use arrow::datatypes::{DataType as DT, Schema, SchemaRef, TimeUnit as TU};
 use arrow_flight::sql::metadata::{GetCatalogsBuilder, GetDbSchemasBuilder, GetTablesBuilder};
 use async_trait::async_trait;
 use chrono::Utc;
-use datafusion::{
-    catalog::*,
-    common::{DataFusionError as DfErr, Result as DfResult, ScalarValue as SV},
-    datasource::TableType,
-    execution::{SendableRecordBatchStream as BatchStream, TaskContext},
-    logical_expr::{Expr, Operator as Op, TableProviderFilterPushDown, col, lit},
-    physical_expr::expressions::{BinaryExpr, Column, IsNotNullExpr, Literal},
-    physical_plan::{
-        ExecutionPlan, PhysicalExpr,
-        filter::FilterExecBuilder,
-        stream::RecordBatchStreamAdapter,
-        streaming::{PartitionStream, StreamingTableExec},
-    },
-    prelude::SessionContext,
+use datafusion::catalog::*;
+use datafusion::common::{DataFusionError as DfErr, Result as DfResult, ScalarValue as SV};
+use datafusion::datasource::TableType;
+use datafusion::execution::{SendableRecordBatchStream as BatchStream, TaskContext};
+use datafusion::logical_expr::{Expr, Operator as Op, TableProviderFilterPushDown, col, lit};
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, IsNotNullExpr, Literal};
+use datafusion::physical_plan::{
+    ExecutionPlan, PhysicalExpr,
+    filter::FilterExecBuilder,
+    stream::RecordBatchStreamAdapter,
+    streaming::{PartitionStream, StreamingTableExec},
 };
+use datafusion::prelude::SessionContext;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use qdp_catalog::{AccessClass, CatalogStore, TableOwner, with_backend};
 use qdp_core::{LicenseClass, TimestampUs};
-use qdp_query::{
-    ExecutionBackend, IcebergTableProvider, QueryEngine, SnapshotSelector, validate_read_only_sql,
-};
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    sync::{Arc, Mutex, PoisonError, RwLock},
-    time::Duration,
-};
+use qdp_query::{ExecutionBackend, IcebergTableProvider, QueryEngine, SnapshotSelector};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tracing::instrument;
 use uuid::Uuid;
@@ -95,6 +87,16 @@ impl GatewayConfig {
             .insert(u.into(), (p.into(), who.into(), tok.into()));
         self
     }
+    fn check_lic(&self, req_lics: Option<&[LicenseClass]>, own: &TableOwner, fqn: &str) -> Res<()> {
+        let ok = req_lics.unwrap_or(&self.default_allowed_licenses);
+        if ok.contains(&own.license_class) {
+            return Ok(());
+        }
+        Err(AE::LicenseDenied {
+            table_fqn: fqn.into(),
+            license: own.license_class.as_str().into(),
+        })
+    }
     fn eval_policy(
         &self,
         req: &Req,
@@ -103,17 +105,7 @@ impl GatewayConfig {
         sc: &SchemaRef,
         now: i64,
     ) -> Res<(Option<i64>, bool)> {
-        let allowed = req
-            .allowed_licenses
-            .as_deref()
-            .unwrap_or(&self.default_allowed_licenses);
-        if !allowed.contains(&own.license_class) {
-            let license = own.license_class.as_str().into();
-            return Err(AE::LicenseDenied {
-                table_fqn: fqns.0.into(),
-                license,
-            });
-        }
+        self.check_lic(req.allowed_licenses.as_deref(), own, fqns.0)?;
         let (mut cut, mut unl) = (req.as_of_cutoff_us, false);
         if own.access_class == AccessClass::Protected {
             if let Some(tok) = &req.unlock_token {
@@ -121,8 +113,9 @@ impl GatewayConfig {
                 tok.verify_for_table(&self.unlock_verifying_key, a)?;
                 unl = true;
             } else {
-                let err = || AE::PermissionDenied("holdout cutoff required".into());
-                let h = self.holdout_cutoff_us.ok_or_else(err)?;
+                let h = self
+                    .holdout_cutoff_us
+                    .ok_or_else(|| AE::PermissionDenied("holdout cutoff required".into()))?;
                 cut = Some(cut.map_or(h, |a| a.min(h)));
             }
         }
@@ -228,14 +221,14 @@ impl AccessGateway {
     pub async fn plan_query(&self, req: &Req, sql: &str) -> Res<PlannedAccessQuery> {
         validate_sql(sql)?;
         let now = req.now_us.unwrap_or_else(now_us);
-        let init = AuditLog {
+        let mut log = AuditLog {
             cut: req.as_of_cutoff_us,
-            ..AuditLog::default()
+            ..Default::default()
         };
-        let audit = Arc::new(Mutex::new(init));
+        let audit = Arc::new(Mutex::new(log));
         let ctx = self.guarded(req, now, BTreeMap::new(), Arc::clone(&audit));
-        let plan = self.plan_sql(&ctx, sql).await?;
-        let log = audit.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let schema = self.plan_sql(&ctx, sql).await?.schema();
+        log = audit.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let (pins, met) = (log.pins.clone(), log.met);
         let receipt = self
             .record(req, log, normalize_predicate_sha256(sql), now)
@@ -246,9 +239,7 @@ impl AccessGateway {
             .map(HoldoutUnlockToken::to_b64)
             .transpose()?;
         let k = TicketKind::Query(sql.into(), pins, req.as_of_cutoff_us, ub64, met);
-        let schema = plan.schema();
-        let receipt_ref = Some(&receipt);
-        let signed_ticket = self.sign_tkt(req, now, receipt_ref, k)?;
+        let signed_ticket = self.sign_tkt(req, now, Some(&receipt), k)?;
         Ok(PlannedAccessQuery {
             schema,
             receipt,
@@ -296,20 +287,22 @@ impl AccessGateway {
             .iter()
             .map(|t| format!("{fqn}|{}|{}", t.file_path, t.file_size_bytes))
             .collect();
+        let met = !matches!(own.access_class, AccessClass::Open);
         let log = AuditLog {
             snaps: BTreeMap::from([(fqn.clone(), prov.snapshot_id())]),
             cols: BTreeMap::from([(fqn.clone(), col_names(&sc, Some(&out_p)))]),
             files,
             cut,
             unl,
-            met: !matches!(own.access_class, AccessClass::Open),
+            met,
             ..AuditLog::default()
         };
         let pred = sha256_hex(format!("scan_task:{fqn}").as_bytes());
         let receipt = self.record(req, log, pred, now).await?;
         let mut signed_tickets = Vec::with_capacity(tasks.len());
+        let op: Vec<usize> = (0..out_p.len()).collect();
         for task in tasks {
-            let k = TicketKind::ScanTask(task, pit_col.clone(), (0..out_p.len()).collect());
+            let k = TicketKind::ScanTask(task, pit_col.clone(), op.clone(), fqn.clone(), met);
             signed_tickets.push(self.sign_tkt(req, now, Some(&receipt), k)?);
         }
         let schema = Arc::new(sc.project(&out_p)?);
@@ -338,18 +331,18 @@ impl AccessGateway {
         match p.kind {
             TicketKind::Query(sql, pins, as_of, ub64, was_metered) => {
                 validate_sql(&sql)?;
-                let mut req = AccessRequestContext::new(p.principal, p.workspace_id, p.family_id);
+                let mut req = Req::new(p.principal, p.workspace_id, p.family_id);
                 req.as_of_cutoff_us = as_of;
                 req.unlock_token = ub64
                     .as_deref()
                     .map(HoldoutUnlockToken::from_b64)
                     .transpose()?;
+                req.allowed_licenses = p.allowed_licenses;
                 req.now_us = Some(now);
-                let init = AuditLog {
+                let audit = Arc::new(Mutex::new(AuditLog {
                     cut: as_of,
                     ..AuditLog::default()
-                };
-                let audit = Arc::new(Mutex::new(init));
+                }));
                 let ctx = self.guarded(&req, now, pins.clone(), Arc::clone(&audit));
                 let plan = self.plan_sql(&ctx, &sql).await?;
                 let log = audit.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -364,21 +357,47 @@ impl AccessGateway {
                 }
                 Ok(self.1.execute_plan(&ctx, plan, None)?)
             }
-            TicketKind::ScanTask(task, pit_col, out_proj) => {
+            TicketKind::ScanTask(task, pit_col, out_proj, fqn, was_metered) => {
+                let cat = self.2.catalog_name.as_str();
+                let (ns, name) = parse_table(cat, &fqn)?;
+                let own = self
+                    .timed(self.resolve_owner((cat, &ns, &name)))
+                    .await?
+                    .ok_or_else(|| AE::UnownedTable(fqn.clone()))?;
+                self.2
+                    .check_lic(p.allowed_licenses.as_deref(), &own, &fqn)?;
+                let cur_met = !matches!(own.access_class, AccessClass::Open);
+                let h_ok = matches!((p.effective_cutoff_us, self.2.holdout_cutoff_us), (Some(c), Some(h)) if c <= h);
+                let p_bad = own.access_class == AccessClass::Protected
+                    && !p.holdout_unlocked
+                    && (!h_ok || pit_col.as_deref() != Some(&own.pit_time_col));
+                if (cur_met && !was_metered) || p_bad {
+                    return Err(AE::PermissionDenied(
+                        "policy changed; re-plan required".into(),
+                    ));
+                }
                 let st = self
                     .timed(async { Ok(self.1.embedded_backend().execute_tasks(vec![task]).await?) })
                     .await?;
                 let (sc, sess) = (st.schema(), self.1.new_session());
                 let ps: Arc<dyn PartitionStream> =
-                    Arc::new(OneShot(Arc::clone(&sc), Mutex::new(Some(st))));
-                let exec =
-                    StreamingTableExec::try_new(sc.clone(), vec![ps], None, vec![], false, None)?;
-                let mut plan: Plan = Arc::new(exec);
+                    Arc::new(OneShot(sc.clone(), Mutex::new(Some(st))));
+                let mut plan: Plan = Arc::new(StreamingTableExec::try_new(
+                    sc.clone(),
+                    vec![ps],
+                    None,
+                    vec![],
+                    false,
+                    None,
+                )?);
                 if let (Some(c), Some(cn)) = (p.effective_cutoff_us, pit_col) {
                     let idx = pit_col_idx(&sc, "scan_task", &cn)?;
                     let pred = clip_phys_expr(&sc, (idx, &cn), c)?;
-                    let b = FilterExecBuilder::new(pred, plan).apply_projection(Some(out_proj))?;
-                    plan = Arc::new(b.build()?);
+                    plan = Arc::new(
+                        FilterExecBuilder::new(pred, plan)
+                            .apply_projection(Some(out_proj))?
+                            .build()?,
+                    );
                 }
                 Ok(self.1.execute_plan(&sess, plan, None)?)
             }
@@ -413,7 +432,7 @@ impl AccessGateway {
                 }
                 b.build()?
             }
-            MetaKind::Tables(c, sp, tp, tt, inc) => {
+            MetaKind::Tables((c, sp, tp), tt, inc) => {
                 let mut b =
                     GetTablesBuilder::new(c.clone(), sp.clone(), tp.clone(), tt.clone(), *inc);
                 let empty = Schema::empty();
@@ -490,6 +509,7 @@ impl AccessGateway {
             expires_at_us: max_exp.map_or(base, |u| base.min(u)),
             effective_cutoff_us: cut,
             holdout_unlocked: unl,
+            allowed_licenses: req.allowed_licenses.clone(),
             policy_version: self.2.policy_version.clone(),
             receipt_sha256,
             kind,
@@ -747,13 +767,13 @@ impl TableProvider for GuardedTable {
         };
         let (scan_p, pit_pos, post_p) = match proj {
             None => (None, pit_idx, None),
-            Some(orig) => match orig.iter().position(|&i| i == pit_idx) {
-                Some(pos) => (Some(orig.clone()), pos, None),
-                None => {
-                    let mut e = orig.clone();
-                    e.push(pit_idx);
-                    (Some(e), orig.len(), Some((0..orig.len()).collect()))
-                }
+            Some(o) => match o.iter().position(|&i| i == pit_idx) {
+                Some(pos) => (Some(o.clone()), pos, None),
+                None => (
+                    Some([&o[..], &[pit_idx]].concat()),
+                    o.len(),
+                    Some((0..o.len()).collect()),
+                ),
             },
         };
         let plan = self.1.1.scan(st, scan_p.as_ref(), &eff, None).await?;
@@ -814,7 +834,7 @@ fn no_ctrl(s: &str, ws: bool) -> Res<()> {
 }
 fn validate_sql(sql: &str) -> Res<()> {
     no_ctrl(sql, true)?;
-    Ok(validate_read_only_sql(sql)?)
+    Ok(qdp_query::validate_read_only_sql(sql)?)
 }
 fn parse_table(cat: &str, fqn: &str) -> Res<(String, String)> {
     match fqn.split('.').collect::<Vec<_>>().as_slice() {

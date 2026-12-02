@@ -64,10 +64,11 @@ fn mk_info(
         raw
     };
     let ep = FlightEndpoint::new().with_ticket(Ticket::new(tkt));
-    let info = FlightInfo::new()
+    let mut info = FlightInfo::new()
         .try_with_schema(sc)
-        .map_err(|_| Status::internal(INT_ERR))?;
-    let mut info = info.with_descriptor(d).with_endpoint(ep);
+        .map_err(|_| Status::internal(INT_ERR))?
+        .with_descriptor(d)
+        .with_endpoint(ep);
     if let Some(rj) = meta {
         info = info.with_app_metadata(rj.as_bytes().to_vec());
     }
@@ -115,24 +116,15 @@ impl QdpFlightService {
     }
     async fn meta(&self, ctx: &Ctx, d: Desc, k: MetaKind) -> SRes<FlightInfo> {
         let sc = self.0.build_meta_batch(&k).await?.schema();
-        let (who, ws) = (&ctx.principal, ctx.workspace_id);
-        mk_info(
-            &sc,
-            d,
-            self.0.issue_metadata_ticket(who, ws, k)?,
-            true,
-            None,
-        )
+        let t = self
+            .0
+            .issue_metadata_ticket(&ctx.principal, ctx.workspace_id, k)?;
+        mk_info(&sc, d, t, true, None)
     }
     async fn sql(&self, ctx: &Ctx, sql: &str, d: Desc, wrap: bool) -> SRes<FlightInfo> {
         let p = self.0.plan_query(ctx, sql).await?;
-        mk_info(
-            &p.schema,
-            d,
-            p.signed_ticket,
-            wrap,
-            Some(&p.receipt.to_canonical_json()?),
-        )
+        let rj = p.receipt.to_canonical_json()?;
+        mk_info(&p.schema, d, p.signed_ticket, wrap, Some(&rj))
     }
 }
 #[tonic::async_trait]
@@ -184,21 +176,16 @@ impl FlightService for QdpFlightService {
                 Cmd::CommandStatementQuery(q) => self.sql(&ctx, &q.query, d, true).await,
                 Cmd::CommandGetCatalogs(_) => self.meta(&ctx, d, MetaKind::Catalogs).await,
                 Cmd::CommandGetDbSchemas(q) => {
-                    self.meta(
-                        &ctx,
-                        d,
-                        MetaKind::DbSchemas(q.catalog, q.db_schema_filter_pattern),
-                    )
-                    .await
+                    let k = MetaKind::DbSchemas(q.catalog, q.db_schema_filter_pattern);
+                    self.meta(&ctx, d, k).await
                 }
                 Cmd::CommandGetTables(q) => {
-                    let k = MetaKind::Tables(
+                    let f = (
                         q.catalog,
                         q.db_schema_filter_pattern,
                         q.table_name_filter_pattern,
-                        q.table_types,
-                        q.include_schema,
                     );
+                    let k = MetaKind::Tables(f, q.table_types, q.include_schema);
                     self.meta(&ctx, d, k).await
                 }
                 _ => Err(Status::permission_denied("Unsupported command")),
