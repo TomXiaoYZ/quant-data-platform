@@ -24,7 +24,15 @@ use tokio::sync::mpsc;
 
 type Plan = Arc<dyn ExecutionPlan>;
 type TsVec = Vec<Option<i64>>;
-type RCur = (RecordBatch, Option<Rows>, TsVec, Option<TsVec>, usize);
+type RCur = (u64, RecordBatch, Option<Rows>, TsVec, Option<TsVec>, usize);
+type BestRow = (Vec<u8>, i64, u64, u64, RecordBatch, usize);
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct AsofJoinConfig {
@@ -105,15 +113,13 @@ impl ExecutionPlan for AsofSortMergeExec {
         vec![&self.0, &self.1]
     }
     fn required_input_distribution(&self) -> Vec<Distribution> {
+        use Distribution::{HashPartitioned as Hp, SinglePartition as Sp};
         let ks = &self.2.partition_keys;
         let lk: DfResult<Vec<_>> = ks.iter().map(|k| col(k, &self.0.schema())).collect();
         let rk: DfResult<Vec<_>> = ks.iter().map(|k| col(k, &self.1.schema())).collect();
         match (ks.is_empty(), lk, rk) {
-            (false, Ok(l), Ok(r)) => vec![
-                Distribution::HashPartitioned(l),
-                Distribution::HashPartitioned(r),
-            ],
-            _ => vec![Distribution::SinglePartition; 2],
+            (false, Ok(l), Ok(r)) => vec![Hp(l), Hp(r)],
+            _ => vec![Sp; 2],
         }
     }
     fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
@@ -136,13 +142,25 @@ impl ExecutionPlan for AsofSortMergeExec {
         let (out, cfg) = (self.schema(), self.2.clone());
         let (tx, rx) = mpsc::channel::<DfResult<RecordBatch>>(2);
         let out_t = Arc::clone(&out);
-        tokio::spawn(async move {
+        let guard = AbortOnDrop(tokio::spawn(async move {
             if let Err(e) = run_merge(ls, rs, cfg, out_t, &tx).await {
                 let _ = tx.send(Err(e)).await;
             }
+        }));
+        let st = futures::stream::unfold((rx, guard), |(mut r, g)| async move {
+            r.recv().await.map(|x| (x, (r, g)))
         });
-        let st = futures::stream::unfold(rx, |mut r| async move { r.recv().await.map(|x| (x, r)) });
         Ok(Box::pin(RecordBatchStreamAdapter::new(out, st)))
+    }
+}
+
+fn update_best(best: &mut Option<BestRow>, cand: BestRow) {
+    let take = match best {
+        Some((bk, bts, bord, ..)) if *bk == cand.0 => (cand.1, cand.2) > (*bts, *bord),
+        _ => true,
+    };
+    if take {
+        *best = Some(cand);
     }
 }
 
@@ -177,23 +195,36 @@ async fn run_merge(
         nf.push(f.as_ref().clone().with_nullable(true));
     }
     let null_r = RecordBatch::try_new(Arc::new(Schema::new(nf)), nulls)?;
-    let (mut rcur, mut rdone) = (None::<RCur>, false);
-    let mut best: Option<(Vec<u8>, i64, RecordBatch, usize)> = None;
+    let (mut rcur, mut rdone, mut nid, mut ord) = (None::<RCur>, false, 1u64, 0u64);
+    let (mut best, mut pend): (Option<BestRow>, Vec<(i64, BestRow)>) = (None, Vec::new());
 
     while let Some(lb) = lstream.try_next().await? {
         if lb.num_rows() == 0 {
             continue;
         }
-        let lkeys = conv_keys(&mut conv, &lb, &lk)?;
-        let lts = extract_ts(lb.column(lts_c))?;
-        let mut refs = vec![null_r.clone()];
+        let (lkeys, lts) = (
+            conv_keys(&mut conv, &lb, &lk)?,
+            extract_ts(lb.column(lts_c))?,
+        );
+        let mut refs: Vec<(u64, RecordBatch)> = vec![(0, null_r.clone())];
         let mut picks = Vec::with_capacity(lb.num_rows());
         for (li, &lt_opt) in lts.iter().enumerate() {
             let lkey = lkeys
                 .as_ref()
                 .map_or_else(Vec::new, |r| r.row(li).as_ref().to_vec());
+            if pend.first().is_some_and(|(_, b)| b.0 != lkey) {
+                pend.clear();
+            }
+            if let (Some(lt), None) = (lt_opt, cfg.as_of_cutoff_us) {
+                pend.retain(|(av, row)| {
+                    *av > lt || {
+                        update_best(&mut best, row.clone());
+                        false
+                    }
+                });
+            }
             loop {
-                while !rdone && rcur.as_ref().is_none_or(|c| c.4 >= c.0.num_rows()) {
+                while !rdone && rcur.as_ref().is_none_or(|c| c.5 >= c.1.num_rows()) {
                     rcur = None;
                     let Some(rb) = rstream.try_next().await? else {
                         rdone = true;
@@ -203,44 +234,52 @@ async fn run_merge(
                         let av = rav_c.map(|i| extract_ts(rb.column(i))).transpose()?;
                         let k = conv_keys(&mut conv, &rb, &rk)?;
                         let t = extract_ts(rb.column(rts_c))?;
-                        rcur = Some((rb, k, t, av, 0));
+                        rcur = Some((nid, rb, k, t, av, 0));
+                        nid += 1;
                     }
                 }
                 let Some(rc) = rcur.as_mut() else { break };
-                let cmp = rc.1.as_ref().map_or([].as_slice().cmp(&lkey), |r| {
-                    r.row(rc.4).as_ref().cmp(&lkey)
+                let cmp = rc.2.as_ref().map_or([].as_slice().cmp(&lkey), |r| {
+                    r.row(rc.5).as_ref().cmp(&lkey)
                 });
                 if cmp == Ordering::Greater {
                     break;
                 }
-                if cmp == Ordering::Less || rc.2[rc.4].is_none() {
-                    rc.4 += 1;
+                if cmp == Ordering::Less || rc.3[rc.5].is_none() {
+                    rc.5 += 1;
                     continue;
                 }
-                let (Some(rts), Some(lt)) = (rc.2[rc.4], lt_opt) else {
+                let (Some(rts), Some(lt)) = (rc.3[rc.5], lt_opt) else {
                     break;
                 };
                 if rts > lt {
                     break;
                 }
-                let cut = cfg.as_of_cutoff_us.unwrap_or(lt);
-                if rc.3.as_ref().and_then(|v| v[rc.4]).is_none_or(|v| v <= cut) {
-                    best = Some((lkey.clone(), rts, rc.0.clone(), rc.4));
+                ord += 1;
+                let av = rc.4.as_ref().and_then(|v| v[rc.5]);
+                let row = (lkey.clone(), rts, ord, rc.0, rc.1.clone(), rc.5);
+                if av.is_none_or(|v| v <= cfg.as_of_cutoff_us.unwrap_or(lt)) {
+                    update_best(&mut best, row);
+                } else if let (Some(v), None) = (av, cfg.as_of_cutoff_us) {
+                    pend.push((v, row));
                 }
-                rc.4 += 1;
+                rc.5 += 1;
             }
             let win = cfg.max_lookback_us;
             let pick = match (&best, lt_opt) {
-                (Some((bk, bts, rb, br)), Some(lt))
+                (Some((bk, bts, _, bid, rb, br)), Some(lt))
                     if *bk == lkey
                         && *bts <= lt
                         && win.is_none_or(|w| lt.saturating_sub(*bts) <= w) =>
                 {
-                    if refs.len() == 1 || !Arc::ptr_eq(refs[refs.len() - 1].column(0), rb.column(0))
-                    {
-                        refs.push(rb.clone());
-                    }
-                    (refs.len() - 1, *br)
+                    let s = refs
+                        .iter()
+                        .position(|(id, _)| id == bid)
+                        .unwrap_or_else(|| {
+                            refs.push((*bid, rb.clone()));
+                            refs.len() - 1
+                        });
+                    (s, *br)
                 }
                 _ => (0, 0),
             };
@@ -248,7 +287,7 @@ async fn run_merge(
         }
         let mut cols = lb.columns().to_vec();
         for c in 0..null_r.num_columns() {
-            let arrs: Vec<&dyn Array> = refs.iter().map(|b| b.column(c).as_ref()).collect();
+            let arrs: Vec<&dyn Array> = refs.iter().map(|(_, b)| b.column(c).as_ref()).collect();
             cols.push(interleave(&arrs, &picks)?);
         }
         let batch = RecordBatch::try_new(Arc::clone(&out), cols)?;
@@ -263,8 +302,8 @@ fn conv_keys(conv: &mut RowConverter, b: &RecordBatch, cols: &[usize]) -> DfResu
     if cols.is_empty() {
         return Ok(None);
     }
-    let arrs: Vec<_> = cols.iter().map(|&i| Arc::clone(b.column(i))).collect();
-    Ok(Some(conv.convert_columns(&arrs)?))
+    let a: Vec<_> = cols.iter().map(|&i| Arc::clone(b.column(i))).collect();
+    Ok(Some(conv.convert_columns(&a)?))
 }
 
 fn extract_ts(array: &Arc<dyn Array>) -> DfResult<TsVec> {
@@ -275,8 +314,6 @@ fn extract_ts(array: &Arc<dyn Array>) -> DfResult<TsVec> {
         DataType::Int64 => Arc::clone(array),
         other => return exec_err!("unsupported timestamp type: {other}"),
     };
-    Ok(cast(&a, &DataType::Int64)?
-        .as_primitive::<Int64Type>()
-        .iter()
-        .collect())
+    let i = cast(&a, &DataType::Int64)?;
+    Ok(i.as_primitive::<Int64Type>().iter().collect())
 }

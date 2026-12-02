@@ -1,18 +1,15 @@
 //! Pure-Rust Apache DataFusion query engine for the QDP Apache Iceberg v2 lakehouse.
 
 pub mod asof;
-pub mod cache;
 pub mod provider;
 pub mod pruning;
 pub mod udf;
 
 pub use asof::{AsofJoinConfig, AsofSortMergeExec};
-pub use cache::{
-    CacheConfig, MetadataCache, MeteredObjectStore, QueryMetrics, QueryMetricsSnapshot,
-};
 pub use provider::{
-    EmbeddedBackend, ExecutionBackend, FieldIdExprAdapterFactory, IcebergTableProvider, ScanTask,
-    SnapshotSelector,
+    CacheConfig, EmbeddedBackend, ExecutionBackend, FieldIdExprAdapterFactory,
+    IcebergTableProvider, MetadataCache, MeteredObjectStore, QueryMetrics, QueryMetricsSnapshot,
+    ScanTask, SnapshotSelector,
 };
 pub use pruning::{data_file_may_match, decode_single_value, manifest_may_match};
 pub use sql_guard::validate_read_only_sql;
@@ -104,48 +101,37 @@ impl QueryEngineConfig {
 
 /// Long-lived process query engine sharing `FairSpillPool`, disk manager, and L1 metadata cache.
 #[derive(Debug, Clone)]
-pub struct QueryEngine {
-    cfg: QueryEngineConfig,
-    runtime: Arc<RuntimeEnv>,
-    resolver: ObjectStoreResolver,
-    cache: Arc<MetadataCache>,
-}
+pub struct QueryEngine(
+    QueryEngineConfig,
+    Arc<RuntimeEnv>,
+    ObjectStoreResolver,
+    Arc<MetadataCache>,
+);
 
 impl QueryEngine {
-    pub fn try_new(
-        cfg: QueryEngineConfig,
-        resolver: ObjectStoreResolver,
-    ) -> Result<Self, QueryError> {
+    pub fn try_new(cfg: QueryEngineConfig, res: ObjectStoreResolver) -> Result<Self, QueryError> {
         let mode = DiskManagerMode::Directories(vec![cfg.spill_dir.clone()]);
         let dm = DiskManagerBuilder::default().with_mode(mode);
         let pool = Arc::new(FairSpillPool::new(cfg.memory_limit_bytes));
-        let runtime = RuntimeEnvBuilder::new()
+        let rt = RuntimeEnvBuilder::new()
             .with_memory_pool(pool)
             .with_disk_manager_builder(dm)
             .build_arc()?;
         let cache = Arc::new(MetadataCache::new(cfg.cache.clone(), Arc::default()));
-        Ok(Self {
-            cfg,
-            runtime,
-            resolver,
-            cache,
-        })
+        Ok(Self(cfg, rt, res, cache))
     }
     pub fn metrics(&self) -> &Arc<QueryMetrics> {
-        self.cache.metrics()
+        self.3.metrics()
     }
     pub fn metrics_snapshot(&self) -> QueryMetricsSnapshot {
-        self.cache.metrics().snapshot()
+        self.3.metrics().snapshot()
     }
     pub fn new_session(&self) -> SessionContext {
-        let (mem, parts) = (
-            self.cfg.memory_limit_bytes,
-            self.cfg.target_partitions.max(1),
-        );
-        let bs = if mem <= (128 << 20) {
-            self.cfg.batch_size.min(1_024)
+        let (mem, parts) = (self.0.memory_limit_bytes, self.0.target_partitions.max(1));
+        let bs = if mem <= 128 << 20 {
+            self.0.batch_size.min(1_024)
         } else {
-            self.cfg.batch_size
+            self.0.batch_size
         };
         let mut cfg = SessionConfig::new()
             .with_batch_size(bs)
@@ -157,12 +143,12 @@ impl QueryEngine {
         ex.parquet.enable_page_index = true;
         ex.parquet.pruning = true;
         ex.parquet.bloom_filter_on_read = true;
-        let state = SessionStateBuilder::new()
+        let st = SessionStateBuilder::new()
             .with_default_features()
             .with_config(cfg)
-            .with_runtime_env(Arc::clone(&self.runtime))
+            .with_runtime_env(Arc::clone(&self.1))
             .build();
-        let ctx = SessionContext::new_with_state(state);
+        let ctx = SessionContext::new_with_state(st);
         ctx.register_udf(qdp_cast_decimal_half_up_udf());
         ctx.register_udf(qdp_ny_trading_day_udf());
         ctx
@@ -174,18 +160,18 @@ impl QueryEngine {
         sel: &SnapshotSelector,
     ) -> Result<Arc<IcebergTableProvider>, QueryError> {
         let p = |b: &[u8]| Ok(serde_json::from_slice::<TableMetadata>(b)?);
-        let meta = load_cached(&self.resolver, &self.cache, "tm", loc, p).await?;
-        let (r, c) = (self.resolver.clone(), Arc::clone(&self.cache));
-        Ok(Arc::new(IcebergTableProvider::try_new(
-            fqn, loc, meta, sel, r, c,
-        )?))
+        let meta = load_cached(&self.2, &self.3, "tm", loc, p).await?;
+        let (r, c) = (self.2.clone(), Arc::clone(&self.3));
+        let tp = IcebergTableProvider::try_new(fqn, loc, meta, sel, r, c)?;
+        Ok(Arc::new(tp))
     }
     pub fn embedded_backend(&self) -> EmbeddedBackend {
+        let n = self.0.target_partitions.max(1);
         EmbeddedBackend(
             self.new_session().task_ctx(),
-            self.resolver.clone(),
-            Arc::clone(&self.cache),
-            self.cfg.target_partitions.max(1),
+            self.2.clone(),
+            Arc::clone(&self.3),
+            n,
         )
     }
     pub fn optimize_physical_plan(
@@ -207,12 +193,10 @@ impl QueryEngine {
         cancel: Option<CancellationToken>,
     ) -> Result<SendableRecordBatchStream, QueryError> {
         validate_read_only_sql(sql)?;
-        let t = self.cfg.query_timeout;
-        let plan = timeout(t, async {
-            ctx.sql(sql).await?.create_physical_plan().await
-        })
-        .await
-        .map_err(|_| QueryError::Timeout)??;
+        let fut = async { ctx.sql(sql).await?.create_physical_plan().await };
+        let plan = timeout(self.0.query_timeout, fut)
+            .await
+            .map_err(|_| QueryError::Timeout)??;
         self.execute_plan(ctx, plan, cancel)
     }
     pub fn execute_plan(
@@ -223,7 +207,7 @@ impl QueryEngine {
     ) -> Result<SendableRecordBatchStream, QueryError> {
         let inner = execute_stream(plan, ctx.task_ctx())?;
         let schema = inner.schema();
-        let deadline = Instant::now() + self.cfg.query_timeout;
+        let deadline = Instant::now() + self.0.query_timeout;
         let tok = cancel.unwrap_or_default();
         let guarded = futures::stream::try_unfold((inner, tok), move |(mut st, tok)| async move {
             let item = tokio::select! {

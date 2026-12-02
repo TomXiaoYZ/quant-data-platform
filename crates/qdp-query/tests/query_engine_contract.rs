@@ -188,6 +188,29 @@ async fn run_sql(
 #[tokio::test]
 async fn three_level_pruning_and_l1_cache_hit_ratio_meet_slo() {
     let (tmp, committer, mut meta) = setup_lake().await;
+    let engine = QueryEngine::try_new(
+        QueryEngineConfig::with_spill_dir(tmp.path().join("spill")),
+        ObjectStoreResolver::new(),
+    )
+    .expect("eng");
+    // Empty table with no first snapshot scans as 0 rows on Main.
+    let (init_loc, _) = committer.load_table(TABLE).await.expect("init");
+    let ep = engine
+        .iceberg_table_provider(TABLE, &init_loc, &SnapshotSelector::Main)
+        .await
+        .expect("empty");
+    let ectx = engine.new_session();
+    ectx.register_table("bars", ep).expect("reg");
+    let eb = run_sql(&engine, &ectx, "SELECT COUNT(*) FROM bars").await;
+    assert_eq!(
+        eb[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64")
+            .value(0),
+        0
+    );
     let syms = ["AAPL", "GOOG", "MSFT", "TSLA"];
     let opts = ParquetWriteOptions {
         bitemporal: Some(("event_time".into(), "available_at".into())),
@@ -240,11 +263,6 @@ async fn three_level_pruning_and_l1_cache_hit_ratio_meet_slo() {
         meta = committer.load_table(TABLE).await.expect("reload").1;
     }
     let (meta_loc, _) = committer.load_table(TABLE).await.expect("final");
-    let engine = QueryEngine::try_new(
-        QueryEngineConfig::with_spill_dir(tmp.path().join("spill")),
-        ObjectStoreResolver::new(),
-    )
-    .expect("eng");
     let sql = "SELECT symbol, partition_date, close, notional FROM bars \
                WHERE partition_date = DATE '2023-06-15' AND symbol = 'MSFT' AND notional >= CAST(220.0000 AS DECIMAL(18,4))";
 
@@ -291,6 +309,22 @@ async fn three_level_pruning_and_l1_cache_hit_ratio_meet_slo() {
         wd.l1_hit_ratio() >= 0.95,
         "hit ratio {:.2}% < 95%",
         wd.l1_hit_ratio() * 100.0
+    );
+
+    let cast_b = run_sql(
+        &engine,
+        &wctx,
+        "SELECT COUNT(*) FROM bars WHERE CAST(event_time AS DATE) = DATE '2023-06-15'",
+    )
+    .await;
+    assert_eq!(
+        cast_b[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64")
+            .value(0),
+        2_400
     );
 
     // Snapshot time travel: Main (10y) vs SnapshotId / Tag / Branch (5y).
@@ -349,7 +383,7 @@ async fn three_level_pruning_and_l1_cache_hit_ratio_meet_slo() {
     ]));
     let logi = Arc::new(ArrowSchema::new(vec![
         Field::new("close_px", DataType::Float64, true).with_metadata(fid_meta("6")),
-        Field::new("added_col", DataType::Int64, true).with_metadata(fid_meta("99")),
+        Field::new("old_px", DataType::Int64, true).with_metadata(fid_meta("99")),
     ]));
     let ad = FieldIdExprAdapterFactory.create(logi, phys).expect("ad");
     assert_eq!(
@@ -359,7 +393,7 @@ async fn three_level_pruning_and_l1_cache_hit_ratio_meet_slo() {
         "old_px@0"
     );
     assert!(
-        ad.rewrite(Arc::new(Column::new("added_col", 1)))
+        ad.rewrite(Arc::new(Column::new("old_px", 1)))
             .expect("rw")
             .to_string()
             .contains("NULL")
@@ -494,6 +528,98 @@ async fn asof_sort_merge_exec_matches_window_oracle_and_spills_under_64mb() {
         SELECT symbol, trade_id, event_time, right_symbol, right_quote_time, right_seq, right_bid FROM r WHERE rn = 1";
     let oracle = run_sql(&engine, &ctx, oracle_sql).await;
     assert_eq!(rows_hash(&got), rows_hash(&oracle));
+
+    // Delayed available_at retention & distinct right batches sharing column-0 Arc.
+    let dls = Arc::new(ArrowSchema::new(vec![
+        Field::new("sym", DataType::Utf8, false),
+        Field::new("ts", DataType::Int64, false),
+    ]));
+    let drs = Arc::new(ArrowSchema::new(vec![
+        Field::new("sym", DataType::Utf8, false),
+        Field::new("rts", DataType::Int64, false),
+        Field::new("av", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let shared_sym: Arc<dyn Array> = Arc::new(StringArray::from(vec!["A"]));
+    let dlb = RecordBatch::try_new(
+        Arc::clone(&dls),
+        vec![
+            Arc::new(StringArray::from(vec!["A", "A", "A"])),
+            Arc::new(Int64Array::from(vec![10, 20, 30])),
+        ],
+    )
+    .expect("dl");
+    let drb1 = RecordBatch::try_new(
+        Arc::clone(&drs),
+        vec![
+            Arc::clone(&shared_sym),
+            Arc::new(Int64Array::from(vec![5])),
+            Arc::new(Int64Array::from(vec![15])),
+            Arc::new(Int64Array::from(vec![101])),
+        ],
+    )
+    .expect("dr1");
+    let drb2 = RecordBatch::try_new(
+        Arc::clone(&drs),
+        vec![
+            shared_sym,
+            Arc::new(Int64Array::from(vec![25])),
+            Arc::new(Int64Array::from(vec![25])),
+            Arc::new(Int64Array::from(vec![202])),
+        ],
+    )
+    .expect("dr2");
+    let dctx = engine.new_session();
+    dctx.register_table(
+        "dl",
+        Arc::new(MemTable::try_new(dls, vec![vec![dlb]]).expect("m")),
+    )
+    .expect("reg");
+    dctx.register_table(
+        "dr",
+        Arc::new(MemTable::try_new(drs, vec![vec![drb1, drb2]]).expect("m")),
+    )
+    .expect("reg");
+    let dlp = dctx
+        .table("dl")
+        .await
+        .expect("dl")
+        .create_physical_plan()
+        .await
+        .expect("p");
+    let drp = dctx
+        .table("dr")
+        .await
+        .expect("dr")
+        .create_physical_plan()
+        .await
+        .expect("p");
+    let mut dcfg = AsofJoinConfig::new(vec!["sym".into()], "ts", "rts");
+    dcfg.right_available_at_col = Some("av".into());
+    let dopt = engine
+        .optimize_physical_plan(
+            &dctx,
+            Arc::new(AsofSortMergeExec::try_new(dlp, drp, dcfg).expect("a")),
+        )
+        .expect("opt");
+    let dgot: Vec<RecordBatch> = engine
+        .execute_plan(&dctx, dopt, None)
+        .expect("e")
+        .try_collect()
+        .await
+        .expect("c");
+    let vals: Vec<Option<i64>> = dgot
+        .iter()
+        .flat_map(|b| {
+            b.column(5)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64")
+                .iter()
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(vals, vec![None, Some(101), Some(202)]);
 
     // 64 MiB FairSpillPool spill + > 10,000 rows streaming with zero truncation & zero OOM.
     let sctx = engine.new_session();
@@ -658,7 +784,9 @@ async fn scan_task_sharding_roundtrip_and_embedded_backend_parity() {
     b3.snapshot_id = 0;
     let mut b4 = rt[0].clone();
     b4.projection_field_ids.clear();
-    for bad in [b1, b2, b3, b4] {
+    let mut b5 = rt[0].clone();
+    b5.row_groups = Some(vec![0]);
+    for bad in [b1, b2, b3, b4, b5] {
         assert!(matches!(
             bad.validate(),
             Err(QueryError::InvalidScanTask(_))

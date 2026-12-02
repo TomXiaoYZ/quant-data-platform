@@ -74,7 +74,8 @@ pub fn manifest_may_match(
             .upper_bound
             .as_deref()
             .and_then(|b| decode_single_value(b, &pt));
-        let all_n = sum.contains_null && lo.is_none() && hi.is_none();
+        let no_b = sum.lower_bound.is_none() && sum.upper_bound.is_none();
+        let all_n = sum.contains_null && no_b && sum.contains_nan != Some(true);
         map.insert(
             src.name.clone(),
             Bounds(lo, hi, sum.contains_null, all_n, pf.transform),
@@ -108,10 +109,8 @@ pub fn data_file_may_match(
             .unwrap_or(df.record_count());
         let all_n = ns.is_some_and(|n| vs > 0 && n >= vs);
         if lo.is_some() || hi.is_some() || ns.is_some() {
-            map.insert(
-                f.name.clone(),
-                Bounds(lo, hi, ns.is_none_or(|n| n > 0), all_n, Tr::Identity),
-            );
+            let b = Bounds(lo, hi, ns.is_none_or(|n| n > 0), all_n, Tr::Identity);
+            map.insert(f.name.clone(), b);
         }
     }
     for (pf, pv) in spec
@@ -137,54 +136,61 @@ pub fn data_file_may_match(
     fs.iter().all(|f| eval_expr(f, &map))
 }
 
-fn strip(mut e: &Expr) -> &Expr {
-    while let Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) = e {
-        e = expr;
+fn col_of(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Column(c) => Some(c.name()),
+        _ => None,
     }
-    e
+}
+
+fn lit_of(e: &Expr) -> Option<SV> {
+    match e {
+        Expr::Literal(v, _) => Some(v.clone()),
+        Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => {
+            lit_of(expr)?.cast_to(field.data_type()).ok()
+        }
+        _ => None,
+    }
 }
 
 fn eval_expr(e: &Expr, m: &BMap) -> bool {
-    let col = |x| match strip(x) {
-        Expr::Column(c) => Some(c.name()),
-        _ => None,
-    };
-    let lit = |x| match strip(x) {
-        Expr::Literal(v, _) => Some(v),
-        _ => None,
-    };
     match e {
         Expr::BinaryExpr(b) if b.op == Op::And => eval_expr(&b.left, m) && eval_expr(&b.right, m),
         Expr::BinaryExpr(b) if b.op == Op::Or => eval_expr(&b.left, m) || eval_expr(&b.right, m),
-        Expr::BinaryExpr(b) => match (col(&b.left), lit(&b.right), lit(&b.left), col(&b.right)) {
-            (Some(c), Some(l), _, _) => eval_cmp(c, b.op, l, m),
-            (_, _, Some(l), Some(c)) => eval_cmp(
-                c,
-                match b.op {
+        Expr::BinaryExpr(b) => match (
+            col_of(&b.left),
+            lit_of(&b.right),
+            lit_of(&b.left),
+            col_of(&b.right),
+        ) {
+            (Some(c), Some(l), _, _) => eval_cmp(c, b.op, &l, m),
+            (_, _, Some(l), Some(c)) => {
+                let r = match b.op {
                     Op::Lt => Op::Gt,
                     Op::LtEq => Op::GtEq,
                     Op::Gt => Op::Lt,
                     Op::GtEq => Op::LtEq,
                     o => o,
-                },
-                l,
-                m,
-            ),
-            _ => true,
-        },
-        Expr::Between(b) if !b.negated => match (col(&b.expr), lit(&b.low), lit(&b.high)) {
-            (Some(c), Some(lo), Some(hi)) => {
-                eval_cmp(c, Op::GtEq, lo, m) && eval_cmp(c, Op::LtEq, hi, m)
+                };
+                eval_cmp(c, r, &l, m)
             }
             _ => true,
         },
-        Expr::InList(i) if !i.negated && !i.list.is_empty() => col(&i.expr).is_none_or(|c| {
+        Expr::Between(b) if !b.negated => {
+            match (col_of(&b.expr), lit_of(&b.low), lit_of(&b.high)) {
+                (Some(c), Some(lo), Some(hi)) => {
+                    eval_cmp(c, Op::GtEq, &lo, m) && eval_cmp(c, Op::LtEq, &hi, m)
+                }
+                _ => true,
+            }
+        }
+        Expr::InList(i) if !i.negated && !i.list.is_empty() => col_of(&i.expr).is_none_or(|c| {
             i.list
                 .iter()
-                .any(|x| lit(x).is_none_or(|l| eval_cmp(c, Op::Eq, l, m)))
+                .any(|x| lit_of(x).is_none_or(|l| eval_cmp(c, Op::Eq, &l, m)))
         }),
-        Expr::IsNull(x) => col(x).and_then(|c| m.get(c)).is_none_or(|b| b.2),
-        Expr::IsNotNull(x) => col(x).and_then(|c| m.get(c)).is_none_or(|b| !b.3),
+        Expr::IsNull(x) => col_of(x).and_then(|c| m.get(c)).is_none_or(|b| b.2),
+        Expr::IsNotNull(x) => col_of(x).and_then(|c| m.get(c)).is_none_or(|b| !b.3),
         _ => true,
     }
 }
@@ -231,7 +237,7 @@ fn project_lit(lit: &SV, t: Tr) -> Option<SV> {
     let date = || NaiveDate::from_num_days_from_ce_opt(days()? + 719_163);
     match t {
         Tr::Identity => Some(lit.clone()),
-        Tr::Day => days().map(|d| SV::Int32(Some(d))),
+        Tr::Day => days().map(|d| SV::Date32(Some(d))),
         Tr::Year => date().map(|d| SV::Int32(Some(d.year() - 1970))),
         Tr::Month => date().map(|d| SV::Int32(Some((d.year() - 1970) * 12 + d.month0() as i32))),
         Tr::Truncate(w) => match lit {
@@ -246,13 +252,17 @@ fn project_lit(lit: &SV, t: Tr) -> Option<SV> {
 
 fn cmp_sv(a: &SV, b: &SV) -> Option<Ordering> {
     let norm = |v: &SV| match v {
-        SV::Int32(Some(x)) | SV::Date32(Some(x)) => SV::Int64(Some(i64::from(*x))),
-        SV::TimestampMicrosecond(Some(x), _) => SV::Int64(Some(*x)),
+        SV::Int32(Some(x)) => SV::Int64(Some(i64::from(*x))),
         SV::Float32(Some(x)) => SV::Float64(Some(f64::from(*x))),
         SV::Utf8View(Some(s)) | SV::LargeUtf8(Some(s)) => SV::Utf8(Some(s.clone())),
         o => o.clone(),
     };
     match (norm(a), norm(b)) {
+        (SV::TimestampMicrosecond(Some(x), t1), SV::TimestampMicrosecond(Some(y), t2))
+            if t1 == t2 =>
+        {
+            Some(x.cmp(&y))
+        }
         (SV::Decimal128(Some(x), _, sx), SV::Decimal128(Some(y), _, sy)) => {
             let sc = |v: i128, d: i8| v.checked_mul(10i128.checked_pow(d as u32)?);
             match sx.cmp(&sy) {
@@ -261,6 +271,7 @@ fn cmp_sv(a: &SV, b: &SV) -> Option<Ordering> {
                 Ordering::Greater => Some(x.cmp(&sc(y, sx - sy)?)),
             }
         }
-        (na, nb) => na.partial_cmp(&nb),
+        (na, nb) if na.data_type() == nb.data_type() => na.partial_cmp(&nb),
+        _ => None,
     }
 }

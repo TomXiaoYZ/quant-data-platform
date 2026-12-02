@@ -42,11 +42,7 @@ fn decimal_str_half_up(repr: &str, p: u8, s: i8) -> Result<i128, QueryError> {
         .collect::<Result<_, _>>()?;
     let shift = exp - fp.len() as i32 + i32::from(s);
     let max = 10i128.checked_pow(u32::from(p)).ok_or_else(err)? - 1;
-    let keep = if shift >= 0 {
-        digs.len()
-    } else {
-        digs.len().saturating_sub((-shift) as usize)
-    };
+    let keep = digs.len().saturating_sub((-shift).max(0) as usize);
     let mut mag = 0i128;
     for &d in &digs[..keep] {
         mag = mag
@@ -59,7 +55,7 @@ fn decimal_str_half_up(repr: &str, p: u8, s: i8) -> Result<i128, QueryError> {
             mag = mag.checked_mul(10).filter(|&v| v <= max).ok_or_else(err)?;
         }
     } else if shift < 0
-        && (-shift) as usize <= digs.len()
+        && digs.len() >= (-shift) as usize
         && digs[digs.len() - (-shift) as usize] >= 5
     {
         mag = mag.checked_add(1).ok_or_else(err)?;
