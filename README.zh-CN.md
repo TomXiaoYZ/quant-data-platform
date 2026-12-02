@@ -7,7 +7,7 @@
 > *零 JVM · 零服务端 Python · 零捆绑 C++ · Apache Iceberg v2 + Apache DataFusion + 内置防过拟合认知洁净室（Epistemic Cleanroom）。*
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-2563eb.svg)](./LICENSE)
-[![Rust: Edition 2024](https://img.shields.io/badge/Rust-Edition_2024-f59e0b.svg)](#16-crate-纯血-rust-工作区拓扑)
+[![Rust: Edition 2024](https://img.shields.io/badge/Rust-Edition_2024-f59e0b.svg)](#双层工作区拓扑平台底座--量化应用)
 [![Lakehouse: Iceberg v2](https://img.shields.io/badge/Storage-Apache_Iceberg_v2-38bdf8.svg)](./docs/architecture/lakehouse-and-unity-catalog.md)
 [![Safety: unsafe_code=forbid](https://img.shields.io/badge/Safety-unsafe__code%3Dforbid-10b981.svg)](#六大核心工程不变量)
 
@@ -57,10 +57,38 @@
 
 ---
 
-## 16-Crate 纯血 Rust 工作区拓扑
+## 双层工作区拓扑：平台底座 + 量化应用
 
-| Crate | 所属层级 | 核心职责 |
-|---|---|---|
+依据 [ADR-0002](./docs/adr/0002-big-data-lakehouse-first-architecture.md)，同一个 Cargo Workspace 分两层且单向依赖：`crates/*` 是开放、可横向扩展的湖仓平台本体，永不依赖 `apps/*`；`apps/*` 是建立在其上的可选量化套件。`scripts/check_layer_deps.py` 在测试与 CI 中硬断言 `crates/* -> apps/*` 依赖边为 0。
+
+**平台底座（`crates/*`）**
+
+| Crate | 核心职责 |
+|---|---|
+| `qdp-core` | 双时态类型、带显式 `PriceDomain`（`PositiveOnly` / `Signed`）的 `ClosedBar`/`PartialBar`、`AsOfCtx`、金融日历、遥测命名契约 |
+| `qdp-catalog` | 表注册、单写者归属、`access_class`（`open` / `metered` / `protected`）、只读 Iceberg REST Catalog |
+| `qdp-lake` | Iceberg v2 提交内核（`file://` / `gs://` / `s3://`）、语义冲突校验、表维护 |
+| `qdp-access` | 数据访问网关：PIT 与留出期裁剪、`ReadReceipt v2`、签名 `ScanTask`、试验账本 |
+| `qdp-query` | 常驻 Apache DataFusion 会话、统计剪枝、元数据缓存、Flight SQL |
+| `qdp-ingest` | 批连接器与流采集、1 分钟对象存储 WAL 段与 15 分钟入湖 |
+| `qdp-etl` / `qdp-quality` / `qdp-scheduler` | 清洗加工、Typestate 质量门、分区租约调度 |
+| `qdp-control` / `qdp-cli` | 控制 API 与统一的 `qdp --roles ...` 静态二进制 |
+
+过渡期旧空壳 `qdp-cleanroom`、`qdp-connectors`、`qdp-runner` 仍在 `crates/`，后续里程碑并入 `qdp-access`、`apps/qdp-trial-judge`、`qdp-ingest` 与 `apps/qdp-sim`。
+
+**量化应用套件（`apps/*`）**
+
+| Crate | 核心职责 |
+|---|---|
+| `qdp-indicators` | 唯一增量 `Indicator` fold Trait、检查点序列化 |
+| `qdp-causal-ir` | `Causal-IR v2` 解析器、静态因果类型规则、动态微扰审计 |
+| `qdp-trial-judge` | 有效试验数、DSR/PSR、`LORD++` 在线 FDR |
+| `qdp-strategy` | `Strategy` Trait、`DecisionCtx`、`TargetPortfolio` |
+| `qdp-bt` | 确定性回测内核与会计原语 |
+| `qdp-sim` | 仿真盘与交易所演练 |
+| `qdp-exec` | 零入站端口的隔离实盘执行 |
+
+---|---|---|
 | `qdp-core` | 基础领域 | `ClosedBar`/`PartialBar`、`AsOfCtx`、SCD2 标的主数据、美股半日市与加密日历、许可分类、封存水位线 |
 | `qdp-lake` | 存储目录 | Apache Iceberg v2 读取与表级单写者分区原子提交器（`file://`/`gs://`/`s3://`）、`SqlCatalog` CAS、Tag 与压实 |
 | `qdp-query` | 分析查询 | 内嵌 Apache DataFusion、`FairSpillPool` 内存池、快照绑定视图、只读 SQL 门禁、PIT 金融自定义函数 |
@@ -107,6 +135,7 @@
 
 - **[文档导航地图 (`docs/INDEX.md`)](./docs/INDEX.md)**
 - **[ADR-0001：确立 100% 纯血 Rust 单二进制与读取计量式 Cleanroom 架构](./docs/adr/0001-pure-rust-single-binary-architecture.md)**
+- **[ADR-0002：大数据湖仓底座优先的双层架构与同构伸缩准则](./docs/adr/0002-big-data-lakehouse-first-architecture.md)**
 - **[全局系统架构与 16-Crate 拓扑详解](./docs/architecture/system-overview.md)**
 - **[五层开放湖仓、分区原子提交器与 Quant Unity Catalog DDL](./docs/architecture/lakehouse-and-unity-catalog.md)**
 - **[批流一体接入、权威封存、流式 RLE 压缩与 Typestate 质量门](./docs/architecture/ingestion-etl-and-quality.md)**

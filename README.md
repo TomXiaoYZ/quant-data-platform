@@ -7,7 +7,7 @@
 > *Zero JVM · Zero Server-Side Python · Zero Bundled C++ · Apache Iceberg v2 + Apache DataFusion + Built-In Epistemic Cleanroom.*
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-2563eb.svg)](./LICENSE)
-[![Rust: Edition 2024](https://img.shields.io/badge/Rust-Edition_2024-f59e0b.svg)](#workspace-architecture)
+[![Rust: Edition 2024](https://img.shields.io/badge/Rust-Edition_2024-f59e0b.svg)](#workspace-architecture-two-layers-platform-core--quant-apps)
 [![Lakehouse: Iceberg v2](https://img.shields.io/badge/Storage-Apache_Iceberg_v2-38bdf8.svg)](./docs/architecture/lakehouse-and-unity-catalog.md)
 [![Safety: unsafe_code=forbid](https://img.shields.io/badge/Safety-unsafe__code%3Dforbid-10b981.svg)](#six-engineering-invariants)
 
@@ -57,10 +57,38 @@ Modern quantitative teams and solo researchers face a painful structural split:
 
 ---
 
-## Workspace Architecture (16 Pure-Rust Crates)
+## Workspace Architecture (Two Layers: Platform Core + Quant Apps)
 
-| Crate | Layer | Responsibility |
-|---|---|---|
+Per [ADR-0002](./docs/adr/0002-big-data-lakehouse-first-architecture.md), one Cargo workspace is split into two layers with a one-way dependency: `crates/*` is the open, horizontally scalable lakehouse platform and never depends on `apps/*`; `apps/*` is the optional quant suite built on top. `scripts/check_layer_deps.py` enforces zero `crates/* -> apps/*` edges in tests and CI.
+
+**Platform Core (`crates/*`)**
+
+| Crate | Responsibility |
+|---|---|
+| `qdp-core` | Bitemporal types, `ClosedBar`/`PartialBar` with explicit `PriceDomain` (`PositiveOnly` / `Signed`), `AsOfCtx`, calendars, telemetry naming contract |
+| `qdp-catalog` | Table registry, single-writer ownership, `access_class` (`open` / `metered` / `protected`), read-only Iceberg REST catalog |
+| `qdp-lake` | Iceberg v2 commit kernel (`file://` / `gs://` / `s3://`), semantic conflict checks, table maintenance |
+| `qdp-access` | Data access gateway: PIT and holdout pruning, `ReadReceipt v2`, signed `ScanTask`, trial ledger |
+| `qdp-query` | Resident Apache DataFusion session, statistics pruning, metadata cache, Flight SQL |
+| `qdp-ingest` | Batch connectors, stream collection, 1-minute object-store WAL segments with 15-minute lake commits |
+| `qdp-etl` / `qdp-quality` / `qdp-scheduler` | Transform, typestate quality gates, partition-lease scheduling |
+| `qdp-control` / `qdp-cli` | Control API and the unified `qdp --roles ...` static binary |
+
+Transitional shells `qdp-cleanroom`, `qdp-connectors` and `qdp-runner` still live in `crates/` and fold into `qdp-access`, `apps/qdp-trial-judge`, `qdp-ingest` and `apps/qdp-sim` in later milestones.
+
+**Quant Application Suite (`apps/*`)**
+
+| Crate | Responsibility |
+|---|---|
+| `qdp-indicators` | Single `Indicator` incremental fold trait, checkpoint serialization |
+| `qdp-causal-ir` | `Causal-IR v2` parser, static causal type rules, dynamic perturbation audit |
+| `qdp-trial-judge` | Effective trial count, DSR/PSR, `LORD++` online FDR |
+| `qdp-strategy` | `Strategy` trait, `DecisionCtx`, `TargetPortfolio` |
+| `qdp-bt` | Deterministic backtest kernel and accounting primitives |
+| `qdp-sim` | Paper simulation and venue rehearsal |
+| `qdp-exec` | Air-gapped live execution with zero inbound ports |
+
+---|---|---|
 | `qdp-core` | Domain | `ClosedBar`/`PartialBar` types, `AsOfCtx`, SCD2 Instrument Master, NYSE/Crypto calendars, watermarks |
 | `qdp-lake` | Storage | Apache Iceberg v2 reader & single-writer Partition-Atomic Committer (`file://` / `gs://` / `s3://`), `SqlCatalog` CAS |
 | `qdp-query` | Compute | Embedded Apache DataFusion engine, `FairSpillPool`, snapshot-pinned views, read-only SQL guard, PIT UDFs |
@@ -109,6 +137,7 @@ Modern quantitative teams and solo researchers face a painful structural split:
 
 - **[Documentation Map (`docs/INDEX.md`)](./docs/INDEX.md)**
 - **[ADR-0001: 100% Pure-Rust Single-Binary Architecture](./docs/adr/0001-pure-rust-single-binary-architecture.md)**
+- **[ADR-0002: Big-Data Lakehouse-First Two-Layer Architecture](./docs/adr/0002-big-data-lakehouse-first-architecture.md)**
 - **[System Overview & 16-Crate Topology](./docs/architecture/system-overview.md)**
 - **[Lakehouse, Partition-Atomic Committer & Unity Catalog DDL](./docs/architecture/lakehouse-and-unity-catalog.md)**
 - **[Batch/Stream Ingestion, RLE Compression & Typestate Quality Gates](./docs/architecture/ingestion-etl-and-quality.md)**

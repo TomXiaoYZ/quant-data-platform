@@ -1,10 +1,13 @@
+use std::fs;
 use std::marker::PhantomData;
+use std::path::Path;
+use std::process::{Command, Output};
 use std::str::FromStr;
 
 use chrono::{NaiveDate, TimeZone, Utc};
 use qdp_core::{
     AsOfCtx, ClosedBar, ClosedBarInput, CoreInvariantError, Crypto24x7Calendar, InMemoryAsOfCtx,
-    InstrumentId, LicenseClass, PartialBar, SessionKind, TimestampUs, TradingCalendar,
+    InstrumentId, LicenseClass, PartialBar, PriceDomain, SessionKind, TimestampUs, TradingCalendar,
     UsFedFilingCalendar, XnysCalendar,
 };
 use sha2::{Digest, Sha256};
@@ -427,4 +430,188 @@ fn us_fed_filing_calendar_handles_juneteenth_and_new_year_eve_observance() {
         cal.prev_sessions(date(2022, 1, 3), 2),
         vec![date(2021, 12, 29), date(2021, 12, 30)]
     );
+}
+
+fn rate_bar(open: f64, high: f64, low: f64, close: f64) -> ClosedBarInput {
+    ClosedBarInput {
+        instrument_id: InstrumentId::from_canonical_key("RATE:EU:DEPO"),
+        open,
+        high,
+        low,
+        close,
+        turnover: None,
+        ..sample_bar_input()
+    }
+}
+
+#[test]
+fn signed_price_domain_accepts_negative_rates_and_checks_ohlc_bounds() {
+    use PriceDomain::{PositiveOnly, Signed};
+
+    let negative = rate_bar(-0.50, -0.20, -0.75, -0.30);
+    let zero_spread = rate_bar(0.0, 0.0, 0.0, 0.0);
+    let crossing = rate_bar(-0.10, 0.20, -0.15, 0.05);
+    for input in [negative, zero_spread, crossing] {
+        let bar = ClosedBar::try_new_with_domain(input, Signed).expect("signed domain admits");
+        assert_eq!(bar.price_domain(), Signed);
+        assert_eq!(bar.low, input.low);
+        assert!(matches!(
+            ClosedBar::try_new_with_domain(input, PositiveOnly),
+            Err(CoreInvariantError::NonPositivePrice { .. })
+        ));
+        // The legacy entry point stays positive-only.
+        assert!(matches!(
+            ClosedBar::try_new(input),
+            Err(CoreInvariantError::NonPositivePrice { .. })
+        ));
+    }
+    let equity = ClosedBar::try_new(sample_bar_input()).expect("positive bar");
+    assert_eq!(equity.price_domain(), PositiveOnly);
+
+    // Signed still enforces the OHLC envelope and finiteness.
+    assert!(matches!(
+        ClosedBar::try_new_with_domain(rate_bar(-0.50, -0.80, -0.40, -0.60), Signed),
+        Err(CoreInvariantError::InvalidOhlcEnvelope { .. })
+    ));
+    assert!(matches!(
+        ClosedBar::try_new_with_domain(rate_bar(-0.50, -0.20, -0.75, -0.10), Signed),
+        Err(CoreInvariantError::InvalidOhlcEnvelope { .. })
+    ));
+    assert_eq!(
+        ClosedBar::try_new_with_domain(rate_bar(-0.5, -0.2, -0.75, f64::NAN), Signed),
+        Err(CoreInvariantError::NonFiniteValue { field: "close" })
+    );
+    assert_eq!(
+        ClosedBar::try_new_with_domain(rate_bar(-0.5, -0.2, f64::NEG_INFINITY, -0.3), Signed),
+        Err(CoreInvariantError::NonFiniteValue { field: "low" })
+    );
+
+    // The wire form carries the domain, so signed bars round-trip and cannot be relabelled.
+    let signed = ClosedBar::try_new_with_domain(negative, Signed).expect("signed bar");
+    let json = serde_json::to_string(&signed).expect("serialize");
+    assert!(json.contains(r#""price_domain":"signed""#));
+    assert_eq!(serde_json::from_str::<ClosedBar>(&json).ok(), Some(signed));
+    let relabelled = json.replace(r#""signed""#, r#""positive_only""#);
+    assert!(serde_json::from_str::<ClosedBar>(&relabelled).is_err());
+
+    // Sealing a partial snapshot checks its quotes against the same domain.
+    let partial = PartialBar {
+        instrument_id: negative.instrument_id,
+        open_time: negative.open_time,
+        observed_at: negative.close_time,
+        last_price: -0.30,
+        mark_price: None,
+        bid_price: Some(-0.31),
+        ask_price: Some(-0.29),
+    };
+    assert!(partial.seal_with_domain(negative, Signed).is_ok());
+    assert!(matches!(
+        partial.seal_with_domain(negative, PositiveOnly),
+        Err(CoreInvariantError::NonPositivePrice { .. })
+    ));
+    let broken_quote = PartialBar {
+        bid_price: Some(f64::NAN),
+        ..partial
+    };
+    assert_eq!(
+        broken_quote.seal_with_domain(negative, Signed),
+        Err(CoreInvariantError::NonFiniteValue { field: "bid_price" })
+    );
+}
+
+#[test]
+fn asof_binary_search_handles_out_of_order_inserts_accurately() {
+    let (t1, t2, t3) = (
+        utc(2024, 1, 10, 0, 0, 0),
+        utc(2024, 2, 10, 0, 0, 0),
+        utc(2024, 3, 10, 0, 0, 0),
+    );
+    let inst = InstrumentId::from_canonical_key("EQ:US:MSFT");
+    let ctx_at = |cutoff: TimestampUs| {
+        let mut ctx = InMemoryAsOfCtx::new(cutoff);
+        // Deliberately out of order, with a same-timestamp restatement of t2.
+        for (ts, eps, label) in [(t3, 3.0, "c"), (t1, 1.0, "a"), (t2, 2.0, "b")] {
+            ctx.insert_f64("sec", "eps", ts, eps);
+            ctx.insert_str("ref", "label", ts, label);
+        }
+        ctx.insert_f64("sec", "eps", t2, 2.5);
+        ctx.set_universe_member("IDX", inst, t3, false);
+        ctx.set_universe_member("IDX", inst, t1, true);
+        ctx
+    };
+    let one_us = |t: TimestampUs, d: i64| TimestampUs(t.0 + d);
+
+    let before = ctx_at(one_us(t1, -1));
+    assert_eq!(before.get_asof_f64("sec", "eps"), None);
+    assert_eq!(before.get_asof_str("ref", "label"), None);
+    assert!(!before.is_in_pit_universe("IDX", inst));
+
+    let at_t1 = ctx_at(t1);
+    assert_eq!(at_t1.get_asof_f64("sec", "eps"), Some(1.0));
+    assert!(at_t1.is_in_pit_universe("IDX", inst));
+
+    let at_t2 = ctx_at(t2);
+    assert_eq!(at_t2.get_asof_f64("sec", "eps"), Some(2.5));
+    assert_eq!(at_t2.get_asof_str("ref", "label"), Some("b"));
+
+    let just_before_t3 = ctx_at(one_us(t3, -1));
+    assert_eq!(just_before_t3.get_asof_f64("sec", "eps"), Some(2.5));
+    assert!(just_before_t3.is_in_pit_universe("IDX", inst));
+
+    let after = ctx_at(one_us(t3, 1));
+    assert_eq!(after.get_asof_f64("sec", "eps"), Some(3.0));
+    assert_eq!(after.get_asof_str("ref", "label"), Some("c"));
+    assert!(!after.is_in_pit_universe("IDX", inst));
+
+    assert_eq!(after.get_asof_f64("sec", "missing"), None);
+    assert_eq!(after.get_asof_f64("missing", "eps"), None);
+    assert!(!after.is_in_pit_universe("OTHER", inst));
+}
+
+fn run_layer_gate(manifest: &Path) -> Output {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/check_layer_deps.py");
+    Command::new("python3")
+        .arg(script)
+        .arg("--manifest-path")
+        .arg(manifest)
+        .output()
+        .expect("python3 must be on PATH")
+}
+
+#[test]
+fn workspace_platform_crates_never_depend_on_apps_layer() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+    let real = run_layer_gate(&workspace);
+    assert!(
+        real.status.success(),
+        "{}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    assert!(String::from_utf8_lossy(&real.stdout).contains("0 crates->apps edges"));
+
+    // Negative fixture: a platform crate with a dev-dependency on an app must be caught.
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("layer-gate-fixture");
+    let manifest = |dir: &str, extra: &str| {
+        let pkg = root.join(dir);
+        fs::create_dir_all(pkg.join("src")).expect("fixture dir");
+        fs::write(pkg.join("src/lib.rs"), "").expect("fixture lib");
+        let name = dir.rsplit('/').next().expect("package name");
+        let toml = format!("[package]\nname = \"{name}\"\nedition = \"2024\"\n{extra}");
+        fs::write(pkg.join("Cargo.toml"), toml).expect("fixture manifest");
+    };
+    fs::create_dir_all(&root).expect("fixture root");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\", \"apps/*\"]\n",
+    )
+    .expect("fixture workspace");
+    manifest("apps/fixture-app", "");
+    manifest(
+        "crates/fixture-platform",
+        "[dev-dependencies]\nfixture-app = { path = \"../../apps/fixture-app\" }\n",
+    );
+    let bad = run_layer_gate(&root.join("Cargo.toml"));
+    fs::remove_dir_all(&root).expect("fixture cleanup");
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("fixture-platform -> fixture-app (dev)"));
 }
