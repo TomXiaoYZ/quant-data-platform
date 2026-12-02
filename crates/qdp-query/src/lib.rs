@@ -2,16 +2,14 @@
 
 pub mod asof;
 pub mod provider;
-pub mod pruning;
 pub mod udf;
 
 pub use asof::{AsofJoinConfig, AsofSortMergeExec};
 pub use provider::{
     CacheConfig, EmbeddedBackend, ExecutionBackend, FieldIdExprAdapterFactory,
     IcebergTableProvider, MetadataCache, MeteredObjectStore, QueryMetrics, QueryMetricsSnapshot,
-    ScanTask, SnapshotSelector,
+    ScanTask, SnapshotSelector, data_file_may_match, decode_single_value, manifest_may_match,
 };
-pub use pruning::{data_file_may_match, decode_single_value, manifest_may_match};
 pub use sql_guard::validate_read_only_sql;
 pub use udf::{
     cast_decimal_half_up, ny_trading_day, qdp_cast_decimal_half_up_udf, qdp_ny_trading_day_udf,
@@ -110,8 +108,8 @@ pub struct QueryEngine(
 
 impl QueryEngine {
     pub fn try_new(cfg: QueryEngineConfig, res: ObjectStoreResolver) -> Result<Self, QueryError> {
-        let mode = DiskManagerMode::Directories(vec![cfg.spill_dir.clone()]);
-        let dm = DiskManagerBuilder::default().with_mode(mode);
+        let dm = DiskManagerBuilder::default()
+            .with_mode(DiskManagerMode::Directories(vec![cfg.spill_dir.clone()]));
         let pool = Arc::new(FairSpillPool::new(cfg.memory_limit_bytes));
         let rt = RuntimeEnvBuilder::new()
             .with_memory_pool(pool)
@@ -128,11 +126,10 @@ impl QueryEngine {
     }
     pub fn new_session(&self) -> SessionContext {
         let (mem, parts) = (self.0.memory_limit_bytes, self.0.target_partitions.max(1));
-        let bs = if mem <= 128 << 20 {
-            self.0.batch_size.min(1_024)
-        } else {
-            self.0.batch_size
-        };
+        let bs = self
+            .0
+            .batch_size
+            .min(if mem <= 128 << 20 { 1_024 } else { usize::MAX });
         let mut cfg = SessionConfig::new()
             .with_batch_size(bs)
             .with_target_partitions(parts);
@@ -243,15 +240,15 @@ pub mod sql_guard {
         while let DFStmt::Explain(ex) = cur {
             cur = &ex.statement;
         }
-        match cur {
-            DFStmt::Statement(st) => check_sql(st),
-            o => Err(Ro(format!("disallowed: {o}"))),
+        let DFStmt::Statement(st) = cur else {
+            return Err(Ro(format!("disallowed: {cur}")));
+        };
+        let mut st = st.as_ref();
+        while let SqlStmt::Explain { statement, .. } = st {
+            st = statement.as_ref();
         }
-    }
-    fn check_sql(stmt: &SqlStmt) -> Result<(), QueryError> {
-        match stmt {
+        match st {
             SqlStmt::Query(q) => check_q(q),
-            SqlStmt::Explain { statement, .. } => check_sql(statement),
             o => Err(Ro(format!("disallowed SQL: {o}"))),
         }
     }

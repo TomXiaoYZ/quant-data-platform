@@ -118,19 +118,16 @@ impl ScalarUDFImpl for CastDecUdf {
         if !(1..=38).contains(&p) || s < 0 || s as u8 > p {
             return Err(QueryError::InvalidDecimal(format!("DECIMAL({p},{s})")).into());
         }
-        Ok(Arc::new(Field::new(
-            self.name(),
-            DT::Decimal128(p, s),
-            true,
-        )))
+        let f = Field::new(self.name(), DT::Decimal128(p, s), true);
+        Ok(Arc::new(f))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
         let DT::Decimal128(p, s) = *args.return_field.data_type() else {
             return exec_err!("bad return");
         };
         let arr = args.args[0].clone().into_array(args.number_rows)?;
-        let mut out =
-            Decimal128Builder::with_capacity(arr.len()).with_data_type(DT::Decimal128(p, s));
+        let dt = DT::Decimal128(p, s);
+        let mut out = Decimal128Builder::with_capacity(arr.len()).with_data_type(dt);
         match arr.data_type() {
             DT::Float64 | DT::Float32 => {
                 for v in cast(&arr, &DT::Float64)?.as_primitive::<Float64Type>() {
@@ -139,10 +136,8 @@ impl ScalarUDFImpl for CastDecUdf {
             }
             DT::Int64 | DT::Int32 => {
                 for v in cast(&arr, &DT::Int64)?.as_primitive::<Int64Type>() {
-                    out.append_option(
-                        v.map(|x| decimal_str_half_up(&x.to_string(), p, s))
-                            .transpose()?,
-                    );
+                    let r = v.map(|x| decimal_str_half_up(&x.to_string(), p, s));
+                    out.append_option(r.transpose()?);
                 }
             }
             o => return exec_err!("unsupported input: {o}"),

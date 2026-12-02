@@ -9,9 +9,11 @@ use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef, TimeUnit};
 use arrow::row::{RowConverter, Rows, SortField};
 use datafusion::common::{Result as DfResult, exec_err};
 use datafusion::execution::{SendableRecordBatchStream as BatchStream, TaskContext};
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, CastExpr, col};
 use datafusion::physical_expr::{
-    EquivalenceProperties, LexRequirement, OrderingRequirements, PhysicalSortRequirement,
-    expressions::col,
+    EquivalenceProperties, LexRequirement, OrderingRequirements, PhysicalExpr,
+    PhysicalSortRequirement,
 };
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -23,9 +25,17 @@ use futures::TryStreamExt;
 use tokio::sync::mpsc;
 
 type Plan = Arc<dyn ExecutionPlan>;
-type TsVec = Vec<Option<i64>>;
-type RCur = (u64, RecordBatch, Option<Rows>, TsVec, Option<TsVec>, usize);
-type BestRow = (Vec<u8>, i64, u64, u64, RecordBatch, usize);
+type TsVec = Vec<Option<i128>>;
+type RCur = (
+    u64,
+    RecordBatch,
+    Option<Rows>,
+    TsVec,
+    Option<TsVec>,
+    Option<Rows>,
+    usize,
+);
+type BestRow = (Vec<u8>, i128, Vec<u8>, u64, u64, RecordBatch, usize);
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
@@ -66,31 +76,62 @@ impl AsofSortMergeExec {
             ls.index_of(k)?;
         }
         let rcols = cfg.partition_keys.iter().chain([&cfg.right_ts_col]);
-        for k in rcols.chain(&cfg.right_available_at_col) {
+        for k in rcols
+            .chain(&cfg.right_tie_breakers)
+            .chain(&cfg.right_available_at_col)
+        {
             rs.index_of(k)?;
+        }
+        let ldt = ls.field_with_name(&cfg.left_ts_col)?.data_type();
+        let rdt = rs.field_with_name(&cfg.right_ts_col)?.data_type();
+        if matches!(ldt, DataType::Timestamp(_, _)) != matches!(rdt, DataType::Timestamp(_, _)) {
+            return exec_err!("mismatched ASOF timestamp families: {ldt} vs {rdt}");
         }
         let mut fields: Vec<Field> = ls.fields().iter().map(|f| f.as_ref().clone()).collect();
         for rf in rs.fields() {
-            let n = format!("right_{}", rf.name());
-            fields.push(Field::new(n, rf.data_type().clone(), true));
+            fields.push(Field::new(
+                format!("right_{}", rf.name()),
+                rf.data_type().clone(),
+                true,
+            ));
         }
         let eq = EquivalenceProperties::new(Arc::new(Schema::new(fields)));
-        let props = Arc::new(PlanProperties::new(
-            eq,
-            left.output_partitioning().clone(),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        ));
-        Ok(Self(left, right, cfg, props))
+        let part = left.output_partitioning().clone();
+        let p = PlanProperties::new(eq, part, EmissionType::Incremental, Boundedness::Bounded);
+        Ok(Self(left, right, cfg, Arc::new(p)))
     }
-    fn req(&self, s: &SchemaRef, ts: &str, extra: &[String]) -> Option<OrderingRequirements> {
+    fn req(&self, s: &SchemaRef, ts: &str, right: bool) -> Option<OrderingRequirements> {
         let asc = Some(SortOptions::new(false, false));
-        let ks = self.2.partition_keys.iter().map(String::as_str);
-        let cols = ks.chain([ts]).chain(extra.iter().map(String::as_str));
-        let r: Vec<_> = cols
-            .map(|c| Ok(PhysicalSortRequirement::new(col(c, s)?, asc)))
-            .collect::<DfResult<_>>()
-            .ok()?;
+        let req = |e| PhysicalSortRequirement::new(e, asc);
+        let mut r = Vec::new();
+        for c in &self.2.partition_keys {
+            r.push(req(col(c, s).ok()?));
+        }
+        let tse = col(ts, s).ok()?;
+        if right
+            && self.2.as_of_cutoff_us.is_none()
+            && let Some(av) = &self.2.right_available_at_col
+        {
+            let (mut ave, mut rse) = (col(av, s).ok()?, Arc::clone(&tse));
+            if s.field_with_name(av).ok()?.data_type() != s.field_with_name(ts).ok()?.data_type() {
+                let ns = DataType::Timestamp(TimeUnit::Nanosecond, None);
+                ave = Arc::new(CastExpr::new(ave, ns.clone(), None));
+                rse = Arc::new(CastExpr::new(rse, ns, None));
+            }
+            let cmp = Arc::new(BinaryExpr::new(
+                Arc::clone(&ave),
+                Operator::Gt,
+                Arc::clone(&rse),
+            ));
+            let eff = CaseExpr::try_new(None, vec![(cmp, ave)], Some(rse)).ok()?;
+            r.push(req(Arc::new(eff) as Arc<dyn PhysicalExpr>));
+        }
+        r.push(req(tse));
+        if right {
+            for c in &self.2.right_tie_breakers {
+                r.push(req(col(c, s).ok()?));
+            }
+        }
         LexRequirement::new(r).map(OrderingRequirements::from)
     }
 }
@@ -123,10 +164,9 @@ impl ExecutionPlan for AsofSortMergeExec {
         }
     }
     fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
-        let (ls, rs) = (self.0.schema(), self.1.schema());
         vec![
-            self.req(&ls, &self.2.left_ts_col, &[]),
-            self.req(&rs, &self.2.right_ts_col, &self.2.right_tie_breakers),
+            self.req(&self.0.schema(), &self.2.left_ts_col, false),
+            self.req(&self.1.schema(), &self.2.right_ts_col, true),
         ]
     }
     fn with_new_children(self: Arc<Self>, ch: Vec<Plan>) -> DfResult<Plan> {
@@ -154,16 +194,6 @@ impl ExecutionPlan for AsofSortMergeExec {
     }
 }
 
-fn update_best(best: &mut Option<BestRow>, cand: BestRow) {
-    let take = match best {
-        Some((bk, bts, bord, ..)) if *bk == cand.0 => (cand.1, cand.2) > (*bts, *bord),
-        _ => true,
-    };
-    if take {
-        *best = Some(cand);
-    }
-}
-
 async fn run_merge(
     mut lstream: BatchStream,
     mut rstream: BatchStream,
@@ -179,6 +209,12 @@ async fn run_merge(
         rk.push(rs.index_of(k)?);
         sf.push(SortField::new(ls.field(li).data_type().clone()));
     }
+    let (mut tk, mut tsf) = (Vec::new(), Vec::new());
+    for c in &cfg.right_tie_breakers {
+        let i = rs.index_of(c)?;
+        tk.push(i);
+        tsf.push(SortField::new(rs.field(i).data_type().clone()));
+    }
     let (lts_c, rts_c) = (
         ls.index_of(&cfg.left_ts_col)?,
         rs.index_of(&cfg.right_ts_col)?,
@@ -188,7 +224,12 @@ async fn run_merge(
         .as_deref()
         .map(|c| rs.index_of(c))
         .transpose()?;
-    let mut conv = RowConverter::new(sf)?;
+    let sc = if matches!(ls.field(lts_c).data_type(), DataType::Timestamp(_, _)) {
+        1_000i128
+    } else {
+        1
+    };
+    let (mut conv, mut tconv) = (RowConverter::new(sf)?, RowConverter::new(tsf)?);
     let (mut nulls, mut nf) = (Vec::new(), Vec::new());
     for f in rs.fields() {
         nulls.push(new_null_array(f.data_type(), 1));
@@ -196,7 +237,7 @@ async fn run_merge(
     }
     let null_r = RecordBatch::try_new(Arc::new(Schema::new(nf)), nulls)?;
     let (mut rcur, mut rdone, mut nid, mut ord) = (None::<RCur>, false, 1u64, 0u64);
-    let (mut best, mut pend): (Option<BestRow>, Vec<(i64, BestRow)>) = (None, Vec::new());
+    let mut best: Option<BestRow> = None;
 
     while let Some(lb) = lstream.try_next().await? {
         if lb.num_rows() == 0 {
@@ -212,62 +253,63 @@ async fn run_merge(
             let lkey = lkeys
                 .as_ref()
                 .map_or_else(Vec::new, |r| r.row(li).as_ref().to_vec());
-            if pend.first().is_some_and(|(_, b)| b.0 != lkey) {
-                pend.clear();
-            }
-            if let (Some(lt), None) = (lt_opt, cfg.as_of_cutoff_us) {
-                pend.retain(|(av, row)| {
-                    *av > lt || {
-                        update_best(&mut best, row.clone());
-                        false
-                    }
-                });
-            }
             loop {
-                while !rdone && rcur.as_ref().is_none_or(|c| c.5 >= c.1.num_rows()) {
+                while !rdone && rcur.as_ref().is_none_or(|c| c.6 >= c.1.num_rows()) {
                     rcur = None;
                     let Some(rb) = rstream.try_next().await? else {
                         rdone = true;
                         break;
                     };
                     if rb.num_rows() > 0 {
-                        let av = rav_c.map(|i| extract_ts(rb.column(i))).transpose()?;
                         let k = conv_keys(&mut conv, &rb, &rk)?;
                         let t = extract_ts(rb.column(rts_c))?;
-                        rcur = Some((nid, rb, k, t, av, 0));
+                        let av = rav_c.map(|i| extract_ts(rb.column(i))).transpose()?;
+                        let tie = conv_keys(&mut tconv, &rb, &tk)?;
+                        rcur = Some((nid, rb, k, t, av, tie, 0));
                         nid += 1;
                     }
                 }
                 let Some(rc) = rcur.as_mut() else { break };
                 let cmp = rc.2.as_ref().map_or([].as_slice().cmp(&lkey), |r| {
-                    r.row(rc.5).as_ref().cmp(&lkey)
+                    r.row(rc.6).as_ref().cmp(&lkey)
                 });
                 if cmp == Ordering::Greater {
                     break;
                 }
-                if cmp == Ordering::Less || rc.3[rc.5].is_none() {
-                    rc.5 += 1;
+                if cmp == Ordering::Less || rc.3[rc.6].is_none() {
+                    rc.6 += 1;
                     continue;
                 }
-                let (Some(rts), Some(lt)) = (rc.3[rc.5], lt_opt) else {
+                let (Some(rts), Some(lt)) = (rc.3[rc.6], lt_opt) else {
                     break;
                 };
-                if rts > lt {
+                let av = rc.4.as_ref().and_then(|v| v[rc.6]);
+                let eff = if cfg.as_of_cutoff_us.is_none() {
+                    rts.max(av.unwrap_or(rts))
+                } else {
+                    rts
+                };
+                if eff > lt {
                     break;
                 }
                 ord += 1;
-                let av = rc.4.as_ref().and_then(|v| v[rc.5]);
-                let row = (lkey.clone(), rts, ord, rc.0, rc.1.clone(), rc.5);
-                if av.is_none_or(|v| v <= cfg.as_of_cutoff_us.unwrap_or(lt)) {
-                    update_best(&mut best, row);
-                } else if let (Some(v), None) = (av, cfg.as_of_cutoff_us) {
-                    pend.push((v, row));
+                let cut = cfg.as_of_cutoff_us.map_or(lt, |c| i128::from(c) * sc);
+                if av.is_none_or(|v| v <= cut) {
+                    let tie =
+                        rc.5.as_ref()
+                            .map_or_else(Vec::new, |r| r.row(rc.6).as_ref().to_vec());
+                    let take = best.as_ref().is_none_or(|(bk, bts, bt, bo, ..)| {
+                        *bk != lkey || (rts, &tie, ord) > (*bts, bt, *bo)
+                    });
+                    if take {
+                        best = Some((lkey.clone(), rts, tie, ord, rc.0, rc.1.clone(), rc.6));
+                    }
                 }
-                rc.5 += 1;
+                rc.6 += 1;
             }
-            let win = cfg.max_lookback_us;
+            let win = cfg.max_lookback_us.map(|w| i128::from(w) * sc);
             let pick = match (&best, lt_opt) {
-                (Some((bk, bts, _, bid, rb, br)), Some(lt))
+                (Some((bk, bts, _, _, bid, rb, br)), Some(lt))
                     if *bk == lkey
                         && *bts <= lt
                         && win.is_none_or(|w| lt.saturating_sub(*bts) <= w) =>
@@ -307,13 +349,14 @@ fn conv_keys(conv: &mut RowConverter, b: &RecordBatch, cols: &[usize]) -> DfResu
 }
 
 fn extract_ts(array: &Arc<dyn Array>) -> DfResult<TsVec> {
-    let a = match array.data_type() {
-        DataType::Timestamp(_, _) => {
-            cast(array, &DataType::Timestamp(TimeUnit::Microsecond, None))?
-        }
-        DataType::Int64 => Arc::clone(array),
+    let mul: i128 = match array.data_type() {
+        DataType::Timestamp(TimeUnit::Second, _) => 1_000_000_000,
+        DataType::Timestamp(TimeUnit::Millisecond, _) => 1_000_000,
+        DataType::Timestamp(TimeUnit::Microsecond, _) => 1_000,
+        DataType::Timestamp(TimeUnit::Nanosecond, _) | DataType::Int64 => 1,
         other => return exec_err!("unsupported timestamp type: {other}"),
     };
-    let i = cast(&a, &DataType::Int64)?;
-    Ok(i.as_primitive::<Int64Type>().iter().collect())
+    let i = cast(array, &DataType::Int64)?;
+    let it = i.as_primitive::<Int64Type>().iter();
+    Ok(it.map(|v| v.map(|x| i128::from(x) * mul)).collect())
 }
