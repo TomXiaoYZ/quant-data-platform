@@ -4,5 +4,40 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+
+[dependencies]
+arrow = { version = "58.4", default-features = false }
+arrow-flight = { version = "58.4", default-features = false, features = ["flight-sql-experimental"] }
+async-trait = "0.1"
+base64 = "0.22"
+chrono.workspace = true
+datafusion = { version = "54.2", default-features = false, features = ["parquet", "sql"] }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+futures = "0.3"
+hex = "0.4"
+hmac = "0.12"
+prost = { version = "0.14.1", default-features = false, features = ["derive"] }
+qdp-catalog.workspace = true
+qdp-core.workspace = true
+qdp-query.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+subtle = "2.6"
+thiserror.workspace = true
+tokio = { version = "1", features = ["net", "rt-multi-thread", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = { version = "0.14.1", default-features = false, features = ["codegen", "router", "transport"] }
+tracing = "0.1"
+uuid.workspace = true
+
+[dev-dependencies]
+iceberg = "=0.11.0"
+qdp-catalog = { path = "../qdp-catalog", features = ["test-utils"] }
+qdp-lake = { path = "../qdp-lake" }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+
 [lints]
 workspace = true

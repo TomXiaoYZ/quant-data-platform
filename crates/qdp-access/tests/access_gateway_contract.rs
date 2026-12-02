@@ -1,0 +1,806 @@
+//! M0-5 contract tests: SQLite + PG16 holdout/unowned policy, Ed25519 receipts & MAC tickets,
+//! concurrent SQL hash-chain ledger + Python JSONL check, and Arrow Flight SQL + PyArrow >= 10M rows/s.
+
+use arrow::array::{
+    Array, Float64Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+};
+use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef, TimeUnit};
+use arrow_flight::{
+    Ticket,
+    decode::FlightRecordBatchStream,
+    flight_service_client::FlightServiceClient,
+    sql::{CommandGetTables, client::FlightSqlServiceClient},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use datafusion::datasource::MemTable;
+use ed25519_dalek::SigningKey;
+use futures::TryStreamExt;
+use iceberg::spec::{NestedField, PrimitiveType, Schema as IceSchema, SortOrder, Type};
+use qdp_access::{
+    AccessError, AccessGateway, AccessRequestContext, GatewayConfig, HEADER_FAMILY_ID,
+    HEADER_WORKSPACE_ID, HoldoutUnlockToken, ReadReceiptV2, SignedTicket, spawn_flight_server,
+};
+use qdp_catalog::{AccessClass, CatalogDbConfig, CatalogStore, ObjectStoreResolver, TableOwner};
+use qdp_core::LicenseClass;
+use qdp_lake::{
+    CommitOp, LakeCommitter, ParquetWriteOptions, SqlLakeCommitter, WriterRole, arrow_schema,
+    write_data_file,
+};
+use qdp_query::{QueryEngine, QueryEngineConfig};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    process::Command,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+use tonic::{Code, Request, metadata::MetadataValue, transport::Channel};
+use uuid::Uuid;
+
+const WS: Uuid = Uuid::from_u128(0x0195_a5b6_c7d8_7e9f_8a0b_1c2d_3e4f_5061);
+const BASE_US: i64 = 1_704_067_200_000_000;
+const DAY_US: i64 = 86_400_000_000;
+const HOLDOUT_US: i64 = BASE_US + 2 * DAY_US;
+const NOW_US: i64 = BASE_US + 10 * DAY_US;
+
+fn key(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
+}
+
+async fn on_every_backend(test: &str, check: impl AsyncFn(&CatalogStore)) {
+    let dir = TempDir::new().expect("tmp");
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("access.db").display()
+    );
+    let sq = CatalogStore::connect(&url).await.expect("sqlite");
+    sq.run_migrations().await.expect("sqlite mig");
+    check(&sq).await;
+    sq.close().await;
+    let Ok(pg_url) = std::env::var("QDP_TEST_PG_URL") else {
+        eprintln!("QDP_TEST_PG_URL unset: PG16 leg of `{test}` skipped");
+        return;
+    };
+    let db = format!("qdp_access_it_{test}");
+    let (base, _) = pg_url.rsplit_once('/').expect("pg db");
+    let admin = CatalogStore::connect(&pg_url).await.expect("pg admin");
+    let drop_sql = format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)");
+    admin.execute_sql(&drop_sql).await.expect("drop stale");
+    admin
+        .execute_sql(&format!("CREATE DATABASE {db}"))
+        .await
+        .expect("create db");
+    let pool = CatalogDbConfig::new(format!("{base}/{db}"))
+        .max_connections(16)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect()
+        .await
+        .expect("pg pool");
+    let pg = CatalogStore::from_pool(pool);
+    assert_eq!(pg.backend_name(), "postgres");
+    pg.run_migrations().await.expect("pg mig");
+    check(&pg).await;
+    pg.close().await;
+    admin.execute_sql(&drop_sql).await.expect("drop db");
+    admin.close().await;
+}
+
+fn bar_schema() -> IceSchema {
+    use PrimitiveType::{Double, Long, String as Str, Timestamptz};
+    let f = |id, n, t| Arc::new(NestedField::optional(id, n, Type::Primitive(t)));
+    IceSchema::builder()
+        .with_fields([
+            f(1, "id", Long),
+            f(2, "symbol", Str),
+            f(3, "available_at", Timestamptz),
+            f(4, "close", Double),
+        ])
+        .build()
+        .expect("schema")
+}
+
+fn bar_batch(rows: &[(i64, &str, Option<i64>, f64)]) -> RecordBatch {
+    let ts = TimestampMicrosecondArray::from(rows.iter().map(|r| r.2).collect::<Vec<_>>())
+        .with_timezone("+00:00");
+    RecordBatch::try_new(
+        arrow_schema(&bar_schema()).expect("arrow"),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))),
+            Arc::new(ts),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.3))),
+        ],
+    )
+    .expect("batch")
+}
+
+async fn seed_table(
+    store: &CatalogStore,
+    c: &SqlLakeCommitter,
+    fqn: &str,
+    owner: Option<(AccessClass, LicenseClass)>,
+    sc: IceSchema,
+    batch: &RecordBatch,
+) {
+    let (acc, lic) = owner.unwrap_or((AccessClass::Open, LicenseClass::SyntheticPublic));
+    let own = TableOwner {
+        table_fqn: fqn.into(),
+        table_owner: "qdp-worker".into(),
+        access_class: acc,
+        pit_time_col: "available_at".into(),
+        license_class: lic,
+    };
+    store.register_table_owner(&own).await.expect("owner");
+    c.create_table_with_sort_order(
+        WriterRole::Worker,
+        fqn,
+        sc,
+        &[],
+        SortOrder::unsorted_order(),
+        BTreeMap::new(),
+    )
+    .await
+    .expect("create");
+    let (_, meta) = c.load_table(fqn).await.expect("load");
+    let df = write_data_file(&meta, batch, &ParquetWriteOptions::default())
+        .await
+        .expect("df");
+    let op = CommitOp::FastAppend {
+        branch: "main".into(),
+        added_files: vec![df],
+        properties_patch: BTreeMap::new(),
+    };
+    c.commit(WriterRole::Worker, fqn, op).await.expect("commit");
+    if owner.is_none() {
+        store
+            .execute_sql(&format!(
+                "DELETE FROM catalog_table_owners WHERE table_fqn = '{fqn}'"
+            ))
+            .await
+            .expect("del");
+    }
+}
+
+fn gateway(store: &CatalogStore, tmp: &TempDir) -> AccessGateway {
+    let eng = QueryEngine::try_new(
+        QueryEngineConfig::with_spill_dir(tmp.path().join("spill")),
+        ObjectStoreResolver::new(),
+    )
+    .expect("eng");
+    let mut cfg = GatewayConfig::new("qdp", key(0x11), [0x42; 32])
+        .with_basic_credential("analyst", "secret", "alice", "tok-alice")
+        .with_basic_credential("bob", "secret2", "bob", "tok-bob");
+    cfg.holdout_cutoff_us = Some(HOLDOUT_US);
+    AccessGateway::new(store.clone(), eng, cfg)
+}
+
+async fn ids(
+    gw: &AccessGateway,
+    req: &AccessRequestContext,
+    sql: &str,
+) -> (ReadReceiptV2, Vec<i64>) {
+    let (r, st) = gw.query_stream(req, sql).await.expect("query");
+    let bs: Vec<RecordBatch> = st.try_collect().await.expect("col");
+    let mut out = Vec::new();
+    for b in bs {
+        let a = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64");
+        out.extend((0..a.len()).map(|i| a.value(i)));
+    }
+    (r, out)
+}
+
+async fn chan(uri: &str) -> Channel {
+    Channel::from_shared(uri.to_owned())
+        .expect("uri")
+        .tcp_nodelay(true)
+        .http2_adaptive_window(true)
+        .initial_connection_window_size(Some(16 << 20))
+        .initial_stream_window_size(Some(16 << 20))
+        .connect()
+        .await
+        .expect("connect")
+}
+
+#[tokio::test]
+async fn protected_holdout_clipping_and_unowned_table_fail_closed() {
+    on_every_backend("holdout_clip", async |store| {
+        let tmp = TempDir::new().expect("tmp");
+        let wh = format!("file://{}/wh", tmp.path().canonicalize().expect("c").display());
+        let c = SqlLakeCommitter::from_pool(store.pool().clone(), "qdp", &wh);
+        let open_b = bar_batch(&[
+            (1, "AAPL", Some(BASE_US), 100.0), (2, "AAPL", Some(BASE_US + DAY_US), 101.0),
+            (3, "AAPL", Some(BASE_US + 3 * DAY_US), 103.0), (4, "AAPL", Some(BASE_US + 4 * DAY_US), 104.0),
+            (5, "AAPL", None, 105.0),
+        ]);
+        let prot_b = bar_batch(&[
+            (1, "AAPL", Some(BASE_US + DAY_US), 10.0), (2, "AAPL", Some(HOLDOUT_US), 20.0),
+            (3, "AAPL", Some(HOLDOUT_US + 1), 30.0), (4, "AAPL", Some(BASE_US + 5 * DAY_US), 40.0),
+            (5, "AAPL", None, 50.0),
+        ]);
+        let nopit_sc = IceSchema::builder()
+            .with_fields([
+                Arc::new(NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Long))),
+                Arc::new(NestedField::optional(2, "close", Type::Primitive(PrimitiveType::Double))),
+            ]).build().expect("nopit");
+        let nopit_b = RecordBatch::try_new(
+            arrow_schema(&nopit_sc).expect("ar"),
+            vec![Arc::new(Int64Array::from(vec![1, 2])), Arc::new(Float64Array::from(vec![1.0, 2.0]))],
+        ).expect("nopit_b");
+
+        seed_table(store, &c, "silver.unowned_bars", None, bar_schema(), &open_b).await;
+        seed_table(store, &c, "silver.open_ref", Some((AccessClass::Open, LicenseClass::SyntheticPublic)), bar_schema(), &open_b).await;
+        seed_table(store, &c, "silver.protected_bars", Some((AccessClass::Protected, LicenseClass::InternalResearchOnly)), bar_schema(), &prot_b).await;
+        seed_table(store, &c, "silver.protected_no_pit", Some((AccessClass::Protected, LicenseClass::InternalResearchOnly)), nopit_sc, &nopit_b).await;
+
+        let gw = gateway(store, &tmp);
+        let mut req = AccessRequestContext::new("alice", WS, "fam-holdout");
+        req.now_us = Some(NOW_US);
+
+        // Unowned table, out-of-policy license, and missing PIT column fail closed.
+        let e = gw.plan_query(&req, "SELECT id FROM silver.unowned_bars").await.expect_err("unowned");
+        assert!(matches!(e, AccessError::UnownedTable(_)) && e.to_grpc_status().code() == Code::PermissionDenied);
+        let mut r_lic = req.clone();
+        r_lic.allowed_licenses = Some(vec![LicenseClass::SyntheticPublic]);
+        assert!(matches!(gw.plan_query(&r_lic, "SELECT id FROM silver.protected_bars").await, Err(AccessError::LicenseDenied { .. })));
+        assert!(matches!(gw.plan_query(&req, "SELECT id FROM silver.protected_no_pit").await, Err(AccessError::MissingPitColumn { .. })));
+
+        // Unbypassable holdout + NULL clipping across direct, COUNT(*), hostile WHERE, CTE, JOIN, subquery, ScanTask.
+        let (r1, got) = ids(&gw, &req, "SELECT id FROM silver.protected_bars ORDER BY id").await;
+        assert_eq!(got, vec![1, 2]);
+        assert!(!r1.claim.holdout_unlocked && r1.ledger_entry_sha256.is_some());
+        assert_eq!(ids(&gw, &req, "SELECT COUNT(*) FROM silver.protected_bars").await.1, vec![2]);
+        assert!(ids(&gw, &req, "SELECT id FROM silver.protected_bars WHERE available_at > TIMESTAMP '2024-01-03T00:00:00Z' OR available_at IS NULL").await.1.is_empty());
+        assert_eq!(ids(&gw, &req, "WITH p AS (SELECT id, close FROM silver.protected_bars) SELECT id FROM p ORDER BY id").await.1, vec![1, 2]);
+        assert_eq!(ids(&gw, &req, "SELECT r.id FROM silver.open_ref r JOIN silver.protected_bars p ON r.id = p.id ORDER BY r.id").await.1, vec![1, 2]);
+        assert_eq!(ids(&gw, &req, "SELECT id FROM silver.open_ref WHERE id IN (SELECT id FROM silver.protected_bars) ORDER BY id").await.1, vec![1, 2]);
+        let stp = gw.plan_scan_tasks(&req, "silver.protected_bars", Some(&[0, 3])).await.expect("prot scan");
+        let sbs: Vec<RecordBatch> = gw.execute_signed_ticket("alice", &stp.signed_tickets[0], Some(NOW_US)).await.expect("exec").try_collect().await.expect("c");
+        assert_eq!(sbs.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+
+        // as_of_cutoff cannot exceed holdout, but can tighten it.
+        let (mut late, mut early) = (req.clone(), req.clone());
+        late.as_of_cutoff_us = Some(BASE_US + 9 * DAY_US);
+        early.as_of_cutoff_us = Some(BASE_US + DAY_US);
+        assert_eq!(ids(&gw, &late, "SELECT id FROM silver.protected_bars ORDER BY id").await.1, vec![1, 2]);
+        assert_eq!(ids(&gw, &early, "SELECT id FROM silver.protected_bars ORDER BY id").await.1, vec![1]);
+
+        // Bad / expired / wrong-scope unlock tokens rejected fail-closed.
+        for bad_tok in [
+            HoldoutUnlockToken::issue(&key(0x99), "alice", WS, vec!["qdp.silver.protected_bars".into()], (BASE_US, NOW_US + DAY_US), "bad-key").expect("t"),
+            HoldoutUnlockToken::issue(&key(0x11), "alice", WS, vec!["qdp.silver.protected_bars".into()], (BASE_US, NOW_US - 1), "expired").expect("t"),
+            HoldoutUnlockToken::issue(&key(0x11), "alice", WS, vec!["qdp.silver.other".into()], (BASE_US, NOW_US + DAY_US), "wrong-tbl").expect("t"),
+        ] {
+            let mut br = req.clone();
+            br.unlock_token = Some(bad_tok);
+            assert!(matches!(gw.plan_query(&br, "SELECT id FROM silver.protected_bars").await, Err(AccessError::InvalidUnlockToken(_))));
+        }
+
+        // Valid Ed25519 unlock token unlocks protected rows and records holdout_unlocked=true in SQL ledger.
+        let mut unl = req.clone();
+        unl.unlock_token = Some(
+            HoldoutUnlockToken::issue(&key(0x11), "alice", WS, vec!["qdp.silver.protected_bars".into()], (BASE_US, NOW_US + DAY_US), "oos-eval").expect("t"),
+        );
+        let (ru, all) = ids(&gw, &unl, "SELECT id FROM silver.protected_bars ORDER BY id").await;
+        assert_eq!(all, vec![1, 2, 3, 4, 5]);
+        assert!(ru.claim.holdout_unlocked);
+        ru.verify_offline(&gw.verifying_key()).expect("verify");
+        let chain = gw.ledger().verify_ledger_chain(WS, "fam-holdout").await.expect("chain");
+        let last = chain.last().expect("last");
+        assert_eq!(last.entry_sha256, ru.ledger_entry_sha256.expect("sha"));
+        assert_eq!(last.payload["holdout_unlocked"], serde_json::json!(true));
+    }).await;
+}
+
+#[tokio::test]
+async fn tampered_or_expired_ticket_rejected_and_receipt_v2_verifies() {
+    let tmp = TempDir::new().expect("tmp");
+    let root = tmp.path().canonicalize().expect("c");
+    let store = CatalogStore::connect(&format!(
+        "sqlite://{}?mode=rwc",
+        root.join("t.db").display()
+    ))
+    .await
+    .expect("s");
+    store.run_migrations().await.expect("m");
+    let c = SqlLakeCommitter::from_pool(
+        store.pool().clone(),
+        "qdp",
+        &format!("file://{}/wh", root.display()),
+    );
+    let b = bar_batch(&[
+        (1, "AAPL", Some(BASE_US + DAY_US), 150.0),
+        (2, "MSFT", Some(BASE_US + 2 * DAY_US), 250.0),
+    ]);
+    seed_table(
+        &store,
+        &c,
+        "silver.open_t",
+        Some((AccessClass::Open, LicenseClass::SyntheticPublic)),
+        bar_schema(),
+        &b,
+    )
+    .await;
+    seed_table(
+        &store,
+        &c,
+        "silver.metered_t",
+        Some((AccessClass::Metered, LicenseClass::InternalResearchOnly)),
+        bar_schema(),
+        &b,
+    )
+    .await;
+    seed_table(
+        &store,
+        &c,
+        "silver.protected_t",
+        Some((AccessClass::Protected, LicenseClass::InternalResearchOnly)),
+        bar_schema(),
+        &b,
+    )
+    .await;
+    seed_table(&store, &c, "silver.unowned_t", None, bar_schema(), &b).await;
+
+    let gw = gateway(&store, &tmp);
+    let srv = spawn_flight_server(gw.clone(), SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("srv");
+
+    let mut alice = FlightSqlServiceClient::new(chan(&srv.grpc_uri()).await);
+    alice.handshake("analyst", "secret").await.expect("hs");
+    alice.set_header(HEADER_WORKSPACE_ID, WS.to_string());
+    alice.set_header(HEADER_FAMILY_ID, "fam-tkt");
+    let info = alice
+        .execute(
+            "SELECT id, close FROM silver.metered_t ORDER BY id".into(),
+            None,
+        )
+        .await
+        .expect("exec");
+    let rcpt = ReadReceiptV2::from_json_bytes(&info.app_metadata).expect("rcpt");
+    rcpt.verify_offline(&gw.verifying_key())
+        .expect("offline verify");
+    assert_eq!(
+        (
+            rcpt.claim.principal.as_str(),
+            rcpt.seq,
+            rcpt.claim.table_fqns.as_slice()
+        ),
+        ("alice", 1, &["qdp.silver.metered_t".to_owned()][..])
+    );
+    let mut forged = rcpt.clone();
+    forged.claim.holdout_unlocked = true;
+    assert!(forged.verify_offline(&gw.verifying_key()).is_err());
+
+    // GetTables hides protected & unowned tables.
+    let ti = alice
+        .get_tables(CommandGetTables::default())
+        .await
+        .expect("get_tables");
+    let tbs: Vec<RecordBatch> = alice
+        .do_get(ti.endpoint[0].ticket.clone().expect("t"))
+        .await
+        .expect("dg")
+        .try_collect()
+        .await
+        .expect("c");
+    let mut listed = Vec::new();
+    for tb in tbs {
+        let a = tb
+            .column_by_name("table_name")
+            .expect("col")
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("s");
+        listed.extend((0..a.len()).map(|i| a.value(i).to_owned()));
+    }
+    assert_eq!(listed, vec!["metered_t", "open_t"]);
+
+    // Bit-flipped query ticket, tampered payload, cross-principal impersonation, expired & tampered ScanTask.
+    let valid_tkt = info.endpoint[0].ticket.clone().expect("tkt");
+    let mut flip = valid_tkt.ticket.to_vec();
+    *flip.last_mut().expect("b") ^= 0x01;
+    assert!(alice.do_get(Ticket::new(flip)).await.is_err());
+
+    let planned = gw
+        .plan_query(
+            &AccessRequestContext::new("alice", WS, "fam-tkt"),
+            "SELECT id FROM silver.metered_t",
+        )
+        .await
+        .expect("p");
+    let mut env: SignedTicket = serde_json::from_slice(&planned.signed_ticket).expect("env");
+    let mut raw = B64.decode(&env.payload_b64).expect("b64");
+    raw[0] ^= 0x01;
+    env.payload_b64 = B64.encode(&raw);
+    assert!(matches!(
+        gw.execute_signed_ticket("alice", &serde_json::to_vec(&env).expect("j"), None)
+            .await,
+        Err(AccessError::InvalidTicket(_))
+    ));
+
+    let mut bob = FlightSqlServiceClient::new(chan(&srv.grpc_uri()).await);
+    bob.handshake("bob", "secret2").await.expect("bob");
+    assert!(bob.do_get(valid_tkt.clone()).await.is_err());
+
+    let mut sreq = AccessRequestContext::new("alice", WS, "fam-tkt");
+    sreq.now_us = Some(NOW_US);
+    let sp = gw
+        .plan_scan_tasks(&sreq, "silver.metered_t", Some(&[0, 3]))
+        .await
+        .expect("sp");
+    let st_tkt = &sp.signed_tickets[0];
+    let ok_bs: Vec<RecordBatch> = gw
+        .execute_signed_ticket("alice", st_tkt, Some(NOW_US + 1_000))
+        .await
+        .expect("ok")
+        .try_collect()
+        .await
+        .expect("c");
+    assert_eq!(ok_bs.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    assert!(matches!(
+        gw.execute_signed_ticket("alice", st_tkt, Some(NOW_US + 400_000_000))
+            .await,
+        Err(AccessError::InvalidTicket(_))
+    ));
+
+    let mut bad_st = st_tkt.clone();
+    bad_st[10] ^= 0x04;
+    let mut raw_cli = FlightServiceClient::new(chan(&srv.grpc_uri()).await);
+    let mut g_req = Request::new(Ticket::new(bad_st));
+    g_req.metadata_mut().insert(
+        "authorization",
+        MetadataValue::from_static("Bearer tok-alice"),
+    );
+    assert_eq!(
+        raw_cli.do_get(g_req).await.expect_err("tampered").code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        raw_cli
+            .do_get(Request::new(valid_tkt))
+            .await
+            .expect_err("unauth")
+            .code(),
+        Code::Unauthenticated
+    );
+    assert!(
+        alice
+            .execute("DROP TABLE silver.metered_t".into(), None)
+            .await
+            .is_err()
+    );
+
+    // Error redaction: corrupted local metadata path never leaks in gRPC Status.
+    let fake = format!("file://{}/no-such-dir/meta.json", root.display());
+    store
+        .execute_sql(&format!(
+            "UPDATE iceberg_tables SET metadata_location = '{fake}' WHERE table_name = 'open_t'"
+        ))
+        .await
+        .expect("upd");
+    let msg = alice
+        .execute("SELECT * FROM silver.open_t".into(), None)
+        .await
+        .expect_err("int")
+        .to_string();
+    let root_s = root.display().to_string();
+    assert!(
+        !msg.contains(&root_s) && !msg.contains("no-such-dir") && !msg.contains("os error"),
+        "leaked: {msg}"
+    );
+
+    srv.shutdown().await;
+    store.close().await;
+}
+
+#[tokio::test]
+async fn concurrent_sql_hash_chain_ledger_integrity_and_pycompat_jsonl_export() {
+    on_every_backend("concurrent_ledger", async |store| {
+        let tmp = TempDir::new().expect("tmp");
+        let wh = format!("file://{}/wh", tmp.path().canonicalize().expect("c").display());
+        let c = SqlLakeCommitter::from_pool(store.pool().clone(), "qdp", &wh);
+        let b = bar_batch(&[(1, "AAPL", Some(BASE_US + DAY_US), 123.45)]);
+        seed_table(store, &c, "silver.metered_conc", Some((AccessClass::Metered, LicenseClass::InternalResearchOnly)), bar_schema(), &b).await;
+
+        let gw = Arc::new(gateway(store, &tmp));
+        let mut hs = Vec::new();
+        for i in 0..16usize {
+            let gwc = Arc::clone(&gw);
+            hs.push(tokio::spawn(async move {
+                let mut r = AccessRequestContext::new(format!("analyst-{i}"), WS, "fam-conc");
+                r.now_us = Some(NOW_US + i as i64 * 1_000);
+                gwc.plan_query(&r, "SELECT id, close FROM silver.metered_conc").await
+            }));
+        }
+        for h in hs {
+            let p = h.await.expect("join").expect("concurrent plan");
+            p.receipt.verify_offline(&gw.verifying_key()).expect("sig");
+            assert!(p.receipt.ledger_entry_sha256.is_some());
+        }
+
+        let entries = gw.ledger().verify_ledger_chain(WS, "fam-conc").await.expect("chain");
+        assert_eq!(entries.len(), 16);
+        assert!(entries[0].seq == 1 && entries[0].prev_sha256.is_none());
+        for w in entries.windows(2) {
+            assert_eq!((w[1].seq, w[1].prev_sha256.as_deref()), (w[0].seq + 1, Some(w[0].entry_sha256.as_str())));
+        }
+
+        let jsonl = gw.ledger().export_jsonl(WS, "fam-conc").await.expect("export");
+        let path = tmp.path().join("ledger.jsonl");
+        std::fs::write(&path, &jsonl).expect("write");
+        let py = r#"
+import hashlib, json, sys
+lines = [l for l in open(sys.argv[1], encoding="utf-8").read().splitlines() if l.strip()]
+assert len(lines) == 16
+prev = None
+for idx, raw in enumerate(lines, 1):
+    obj = json.loads(raw)
+    assert raw == json.dumps(obj, sort_keys=True, separators=(",", ":"))
+    assert obj["seq"] == idx and obj["prev_sha256"] == prev
+    eh = obj.pop("entry_sha256")
+    assert hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()).hexdigest() == eh
+    prev = eh
+print("PY_LEDGER_OK")
+"#;
+        let out = Command::new("python3").args(["-c", py, path.to_str().expect("p")]).output().expect("py");
+        assert!(out.status.success(), "py failed: {}", String::from_utf8_lossy(&out.stderr));
+
+        // Ledger-first fail-closed: ledger failure blocks receipt & ticket issuance.
+        let bd = TempDir::new().expect("bd");
+        let bs = CatalogStore::connect(&format!("sqlite://{}?mode=rwc", bd.path().join("b.db").display())).await.expect("s");
+        bs.run_migrations().await.expect("m");
+        let bg = gateway(&bs, &bd);
+        bs.register_table_owner(&TableOwner {
+            table_fqn: "qdp.silver.closed_tbl".into(), table_owner: "qdp-worker".into(),
+            access_class: AccessClass::Metered, pit_time_col: "available_at".into(), license_class: LicenseClass::SyntheticPublic,
+        }).await.expect("own");
+        bg.register_extra_table("qdp.silver.closed_tbl", Arc::new(MemTable::try_new(b.schema(), vec![vec![b.clone()]]).expect("m")));
+        bs.execute_sql("DROP TABLE access_trial_ledger").await.expect("drop");
+        assert!(bg.plan_query(&AccessRequestContext::new("alice", WS, "fam-fail"), "SELECT id FROM silver.closed_tbl").await.is_err());
+        bs.close().await;
+    }).await;
+}
+
+#[tokio::test]
+async fn flight_sql_pyarrow_interop_and_ten_million_rows_per_sec_throughput() {
+    let tmp = TempDir::new().expect("tmp");
+    let root = tmp.path().canonicalize().expect("c");
+    let store = CatalogStore::connect(&format!(
+        "sqlite://{}?mode=rwc",
+        root.join("fl.db").display()
+    ))
+    .await
+    .expect("s");
+    store.run_migrations().await.expect("m");
+    let c = SqlLakeCommitter::from_pool(
+        store.pool().clone(),
+        "qdp",
+        &format!("file://{}/wh", root.display()),
+    );
+
+    let ice_rows: Vec<_> = (0..1_200i64)
+        .map(|i| {
+            (
+                i + 1,
+                "AAPL",
+                Some(BASE_US + i * 60_000_000),
+                100.0 + i as f64 * 0.25,
+            )
+        })
+        .collect();
+    seed_table(
+        &store,
+        &c,
+        "silver.metered_bars",
+        Some((AccessClass::Metered, LicenseClass::InternalResearchOnly)),
+        bar_schema(),
+        &bar_batch(&ice_rows),
+    )
+    .await;
+
+    let gw = gateway(&store, &tmp);
+    store
+        .register_table_owner(&TableOwner {
+            table_fqn: "qdp.silver.stream_10m".into(),
+            table_owner: "qdp-worker".into(),
+            access_class: AccessClass::Metered,
+            pit_time_col: "available_at".into(),
+            license_class: LicenseClass::SyntheticPublic,
+        })
+        .await
+        .expect("own");
+    let (batch_rows, num_batches) = (65_536usize, 160usize);
+    let expected_rows = (batch_rows * num_batches) as u64;
+    let sc: SchemaRef = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(
+            "available_at",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
+            false,
+        ),
+        Field::new("close", DataType::Float64, false),
+    ]));
+    let one = RecordBatch::try_new(
+        Arc::clone(&sc),
+        vec![
+            Arc::new(Int64Array::from(
+                (1..=batch_rows as i64).collect::<Vec<_>>(),
+            )),
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![BASE_US; batch_rows]).with_timezone("+00:00"),
+            ),
+            Arc::new(Float64Array::from(vec![42.5; batch_rows])),
+        ],
+    )
+    .expect("one");
+    let expected_sum: i64 = (batch_rows as i64 * (batch_rows as i64 + 1) / 2) * num_batches as i64;
+    gw.register_extra_table(
+        "qdp.silver.stream_10m",
+        Arc::new(MemTable::try_new(sc, vec![vec![one; num_batches]]).expect("mem")),
+    );
+
+    let srv = spawn_flight_server(gw.clone(), SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("srv");
+    let mut cli = FlightSqlServiceClient::new(chan(&srv.grpc_uri()).await);
+    cli.handshake("analyst", "secret").await.expect("hs");
+    cli.set_header(HEADER_WORKSPACE_ID, WS.to_string());
+    cli.set_header(HEADER_FAMILY_ID, "fam-flight");
+
+    // Rust Flight SQL: real Iceberg table + 10.48M-row throughput.
+    let ice_i = cli
+        .execute(
+            "SELECT id, symbol, close FROM silver.metered_bars ORDER BY id".into(),
+            None,
+        )
+        .await
+        .expect("ice");
+    ReadReceiptV2::from_json_bytes(&ice_i.app_metadata)
+        .expect("r")
+        .verify_offline(&gw.verifying_key())
+        .expect("sig");
+    let ice_bs: Vec<RecordBatch> = cli
+        .do_get(ice_i.endpoint[0].ticket.clone().expect("t"))
+        .await
+        .expect("dg")
+        .try_collect()
+        .await
+        .expect("c");
+    assert_eq!(
+        ice_bs.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        1_200
+    );
+
+    let big_i = cli
+        .execute(
+            "SELECT id, available_at, close FROM silver.stream_10m".into(),
+            None,
+        )
+        .await
+        .expect("big");
+    ReadReceiptV2::from_json_bytes(&big_i.app_metadata)
+        .expect("r")
+        .verify_offline(&gw.verifying_key())
+        .expect("sig");
+    let t0 = Instant::now();
+    let mut st = cli
+        .do_get(big_i.endpoint[0].ticket.clone().expect("t"))
+        .await
+        .expect("dg10m");
+    let (mut rust_rows, mut rust_sum) = (0u64, 0i64);
+    while let Some(b) = st.try_next().await.expect("next") {
+        rust_rows += b.num_rows() as u64;
+        rust_sum += arrow::compute::sum(
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64"),
+        )
+        .unwrap_or(0);
+    }
+    let rust_rps = rust_rows as f64 / t0.elapsed().as_secs_f64();
+    eprintln!("Rust Flight SQL throughput: {rust_rows} rows ({rust_rps:.0} rows/s)");
+    assert_eq!((rust_rows, rust_sum), (expected_rows, expected_sum));
+    assert!(rust_rps >= 10_000_000.0, "Rust {rust_rps:.0} < 10M rows/s");
+
+    // Direct signed ScanTask DoGet over real TCP.
+    let sp = gw
+        .plan_scan_tasks(
+            &AccessRequestContext::new("alice", WS, "fam-flight"),
+            "silver.metered_bars",
+            Some(&[0, 3]),
+        )
+        .await
+        .expect("sp");
+    let mut raw_cli =
+        FlightServiceClient::new(chan(&srv.grpc_uri()).await).max_decoding_message_size(64 << 20);
+    let mut sreq = Request::new(Ticket::new(sp.signed_tickets[0].clone()));
+    sreq.metadata_mut().insert(
+        "authorization",
+        MetadataValue::from_static("Bearer tok-alice"),
+    );
+    let sbs: Vec<RecordBatch> = FlightRecordBatchStream::new_from_flight_data(
+        raw_cli
+            .do_get(sreq)
+            .await
+            .expect("sdg")
+            .into_inner()
+            .map_err(Into::into),
+    )
+    .try_collect()
+    .await
+    .expect("dec");
+    assert_eq!(sbs.iter().map(RecordBatch::num_rows).sum::<usize>(), 1_200);
+
+    // Python pyarrow.flight interop & >= 10M rows/s streaming.
+    let py = r#"
+import json, sys, time, pyarrow.compute as pc, pyarrow.flight as pf
+c = pf.FlightClient(sys.argv[1])
+b = c.authenticate_basic_token("analyst", "secret")
+o = pf.FlightCallOptions(headers=[b, (b"x-qdp-workspace-id", sys.argv[2].encode()), (b"x-qdp-family-id", b"fam-flight")])
+i = c.get_flight_info(pf.FlightDescriptor.for_command(b"SELECT id, symbol, close FROM silver.metered_bars ORDER BY id"), o)
+assert json.loads(i.app_metadata.decode())["ledger_entry_sha256"]
+t = c.do_get(i.endpoints[0].ticket, o).read_all()
+assert t.num_rows == 1200 and t.column("id")[1199].as_py() == 1200 and abs(t.column("close")[1199].as_py() - (100.0 + 1199 * 0.25)) < 1e-9
+bi = c.get_flight_info(pf.FlightDescriptor.for_command(b"SELECT id, available_at, close FROM silver.stream_10m"), o)
+t0 = time.perf_counter()
+rows = id_sum = 0
+for ch in c.do_get(bi.endpoints[0].ticket, o):
+    rows += ch.data.num_rows
+    id_sum += pc.sum(ch.data.column(0)).as_py()
+print(json.dumps({"rows": rows, "id_sum": id_sum, "rps": rows / (time.perf_counter() - t0)}))
+"#;
+    let (uri, ws_s) = (srv.flight_uri(), WS.to_string());
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new("uv")
+            .args([
+                "run",
+                "--no-project",
+                "--quiet",
+                "--managed-python",
+                "--python",
+                "3.12",
+                "--with",
+                "pyarrow==26.0.1",
+                "python",
+                "-c",
+                py,
+                &uri,
+                &ws_s,
+            ])
+            .output()
+            .expect("uv")
+    })
+    .await
+    .expect("join");
+    assert!(
+        out.status.success(),
+        "pyarrow failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    let (pr, ps, rps) = (
+        v["rows"].as_u64().expect("r"),
+        v["id_sum"].as_i64().expect("s"),
+        v["rps"].as_f64().expect("rps"),
+    );
+    eprintln!("PyArrow Flight throughput: {pr} rows ({rps:.0} rows/s)");
+    assert_eq!((pr, ps), (expected_rows, expected_sum));
+    assert!(rps >= 10_000_000.0, "PyArrow {rps:.0} < 10M rows/s");
+
+    assert_eq!(
+        gw.ledger()
+            .verify_ledger_chain(WS, "fam-flight")
+            .await
+            .expect("ledger")
+            .len(),
+        5
+    );
+    srv.shutdown().await;
+    store.close().await;
+}
