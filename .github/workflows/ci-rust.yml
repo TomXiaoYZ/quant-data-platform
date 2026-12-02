@@ -11,6 +11,22 @@ permissions:
 jobs:
   rust-check-test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: qdp_test
+          POSTGRES_DB: qdp_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d qdp_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # Unity Catalog 双后端集成测试：未设置时只跑 SQLite，CI 必须两端都跑。
+      QDP_TEST_PG_URL: postgres://postgres:qdp_test@localhost:5432/qdp_test
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
