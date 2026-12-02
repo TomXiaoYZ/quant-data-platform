@@ -74,16 +74,21 @@ impl ObjectStoreResolver {
         Ok(())
     }
 
-    /// 解析 `file://` / `s3://` / `gs://` 或已注册 URI，并拦截 `..` 路径遍历段。
+    /// 解析 `file://` / `s3://` / `gs://` 或已注册 URI；在 `Url::parse` 规范化前先拦截原始与百分号编码的 `..` 遍历段。
     pub fn resolve(&self, uri: &str) -> Result<(Arc<dyn ObjectStore>, ObjectPath), CatalogError> {
+        if has_parent_traversal(uri) {
+            return Err(CatalogError::Storage(
+                "metadata location contains parent traversal segment".into(),
+            ));
+        }
         let url = Url::parse(uri).map_err(|e| CatalogError::Storage(e.to_string()))?;
         if url
             .path_segments()
             .is_some_and(|mut s| s.any(|p| p == ".."))
         {
-            return Err(CatalogError::InvalidArgument(format!(
-                "metadata location contains parent traversal segment: `{uri}`"
-            )));
+            return Err(CatalogError::Storage(
+                "metadata location contains parent traversal segment".into(),
+            ));
         }
         let (_, path) = ObjectStoreScheme::parse(&url)
             .map_err(|e| CatalogError::Storage(object_store::Error::from(e).to_string()))?;
@@ -116,6 +121,51 @@ impl ObjectStoreResolver {
             resolver: self.clone(),
         }))
         .build()
+    }
+}
+
+fn has_parent_traversal(uri: &str) -> bool {
+    let without_qf = uri.split(['?', '#']).next().unwrap_or(uri);
+    let raw_path = if let Some((_, rest)) = without_qf.split_once("://") {
+        rest.find(['/', '\\']).map_or("", |i| &rest[i..])
+    } else if let Some((_, rest)) = without_qf.split_once(':') {
+        rest
+    } else {
+        without_qf
+    };
+    let contains_dotdot = |s: &str| s.split(['/', '\\']).any(|seg| seg == "..");
+    if contains_dotdot(raw_path) {
+        return true;
+    }
+    let decoded = percent_decode_lossy(raw_path);
+    contains_dotdot(&decoded)
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -225,7 +275,7 @@ pub enum CatalogAccessMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CatalogTableEntry {
-    pub metadata_location: String,
+    pub metadata_location: Option<String>,
     pub access_class: Option<AccessClass>,
 }
 
@@ -378,6 +428,7 @@ impl IcebergSqlCatalog {
         let sql = format!(
             "SELECT t.table_name, COALESCE(o_full.access_class, o_short.access_class) \
              {OWNER_JOIN} WHERE t.catalog_name = $1 AND t.table_namespace = $2 \
+             AND t.metadata_location IS NOT NULL AND TRIM(t.metadata_location) <> '' \
              AND (t.iceberg_type IS NULL OR UPPER(t.iceberg_type) = 'TABLE') \
              ORDER BY t.table_name ASC"
         );
@@ -415,12 +466,10 @@ impl IcebergSqlCatalog {
                 .fetch_optional(pool)
                 .await?
         });
-        let Some((Some(metadata_location), cls)) = row else {
+        let Some((metadata_location, cls)) = row else {
             return Ok(None);
         };
-        if metadata_location.trim().is_empty() {
-            return Ok(None);
-        }
+        let metadata_location = metadata_location.filter(|loc| !loc.trim().is_empty());
         Ok(Some(CatalogTableEntry {
             metadata_location,
             access_class: cls.as_deref().map(AccessClass::from_str).transpose()?,
@@ -485,13 +534,19 @@ impl Catalog for IcebergSqlCatalog {
                 format!("table `{table}` requires Arrow Flight SQL gateway access"),
             ));
         }
+        let Some(metadata_location) = entry.metadata_location else {
+            return Err(IcebergError::new(
+                ErrorKind::DataInvalid,
+                format!("table `{table}` has no metadata location"),
+            ));
+        };
         let metadata = self
-            .read_table_metadata(&entry.metadata_location)
+            .read_table_metadata(&metadata_location)
             .await
             .map_err(io_err)?;
         Table::builder()
             .file_io(self.resolver.file_io())
-            .metadata_location(entry.metadata_location)
+            .metadata_location(metadata_location)
             .metadata(metadata)
             .identifier(table.clone())
             .readonly(true)
@@ -502,8 +557,9 @@ impl Catalog for IcebergSqlCatalog {
         let Some(entry) = self.sql_lookup_table(table).await.map_err(io_err)? else {
             return Ok(false);
         };
-        Ok(self.access_mode == CatalogAccessMode::InternalTrusted
-            || entry.access_class == Some(AccessClass::Open))
+        Ok(entry.metadata_location.is_some()
+            && (self.access_mode == CatalogAccessMode::InternalTrusted
+                || entry.access_class == Some(AccessClass::Open)))
     }
     async fn create_namespace(&self, _: &NamespaceIdent, _: Props) -> R<Namespace> {
         ro("create_namespace")

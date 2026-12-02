@@ -560,3 +560,140 @@ async fn all_rest_mutation_endpoints_reject_with_405_and_preserve_catalog_state(
     })
     .await;
 }
+
+#[tokio::test]
+async fn security_error_sanitization_and_control_char_rejection() {
+    on_every_backend("security_sanitize", async |store| {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path().canonicalize().expect("canon");
+        let wh = format!("file://{}", root.display());
+        let missing = format!("file://{}/missing_meta.json", root.display());
+
+        let bad_open_cases = [
+            ("trav_raw", "file:///warehouse/../../etc/passwd"),
+            ("trav_pct", "file:///warehouse/%2e%2e/%2e%2e/etc/passwd"),
+            ("trav_s3", "s3://bucket/a/../b/v1.metadata.json"),
+            ("missing_file", missing.as_str()),
+            ("empty_loc", ""),
+        ];
+        for (tbl, loc) in bad_open_cases {
+            store
+                .execute_sql(&format!(
+                    "INSERT INTO iceberg_tables (catalog_name, table_namespace, table_name, metadata_location, iceberg_type) \
+                     VALUES ('{CATALOG}', 'sec', '{tbl}', '{loc}', 'TABLE')"
+                ))
+                .await
+                .expect("insert bad open");
+            store
+                .register_table_owner(&TableOwner {
+                    table_fqn: format!("{CATALOG}.sec.{tbl}"),
+                    table_owner: "qdp-etl".into(),
+                    access_class: AccessClass::Open,
+                    pit_time_col: "available_at".into(),
+                    license_class: LicenseClass::SyntheticPublic,
+                })
+                .await
+                .expect("register open");
+        }
+        // 未就绪的 NULL metadata_location 受计量表：listTables 过滤，但 loadTable 必须 fail-closed 返 403 而非 404。
+        store
+            .execute_sql(&format!(
+                "INSERT INTO iceberg_tables (catalog_name, table_namespace, table_name, metadata_location, iceberg_type) \
+                 VALUES ('{CATALOG}', 'sec', 'null_metered', NULL, 'TABLE')"
+            ))
+            .await
+            .expect("insert null metered");
+        store
+            .register_table_owner(&TableOwner {
+                table_fqn: format!("{CATALOG}.sec.null_metered"),
+                table_owner: "qdp-etl".into(),
+                access_class: AccessClass::Metered,
+                pit_time_col: "available_at".into(),
+                license_class: LicenseClass::InternalResearchOnly,
+            })
+            .await
+            .expect("register metered");
+
+        let catalog = IcebergSqlCatalog::new(store.clone(), CATALOG, ObjectStoreResolver::new());
+        let srv = spawn_server(catalog.clone(), &wh).await;
+        let http = Client::new();
+        let base = &srv.base_url;
+
+        // 空/NULL metadata_location 记录不得出现在 listTables 中。
+        let (_, listed) = get_json(&http, &format!("{base}/v1/{PREFIX}/namespaces/sec/tables")).await;
+        let listed_names: Vec<&str> = listed["identifiers"]
+            .as_array()
+            .expect("arr")
+            .iter()
+            .map(|x| x["name"].as_str().expect("name"))
+            .collect();
+        assert!(!listed_names.contains(&"empty_loc"));
+        assert!(!listed_names.contains(&"null_metered"));
+
+        // 1. 路径遍历（含 file:// 折叠前与 %2e%2e）、缺失文件与空 metadata_location 统一返回脱敏 500。
+        let host_root = root.display().to_string();
+        for (tbl, _) in bad_open_cases {
+            let (st, body) = get_json(
+                &http,
+                &format!("{base}/v1/{PREFIX}/namespaces/sec/tables/{tbl}"),
+            )
+            .await;
+            assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "open {tbl}");
+            assert_eq!(
+                (&body["error"]["code"], &body["error"]["type"]),
+                (&json!(500), &json!("InternalServerError"))
+            );
+            let msg = body["error"]["message"].as_str().expect("msg");
+            for leaked in [host_root.as_str(), "/etc/passwd", "missing_meta.json", "os error", "s3://bucket"] {
+                assert!(!msg.contains(leaked), "leaked `{leaked}` in 500 msg: {msg}");
+            }
+        }
+        // NULL metadata_location 的 metered 表先经 fail-closed 权限门禁返 403。
+        let (st, m_err) = get_json(
+            &http,
+            &format!("{base}/v1/{PREFIX}/namespaces/sec/tables/null_metered"),
+        )
+        .await;
+        assert_eq!(
+            (st, m_err["error"]["type"].as_str()),
+            (StatusCode::FORBIDDEN, Some("AccessViaGateway"))
+        );
+
+        // 2. NUL (%00) 与控制字符 (%0A / %07) 在 SQLite 与 PG16 双后端一致返回 400 BadRequestException。
+        for bad_url in [
+            format!("{base}/v1/{PREFIX}/namespaces/sec%00bad"),
+            format!("{base}/v1/{PREFIX}/namespaces/sec%0Abad"),
+            format!("{base}/v1/{PREFIX}/namespaces/sec%07bad"),
+            format!("{base}/v1/{PREFIX}/namespaces/sec%00bad/tables"),
+            format!("{base}/v1/{PREFIX}/namespaces?parent=sec%00bad"),
+            format!("{base}/v1/{PREFIX}/namespaces?parent=sec%0Abad"),
+            format!("{base}/v1/{PREFIX}/namespaces/sec/tables/cal%00bad"),
+            format!("{base}/v1/{PREFIX}/namespaces/sec/tables/cal%0Abad"),
+            format!("{base}/v1/{PREFIX}/namespaces/sec/tables/cal%07bad"),
+        ] {
+            let (st, err) = get_json(&http, &bad_url).await;
+            assert_eq!(
+                (st, err["error"]["code"].as_u64(), err["error"]["type"].as_str()),
+                (StatusCode::BAD_REQUEST, Some(400), Some("BadRequestException")),
+                "url={bad_url} body={err}"
+            );
+        }
+
+        // 3. 空 prefix 配置时 /v1/config 的 endpoints 不含 {prefix} 且与实际无前缀路由一致。
+        let unprefixed = rest_catalog_router(catalog, RestCatalogConfig::new("", &wh, FLIGHT_EP));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let h = tokio::spawn(async move {
+            let _ = axum::serve(listener, unprefixed).await;
+        });
+        let (st, cfg) = get_json(&http, &format!("http://{addr}/v1/config")).await;
+        assert_eq!(st, StatusCode::OK);
+        let eps = cfg["endpoints"].as_array().expect("endpoints");
+        assert!(eps.iter().all(|e| !e.as_str().expect("ep").contains("{prefix}")));
+        let (st, ns_list) = get_json(&http, &format!("http://{addr}/v1/namespaces")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ns_list["namespaces"], json!([["sec"]]));
+        h.abort();
+    })
+    .await;
+}

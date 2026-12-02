@@ -30,6 +30,14 @@ const READ_ONLY_ENDPOINTS: [&str; 6] = [
     "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
     "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}",
 ];
+const READ_ONLY_ENDPOINTS_UNPREFIXED: [&str; 6] = [
+    "GET /v1/namespaces",
+    "GET /v1/namespaces/{namespace}",
+    "HEAD /v1/namespaces/{namespace}",
+    "GET /v1/namespaces/{namespace}/tables",
+    "GET /v1/namespaces/{namespace}/tables/{table}",
+    "HEAD /v1/namespaces/{namespace}/tables/{table}",
+];
 
 /// 只读 Iceberg REST Catalog 配置；仅含非敏感目录参数，绝不承载对象存储密钥。
 #[derive(Debug, Clone)]
@@ -85,15 +93,16 @@ impl RestError {
             format!("Namespace does not exist: {ns}"),
         )
     }
-    fn from_catalog(err: CatalogError) -> Self {
-        match err {
-            CatalogError::InvalidArgument(msg) => Self::bad_request(msg),
-            other => Self::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                other.to_string(),
-            ),
-        }
+    fn internal() -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalServerError",
+            "Catalog backend error.",
+        )
+    }
+    /// 服务端存储、数据库与元数据错误统一脱敏为固定 `500`，绝不透传宿主机路径或底层异常原文。
+    fn from_catalog(_err: CatalogError) -> Self {
+        Self::internal()
     }
 }
 
@@ -212,7 +221,12 @@ async fn get_config(State(state): State<RestState>) -> Json<Value> {
         defaults.insert("prefix", state.config.prefix.as_str());
         overrides.insert("prefix", state.config.prefix.as_str());
     }
-    Json(json!({ "defaults": defaults, "overrides": overrides, "endpoints": READ_ONLY_ENDPOINTS }))
+    let endpoints = if state.config.prefix.is_empty() {
+        READ_ONLY_ENDPOINTS_UNPREFIXED
+    } else {
+        READ_ONLY_ENDPOINTS
+    };
+    Json(json!({ "defaults": defaults, "overrides": overrides, "endpoints": endpoints }))
 }
 
 async fn list_namespaces(
@@ -291,10 +305,8 @@ async fn load_table(
     Path((raw_ns, raw_table)): Path<(String, String)>,
 ) -> Result<Json<LoadTableResponse>, RestError> {
     let ns = parse_namespace(&raw_ns)?;
-    if raw_table.trim().is_empty() || raw_table.contains(NS_SEP) {
-        return Err(RestError::bad_request(format!(
-            "invalid table name: `{raw_table}`"
-        )));
+    if raw_table.trim().is_empty() || raw_table.chars().any(char::is_control) {
+        return Err(RestError::bad_request("invalid table name"));
     }
     let ident = TableIdent::new(ns, raw_table);
     let entry = state
@@ -320,13 +332,16 @@ async fn load_table(
             endpoint: Some(ep.clone()),
         });
     }
+    let Some(metadata_location) = entry.metadata_location else {
+        return Err(RestError::internal());
+    };
     let metadata = state
         .catalog
-        .read_table_metadata(&entry.metadata_location)
+        .read_table_metadata(&metadata_location)
         .await
         .map_err(RestError::from_catalog)?;
     Ok(Json(LoadTableResponse {
-        metadata_location: entry.metadata_location,
+        metadata_location,
         metadata,
         config: BTreeMap::new(),
     }))
@@ -353,7 +368,10 @@ fn parse_namespace(raw: &str) -> Result<NamespaceIdent, RestError> {
         return Err(RestError::bad_request("namespace must not be empty"));
     }
     let parts: Vec<String> = raw.split(NS_SEP).map(str::to_owned).collect();
-    if parts.iter().any(|p| p.trim().is_empty() || p.contains('.')) {
+    if parts
+        .iter()
+        .any(|p| p.trim().is_empty() || p.contains('.') || p.chars().any(char::is_control))
+    {
         return Err(RestError::bad_request("invalid namespace segment"));
     }
     NamespaceIdent::from_vec(parts).map_err(|e| RestError::bad_request(e.to_string()))
