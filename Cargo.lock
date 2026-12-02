@@ -2481,6 +2481,19 @@ version = "0.1.0"
 [[package]]
 name = "qdp-catalog"
 version = "0.1.0"
+dependencies = [
+ "arrow",
+ "chrono",
+ "qdp-catalog",
+ "qdp-core",
+ "rust_decimal",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "qdp-causal-ir"
@@ -2494,13 +2507,12 @@ version = "0.1.0"
 name = "qdp-control"
 version = "0.1.0"
 dependencies = [
- "chrono",
+ "qdp-catalog",
  "qdp-core",
  "rust_decimal",
  "serde_json",
  "sqlx",
  "tempfile",
- "thiserror",
  "tokio",
  "uuid",
 ]

@@ -1,6 +1,7 @@
--- Quant Unity Catalog 0001（Embedded SQLite）：与 migrations/postgres/0001_unity_catalog.sql 逐表等价。
--- 类型映射（规格书第 1 节）：UUID/TIMESTAMPTZ -> TEXT（小写 UUID / RFC3339 UTC 微秒），JSONB -> TEXT，NUMERIC -> TEXT 定点串，BIGSERIAL -> INTEGER PRIMARY KEY AUTOINCREMENT。
-PRAGMA foreign_keys = ON;
+-- QDP 平台目录 0001（Embedded SQLite）：Iceberg JDBC 目录表 + 大数据底座治理表，零外键指向 migrations/quant_apps。
+-- 类型映射：UUID/TIMESTAMPTZ -> TEXT（小写 UUID / RFC3339 UTC 微秒），JSONB -> TEXT，NUMERIC -> TEXT 定点串。
+-- 权威依据：docs/adr/0002-big-data-lakehouse-first-architecture.md D1/D3/D4；SQLite 等价脚本见 migrations/platform/sqlite/。
+-- 由 qdp-catalog 的轻量迁移执行器以 `_qdp_platform_migrations` 独立记账。
 
 CREATE TABLE iceberg_tables (
     catalog_name               VARCHAR(255)  NOT NULL,
@@ -59,22 +60,7 @@ CREATE INDEX idx_inst_scd2_lookup ON instrument_master_scd2 (workspace_id, venue
 CREATE UNIQUE INDEX uq_inst_scd2_active_id ON instrument_master_scd2 (workspace_id, instrument_id) WHERE effective_to IS NULL;
 CREATE UNIQUE INDEX uq_inst_scd2_active_symbol ON instrument_master_scd2 (workspace_id, venue, symbol) WHERE effective_to IS NULL;
 
--- 2. 研究标的至执行标的折算映射表（如 ETF 代理信号映射至永续合约）
-CREATE TABLE instrument_mappings (
-    mapping_id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    workspace_id          TEXT           NOT NULL,
-    research_inst_id      BIGINT         NOT NULL,
-    exec_inst_id          BIGINT         NOT NULL,
-    conversion_mode       TEXT           NOT NULL CHECK (conversion_mode IN ('direct_1to1','notional_ratio','live_price_ratio','fixed_multiplier')),
-    fixed_multiplier      TEXT,
-    price_ratio_basis     TEXT,
-    effective_from        TEXT           NOT NULL,
-    effective_to          TEXT,
-    available_at          TEXT           NOT NULL,
-    UNIQUE (workspace_id, research_inst_id, exec_inst_id, effective_from)
-);
-
--- 3. BYOD 连接器注册与许可门禁表（严禁存储明文密钥，仅存 Secret 引用名）
+-- 2. BYOD 连接器注册与许可门禁表（严禁存储明文密钥，仅存 Secret 引用名）
 CREATE TABLE connector_registry (
     connector_id          TEXT PRIMARY KEY,
     workspace_id          TEXT        NOT NULL,
@@ -89,10 +75,21 @@ CREATE TABLE connector_registry (
     updated_at            TEXT        NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now') || '000Z')
 );
 
--- 4. 湖表唯一写者与法定 PIT 时间列注册表
+-- 3. 可扩展写入身份表：取代 owner 列的硬编码 CHECK；`external` 身份只能被授予 wap/ext/* 分支
+CREATE TABLE writer_identities (
+    writer_id             TEXT PRIMARY KEY,
+    kind                  TEXT        NOT NULL CHECK (kind IN ('internal','external')),
+    created_at            TEXT        NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now') || '000Z')
+);
+INSERT INTO writer_identities (writer_id, kind) VALUES
+    ('qdp-runner', 'internal'), ('qdp-worker', 'internal'), ('qdp-ingest', 'internal'),
+    ('qdp-etl', 'internal'), ('qdp-maintainer', 'internal');
+
+-- 4. 湖表唯一写者、三级访问分级与法定 PIT 时间列注册表
 CREATE TABLE catalog_table_owners (
     table_fqn             TEXT PRIMARY KEY,
-    table_owner           TEXT        NOT NULL CHECK (table_owner IN ('qdp-runner','qdp-worker')),
+    table_owner           TEXT        NOT NULL REFERENCES writer_identities(writer_id),
+    access_class          TEXT        NOT NULL DEFAULT 'metered' CHECK (access_class IN ('open','metered','protected')),
     pit_time_col          TEXT        NOT NULL DEFAULT 'available_at',
     license_class         TEXT        NOT NULL DEFAULT 'unknown',
     updated_at            TEXT        NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now') || '000Z')
@@ -131,29 +128,22 @@ CREATE TABLE bar_revisions (
     replayed_at           TEXT
 );
 
--- 7. 双层因果指标规格与 3 轴审计注册表
-CREATE TABLE indicator_specs (
-    spec_hash             CHAR(64) PRIMARY KEY,
-    workspace_id          TEXT        NOT NULL,
-    indicator_id          TEXT        NOT NULL,
-    version               INTEGER     NOT NULL,
-    tier                  TEXT        NOT NULL CHECK (tier IN ('L1_DSL','L2_RUST_UDF')),
-    lifecycle_state       TEXT        NOT NULL CHECK (lifecycle_state IN ('draft','registered','promoted','deprecated')),
-    nl_session_id         TEXT,
-    nl_prompt_raw         TEXT,
-    dsl_source            TEXT,
-    ast_json              TEXT,
-    udf_crate_ref         TEXT,
-    input_schema_json     TEXT        NOT NULL,
-    output_schema_json    TEXT        NOT NULL,
-    warmup_bars           INTEGER     NOT NULL CHECK (warmup_bars >= 0),
-    causal_audit_json     TEXT        NOT NULL,
-    target_table          TEXT,
+-- 7. 1 分钟对象存储 WAL 段索引（免 LIST 放大）；`committed_snapshot_id` 为空即尚未合并入湖的流尾
+CREATE TABLE stream_wal_segments (
+    table_fqn             TEXT        NOT NULL,
+    shard                 INTEGER     NOT NULL,
+    seq                   BIGINT      NOT NULL CHECK (seq >= 0),
+    object_path           TEXT        NOT NULL UNIQUE,
+    row_count             BIGINT      NOT NULL CHECK (row_count >= 0),
+    byte_size             BIGINT      NOT NULL CHECK (byte_size >= 0),
+    content_sha256        CHAR(64)    NOT NULL,
+    committed_snapshot_id BIGINT,
     created_at            TEXT        NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now') || '000Z'),
-    UNIQUE (workspace_id, indicator_id, version)
+    PRIMARY KEY (table_fqn, shard, seq)
 );
+CREATE INDEX idx_wal_pending ON stream_wal_segments (table_fqn, seq) WHERE committed_snapshot_id IS NULL;
 
--- 8. 端到端有向血缘边表
+-- 8. 端到端有向血缘边表；`valid_*_snapshot` 标注边在哪段 Iceberg 快照区间内成立
 CREATE TABLE lineage_edges (
     edge_id               INTEGER PRIMARY KEY AUTOINCREMENT,
     workspace_id          TEXT        NOT NULL,
@@ -163,56 +153,71 @@ CREATE TABLE lineage_edges (
     dst_id                TEXT        NOT NULL,
     relation              TEXT        NOT NULL,
     run_id                TEXT,
+    valid_from_snapshot   BIGINT,
+    valid_to_snapshot     BIGINT,
     metadata_json         TEXT        NOT NULL DEFAULT '{}',
     created_at            TEXT        NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now') || '000Z'),
     UNIQUE (workspace_id, src_kind, src_id, dst_kind, dst_id, relation)
 );
 CREATE INDEX idx_lineage_dst ON lineage_edges (workspace_id, dst_kind, dst_id);
 
--- 9. 哈希链试验账本查询加速索引表（权威真相源为 append-only 哈希链文件）
-CREATE TABLE trial_ledger_index (
-    entry_sha256          CHAR(64) PRIMARY KEY,
-    workspace_id          TEXT             NOT NULL,
-    family_id             TEXT             NOT NULL,
-    seq                   BIGINT           NOT NULL,
-    kind                  TEXT             NOT NULL,
-    candidate_id          TEXT,
-    verdict               TEXT             CHECK (verdict IS NULL OR verdict IN ('SURVIVOR','REDUNDANT_WITH_INCUMBENT','REJECTED')),
-    n_eff                 DOUBLE PRECISION,
-    lord_alpha_t          DOUBLE PRECISION,
-    lord_wealth_after     DOUBLE PRECISION,
-    receipt_digests_json  TEXT             NOT NULL DEFAULT '[]',
-    recorded_at           TEXT             NOT NULL
+-- 9. 湖表提交事件（TableCommitMetrics 的持久化形态，供新鲜度与审计查询）
+CREATE TABLE table_commit_events (
+    event_id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    table_fqn             TEXT        NOT NULL,
+    snapshot_id           BIGINT      NOT NULL,
+    parent_snapshot_id    BIGINT,
+    operation             TEXT        NOT NULL CHECK (operation IN ('append','overwrite','replace','delete')),
+    writer_id             TEXT        NOT NULL REFERENCES writer_identities(writer_id),
+    metadata_location     TEXT        NOT NULL,
+    added_rows            BIGINT      NOT NULL DEFAULT 0,
+    added_files           BIGINT      NOT NULL DEFAULT 0,
+    added_bytes           BIGINT      NOT NULL DEFAULT 0,
+    cas_attempts          INTEGER     NOT NULL DEFAULT 1,
+    committed_at          TEXT        NOT NULL,
+    UNIQUE (table_fqn, snapshot_id)
 );
+CREATE INDEX idx_commit_events_time ON table_commit_events (table_fqn, committed_at);
 
--- 10. 冻结策略晋级包与状态机表
-CREATE TABLE promotion_packages (
-    package_sha256        CHAR(64) PRIMARY KEY,
+-- 10. 唯一 append-only 哈希链访问/试验账本：每条 entry_sha256 覆盖 prev_sha256，UPDATE/DELETE 由触发器拒绝
+CREATE TABLE access_trial_ledger (
+    entry_sha256          CHAR(64) PRIMARY KEY,
+    prev_sha256           CHAR(64)    UNIQUE REFERENCES access_trial_ledger(entry_sha256),
     workspace_id          TEXT        NOT NULL,
-    package_id            TEXT        NOT NULL UNIQUE,
-    strategy_id           TEXT        NOT NULL,
-    strategy_code_sha256  CHAR(64)    NOT NULL,
-    config_sha256         CHAR(64)    NOT NULL,
-    indicator_hashes_json TEXT        NOT NULL,
-    trial_verdict_sha256  CHAR(64)    NOT NULL REFERENCES trial_ledger_index(entry_sha256),
-    lifecycle_stage       TEXT        NOT NULL CHECK (lifecycle_stage IN ('frozen','paper_sim','paper_venue','gate2_pending','live','halted','retired')),
-    offline_ed25519_sig   TEXT,
-    package_payload_json  TEXT        NOT NULL,
-    created_at            TEXT        NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now') || '000Z'),
+    family_id             TEXT        NOT NULL,
+    seq                   BIGINT      NOT NULL CHECK (seq >= 1),
+    kind                  TEXT        NOT NULL CHECK (kind IN ('read_receipt','evaluation','verdict')),
+    candidate_id          TEXT,
+    verdict               TEXT        CHECK (verdict IS NULL OR verdict IN ('SURVIVOR','REDUNDANT_WITH_INCUMBENT','REJECTED')),
+    payload_json          TEXT        NOT NULL DEFAULT '{}',
+    receipt_digests_json  TEXT        NOT NULL DEFAULT '[]',
+    recorded_at           TEXT        NOT NULL,
+    UNIQUE (workspace_id, family_id, seq)
+);
+CREATE TRIGGER trg_access_trial_ledger_no_update BEFORE UPDATE ON access_trial_ledger
+BEGIN SELECT RAISE(ABORT, 'access_trial_ledger is append-only'); END;
+CREATE TRIGGER trg_access_trial_ledger_no_delete BEFORE DELETE ON access_trial_ledger
+BEGIN SELECT RAISE(ABORT, 'access_trial_ledger is append-only'); END;
+
+-- 11. 日历感知调度与分区并行租约（lease_until 过期即可被其他 worker 原子接管）
+CREATE TABLE scheduler_schedules (
+    schedule_id           TEXT PRIMARY KEY,
+    dag_id                TEXT        NOT NULL,
+    cron_expr             TEXT        NOT NULL,
+    calendar_id           TEXT        NOT NULL,
+    enabled               BOOLEAN     NOT NULL DEFAULT TRUE,
+    next_fire_at          TEXT,
     updated_at            TEXT        NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now') || '000Z')
 );
-
--- 11. 单向降风险 KillOrder 审计表（严格单调 nonce 防重放）
-CREATE TABLE kill_orders_log (
-    nonce                 BIGINT PRIMARY KEY,
-    workspace_id          TEXT        NOT NULL,
-    target_scope          TEXT        NOT NULL,
-    action                TEXT        NOT NULL CHECK (action IN ('HALT_NEW','FLATTEN')),
-    signer_method         TEXT        NOT NULL CHECK (signer_method IN ('webauthn_passkey','offline_cli_ed25519')),
-    credential_id         TEXT        NOT NULL,
-    signature_b64         TEXT        NOT NULL,
-    issued_at             TEXT        NOT NULL,
-    expires_at            TEXT        NOT NULL,
-    ack_status            TEXT        NOT NULL DEFAULT 'PUBLISHED' CHECK (ack_status IN ('PUBLISHED','ACKED_BY_EXEC','EXPIRED','REJECTED')),
-    ack_at                TEXT
+CREATE TABLE scheduler_partitions (
+    schedule_id           TEXT        NOT NULL REFERENCES scheduler_schedules(schedule_id),
+    partition_key         TEXT        NOT NULL,
+    state                 TEXT        NOT NULL DEFAULT 'PENDING' CHECK (state IN ('PENDING','LEASED','SUCCEEDED','FAILED')),
+    attempt               INTEGER     NOT NULL DEFAULT 0,
+    lease_owner           TEXT,
+    lease_until           TEXT,
+    heartbeat_at          TEXT,
+    updated_at            TEXT        NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now') || '000Z'),
+    PRIMARY KEY (schedule_id, partition_key)
 );
+CREATE INDEX idx_sched_part_lease ON scheduler_partitions (state, lease_until);

@@ -4,8 +4,8 @@
 use std::str::FromStr;
 
 use qdp_control::catalog_store::{
-    ConnectorRegistration, InstrumentMapping, InstrumentVersion, KillOrder, LineageEdge,
-    LineageNode, TableOwner,
+    AccessClass, ConnectorRegistration, InstrumentMapping, InstrumentVersion, KillOrder,
+    LineageEdge, LineageNode, TableOwner,
 };
 use qdp_control::{CatalogError, UnityCatalogStore};
 use qdp_core::{InstrumentId, LicenseClass, TimestampUs};
@@ -102,7 +102,8 @@ fn aapl(id: i64, from: i64, available: i64, tick: &str) -> InstrumentVersion {
 async fn migrations_apply_cleanly_on_sqlite_and_postgres() {
     on_every_backend("migrations", async |s| {
         s.run_migrations().await.expect("re-running migrations is a no-op");
-        assert_eq!(count(s, "_sqlx_migrations").await, 1);
+        assert_eq!(count(s, "_qdp_platform_migrations").await, 1);
+        assert_eq!(count(s, "_qdp_quant_apps_migrations").await, 1);
         let (h, h2) = ("a".repeat(64), "b".repeat(64));
         let rows = [
             ("iceberg_tables", "(catalog_name, table_namespace, table_name, metadata_location, iceberg_type) \
@@ -126,7 +127,7 @@ async fn migrations_apply_cleanly_on_sqlite_and_postgres() {
               VALUES ('{h}', '{WS}', 'sma_20', 1, 'L1_DSL', 'registered', '{{}}', '{{}}', 20, '{{}}')")),
             ("lineage_edges", format!("(workspace_id, src_kind, src_id, dst_kind, dst_id, relation) \
               VALUES ('{WS}', 'table', 'qdp.bronze.bars_1m', 'indicator', '{h}', 'feeds')")),
-            ("trial_ledger_index", format!("(entry_sha256, workspace_id, family_id, seq, kind, verdict, recorded_at) \
+            ("access_trial_ledger", format!("(entry_sha256, workspace_id, family_id, seq, kind, verdict, recorded_at) \
               VALUES ('{h}', '{WS}', 'fam-1', 1, 'evaluation', 'SURVIVOR', {TS})")),
             ("promotion_packages", format!("(package_sha256, workspace_id, package_id, strategy_id, \
               strategy_code_sha256, config_sha256, indicator_hashes_json, trial_verdict_sha256, lifecycle_stage, \
@@ -482,6 +483,7 @@ async fn owners_connectors_and_mappings_respect_boundaries() {
         let owner = |who: &str| TableOwner {
             table_fqn: "qdp.silver.bars_1d".into(),
             table_owner: who.into(),
+            access_class: AccessClass::Protected,
             pit_time_col: "available_at".into(),
             license_class: LicenseClass::InternalResearchOnly,
         };
