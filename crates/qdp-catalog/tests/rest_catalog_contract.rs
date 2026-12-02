@@ -426,7 +426,8 @@ async fn metered_and_protected_tables_enforce_403_gateway_redirect_and_list_filt
         ] {
             seed_table(store, &root, &["research", "equities"], tbl, &rows, cls).await;
         }
-        // 重叠命名空间回归：无主表 (qdp.research.equities, ref_calendar) 不得借用 research.equities.ref_calendar 的 open 权限。
+        // 兼容 qdp-lake 唯一单段两段 FQN（silver.equity_bar_1d）与重叠多级命名空间防越权回归。
+        seed_table(store, &root, &["silver"], "equity_bar_1d", &rows, Some(("silver.equity_bar_1d", AccessClass::Open))).await;
         seed_table(store, &root, &["qdp", "research", "equities"], "ref_calendar", &rows, None).await;
 
         let open_cat = IcebergSqlCatalog::new(store.clone(), CATALOG, ObjectStoreResolver::new());
@@ -459,6 +460,8 @@ async fn metered_and_protected_tables_enforce_403_gateway_redirect_and_list_filt
         assert_eq!(overlap_list["identifiers"], json!([]));
         let (st, overlap_err) = get_json(&http, &format!("{base}/v1/{PREFIX}/namespaces/qdp%1Fresearch%1Fequities/tables/ref_calendar")).await;
         assert_eq!((st, overlap_err["error"]["type"].as_str()), (StatusCode::FORBIDDEN, Some("AccessViaGateway")));
+        let (st, _) = get_json(&http, &format!("{base}/v1/{PREFIX}/namespaces/silver/tables/equity_bar_1d")).await;
+        assert_eq!(st, StatusCode::OK);
 
         let py_script = r#"
 import json, sys

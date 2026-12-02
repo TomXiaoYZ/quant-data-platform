@@ -29,9 +29,22 @@ type Props = HashMap<String, String>;
 
 static SHARED_RESOLVER: LazyLock<ObjectStoreResolver> = LazyLock::new(ObjectStoreResolver::default);
 
+// 优先匹配规范三段 FQN（`catalog.namespace.table`）；仅在单段命名空间、表名不含 `.` 且跨目录唯一时，
+// 才兼容 `qdp-lake` 旧两段 `namespace.table` 登记，杜绝多级命名空间与三段规范 FQN 碰撞越权。
 const OWNER_JOIN: &str = "FROM iceberg_tables t \
-    LEFT JOIN catalog_table_owners o \
-      ON o.table_fqn = t.catalog_name || '.' || t.table_namespace || '.' || t.table_name";
+    LEFT JOIN catalog_table_owners o_full \
+      ON o_full.table_fqn = t.catalog_name || '.' || t.table_namespace || '.' || t.table_name \
+    LEFT JOIN catalog_table_owners o_short \
+      ON o_full.table_fqn IS NULL \
+     AND t.table_namespace NOT LIKE '%.%' \
+     AND t.table_name NOT LIKE '%.%' \
+     AND o_short.table_fqn = t.table_namespace || '.' || t.table_name \
+     AND NOT EXISTS ( \
+         SELECT 1 FROM iceberg_tables t2 \
+         WHERE t2.catalog_name <> t.catalog_name \
+           AND t2.table_namespace = t.table_namespace \
+           AND t2.table_name = t.table_name \
+     )";
 
 /// 按 `scheme://authority` 复用的只读 `object_store` 注册表，全仓保持单一对象存储栈。
 #[derive(Debug, Clone, Default)]
@@ -360,7 +373,7 @@ impl IcebergSqlCatalog {
         }
         let key = ns.as_ref().join(".");
         let sql = format!(
-            "SELECT t.table_name, o.access_class \
+            "SELECT t.table_name, COALESCE(o_full.access_class, o_short.access_class) \
              {OWNER_JOIN} WHERE t.catalog_name = $1 AND t.table_namespace = $2 \
              AND (t.iceberg_type IS NULL OR UPPER(t.iceberg_type) = 'TABLE') \
              ORDER BY t.table_name ASC"
@@ -387,7 +400,7 @@ impl IcebergSqlCatalog {
     ) -> Result<Option<CatalogTableEntry>, CatalogError> {
         let ns_key = table.namespace().as_ref().join(".");
         let sql = format!(
-            "SELECT t.metadata_location, o.access_class \
+            "SELECT t.metadata_location, COALESCE(o_full.access_class, o_short.access_class) \
              {OWNER_JOIN} WHERE t.catalog_name = $1 AND t.table_namespace = $2 \
              AND t.table_name = $3 AND (t.iceberg_type IS NULL OR UPPER(t.iceberg_type) = 'TABLE')"
         );
