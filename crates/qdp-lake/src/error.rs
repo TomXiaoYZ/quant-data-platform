@@ -34,6 +34,12 @@ pub enum LakeError {
     CommitConflict(String),
     #[error("table `{0}` already exists")]
     TableExists(String),
+    #[error("unsafe orphan retention {requested_secs}s is below minimum {min_secs}s")]
+    UnsafeRetention { requested_secs: u64, min_secs: u64 },
+    #[error("invalid maintenance path `{path}`: {reason}")]
+    InvalidPath { path: String, reason: String },
+    #[error(transparent)]
+    Catalog(#[from] qdp_catalog::CatalogError),
     #[error(transparent)]
     Sql(#[from] sqlx::Error),
     #[error(transparent)]

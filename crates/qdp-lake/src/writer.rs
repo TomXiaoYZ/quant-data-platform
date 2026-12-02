@@ -88,6 +88,24 @@ impl RollingPartitionedWriter {
         table: &TableMetadata,
         opts: &ParquetWriteOptions,
     ) -> Result<Self, LakeError> {
+        Self::try_new_inner(registry, table, opts, None)
+    }
+
+    pub(crate) fn try_new_with_sorting(
+        registry: &ObjectStoreRegistry,
+        table: &TableMetadata,
+        opts: &ParquetWriteOptions,
+        sorting: Option<Vec<(String, bool, bool)>>,
+    ) -> Result<Self, LakeError> {
+        Self::try_new_inner(registry, table, opts, sorting)
+    }
+
+    fn try_new_inner(
+        registry: &ObjectStoreRegistry,
+        table: &TableMetadata,
+        opts: &ParquetWriteOptions,
+        sorting: Option<Vec<(String, bool, bool)>>,
+    ) -> Result<Self, LakeError> {
         let schema = table.current_schema().clone();
         let arrow = arrow_schema(&schema)?;
         let spec = table.default_partition_spec().clone();
@@ -99,7 +117,7 @@ impl RollingPartitionedWriter {
                 )
             })
             .transpose()?;
-        let parquet = ParquetWriterBuilder::new(writer_properties(&arrow, opts)?, schema);
+        let parquet = ParquetWriterBuilder::new(writer_properties(&arrow, opts, sorting)?, schema);
         let prefix = uuid::Uuid::new_v4().to_string();
         let builder = RollingFileWriterBuilder::new(
             parquet,
@@ -225,6 +243,7 @@ pub async fn write_data_file(
 fn writer_properties(
     arrow: &SchemaRef,
     opts: &ParquetWriteOptions,
+    sorting_override: Option<Vec<(String, bool, bool)>>,
 ) -> Result<WriterProperties, LakeError> {
     let mut props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
@@ -242,18 +261,25 @@ fn writer_properties(
     for col in &opts.bloom_filter_columns {
         props = props.set_column_bloom_filter_enabled(leaf(col), true);
     }
-    if !opts.sort_columns.is_empty() {
+    let sort_specs: Vec<(String, bool, bool)> = sorting_override.unwrap_or_else(|| {
+        opts.sort_columns
+            .iter()
+            .map(|c| (c.clone(), false, true))
+            .collect()
+    });
+    if !sort_specs.is_empty() {
         let descr = ArrowSchemaConverter::new().convert(arrow)?;
         let leaves: Vec<String> = descr.columns().iter().map(|c| c.path().string()).collect();
-        let sorting = (opts.sort_columns.iter())
-            .map(|name| {
+        let sorting = sort_specs
+            .iter()
+            .map(|(name, descending, nulls_first)| {
                 let idx = leaves.iter().position(|l| l == name).ok_or_else(|| {
                     LakeError::InvalidBatch(format!("sort column `{name}` is not a leaf column"))
                 })?;
                 Ok(SortingColumn {
                     column_idx: idx as i32,
-                    descending: false,
-                    nulls_first: true,
+                    descending: *descending,
+                    nulls_first: *nulls_first,
                 })
             })
             .collect::<Result<Vec<_>, LakeError>>()?;
@@ -285,7 +311,7 @@ fn check_bitemporal(
 }
 
 /// Binds columns by name onto the table schema so field ids never depend on input order.
-fn rebind(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch, LakeError> {
+pub(crate) fn rebind(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch, LakeError> {
     let columns = (target.fields().iter())
         .map(|field| {
             let idx = batch.schema().index_of(field.name()).map_err(|_| {

@@ -5,12 +5,14 @@
 //! (write-audit-publish) and the full-jitter CAS loop.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use chrono::Utc;
 use iceberg::MetadataLocation;
 use iceberg::io::FileIO;
 use iceberg::spec::{
@@ -19,8 +21,10 @@ use iceberg::spec::{
     SnapshotReference, SnapshotRetention, SortOrder, Summary, TableMetadata, TableMetadataBuilder,
     Transform, Type, UnboundPartitionSpec,
 };
-use sqlx::AnyPool;
+use qdp_catalog::{CatalogDbConfig, CatalogPool, with_backend};
+use qdp_core::TimestampUs;
 
+use crate::maintenance::LakeMaintainer;
 use crate::{LakeError, ObjectStoreRegistry, manifest_entries, manifest_files};
 
 /// CAS retries after the first attempt; only pure pointer races are retried.
@@ -41,12 +45,15 @@ pub fn full_jitter_backoff(draw: u64, retry: u32) -> Duration {
 const CAS_SQL: &str = "UPDATE iceberg_tables SET metadata_location = $1, previous_metadata_location = $2 \
      WHERE catalog_name = $3 AND table_namespace = $4 AND table_name = $5 AND metadata_location = $2";
 
-/// Process identity checked against `catalog_table_owners.table_owner`.
+/// Process identity checked against `catalog_table_owners.table_owner` and `writer_identities`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriterRole {
     Runner,
     Worker,
     Control,
+    Ingest,
+    Etl,
+    Maintainer,
 }
 
 impl WriterRole {
@@ -55,6 +62,9 @@ impl WriterRole {
             Self::Runner => "qdp-runner",
             Self::Worker => "qdp-worker",
             Self::Control => "qdp-control",
+            Self::Ingest => "qdp-ingest",
+            Self::Etl => "qdp-etl",
+            Self::Maintainer => "qdp-maintainer",
         }
     }
 }
@@ -177,12 +187,24 @@ pub trait LakeCommitter: Send + Sync {
     ) -> Result<CommittedSnapshot, LakeError>;
 }
 
-/// Committer backed by SQLite or PostgreSQL through `sqlx::AnyPool`.
+/// Structured payload recorded into `table_commit_events` after a snapshot-creating CAS succeeds.
 #[derive(Debug, Clone)]
+pub(crate) struct CommitEvent {
+    pub snapshot_id: i64,
+    pub parent_snapshot_id: Option<i64>,
+    pub operation: &'static str,
+    pub added_rows: i64,
+    pub added_files: i64,
+    pub added_bytes: i64,
+}
+
+/// Committer backed by SQLite or PostgreSQL through `qdp-catalog`'s [`CatalogPool`].
+#[derive(Clone)]
 pub struct SqlLakeCommitter {
-    pool: AnyPool,
+    pool: CatalogPool,
     catalog_name: String,
     warehouse: String,
+    registry: ObjectStoreRegistry,
     file_io: FileIO,
     /// Backoff draw counter shared by clones; seeded randomly unless `with_backoff_seed` is used.
     jitter: Arc<AtomicU64>,
@@ -195,14 +217,22 @@ impl SqlLakeCommitter {
         catalog_name: &str,
         warehouse: &str,
     ) -> Result<Self, LakeError> {
-        sqlx::any::install_default_drivers();
-        Ok(Self {
-            pool: AnyPool::connect(database_url).await?,
+        let pool = CatalogDbConfig::new(database_url).connect().await?;
+        Ok(Self::from_pool(pool, catalog_name, warehouse))
+    }
+
+    /// Reuses an existing `qdp-catalog` connection pool with the process-wide `ObjectStoreRegistry`.
+    pub fn from_pool(pool: CatalogPool, catalog_name: &str, warehouse: &str) -> Self {
+        let registry = ObjectStoreRegistry::shared();
+        let file_io = registry.file_io();
+        Self {
+            pool,
             catalog_name: catalog_name.to_owned(),
             warehouse: warehouse.trim_end_matches('/').to_owned(),
-            file_io: ObjectStoreRegistry::shared().file_io(),
+            registry,
+            file_io,
             jitter: Arc::new(AtomicU64::new(uuid::Uuid::new_v4().as_u64_pair().0)),
-        })
+        }
     }
 
     /// Makes the retry delays reproducible: the n-th backoff draws `full_jitter_backoff(seed + n, ..)`.
@@ -213,8 +243,12 @@ impl SqlLakeCommitter {
         }
     }
 
-    pub fn pool(&self) -> &AnyPool {
+    pub fn pool(&self) -> &CatalogPool {
         &self.pool
+    }
+
+    pub fn registry(&self) -> &ObjectStoreRegistry {
+        &self.registry
     }
 
     /// The pooled `object_store`-backed I/O every metadata, manifest and data file goes through.
@@ -222,20 +256,50 @@ impl SqlLakeCommitter {
         &self.file_io
     }
 
-    async fn authorize(&self, role: WriterRole, table_fqn: &str) -> Result<(), LakeError> {
-        let owner: Option<String> =
+    /// Returns the maintenance engine bound to this committer and its catalog pool.
+    pub fn maintainer(&self) -> LakeMaintainer {
+        LakeMaintainer::new(self.clone())
+    }
+
+    pub async fn close(&self) {
+        with_backend!(self, |pool| { pool.close().await });
+    }
+
+    pub(crate) async fn authorize(
+        &self,
+        role: WriterRole,
+        table_fqn: &str,
+        allow_maintainer: bool,
+    ) -> Result<(), LakeError> {
+        let owner: Option<String> = with_backend!(self, |pool| {
             sqlx::query_scalar("SELECT table_owner FROM catalog_table_owners WHERE table_fqn = $1")
                 .bind(table_fqn)
-                .fetch_optional(&self.pool)
-                .await?;
-        if owner.as_deref() == Some(role.as_str()) {
-            Ok(())
-        } else {
-            Err(LakeError::UnauthorizedWriter {
-                table: table_fqn.to_owned(),
-                role: role.as_str().to_owned(),
-            })
+                .fetch_optional(pool)
+                .await?
+        });
+        let denied = || LakeError::UnauthorizedWriter {
+            table: table_fqn.to_owned(),
+            role: role.as_str().to_owned(),
+        };
+        let owner = owner.ok_or_else(denied)?;
+        if owner == role.as_str() {
+            return Ok(());
         }
+        if allow_maintainer && role == WriterRole::Maintainer {
+            let active: Option<String> = with_backend!(self, |pool| {
+                sqlx::query_scalar(
+                    "SELECT writer_id FROM writer_identities \
+                     WHERE writer_id = $1 AND kind = 'internal'",
+                )
+                .bind(role.as_str())
+                .fetch_optional(pool)
+                .await?
+            });
+            if active.is_some() {
+                return Ok(());
+            }
+        }
+        Err(denied())
     }
 
     /// Registers a new empty table via `INSERT ... ON CONFLICT DO NOTHING`; returns its metadata URI.
@@ -247,25 +311,49 @@ impl SqlLakeCommitter {
         partition: &[(&str, Transform)],
         properties: BTreeMap<String, String>,
     ) -> Result<String, LakeError> {
-        self.authorize(caller_role, table_fqn).await?;
+        self.create_table_with_sort_order(
+            caller_role,
+            table_fqn,
+            schema,
+            partition,
+            SortOrder::unsorted_order(),
+            properties,
+        )
+        .await
+    }
+
+    /// Registers a new empty table declaring a default [`SortOrder`]; returns its metadata URI.
+    pub async fn create_table_with_sort_order(
+        &self,
+        caller_role: WriterRole,
+        table_fqn: &str,
+        schema: Schema,
+        partition: &[(&str, Transform)],
+        sort_order: SortOrder,
+        properties: BTreeMap<String, String>,
+    ) -> Result<String, LakeError> {
+        self.authorize(caller_role, table_fqn, false).await?;
         let (ns, name) = split_fqn(table_fqn);
         let location = format!("{}/{ns}/{name}", self.warehouse);
-        let meta = table_metadata(location, schema, partition, properties)?;
+        let meta =
+            table_metadata_with_sort_order(location, schema, partition, sort_order, properties)?;
         let metadata_location = MetadataLocation::try_new_with_metadata(&meta)?;
         meta.write_to(&self.file_io, &metadata_location).await?;
         let metadata_location = metadata_location.to_string();
-        let inserted = sqlx::query(
-            "INSERT INTO iceberg_tables (catalog_name, table_namespace, table_name, metadata_location, \
-             previous_metadata_location, iceberg_type) VALUES ($1, $2, $3, $4, NULL, 'TABLE') \
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(&self.catalog_name)
-        .bind(ns)
-        .bind(name)
-        .bind(&metadata_location)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
+        let inserted = with_backend!(self, |pool| {
+            sqlx::query(
+                "INSERT INTO iceberg_tables (catalog_name, table_namespace, table_name, metadata_location, \
+                 previous_metadata_location, iceberg_type) VALUES ($1, $2, $3, $4, NULL, 'TABLE') \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(&self.catalog_name)
+            .bind(ns)
+            .bind(name)
+            .bind(&metadata_location)
+            .execute(pool)
+            .await?
+            .rows_affected()
+        });
         if inserted == 0 {
             return Err(LakeError::TableExists(table_fqn.to_owned()));
         }
@@ -275,17 +363,109 @@ impl SqlLakeCommitter {
     /// Current catalog pointer and the metadata it references.
     pub async fn load_table(&self, table_fqn: &str) -> Result<(String, TableMetadata), LakeError> {
         let (ns, name) = split_fqn(table_fqn);
-        let location: String = sqlx::query_scalar(
-            "SELECT metadata_location FROM iceberg_tables \
-             WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3",
-        )
-        .bind(&self.catalog_name)
-        .bind(ns)
-        .bind(name)
-        .fetch_one(&self.pool)
-        .await?;
+        let location: String = with_backend!(self, |pool| {
+            sqlx::query_scalar(
+                "SELECT metadata_location FROM iceberg_tables \
+                 WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3",
+            )
+            .bind(&self.catalog_name)
+            .bind(ns)
+            .bind(name)
+            .fetch_one(pool)
+            .await?
+        });
         let meta = TableMetadata::read_from(&self.file_io, &location).await?;
         Ok((location, meta))
+    }
+
+    pub(crate) async fn record_commit_event(
+        &self,
+        table_fqn: &str,
+        writer_id: &str,
+        metadata_location: &str,
+        attempts: u32,
+        ev: &CommitEvent,
+    ) -> Result<(), LakeError> {
+        let committed_at = TimestampUs::from_datetime_utc(Utc::now());
+        with_backend!(self, |pool, c| {
+            sqlx::query(
+                "INSERT INTO table_commit_events (table_fqn, snapshot_id, parent_snapshot_id, \
+                 operation, writer_id, metadata_location, added_rows, added_files, added_bytes, \
+                 cas_attempts, committed_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+                 ON CONFLICT (table_fqn, snapshot_id) DO NOTHING",
+            )
+            .bind(table_fqn)
+            .bind(ev.snapshot_id)
+            .bind(ev.parent_snapshot_id)
+            .bind(ev.operation)
+            .bind(writer_id)
+            .bind(metadata_location)
+            .bind(ev.added_rows)
+            .bind(ev.added_files)
+            .bind(ev.added_bytes)
+            .bind(attempts as i32)
+            .bind(c::ts(committed_at)?)
+            .execute(pool)
+            .await?;
+        });
+        Ok(())
+    }
+
+    /// Runs the full-jitter CAS loop for a table metadata update and optional `table_commit_events` row.
+    pub(crate) async fn commit_cas<F, Fut, T>(
+        &self,
+        caller_role: WriterRole,
+        table_fqn: &str,
+        mut build_next: F,
+    ) -> Result<Option<(String, u32, T)>, LakeError>
+    where
+        F: FnMut(TableMetadata, String) -> Fut,
+        Fut: Future<Output = Result<Option<(TableMetadata, Option<CommitEvent>, T)>, LakeError>>,
+    {
+        let (ns, name) = split_fqn(table_fqn);
+        for attempt in 0..=MAX_CAS_RETRIES {
+            let (base_location, base) = self.load_table(table_fqn).await?;
+            let Some((next, event, payload)) = build_next(base, base_location.clone()).await?
+            else {
+                return Ok(None);
+            };
+            // The version derives from the current pointer, so it rises even after the log is trimmed.
+            let location = MetadataLocation::from_str(&base_location)?
+                .try_with_new_metadata(&next)?
+                .with_next_version();
+            next.write_to(&self.file_io, &location).await?;
+            let metadata_location = location.to_string();
+            let swapped = with_backend!(self, |pool| {
+                sqlx::query(CAS_SQL)
+                    .bind(&metadata_location)
+                    .bind(&base_location)
+                    .bind(&self.catalog_name)
+                    .bind(ns)
+                    .bind(name)
+                    .execute(pool)
+                    .await?
+                    .rows_affected()
+            });
+            if swapped == 1 {
+                if let Some(ev) = &event {
+                    self.record_commit_event(
+                        table_fqn,
+                        caller_role.as_str(),
+                        &metadata_location,
+                        attempt + 1,
+                        ev,
+                    )
+                    .await?;
+                }
+                return Ok(Some((metadata_location, attempt + 1, payload)));
+            }
+            if attempt < MAX_CAS_RETRIES {
+                let draw = self.jitter.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(full_jitter_backoff(draw, attempt)).await;
+            }
+        }
+        Err(LakeError::CommitConflict(table_fqn.to_owned()))
     }
 
     /// Builds the next metadata version for `op` on top of `base` (pure apart from new files).
@@ -294,15 +474,15 @@ impl SqlLakeCommitter {
         base: TableMetadata,
         base_location: &str,
         op: &CommitOp,
-    ) -> Result<TableMetadata, LakeError> {
-        let snapshot_id = (uuid::Uuid::new_v4().as_u64_pair().0 & i64::MAX as u64) as i64;
+    ) -> Result<(TableMetadata, Option<CommitEvent>), LakeError> {
+        let snapshot_id = new_snapshot_id();
         let builder = |meta: TableMetadata| meta.into_builder(Some(base_location.to_owned()));
         let head_of = |branch: &str| base.snapshot_for_ref(branch).cloned();
         let refs = refs(&base)?;
         if let Some(branch) = op.data_branch() {
             writable_branch(&refs, branch)?;
         }
-        let (branch, patch, snapshot) = match op {
+        let (branch, patch, snapshot, event) = match op {
             CommitOp::FastAppend {
                 branch,
                 added_files,
@@ -321,7 +501,8 @@ impl SqlLakeCommitter {
                         summary,
                     )
                     .await?;
-                (branch, Some(properties_patch), snap)
+                let ev = commit_event(&snap, "append", added_files);
+                (branch, Some(properties_patch), snap, ev)
             }
             CommitOp::OverwritePartitions {
                 branch,
@@ -351,7 +532,8 @@ impl SqlLakeCommitter {
                         summary,
                     )
                     .await?;
-                (branch, Some(properties_patch), snap)
+                let ev = commit_event(&snap, "overwrite", replacement_files);
+                (branch, Some(properties_patch), snap, ev)
             }
             CommitOp::ReplaceFiles {
                 branch,
@@ -394,7 +576,8 @@ impl SqlLakeCommitter {
                         summary,
                     )
                     .await?;
-                (branch, None, snap)
+                let ev = commit_event(&snap, "replace", files_to_add);
+                (branch, None, snap, ev)
             }
             CommitOp::SetSnapshotTag {
                 tag_name,
@@ -410,7 +593,10 @@ impl SqlLakeCommitter {
                     max_ref_age_ms: Some(*max_ref_age_ms),
                 };
                 let tag = SnapshotReference::new(*snapshot_id, retention);
-                return Ok(builder(base).set_ref(tag_name, tag)?.build()?.metadata);
+                return Ok((
+                    builder(base).set_ref(tag_name, tag)?.build()?.metadata,
+                    None,
+                ));
             }
             CommitOp::RollbackMainToSnapshot {
                 expected_current_snapshot_id,
@@ -425,7 +611,10 @@ impl SqlLakeCommitter {
                 require_snapshot(&base, *target_snapshot_id)?;
                 let retention = retention_of(&refs, MAIN_BRANCH);
                 let main = SnapshotReference::new(*target_snapshot_id, retention);
-                return Ok(builder(base).set_ref(MAIN_BRANCH, main)?.build()?.metadata);
+                return Ok((
+                    builder(base).set_ref(MAIN_BRANCH, main)?.build()?.metadata,
+                    None,
+                ));
             }
             CommitOp::CreateBranch {
                 branch,
@@ -437,7 +626,7 @@ impl SqlLakeCommitter {
                 require_snapshot(&base, *snapshot_id)?;
                 let retention = SnapshotRetention::branch(None, None, None);
                 let new = SnapshotReference::new(*snapshot_id, retention);
-                return Ok(builder(base).set_ref(branch, new)?.build()?.metadata);
+                return Ok((builder(base).set_ref(branch, new)?.build()?.metadata, None));
             }
             CommitOp::FastForwardBranch { target, source } => {
                 writable_branch(&refs, target)?;
@@ -456,7 +645,10 @@ impl SqlLakeCommitter {
                     });
                 }
                 let moved = SnapshotReference::new(to, retention_of(&refs, target));
-                return Ok(builder(base).set_ref(target, moved)?.build()?.metadata);
+                return Ok((
+                    builder(base).set_ref(target, moved)?.build()?.metadata,
+                    None,
+                ));
             }
             CommitOp::DropBranch { branch } => {
                 writable_branch(&refs, branch)?;
@@ -466,17 +658,18 @@ impl SqlLakeCommitter {
                 if !refs.contains_key(branch) {
                     return Err(LakeError::RefNotFound(branch.clone()));
                 }
-                return Ok(builder(base).remove_ref(branch).build()?.metadata);
+                return Ok((builder(base).remove_ref(branch).build()?.metadata, None));
             }
         };
         let mut next = builder(base);
         if let Some(patch) = patch.filter(|p| !p.is_empty()) {
             next = next.set_properties(patch.clone().into_iter().collect())?;
         }
-        Ok(next
+        let meta = next
             .set_branch_snapshot(snapshot, branch)?
             .build()?
-            .metadata)
+            .metadata;
+        Ok((meta, Some(event)))
     }
 
     /// Fails if any snapshot after `from` (the whole lineage when `None`) up to `head` added or
@@ -524,7 +717,7 @@ impl SqlLakeCommitter {
     }
 
     /// Branch-head manifests with their non-DELETED entries, read before anything is written.
-    async fn live_manifests(
+    pub(crate) async fn live_manifests(
         &self,
         head: Option<&Snapshot>,
     ) -> Result<Vec<(ManifestFile, Vec<Arc<ManifestEntry>>)>, LakeError> {
@@ -572,7 +765,7 @@ impl SqlLakeCommitter {
         Ok((manifests, deleted))
     }
 
-    fn manifest_writer(
+    pub(crate) fn manifest_writer(
         &self,
         meta: &TableMetadata,
         snapshot_id: i64,
@@ -595,7 +788,7 @@ impl SqlLakeCommitter {
     }
 
     /// Writes the ADDED manifest (default spec) plus the manifest list; returns the child of `head`.
-    async fn snapshot(
+    pub(crate) async fn snapshot(
         &self,
         meta: &TableMetadata,
         head: Option<&Snapshot>,
@@ -675,41 +868,26 @@ impl LakeCommitter for SqlLakeCommitter {
         table_fqn: &str,
         op: CommitOp,
     ) -> Result<CommittedSnapshot, LakeError> {
-        self.authorize(caller_role, table_fqn).await?;
-        let (ns, name) = split_fqn(table_fqn);
-        let branch = op.reported_branch();
-        for attempt in 0..=MAX_CAS_RETRIES {
-            // Every attempt re-reads the latest pointer and rebuilds manifests on top of it.
-            let (base_location, base) = self.load_table(table_fqn).await?;
-            let next = self.apply(base, &base_location, &op).await?;
-            // The version derives from the current pointer, so it rises even after the log is trimmed.
-            let location = MetadataLocation::from_str(&base_location)?
-                .try_with_new_metadata(&next)?
-                .with_next_version();
-            next.write_to(&self.file_io, &location).await?;
-            let metadata_location = location.to_string();
-            let swapped = sqlx::query(CAS_SQL)
-                .bind(&metadata_location)
-                .bind(&base_location)
-                .bind(&self.catalog_name)
-                .bind(ns)
-                .bind(name)
-                .execute(&self.pool)
-                .await?
-                .rows_affected();
-            if swapped == 1 {
-                return Ok(CommittedSnapshot {
-                    metadata_location,
-                    snapshot_id: next.snapshot_for_ref(branch).map(|s| s.snapshot_id()),
-                    attempts: attempt + 1,
-                });
-            }
-            if attempt < MAX_CAS_RETRIES {
-                let draw = self.jitter.fetch_add(1, Ordering::Relaxed);
-                tokio::time::sleep(full_jitter_backoff(draw, attempt)).await;
-            }
-        }
-        Err(LakeError::CommitConflict(table_fqn.to_owned()))
+        let allow_maint = matches!(op, CommitOp::ReplaceFiles { .. });
+        self.authorize(caller_role, table_fqn, allow_maint).await?;
+        let branch = op.reported_branch().to_owned();
+        let (metadata_location, attempts, snapshot_id) = self
+            .commit_cas(caller_role, table_fqn, |base, base_location| {
+                let op = op.clone();
+                let branch = branch.clone();
+                async move {
+                    let (next, event) = self.apply(base, &base_location, &op).await?;
+                    let snap = next.snapshot_for_ref(&branch).map(|s| s.snapshot_id());
+                    Ok(Some((next, event, snap)))
+                }
+            })
+            .await?
+            .ok_or_else(|| LakeError::CommitConflict(table_fqn.to_owned()))?;
+        Ok(CommittedSnapshot {
+            metadata_location,
+            snapshot_id,
+            attempts,
+        })
     }
 }
 
@@ -761,6 +939,41 @@ pub fn table_metadata(
     Ok(builder.build()?.metadata)
 }
 
+/// Fresh v2 metadata with hidden partition transforms and an explicit default [`SortOrder`].
+pub fn table_metadata_with_sort_order(
+    location: String,
+    schema: Schema,
+    partition: &[(&str, Transform)],
+    sort_order: SortOrder,
+    properties: BTreeMap<String, String>,
+) -> Result<TableMetadata, LakeError> {
+    let meta = table_metadata(location, schema, partition, properties)?;
+    if sort_order.is_unsorted() {
+        return Ok(meta);
+    }
+    Ok(meta
+        .into_builder(None)
+        .add_sort_order(sort_order)?
+        .set_default_sort_order(-1)?
+        .build()?
+        .metadata)
+}
+
+pub(crate) fn new_snapshot_id() -> i64 {
+    (uuid::Uuid::new_v4().as_u64_pair().0 & i64::MAX as u64) as i64
+}
+
+fn commit_event(snap: &Snapshot, operation: &'static str, added: &[DataFile]) -> CommitEvent {
+    CommitEvent {
+        snapshot_id: snap.snapshot_id(),
+        parent_snapshot_id: snap.parent_snapshot_id(),
+        operation,
+        added_rows: added.iter().map(DataFile::record_count).sum::<u64>() as i64,
+        added_files: added.len() as i64,
+        added_bytes: added.iter().map(DataFile::file_size_in_bytes).sum::<u64>() as i64,
+    }
+}
+
 fn split_fqn(table_fqn: &str) -> (&str, &str) {
     table_fqn.rsplit_once('.').unwrap_or(("", table_fqn))
 }
@@ -773,7 +986,7 @@ fn require_snapshot(meta: &TableMetadata, id: i64) -> Result<(), LakeError> {
 }
 
 /// `head` and its ancestors, newest first; bounded so corrupt parent cycles terminate.
-fn lineage(meta: &TableMetadata, head: Option<i64>) -> impl Iterator<Item = &Snapshot> {
+pub(crate) fn lineage(meta: &TableMetadata, head: Option<i64>) -> impl Iterator<Item = &Snapshot> {
     let parent = |s: &&Snapshot| {
         meta.snapshot_by_id(s.parent_snapshot_id()?)
             .map(AsRef::as_ref)
@@ -785,13 +998,16 @@ fn lineage(meta: &TableMetadata, head: Option<i64>) -> impl Iterator<Item = &Sna
 }
 
 /// All refs of `meta`; iceberg 0.11 exposes them only through the serialised metadata.
-fn refs(meta: &TableMetadata) -> Result<HashMap<String, SnapshotReference>, LakeError> {
+pub(crate) fn refs(meta: &TableMetadata) -> Result<HashMap<String, SnapshotReference>, LakeError> {
     let mut json = serde_json::to_value(meta)?;
     Ok(serde_json::from_value(json["refs"].take())?)
 }
 
 /// Boundary check: snapshots and branch moves need a non-empty name that is not a tag.
-fn writable_branch(refs: &HashMap<String, SnapshotReference>, name: &str) -> Result<(), LakeError> {
+pub(crate) fn writable_branch(
+    refs: &HashMap<String, SnapshotReference>,
+    name: &str,
+) -> Result<(), LakeError> {
     if name.is_empty() || refs.get(name).is_some_and(|r| !r.is_branch()) {
         return Err(LakeError::InvalidRefName(name.to_owned()));
     }
@@ -806,7 +1022,7 @@ fn retention_of(refs: &HashMap<String, SnapshotReference>, name: &str) -> Snapsh
 }
 
 /// Branch-head manifests minus DELETED-only ones, which belong solely to the snapshot that wrote them.
-async fn current_manifests(
+pub(crate) async fn current_manifests(
     file_io: &FileIO,
     head: Option<&Snapshot>,
 ) -> Result<Vec<ManifestFile>, LakeError> {
