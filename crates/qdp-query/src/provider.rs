@@ -330,7 +330,7 @@ impl PhysicalExpr for ReconcileExpr {
     fn with_new_children(self: Arc<Self>, ch: Vec<PExpr>) -> DfResult<PExpr> {
         let [c]: [PExpr; 1] = ch
             .try_into()
-            .map_err(|_| DfErr::Internal("bad children".into()))?;
+            .map_err(|_| DfErr::Internal("bad child".into()))?;
         Ok(Arc::new(Self(c, Arc::clone(&self.1))))
     }
     fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -338,9 +338,8 @@ impl PhysicalExpr for ReconcileExpr {
     }
 }
 fn dn<T: 'static>(a: &ArrayRef) -> DfResult<&T> {
-    a.as_any()
-        .downcast_ref()
-        .ok_or_else(|| DfErr::Internal("array type mismatch".into()))
+    let e = || DfErr::Internal("array type mismatch".into());
+    a.as_any().downcast_ref().ok_or_else(e)
 }
 fn rec_list<O: OffsetSizeTrait>(a: &ArrayRef, df: &FieldRef) -> DfResult<ArrayRef> {
     let la = dn::<GenericListArray<O>>(a)?;
@@ -354,9 +353,11 @@ fn reconcile_array(arr: &ArrayRef, target: &DT) -> DfResult<ArrayRef> {
         (t, s) if t == s => Ok(Arc::clone(arr)),
         (DT::Struct(df), DT::Struct(sf)) => {
             let sa = dn::<StructArray>(arr)?;
-            let it = sf.iter().enumerate();
-            let by_id: HashMap<i32, usize> =
-                it.filter_map(|(i, f)| fid(f).map(|id| (id, i))).collect();
+            let by_id: HashMap<_, _> = sf
+                .iter()
+                .enumerate()
+                .filter_map(|(i, f)| Some((fid(f)?, i)))
+                .collect();
             let mut kids = Vec::with_capacity(df.len());
             for d in df {
                 let idx = match (fid(d), by_id.is_empty()) {
@@ -557,12 +558,8 @@ impl TableProvider for IcebergTableProvider {
             return Ok(Arc::new(EmptyExec::new(s)));
         }
         let dfs = DFSchema::try_from(Arc::clone(&self.5))?;
-        let pred = filters
-            .iter()
-            .cloned()
-            .reduce(and)
-            .map(|e| st.create_physical_expr(e, &dfs))
-            .transpose()?;
+        let f = filters.iter().cloned().reduce(and);
+        let pred = f.map(|e| st.create_physical_expr(e, &dfs)).transpose()?;
         let fs: Vec<_> = files
             .iter()
             .map(|d| (d.file_path(), d.file_size_in_bytes()))
@@ -783,14 +780,13 @@ pub fn data_file_may_match(df: &DataFile, sp: Option<&PSpec>, s: &IceSchema, fs:
         m.get(&id)
             .and_then(|d| prim_to_sv(Some(d.data_type()), d.literal()))
     };
+    let (vcs, ncs) = (df.value_counts(), df.null_value_counts());
     for f in s.as_struct().fields() {
         let (lo, hi) = (st(df.lower_bounds(), f.id), st(df.upper_bounds(), f.id));
-        let ns = df.null_value_counts().get(&f.id).copied();
-        let vs = df
-            .value_counts()
-            .get(&f.id)
-            .copied()
-            .unwrap_or(df.record_count());
+        let (ns, vs) = (
+            ncs.get(&f.id).copied(),
+            vcs.get(&f.id).copied().unwrap_or(df.record_count()),
+        );
         let all_n = ns.is_some_and(|n| vs > 0 && n >= vs);
         let fp = matches!(*f.field_type, Type::Primitive(PT::Float | PT::Double));
         let nan = fp && df.nan_value_counts().get(&f.id).is_none_or(|&n| n > 0);
@@ -799,10 +795,10 @@ pub fn data_file_may_match(df: &DataFile, sp: Option<&PSpec>, s: &IceSchema, fs:
             map.insert(f.name.clone(), b);
         }
     }
-    for (pf, pv) in sp
+    let parts = sp
         .into_iter()
-        .flat_map(|p| p.fields().iter().zip(df.partition().fields()))
-    {
+        .flat_map(|p| p.fields().iter().zip(df.partition().fields()));
+    for (pf, pv) in parts {
         let Some((name, pt)) = part_src(pf, s) else {
             continue;
         };

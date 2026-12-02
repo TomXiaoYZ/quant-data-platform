@@ -522,7 +522,7 @@ async fn asof_sort_merge_exec_matches_window_oracle_and_spills_under_64mb() {
 
     // Unsorted multi-symbol edge cases: equal ts, missing, duplicate right ts, unmatched symbols.
     let ls = Arc::new(ArrowSchema::new(vec![
-        Field::new("symbol", DataType::Utf8, false),
+        Field::new("symbol", DataType::Utf8, true),
         Field::new("trade_id", DataType::Int64, false),
         Field::new(
             "event_time",
@@ -531,7 +531,7 @@ async fn asof_sort_merge_exec_matches_window_oracle_and_spills_under_64mb() {
         ),
     ]));
     let rs = Arc::new(ArrowSchema::new(vec![
-        Field::new("symbol", DataType::Utf8, false),
+        Field::new("symbol", DataType::Utf8, true),
         Field::new(
             "quote_time",
             DataType::Timestamp(TimeUnit::Microsecond, None),
@@ -540,31 +540,29 @@ async fn asof_sort_merge_exec_matches_window_oracle_and_spills_under_64mb() {
         Field::new("seq", DataType::Int64, false),
         Field::new("bid", DataType::Float64, false),
     ]));
+    let opt_s = |xs: &[&str]| {
+        Arc::new(StringArray::from_iter(
+            xs.iter().map(|s| (!s.is_empty()).then_some(*s)),
+        ))
+    };
+    let ts_u = |v: Vec<i64>| Arc::new(TimestampMicrosecondArray::from(v)) as Arc<dyn Array>;
     let lb = RecordBatch::try_new(
         Arc::clone(&ls),
         vec![
-            Arc::new(StringArray::from(vec![
-                "MSFT", "AAPL", "AAPL", "AAPL", "GOOG", "MSFT", "AAPL",
-            ])),
-            Arc::new(Int64Array::from(vec![6, 3, 1, 4, 5, 7, 2])),
-            Arc::new(TimestampMicrosecondArray::from(vec![
-                500, 200, 50, 350, 100, 100, 100,
-            ])),
+            opt_s(&["MSFT", "AAPL", "AAPL", "", "AAPL", "GOOG", "MSFT", "AAPL"]),
+            Arc::new(Int64Array::from(vec![6, 3, 1, 8, 4, 5, 7, 2])),
+            ts_u(vec![500, 200, 50, 100, 350, 100, 100, 100]),
         ],
     )
     .expect("l");
     let rb = RecordBatch::try_new(
         Arc::clone(&rs),
         vec![
-            Arc::new(StringArray::from(vec![
-                "AAPL", "MSFT", "AAPL", "AAPL", "TSLA", "AAPL",
-            ])),
-            Arc::new(TimestampMicrosecondArray::from(vec![
-                200, 250, 100, 200, 50, 300,
-            ])),
-            Arc::new(Int64Array::from(vec![20, 1, 10, 30, 1, 40])),
+            opt_s(&["AAPL", "", "MSFT", "AAPL", "AAPL", "TSLA", "AAPL"]),
+            ts_u(vec![200, 50, 250, 100, 200, 50, 300]),
+            Arc::new(Int64Array::from(vec![20, 99, 1, 10, 30, 1, 40])),
             Arc::new(Float64Array::from(vec![
-                150.2, 310.0, 150.1, 150.3, 999.0, 150.4,
+                150.2, 888.0, 310.0, 150.1, 150.3, 999.0, 150.4,
             ])),
         ],
     )
@@ -1003,16 +1001,15 @@ async fn sql_guard_and_half_up_ny_calendar_udfs_contract() {
     let cmt = Arc::new(MemTable::try_new(tb.schema(), vec![vec![tb]]).expect("mt"));
     ctx.register_table("cal", cmt).expect("reg");
     let cout = run_sql(&engine, &ctx, "SELECT qdp_ny_trading_day(ts) FROM cal").await;
+    fn d32_col(b: &RecordBatch) -> &Date32Array {
+        b.column(0).as_any().downcast_ref().expect("d")
+    }
     let mut gdays = Vec::new();
     for b in &cout {
-        gdays.extend(
-            b.column(0)
-                .as_any()
-                .downcast_ref::<Date32Array>()
-                .expect("d")
-                .iter()
-                .flatten(),
-        );
+        gdays.extend(d32_col(b).iter().flatten());
     }
     assert_eq!(gdays, cases.iter().map(|c| c.1).collect::<Vec<_>>());
+    let ns_q = "SELECT qdp_ny_trading_day(CAST('2025-07-15T20:00:00.000000001Z' AS TIMESTAMP))";
+    let ns_b = run_sql(&engine, &ctx, ns_q).await;
+    assert_eq!(d32_col(&ns_b[0]).value(0), d32(2025, 7, 16));
 }

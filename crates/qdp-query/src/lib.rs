@@ -151,21 +151,13 @@ impl QueryEngine {
             Ok((m, sz))
         };
         let meta = load_cached((&self.2, &self.3), ("tm", loc), p).await?;
-        let tp = IcebergTableProvider::try_new(
-            fqn,
-            loc,
-            meta,
-            sel,
-            self.2.clone(),
-            Arc::clone(&self.3),
-        )?;
+        let (r, c) = (self.2.clone(), Arc::clone(&self.3));
+        let tp = IcebergTableProvider::try_new(fqn, loc, meta, sel, r, c)?;
         Ok(Arc::new(tp))
     }
     pub fn embedded_backend(&self) -> EmbeddedBackend {
-        let (t, n) = (
-            self.new_session().task_ctx(),
-            self.0.target_partitions.max(1),
-        );
+        let t = self.new_session().task_ctx();
+        let n = self.0.target_partitions.max(1);
         EmbeddedBackend(t, self.2.clone(), Arc::clone(&self.3), n)
     }
     pub fn optimize_physical_plan(&self, ctx: &Ctx, mut plan: Plan) -> Res<Plan> {

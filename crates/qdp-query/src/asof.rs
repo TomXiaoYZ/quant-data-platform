@@ -175,27 +175,19 @@ impl ExecutionPlan for AsofSortMergeExec {
 }
 type Tx = mpsc::Sender<DfResult<RecordBatch>>;
 type Pair = (BatchStream, BatchStream);
-async fn run_merge(
-    (mut ls, mut rs): Pair,
-    cfg: AsofJoinConfig,
-    out: SchemaRef,
-    tx: &Tx,
-) -> DfResult<()> {
+type Cfg = AsofJoinConfig;
+async fn run_merge((mut ls, mut rs): Pair, cfg: Cfg, out: SchemaRef, tx: &Tx) -> DfResult<()> {
     let (lsc, rsc) = (ls.schema(), rs.schema());
     let (lk, sf) = idx_cols(&lsc, &cfg.partition_keys)?;
     let (rk, _) = idx_cols(&rsc, &cfg.partition_keys)?;
     let (tk, tsf) = idx_cols(&rsc, &cfg.right_tie_breakers)?;
     let lts_c = lsc.index_of(&cfg.left_ts_col)?;
     let rts_c = rsc.index_of(&cfg.right_ts_col)?;
-    let rav_c = match cfg.right_available_at_col.as_deref() {
-        Some(c) => Some(rsc.index_of(c)?),
-        None => None,
-    };
-    let sc = if matches!(lsc.field(lts_c).data_type(), DataType::Int64) {
-        1i128
-    } else {
-        1_000
-    };
+    let mut rav_c = None;
+    if let Some(c) = &cfg.right_available_at_col {
+        rav_c = Some(rsc.index_of(c)?);
+    }
+    let sc: i128 = [1_000, 1][usize::from(*lsc.field(lts_c).data_type() == DataType::Int64)];
     let (mut conv, mut tconv) = (RowConverter::new(sf)?, RowConverter::new(tsf)?);
     let (mut nulls, mut nf) = (Vec::new(), Vec::new());
     for f in rsc.fields() {
@@ -206,6 +198,7 @@ async fn run_merge(
     let (mut rcur, mut rdone, mut ord, mut best) = (None::<RCur>, false, 0u64, None::<BestRow>);
     let cut = cfg.as_of_cutoff_us.map(|c| i128::from(c) * sc);
     let win = cfg.max_lookback_us.map(|w| i128::from(w) * sc);
+    let nul = |b: &RecordBatch, ks: &[usize], r| ks.iter().any(|&c| b.column(c).is_null(r));
     while let Some(lb) = ls.try_next().await? {
         if lb.num_rows() == 0 {
             continue;
@@ -214,6 +207,10 @@ async fn run_merge(
         let lts = extract_ts(lb.column(lts_c))?;
         let (mut refs, mut picks) = (vec![(0, null_r.clone())], Vec::with_capacity(lb.num_rows()));
         for (li, &lt_opt) in lts.iter().enumerate() {
+            if nul(&lb, &lk, li) {
+                picks.push((0, 0));
+                continue;
+            }
             let lkey = lkeys
                 .as_ref()
                 .map_or_else(Vec::new, |r| r.row(li).as_ref().to_vec());
@@ -234,6 +231,10 @@ async fn run_merge(
                     }
                 }
                 let Some(rc) = rcur.as_mut() else { break };
+                if nul(&rc.0, &rk, rc.5) {
+                    rc.5 += 1;
+                    continue;
+                }
                 let cmp = rc.1.as_ref().map_or([].as_slice().cmp(&lkey), |r| {
                     r.row(rc.5).as_ref().cmp(&lkey)
                 });
@@ -304,14 +305,15 @@ async fn run_merge(
     Ok(())
 }
 fn idx_cols(s: &SchemaRef, names: &[String]) -> DfResult<(Vec<usize>, Vec<SortField>)> {
-    let idx: Vec<_> = names
-        .iter()
-        .map(|c| s.index_of(c))
-        .collect::<Result<_, _>>()?;
-    let sf = idx
-        .iter()
-        .map(|&i| SortField::new(s.field(i).data_type().clone()))
-        .collect();
+    let (mut idx, mut sf) = (
+        Vec::with_capacity(names.len()),
+        Vec::with_capacity(names.len()),
+    );
+    for c in names {
+        let i = s.index_of(c)?;
+        idx.push(i);
+        sf.push(SortField::new(s.field(i).data_type().clone()));
+    }
     Ok((idx, sf))
 }
 fn conv_keys(conv: &mut RowConverter, b: &RecordBatch, cols: &[usize]) -> DfResult<Option<Rows>> {
