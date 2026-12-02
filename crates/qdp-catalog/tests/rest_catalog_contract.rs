@@ -326,7 +326,7 @@ async fn open_tables_roundtrip_via_pyiceberg_rest_catalog_and_iceberg_trait() {
             &["reference", "us"],
             "symbols",
             &[(10, "AAPL", 190.0)],
-            Some(("reference.us.symbols", AccessClass::Open)),
+            Some(("qdp.reference.us.symbols", AccessClass::Open)),
         )
         .await;
         store
@@ -426,6 +426,8 @@ async fn metered_and_protected_tables_enforce_403_gateway_redirect_and_list_filt
         ] {
             seed_table(store, &root, &["research", "equities"], tbl, &rows, cls).await;
         }
+        // 重叠命名空间回归：无主表 (qdp.research.equities, ref_calendar) 不得借用 research.equities.ref_calendar 的 open 权限。
+        seed_table(store, &root, &["qdp", "research", "equities"], "ref_calendar", &rows, None).await;
 
         let open_cat = IcebergSqlCatalog::new(store.clone(), CATALOG, ObjectStoreResolver::new());
         let trusted_cat = open_cat.clone().with_access_mode(CatalogAccessMode::InternalTrusted);
@@ -453,6 +455,10 @@ async fn metered_and_protected_tables_enforce_403_gateway_redirect_and_list_filt
         }
         let (st, err) = get_json(&http, &format!("{base}/v1/{PREFIX}/namespaces/research%1Fequities/tables/none")).await;
         assert_eq!((st, err["error"]["type"].as_str()), (StatusCode::NOT_FOUND, Some("NoSuchTableException")));
+        let (_, overlap_list) = get_json(&http, &format!("{base}/v1/{PREFIX}/namespaces/qdp%1Fresearch%1Fequities/tables")).await;
+        assert_eq!(overlap_list["identifiers"], json!([]));
+        let (st, overlap_err) = get_json(&http, &format!("{base}/v1/{PREFIX}/namespaces/qdp%1Fresearch%1Fequities/tables/ref_calendar")).await;
+        assert_eq!((st, overlap_err["error"]["type"].as_str()), (StatusCode::FORBIDDEN, Some("AccessViaGateway")));
 
         let py_script = r#"
 import json, sys
