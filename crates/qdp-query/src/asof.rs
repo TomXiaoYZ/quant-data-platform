@@ -253,7 +253,10 @@ async fn run_merge((mut ls, mut rs): Pair, cfg: Cfg, out: SchemaRef, tx: &Tx) ->
                 if cmp == Ordering::Greater {
                     break;
                 }
-                if cmp == Ordering::Less || rc.2[rc.5].is_none() {
+                if cmp == Ordering::Less
+                    || rc.2[rc.5].is_none()
+                    || rc.3.as_ref().is_some_and(|v| v[rc.5].is_none())
+                {
                     rc.5 += 1;
                     continue;
                 }
@@ -324,7 +327,10 @@ fn idx_cols(s: &SchemaRef, names: &[String]) -> DfResult<(Vec<usize>, Vec<SortFi
     for c in names {
         let i = s.index_of(c)?;
         idx.push(i);
-        sf.push(SortField::new(s.field(i).data_type().clone()));
+        sf.push(SortField::new_with_options(
+            s.field(i).data_type().clone(),
+            SortOptions::new(false, false),
+        ));
     }
     Ok((idx, sf))
 }

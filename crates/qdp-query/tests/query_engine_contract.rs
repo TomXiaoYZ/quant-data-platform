@@ -646,7 +646,7 @@ async fn asof_sort_merge_exec_matches_window_oracle_and_spills_under_64mb() {
             DataType::Timestamp(TimeUnit::Microsecond, None),
             false,
         ),
-        Field::new("seq", DataType::Int64, false),
+        Field::new("seq", DataType::Int64, true),
         Field::new("bid", DataType::Float64, false),
     ]));
     let opt_s = |xs: &[&str]| {
@@ -667,11 +667,20 @@ async fn asof_sort_merge_exec_matches_window_oracle_and_spills_under_64mb() {
     let rb = RecordBatch::try_new(
         Arc::clone(&rs),
         vec![
-            opt_s(&["AAPL", "", "MSFT", "AAPL", "AAPL", "TSLA", "AAPL"]),
-            ts_u(vec![200, 50, 250, 100, 200, 50, 300]),
-            Arc::new(Int64Array::from(vec![20, 99, 1, 10, 30, 1, 40])),
+            opt_s(&["AAPL", "", "MSFT", "AAPL", "AAPL", "AAPL", "TSLA", "AAPL"]),
+            ts_u(vec![200, 50, 250, 100, 200, 200, 50, 300]),
+            Arc::new(Int64Array::from(vec![
+                Some(20),
+                Some(99),
+                Some(1),
+                Some(10),
+                Some(30),
+                None,
+                Some(1),
+                Some(40),
+            ])),
             Arc::new(Float64Array::from(vec![
-                150.2, 888.0, 310.0, 150.1, 150.3, 999.0, 150.4,
+                150.2, 888.0, 310.0, 150.1, 150.3, 150.9, 999.0, 150.4,
             ])),
         ],
     )
@@ -750,7 +759,7 @@ async fn asof_sort_merge_exec_matches_window_oracle_and_spills_under_64mb() {
     let drs = Arc::new(ArrowSchema::new(vec![
         fstr("sym"),
         f64i("rts"),
-        f64i("av"),
+        Field::new("av", DataType::Int64, true),
         f64i("val"),
     ]));
     let sh: Arc<dyn Array> = Arc::new(StringArray::from(vec!["A"]));
@@ -762,6 +771,16 @@ async fn asof_sort_merge_exec_matches_window_oracle_and_spills_under_64mb() {
         ],
     )
     .expect("dl");
+    let drb0 = RecordBatch::try_new(
+        Arc::clone(&drs),
+        vec![
+            Arc::clone(&sh),
+            i64a(vec![5]),
+            Arc::new(Int64Array::from(vec![None])) as Arc<dyn Array>,
+            i64a(vec![999]),
+        ],
+    )
+    .expect("dr0");
     let drb1 = RecordBatch::try_new(
         Arc::clone(&drs),
         vec![
@@ -785,7 +804,7 @@ async fn asof_sort_merge_exec_matches_window_oracle_and_spills_under_64mb() {
     .expect("r");
     dctx.register_table(
         "dr",
-        Arc::new(MemTable::try_new(drs, vec![vec![drb1, drb2]]).expect("m")),
+        Arc::new(MemTable::try_new(drs, vec![vec![drb0, drb1, drb2]]).expect("m")),
     )
     .expect("r");
     let dlp = dctx
