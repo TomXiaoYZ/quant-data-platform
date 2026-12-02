@@ -45,19 +45,15 @@ type TProv = Arc<dyn TableProvider>;
 type CatProv = Arc<dyn CatalogProvider>;
 type ExtraMap = Arc<RwLock<HashMap<String, TProv>>>;
 type AuditRef = Arc<Mutex<AuditLog>>;
-type LocMap = BTreeMap<String, Option<String>>;
-const ALL_LICENSES: &[LicenseClass] = &[
-    LicenseClass::SyntheticPublic,
-    LicenseClass::PublicRedistributable,
-    LicenseClass::InternalResearchOnly,
-    LicenseClass::PersonalNonRedistributable,
-];
+type PinMap = BTreeMap<String, (Option<String>, Option<i64>)>;
+type Req = AccessRequestContext;
 #[derive(Clone)]
 pub struct GatewayConfig {
     pub catalog_name: String,
     pub policy_version: String,
     pub holdout_cutoff_us: Option<i64>,
     pub ticket_ttl: Duration,
+    pub query_timeout: Duration,
     pub default_allowed_licenses: Vec<LicenseClass>,
     pub signing_key: SigningKey,
     pub unlock_verifying_key: VerifyingKey,
@@ -67,19 +63,25 @@ pub struct GatewayConfig {
 }
 impl std::fmt::Debug for GatewayConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GatewayConfig")
-            .field("cat", &self.catalog_name)
-            .finish()
+        f.write_str("GatewayConfig([REDACTED])")
     }
 }
 impl GatewayConfig {
     pub fn new(cat: impl Into<String>, signing_key: SigningKey, ticket_mac_key: [u8; 32]) -> Self {
+        use LicenseClass as L;
+        let lics = vec![
+            L::SyntheticPublic,
+            L::PublicRedistributable,
+            L::InternalResearchOnly,
+            L::PersonalNonRedistributable,
+        ];
         Self {
             catalog_name: cat.into(),
             policy_version: "qdp-access-policy-v1".into(),
             holdout_cutoff_us: None,
             ticket_ttl: Duration::from_secs(300),
-            default_allowed_licenses: ALL_LICENSES.to_vec(),
+            query_timeout: Duration::from_secs(60),
+            default_allowed_licenses: lics,
             unlock_verifying_key: signing_key.verifying_key(),
             signing_key,
             ticket_mac_key,
@@ -95,7 +97,7 @@ impl GatewayConfig {
     }
     fn eval_policy(
         &self,
-        req: &AccessRequestContext,
+        req: &Req,
         own: &TableOwner,
         fqns: (&str, &str),
         sc: &SchemaRef,
@@ -115,8 +117,8 @@ impl GatewayConfig {
         let (mut cut, mut unl) = (req.as_of_cutoff_us, false);
         if own.access_class == AccessClass::Protected {
             if let Some(tok) = &req.unlock_token {
-                let vk = &self.unlock_verifying_key;
-                tok.verify_for_table(vk, (&req.principal, req.workspace_id), fqns, now)?;
+                let a = (&*req.principal, req.workspace_id, fqns.0, fqns.1, now);
+                tok.verify_for_table(&self.unlock_verifying_key, a)?;
                 unl = true;
             } else {
                 let err = || AE::PermissionDenied("holdout cutoff required".into());
@@ -165,7 +167,7 @@ pub struct PlannedScanTasks {
 #[derive(Debug, Clone, Default)]
 struct AuditLog {
     snaps: BTreeMap<String, Option<i64>>,
-    locs: LocMap,
+    pins: PinMap,
     cols: BTreeMap<String, BTreeSet<String>>,
     files: BTreeSet<String>,
     cut: Option<i64>,
@@ -199,11 +201,8 @@ impl AccessGateway {
     }
     pub fn authenticate_bearer(&self, tok: &str) -> Res<String> {
         no_ctrl(tok, false)?;
-        self.2
-            .bearer_tokens
-            .get(tok)
-            .cloned()
-            .ok_or_else(|| AE::Unauthenticated("tok".into()))
+        let err = || AE::Unauthenticated("tok".into());
+        self.2.bearer_tokens.get(tok).cloned().ok_or_else(err)
     }
     pub fn authenticate_basic(&self, u: &str, p: &str) -> Res<(String, String)> {
         no_ctrl(u, false)?;
@@ -213,12 +212,20 @@ impl AccessGateway {
         let eq = exp.len() == p.len() && bool::from(exp.as_bytes().ct_eq(p.as_bytes()));
         eq.then(|| (who.clone(), tok.clone())).ok_or_else(err)
     }
+    async fn timed<T>(&self, fut: impl std::future::Future<Output = Res<T>>) -> Res<T> {
+        tokio::time::timeout(self.2.query_timeout, fut)
+            .await
+            .map_err(|_| AE::Query(qdp_query::QueryError::Timeout))?
+    }
+    async fn plan_sql(&self, ctx: &SessionContext, sql: &str) -> Res<Plan> {
+        self.timed(async {
+            let df = ctx.sql(sql).await.map_err(AE::from_df)?;
+            df.create_physical_plan().await.map_err(AE::from_df)
+        })
+        .await
+    }
     #[instrument(name = "qdp.access.scan", skip(self, req, sql))]
-    pub async fn plan_query(
-        &self,
-        req: &AccessRequestContext,
-        sql: &str,
-    ) -> Res<PlannedAccessQuery> {
+    pub async fn plan_query(&self, req: &Req, sql: &str) -> Res<PlannedAccessQuery> {
         validate_sql(sql)?;
         let now = req.now_us.unwrap_or_else(now_us);
         let init = AuditLog {
@@ -227,10 +234,9 @@ impl AccessGateway {
         };
         let audit = Arc::new(Mutex::new(init));
         let ctx = self.guarded(req, now, BTreeMap::new(), Arc::clone(&audit));
-        let df = ctx.sql(sql).await.map_err(AE::from_df)?;
-        let plan = df.create_physical_plan().await.map_err(AE::from_df)?;
+        let plan = self.plan_sql(&ctx, sql).await?;
         let log = audit.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let (locs, met) = (log.locs.clone(), log.met);
+        let (pins, met) = (log.pins.clone(), log.met);
         let receipt = self
             .record(req, log, normalize_predicate_sha256(sql), now)
             .await?;
@@ -239,15 +245,10 @@ impl AccessGateway {
             .as_ref()
             .map(HoldoutUnlockToken::to_b64)
             .transpose()?;
-        let max_exp = req.unlock_token.as_ref().map(|u| u.expires_at_us);
-        let who = (
-            req.principal.as_str(),
-            req.workspace_id,
-            req.family_id.as_str(),
-        );
-        let k = TicketKind::Query(sql.into(), locs, req.as_of_cutoff_us, ub64, met);
-        let signed_ticket = self.sign_ticket(who, (now, max_exp), Some(&receipt), k)?;
+        let k = TicketKind::Query(sql.into(), pins, req.as_of_cutoff_us, ub64, met);
         let schema = plan.schema();
+        let receipt_ref = Some(&receipt);
+        let signed_ticket = self.sign_tkt(req, now, receipt_ref, k)?;
         Ok(PlannedAccessQuery {
             schema,
             receipt,
@@ -256,18 +257,21 @@ impl AccessGateway {
     }
     pub async fn plan_scan_tasks(
         &self,
-        req: &AccessRequestContext,
-        fqn_in: &str,
-        proj: Option<&[usize]>,
+        req: &Req,
+        fqn: &str,
+        p: Option<&[usize]>,
     ) -> Res<PlannedScanTasks> {
         let (now, cat) = (req.now_us.unwrap_or_else(now_us), &self.2.catalog_name);
-        let (ns, name) = parse_table(cat, fqn_in)?;
+        let (ns, name) = parse_table(cat, fqn)?;
         let (short, fqn) = (format!("{ns}.{name}"), format!("{cat}.{ns}.{name}"));
-        let found = self.load_iceberg((cat, &ns, &name), None).await?;
+        let found = self
+            .timed(self.load_iceberg((cat, &ns, &name), None))
+            .await?;
         let (prov, own, _) = found.ok_or_else(|| AE::TableNotFound(fqn.clone()))?;
         let sc = prov.schema();
         let (cut, unl) = self.2.eval_policy(req, &own, (&fqn, &short), &sc, now)?;
-        let out_p: Vec<usize> = proj.map_or_else(|| (0..sc.fields().len()).collect(), |p| p.into());
+        let out_p: Vec<usize> =
+            p.map_or_else(|| (0..sc.fields().len()).collect(), <[usize]>::to_vec);
         let (mut scan_p, mut fs, mut pit_col) = (out_p.clone(), Vec::new(), None);
         if let Some(c) = cut {
             let (idx, expr) = build_clip(&sc, &fqn, &own.pit_time_col, c)?;
@@ -277,38 +281,36 @@ impl AccessGateway {
                 scan_p.push(idx);
             }
         }
-        let kept = prov.prune_data_files(&fs).await?;
-        let kept: BTreeSet<_> = kept.into_iter().map(|f| f.file_path().to_owned()).collect();
-        let raw = prov.plan_scan_tasks(Some(&scan_p), &[]).await?;
-        let tasks: Vec<_> = raw
-            .into_iter()
-            .filter(|t| kept.contains(&t.file_path))
-            .collect();
+        let tasks: Vec<_> = self
+            .timed(async {
+                let kept = prov.prune_data_files(&fs).await?;
+                let ks: BTreeSet<_> = kept.into_iter().map(|f| f.file_path().to_owned()).collect();
+                let raw = prov.plan_scan_tasks(Some(&scan_p), &[]).await?;
+                Ok(raw
+                    .into_iter()
+                    .filter(|t| ks.contains(&t.file_path))
+                    .collect())
+            })
+            .await?;
         let files = tasks
             .iter()
             .map(|t| format!("{fqn}|{}|{}", t.file_path, t.file_size_bytes))
             .collect();
         let log = AuditLog {
             snaps: BTreeMap::from([(fqn.clone(), prov.snapshot_id())]),
-            locs: BTreeMap::new(),
             cols: BTreeMap::from([(fqn.clone(), col_names(&sc, Some(&out_p)))]),
             files,
             cut,
             unl,
             met: !matches!(own.access_class, AccessClass::Open),
+            ..AuditLog::default()
         };
         let pred = sha256_hex(format!("scan_task:{fqn}").as_bytes());
         let receipt = self.record(req, log, pred, now).await?;
-        let max_exp = req.unlock_token.as_ref().map(|u| u.expires_at_us);
-        let who = (
-            req.principal.as_str(),
-            req.workspace_id,
-            req.family_id.as_str(),
-        );
         let mut signed_tickets = Vec::with_capacity(tasks.len());
         for task in tasks {
             let k = TicketKind::ScanTask(task, pit_col.clone(), (0..out_p.len()).collect());
-            signed_tickets.push(self.sign_ticket(who, (now, max_exp), Some(&receipt), k)?);
+            signed_tickets.push(self.sign_tkt(req, now, Some(&receipt), k)?);
         }
         let schema = Arc::new(sc.project(&out_p)?);
         Ok(PlannedScanTasks {
@@ -318,8 +320,12 @@ impl AccessGateway {
         })
     }
     pub fn issue_metadata_ticket(&self, who: &str, ws: Uuid, kind: MetaKind) -> Res<Vec<u8>> {
-        let k = TicketKind::Metadata(kind);
-        self.sign_ticket((who, ws, "metadata"), (now_us(), None), None, k)
+        self.sign_tkt(
+            &Req::new(who, ws, "metadata"),
+            now_us(),
+            None,
+            TicketKind::Metadata(kind),
+        )
     }
     pub async fn execute_signed_ticket(
         &self,
@@ -330,7 +336,7 @@ impl AccessGateway {
         let now = now_in.unwrap_or_else(now_us);
         let p = self.3.verify(raw, who, now)?;
         match p.kind {
-            TicketKind::Query(sql, locs, as_of, ub64, was_metered) => {
+            TicketKind::Query(sql, pins, as_of, ub64, was_metered) => {
                 validate_sql(&sql)?;
                 let mut req = AccessRequestContext::new(p.principal, p.workspace_id, p.family_id);
                 req.as_of_cutoff_us = as_of;
@@ -339,19 +345,29 @@ impl AccessGateway {
                     .map(HoldoutUnlockToken::from_b64)
                     .transpose()?;
                 req.now_us = Some(now);
-                let audit: AuditRef = Arc::default();
-                let ctx = self.guarded(&req, now, locs, Arc::clone(&audit));
-                let df = ctx.sql(&sql).await.map_err(AE::from_df)?;
-                let plan = df.create_physical_plan().await.map_err(AE::from_df)?;
-                if audit.lock().unwrap_or_else(PoisonError::into_inner).met && !was_metered {
+                let init = AuditLog {
+                    cut: as_of,
+                    ..AuditLog::default()
+                };
+                let audit = Arc::new(Mutex::new(init));
+                let ctx = self.guarded(&req, now, pins.clone(), Arc::clone(&audit));
+                let plan = self.plan_sql(&ctx, &sql).await?;
+                let log = audit.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                if log.pins != pins
+                    || log.cut != p.effective_cutoff_us
+                    || log.unl != p.holdout_unlocked
+                    || (log.met && !was_metered)
+                {
                     return Err(AE::PermissionDenied(
-                        "policy upgraded; re-plan required".into(),
+                        "policy changed; re-plan required".into(),
                     ));
                 }
                 Ok(self.1.execute_plan(&ctx, plan, None)?)
             }
             TicketKind::ScanTask(task, pit_col, out_proj) => {
-                let st = self.1.embedded_backend().execute_tasks(vec![task]).await?;
+                let st = self
+                    .timed(async { Ok(self.1.embedded_backend().execute_tasks(vec![task]).await?) })
+                    .await?;
                 let (sc, sess) = (st.schema(), self.1.new_session());
                 let ps: Arc<dyn PartitionStream> =
                     Arc::new(OneShot(Arc::clone(&sc), Mutex::new(Some(st))));
@@ -373,11 +389,7 @@ impl AccessGateway {
             }
         }
     }
-    pub async fn query_stream(
-        &self,
-        req: &AccessRequestContext,
-        sql: &str,
-    ) -> Res<(ReadReceiptV2, BatchStream)> {
+    pub async fn query_stream(&self, req: &Req, sql: &str) -> Res<(ReadReceiptV2, BatchStream)> {
         let p = self.plan_query(req, sql).await?;
         let t = &p.signed_ticket;
         let st = self
@@ -419,13 +431,7 @@ impl AccessGateway {
             }
         })
     }
-    async fn record(
-        &self,
-        req: &AccessRequestContext,
-        log: AuditLog,
-        pred: String,
-        now: i64,
-    ) -> Res<ReadReceiptV2> {
+    async fn record(&self, req: &Req, log: AuditLog, pred: String, now: i64) -> Res<ReadReceiptV2> {
         let files: Vec<_> = log.files.into_iter().collect();
         let cols = log
             .cols
@@ -447,53 +453,49 @@ impl AccessGateway {
         };
         let (seq, sha) = if log.met {
             let v = serde_json::to_value(&claim)?;
-            let dg = vec![claim.canonical_sha256()?];
-            let ts = Some(TimestampUs::from_micros(now));
+            let dg = vec![sha256_hex(canonical_json_string(&v)?.as_bytes())];
             let sc = (claim.workspace_id, claim.family_id.as_str(), "read_receipt");
-            let e = self.ledger().append(sc, v, dg, ts).await?;
+            let e = self
+                .ledger()
+                .append(sc, v, dg, Some(TimestampUs::from_micros(now)))
+                .await?;
             (e.seq, Some(e.entry_sha256))
         } else {
             (0, None)
         };
         ReadReceiptV2::sign(claim, seq, sha, &self.2.signing_key)
     }
-    fn sign_ticket(
+    fn sign_tkt(
         &self,
-        who: (&str, Uuid, &str),
-        exp: (i64, Option<i64>),
-        rcpt: Option<&ReadReceiptV2>,
+        req: &Req,
+        now: i64,
+        r: Option<&ReadReceiptV2>,
         kind: TicketKind,
     ) -> Res<Vec<u8>> {
         let ttl = i64::try_from(self.2.ticket_ttl.as_micros()).unwrap_or(300_000_000);
-        let base = exp.0.saturating_add(ttl);
-        let (cut, unl, rsha) = match rcpt {
-            Some(r) => (
-                r.claim.effective_cutoff_us,
-                r.claim.holdout_unlocked,
-                sha256_hex(r.to_canonical_json()?.as_bytes()),
-            ),
-            None => (None, false, sha256_hex(b"metadata")),
+        let base = now.saturating_add(ttl);
+        let max_exp = req.unlock_token.as_ref().map(|u| u.expires_at_us);
+        let (cut, unl) = r.map_or((None, false), |r| {
+            (r.claim.effective_cutoff_us, r.claim.holdout_unlocked)
+        });
+        let receipt_sha256 = match r {
+            Some(r) => sha256_hex(r.to_canonical_json()?.as_bytes()),
+            None => sha256_hex(b"metadata"),
         };
         self.3.sign(&TicketPayload {
             version: 1,
-            principal: who.0.into(),
-            workspace_id: who.1,
-            family_id: who.2.into(),
-            expires_at_us: exp.1.map_or(base, |u| base.min(u)),
+            principal: req.principal.clone(),
+            workspace_id: req.workspace_id,
+            family_id: req.family_id.clone(),
+            expires_at_us: max_exp.map_or(base, |u| base.min(u)),
             effective_cutoff_us: cut,
             holdout_unlocked: unl,
             policy_version: self.2.policy_version.clone(),
-            receipt_sha256: rsha,
+            receipt_sha256,
             kind,
         })
     }
-    fn guarded(
-        &self,
-        req: &AccessRequestContext,
-        now: i64,
-        pins: LocMap,
-        audit: AuditRef,
-    ) -> SessionContext {
+    fn guarded(&self, req: &Req, now: i64, pins: PinMap, audit: AuditRef) -> SessionContext {
         let ctx = self.1.new_session();
         {
             let sr = ctx.state_ref();
@@ -613,7 +615,7 @@ fn col_names(sc: &SchemaRef, proj: Option<&[usize]>) -> BTreeSet<String> {
     }
 }
 #[derive(Debug)]
-struct PolicyCtx(AccessGateway, AccessRequestContext, i64, LocMap, AuditRef);
+struct PolicyCtx(AccessGateway, AccessRequestContext, i64, PinMap, AuditRef);
 #[derive(Debug)]
 struct GuardedCat(Arc<PolicyCtx>);
 impl CatalogProviderList for GuardedCat {
@@ -651,7 +653,7 @@ impl SchemaProvider for GuardedSchema {
         let (ctx, gw, ns) = (&self.1, &self.1.0, &self.0);
         let cat = gw.2.catalog_name.as_str();
         let (short, fqn) = (format!("{ns}.{name}"), format!("{cat}.{ns}.{name}"));
-        let pin = ctx.3.get(&fqn).and_then(Option::as_deref);
+        let pin = ctx.3.get(&fqn).and_then(|(l, _)| l.as_deref());
         let loaded = gw.load_iceberg((cat, ns, name), pin).await.map_err(ext)?;
         let (iceberg, loc, inner, own) = if let Some((p, own, loc)) = loaded {
             let dp: TProv = p.clone();
@@ -674,13 +676,10 @@ impl SchemaProvider for GuardedSchema {
         Ok(Some(Arc::new(gt)))
     }
 }
+type TMeta = (String, TableOwner, Option<String>);
+type TInner = (Option<Arc<IcebergTableProvider>>, TProv);
 #[derive(Debug)]
-struct GuardedTable(
-    (String, TableOwner, Option<String>),
-    (Option<Arc<IcebergTableProvider>>, TProv),
-    (Option<i64>, bool),
-    AuditRef,
-);
+struct GuardedTable(TMeta, TInner, (Option<i64>, bool), AuditRef);
 #[async_trait]
 impl TableProvider for GuardedTable {
     fn schema(&self) -> SchemaRef {
@@ -732,7 +731,9 @@ impl TableProvider for GuardedTable {
         {
             let mut g = self.3.lock().unwrap_or_else(PoisonError::into_inner);
             g.snaps.entry(fqn.clone()).or_insert(snap);
-            g.locs.entry(fqn.clone()).or_insert_with(|| loc.clone());
+            g.pins
+                .entry(fqn.clone())
+                .or_insert_with(|| (loc.clone(), self.2.0));
             g.cols.entry(fqn.clone()).or_default().extend(cols);
             g.files.extend(files);
             g.unl |= self.2.1;
@@ -804,18 +805,19 @@ fn now_us() -> i64 {
     TimestampUs::from_datetime_utc(Utc::now()).0
 }
 fn no_ctrl(s: &str, ws: bool) -> Res<()> {
-    let bad = |c: char| c.is_control() && !(ws && matches!(c, '\n' | '\r' | '\t'));
-    (!s.chars().any(bad))
-        .then_some(())
-        .ok_or_else(|| AE::InvalidArgument("ctrl".into()))
+    if s.chars()
+        .any(|c| c.is_control() && !(ws && matches!(c, '\n' | '\r' | '\t')))
+    {
+        return Err(AE::InvalidArgument("ctrl".into()));
+    }
+    Ok(())
 }
 fn validate_sql(sql: &str) -> Res<()> {
     no_ctrl(sql, true)?;
     Ok(validate_read_only_sql(sql)?)
 }
 fn parse_table(cat: &str, fqn: &str) -> Res<(String, String)> {
-    let ps: Vec<_> = fqn.split('.').collect();
-    match ps.as_slice() {
+    match fqn.split('.').collect::<Vec<_>>().as_slice() {
         [ns, n] if !ns.is_empty() && !n.is_empty() => Ok(((*ns).into(), (*n).into())),
         [c, ns, n] if *c == cat && !ns.is_empty() && !n.is_empty() => {
             Ok(((*ns).into(), (*n).into()))

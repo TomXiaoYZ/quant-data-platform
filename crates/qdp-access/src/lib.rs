@@ -68,6 +68,12 @@ impl AccessError {
     pub fn to_grpc_status(&self) -> Status {
         use qdp_query::QueryError as QE;
         let pd = Status::permission_denied;
+        let clean = |m: &str| -> String {
+            if m.contains('/') || m.contains('\\') || m.contains("os error") {
+                return "Request rejected by access gateway policy".into();
+            }
+            m.chars().filter(|c| !c.is_control()).take(200).collect()
+        };
         match self {
             Self::Unauthenticated(_) => Status::unauthenticated("Authentication required"),
             Self::PermissionDenied(m) => Status::permission_denied(clean(m)),
@@ -93,10 +99,4 @@ impl From<AccessError> for Status {
     fn from(e: AccessError) -> Self {
         e.to_grpc_status()
     }
-}
-fn clean(m: &str) -> String {
-    if m.contains('/') || m.contains('\\') || m.contains("os error") {
-        return "Request rejected by access gateway policy".into();
-    }
-    m.chars().filter(|c| !c.is_control()).take(200).collect()
 }

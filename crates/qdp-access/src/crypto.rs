@@ -18,9 +18,8 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 type Res<T> = Result<T, AE>;
 type OStr = Option<String>;
-const RECEIPT_DOM: &[u8] = b"qdp.read_receipt.v2:";
-const UNLOCK_DOM: &[u8] = b"qdp.holdout_unlock.v1:";
-const TICKET_DOM: &[u8] = b"qdp.ticket.v1:";
+const R_DOM: &[u8] = b"qdp.read_receipt.v2:";
+const U_DOM: &[u8] = b"qdp.holdout_unlock.v1:";
 pub fn format_ts_us(ts: TimestampUs) -> Res<String> {
     let dt = ts
         .to_datetime_utc()
@@ -30,18 +29,16 @@ pub fn format_ts_us(ts: TimestampUs) -> Res<String> {
 pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
-/// Token-normalized SQL hash preserving string literals and comment boundaries.
 pub fn normalize_predicate_sha256(sql: &str) -> String {
     let Ok(ts) = Tokenizer::new(&GenericDialect {}, sql).tokenize() else {
         return sha256_hex(sql.trim().as_bytes());
     };
-    let mut parts = Vec::with_capacity(ts.len());
-    for t in ts {
-        if !matches!(t, Token::Whitespace(_)) {
-            parts.push(t.to_string());
-        }
-    }
-    sha256_hex(parts.join(" ").as_bytes())
+    let s: Vec<_> = ts
+        .into_iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .map(|t| t.to_string())
+        .collect();
+    sha256_hex(s.join(" ").as_bytes())
 }
 fn py_json_str(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
@@ -63,23 +60,51 @@ fn py_json_str(s: &str) -> String {
     o.push('"');
     o
 }
-/// Python `json.dumps(..., sort_keys=True, separators=(",", ":"))` (`ensure_ascii=True`) parity.
+fn py_json_num(n: &serde_json::Number, pg_dec: bool) -> String {
+    let (false, false, Some(f)) = (n.is_i64(), n.is_u64(), n.as_f64()) else {
+        return n.to_string();
+    };
+    let (sign, abs) = (if f.is_sign_negative() { "-" } else { "" }, f.abs());
+    if abs == 0.0 {
+        return format!("{sign}0.0");
+    }
+    let sci = format!("{abs:e}");
+    let Some((m, Some(exp))) = sci.split_once('e').map(|(m, e)| (m, e.parse::<i32>().ok())) else {
+        return n.to_string();
+    };
+    if pg_dec && (16..20).contains(&exp) {
+        return format!("{f:.1}");
+    }
+    if !(-4..16).contains(&exp) {
+        return format!("{sign}{m}e{exp:+03}");
+    }
+    let (d, pt) = (m.replace('.', ""), exp + 1);
+    let z = |k: usize| "0".repeat(k);
+    match pt {
+        ..=0 => format!("{sign}0.{}{d}", z((-pt) as usize)),
+        p if (p as usize) >= d.len() => format!("{sign}{d}{}.0", z(p as usize - d.len())),
+        p => format!("{sign}{}.{}", &d[..p as usize], &d[p as usize..]),
+    }
+}
 pub fn canonical_json_string(v: &Value) -> Res<String> {
+    canon(v, false)
+}
+pub(crate) fn canon(v: &Value, pg_dec: bool) -> Res<String> {
     Ok(match v {
         Value::Null => "null".into(),
         Value::Bool(b) => (if *b { "true" } else { "false" }).into(),
-        Value::Number(n) => n.to_string(),
+        Value::Number(n) => py_json_num(n, pg_dec),
         Value::String(s) => py_json_str(s),
         Value::Array(xs) => {
-            let ps: Vec<_> = xs.iter().map(canonical_json_string).collect::<Res<_>>()?;
+            let ps: Vec<_> = xs.iter().map(|x| canon(x, pg_dec)).collect::<Res<_>>()?;
             format!("[{}]", ps.join(","))
         }
         Value::Object(m) => {
             let mut ks: Vec<_> = m.iter().collect();
             ks.sort_by_key(|(k, _)| *k);
-            let mut ps = Vec::with_capacity(ks.len());
+            let mut ps = Vec::new();
             for (k, x) in ks {
-                ps.push(format!("{}:{}", py_json_str(k), canonical_json_string(x)?));
+                ps.push(format!("{}:{}", py_json_str(k), canon(x, pg_dec)?));
             }
             format!("{{{}}}", ps.join(","))
         }
@@ -95,17 +120,13 @@ fn dom_bytes<T: Serialize>(dom: &[u8], val: &T) -> Res<Vec<u8>> {
     }
     Ok([dom, canonical_json_string(&j)?.as_bytes()].concat())
 }
-fn sign_ed25519<T: Serialize>(dom: &[u8], val: &T, key: &SigningKey) -> Res<String> {
-    Ok(hex::encode(key.sign(&dom_bytes(dom, val)?).to_bytes()))
-}
 fn verify_ed25519<T: Serialize>(dom: &[u8], val: &T, sig: &str, vk: &VerifyingKey) -> Res<()> {
-    let raw = hex::decode(sig).map_err(|_| AE::InvalidReceipt("hex".into()))?;
-    let b: [u8; 64] = raw
-        .try_into()
-        .map_err(|_| AE::InvalidReceipt("len".into()))?;
-    let msg = dom_bytes(dom, val)?;
-    vk.verify_strict(&msg, &Signature::from_bytes(&b))
-        .map_err(|_| AE::InvalidReceipt("sig".into()))
+    let err = |m: &str| AE::InvalidReceipt(m.into());
+    let raw = hex::decode(sig).map_err(|_| err("hex"))?;
+    let b: [u8; 64] = raw.try_into().map_err(|_| err("len"))?;
+    let sig = Signature::from_bytes(&b);
+    vk.verify_strict(&dom_bytes(dom, val)?, &sig)
+        .map_err(|_| err("sig"))
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HoldoutUnlockToken {
@@ -137,26 +158,17 @@ impl HoldoutUnlockToken {
             reason: reason.into(),
             signature_hex: String::new(),
         };
-        t.signature_hex = sign_ed25519(UNLOCK_DOM, &t, key)?;
+        t.signature_hex = hex::encode(key.sign(&dom_bytes(U_DOM, &t)?).to_bytes());
         Ok(t)
     }
-    pub fn verify_for_table(
-        &self,
-        vk: &VerifyingKey,
-        who: (&str, Uuid),
-        fqns: (&str, &str),
-        now: i64,
-    ) -> Res<()> {
+    pub fn verify_for_table(&self, vk: &VerifyingKey, a: (&str, Uuid, &str, &str, i64)) -> Res<()> {
         let bad = |m: &str| AE::InvalidUnlockToken(m.into());
-        verify_ed25519(UNLOCK_DOM, self, &self.signature_hex, vk).map_err(|_| bad("sig"))?;
-        let in_t = self
-            .allowed_tables
-            .iter()
-            .any(|t| t == fqns.0 || t == fqns.1);
+        verify_ed25519(U_DOM, self, &self.signature_hex, vk).map_err(|_| bad("sig"))?;
+        let in_t = self.allowed_tables.iter().any(|t| t == a.2 || t == a.3);
         let ok = self.issued_at_us <= self.expires_at_us
-            && now <= self.expires_at_us
-            && self.principal == who.0
-            && self.workspace_id == who.1
+            && a.4 <= self.expires_at_us
+            && self.principal == a.0
+            && self.workspace_id == a.1
             && in_t;
         ok.then_some(()).ok_or_else(|| bad("expired or scope"))
     }
@@ -184,11 +196,6 @@ pub struct ReadReceiptClaim {
     pub holdout_unlocked: bool,
     pub policy_version: String,
 }
-impl ReadReceiptClaim {
-    pub fn canonical_sha256(&self) -> Res<String> {
-        Ok(sha256_hex(to_canon(self)?.as_bytes()))
-    }
-}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadReceiptV2 {
     #[serde(flatten)]
@@ -205,11 +212,11 @@ impl ReadReceiptV2 {
             ledger_entry_sha256: sha,
             signature_hex: String::new(),
         };
-        r.signature_hex = sign_ed25519(RECEIPT_DOM, &r, key)?;
+        r.signature_hex = hex::encode(key.sign(&dom_bytes(R_DOM, &r)?).to_bytes());
         Ok(r)
     }
     pub fn verify_offline(&self, vk: &VerifyingKey) -> Res<()> {
-        verify_ed25519(RECEIPT_DOM, self, &self.signature_hex, vk)
+        verify_ed25519(R_DOM, self, &self.signature_hex, vk)
     }
     pub fn to_canonical_json(&self) -> Res<String> {
         to_canon(self)
@@ -226,7 +233,13 @@ pub enum MetaKind {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TicketKind {
-    Query(String, BTreeMap<String, OStr>, Option<i64>, OStr, bool),
+    Query(
+        String,
+        BTreeMap<String, (OStr, Option<i64>)>,
+        Option<i64>,
+        OStr,
+        bool,
+    ),
     ScanTask(ScanTask, OStr, Vec<usize>),
     Metadata(MetaKind),
 }
@@ -285,7 +298,7 @@ impl TicketSigner {
     fn mac(&self, payload: &[u8]) -> Res<[u8; 32]> {
         let mut m =
             Hmac::<Sha256>::new_from_slice(&self.0).map_err(|_| AE::Internal("hmac".into()))?;
-        m.update(TICKET_DOM);
+        m.update(b"qdp.ticket.v1:");
         m.update(payload);
         Ok(m.finalize().into_bytes().into())
     }

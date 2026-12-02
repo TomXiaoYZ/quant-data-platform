@@ -281,11 +281,15 @@ async fn protected_holdout_clipping_and_unowned_table_fail_closed() {
         let ebs: Vec<RecordBatch> = gw.execute_signed_ticket("alice", &pe.signed_ticket, Some(NOW_US)).await.expect("ex").try_collect().await.expect("c");
         assert_eq!(ebs.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
 
-        // Upgrading Open -> Metered after plan_query blocks un-ledgered ticket execution fail-closed.
+        // Upgrading Open -> Metered or loosening Protected -> Metered after plan_query fails closed.
         let po = gw.plan_query(&req, "SELECT id FROM silver.open_ref").await.expect("po");
         assert!(po.receipt.ledger_entry_sha256.is_none());
         store.register_table_owner(&TableOwner { table_fqn: "silver.open_ref".into(), table_owner: "qdp-worker".into(), access_class: AccessClass::Metered, pit_time_col: "available_at".into(), license_class: LicenseClass::SyntheticPublic }).await.expect("upg");
         assert!(matches!(gw.execute_signed_ticket("alice", &po.signed_ticket, Some(NOW_US)).await, Err(AccessError::PermissionDenied(_))));
+        let pp = gw.plan_query(&req, "SELECT id FROM silver.protected_bars").await.expect("pp");
+        store.register_table_owner(&TableOwner { table_fqn: "silver.protected_bars".into(), table_owner: "qdp-worker".into(), access_class: AccessClass::Metered, pit_time_col: "available_at".into(), license_class: LicenseClass::InternalResearchOnly }).await.expect("dn");
+        assert!(matches!(gw.execute_signed_ticket("alice", &pp.signed_ticket, Some(NOW_US)).await, Err(AccessError::PermissionDenied(_))));
+        store.register_table_owner(&TableOwner { table_fqn: "silver.protected_bars".into(), table_owner: "qdp-worker".into(), access_class: AccessClass::Protected, pit_time_col: "available_at".into(), license_class: LicenseClass::InternalResearchOnly }).await.expect("rs");
 
         // as_of_cutoff cannot exceed holdout, but can tighten it.
         let (mut late, mut early) = (req.clone(), req.clone());
@@ -579,6 +583,10 @@ async fn concurrent_sql_hash_chain_ledger_integrity_and_pycompat_jsonl_export() 
 
         let entries = gw.ledger().verify_ledger_chain(WS, "fam-conc").await.expect("chain");
         assert_eq!(entries.len(), 16);
+        // Append floating-point golden vectors (scientific/boundary/neg-zero) and verify Python hash parity.
+        gw.ledger().append((WS, "fam-conc", "read_receipt"), serde_json::json!({"floats": [0.0, 1.0, 1e-4, 9.999e-5, 1e-6, 1.23e-6, 1e15, 1e16, 1e20, -1e-6, -1e20]}), vec![], None).await.expect("flt");
+        let entries = gw.ledger().verify_ledger_chain(WS, "fam-conc").await.expect("chain17");
+        assert_eq!(entries.len(), 17);
         assert!(entries[0].seq == 1 && entries[0].prev_sha256.is_none());
         for w in entries.windows(2) {
             assert_eq!((w[1].seq, w[1].prev_sha256.as_deref()), (w[0].seq + 1, Some(w[0].entry_sha256.as_str())));
@@ -590,7 +598,7 @@ async fn concurrent_sql_hash_chain_ledger_integrity_and_pycompat_jsonl_export() 
         let py = r#"
 import hashlib, json, sys
 lines = [l for l in open(sys.argv[1], encoding="utf-8").read().splitlines() if l.strip()]
-assert len(lines) == 16
+assert len(lines) == 17
 prev = None
 for idx, raw in enumerate(lines, 1):
     obj = json.loads(raw)

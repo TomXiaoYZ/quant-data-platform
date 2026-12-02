@@ -1,7 +1,7 @@
 //! Authoritative append-only SQL hash-chain ledger over `access_trial_ledger` (PG16 + SQLite).
 
 use crate::AccessError as AE;
-use crate::crypto::{canonical_json_string, format_ts_us, sha256_hex};
+use crate::crypto::{canon, canonical_json_string, format_ts_us, sha256_hex};
 use chrono::Utc;
 use qdp_catalog::{CatalogPool, CatalogStore, with_backend};
 use qdp_core::TimestampUs;
@@ -25,8 +25,7 @@ type Row<T> = (
 const TAIL_SQL: &str = "SELECT seq, entry_sha256 FROM access_trial_ledger \
     WHERE workspace_id = $1 AND family_id = $2 ORDER BY seq DESC LIMIT 1";
 const INS_SQL: &str = "INSERT INTO access_trial_ledger (entry_sha256, prev_sha256, workspace_id, \
-    family_id, seq, kind, candidate_id, verdict, payload_json, receipt_digests_json, recorded_at) \
-    VALUES ($1,$2,$3,$4,$5,$6,NULL,NULL,$7,$8,$9)";
+    family_id, seq, kind, candidate_id, verdict, payload_json, receipt_digests_json, recorded_at) ";
 const LIST_SQL: &str = "SELECT entry_sha256, prev_sha256, seq, kind, candidate_id, verdict, \
     payload_json, receipt_digests_json, recorded_at FROM access_trial_ledger \
     WHERE workspace_id = $1 AND family_id = $2 ORDER BY seq ASC";
@@ -51,9 +50,6 @@ impl LedgerEntry {
             o.remove("entry_sha256");
         }
         Ok(sha256_hex(canonical_json_string(&v)?.as_bytes()))
-    }
-    pub fn to_canonical_jsonl_line(&self) -> Res<String> {
-        canonical_json_string(&serde_json::to_value(self)?)
     }
 }
 #[derive(Debug, Clone)]
@@ -100,15 +96,17 @@ impl TrialLedger {
                 recorded_at: rec_str,
             };
             e.entry_sha256 = e.compute_entry_sha256()?;
-            let q = sqlx::query(INS_SQL)
+            let cast = if is_pg { "::jsonb" } else { "" };
+            let ins = format!("{INS_SQL}VALUES ($1,$2,$3,$4,$5,$6,NULL,NULL,$7{cast},$8{cast},$9)");
+            let q = sqlx::query(&ins)
                 .bind(&e.entry_sha256)
                 .bind(&e.prev_sha256)
                 .bind(c::uid(ws))
                 .bind(&e.family_id)
                 .bind(e.seq)
                 .bind(&e.kind)
-                .bind(Json(&e.payload))
-                .bind(Json(&e.receipt_digests))
+                .bind(canon(&e.payload, is_pg)?)
+                .bind(serde_json::to_string(&e.receipt_digests)?)
                 .bind(c::ts(ts)?);
             q.execute(&mut *tx).await?;
             tx.commit().await?;
@@ -158,7 +156,7 @@ impl TrialLedger {
     pub async fn export_jsonl(&self, ws: Uuid, fam: &str) -> Res<String> {
         let mut out = String::new();
         for e in &self.verify_ledger_chain(ws, fam).await? {
-            out.push_str(&e.to_canonical_jsonl_line()?);
+            out.push_str(&canonical_json_string(&serde_json::to_value(e)?)?);
             out.push('\n');
         }
         Ok(out)
