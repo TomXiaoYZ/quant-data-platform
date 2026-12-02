@@ -43,7 +43,7 @@ impl ObjectStoreRegistry {
     pub fn resolve(&self, uri: &str) -> Result<(Arc<dyn ObjectStore>, Path), LakeError> {
         let url = Url::parse(uri)?;
         let (_, path) = ObjectStoreScheme::parse(&url).map_err(object_store::Error::from)?;
-        let key = format!("{}://{}", url.scheme(), url.authority());
+        let key = store_key(&url);
         let mut stores = self.stores.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(store) = stores.get(&key) {
             return Ok((store.clone(), path));
@@ -54,10 +54,13 @@ impl ObjectStoreRegistry {
         Ok((store, path))
     }
 
-    /// Pins a pre-built client for `base` (`scheme://authority`), e.g. a custom-configured S3 client.
-    pub fn register(&self, base: &str, store: Arc<dyn ObjectStore>) {
+    /// Pins a pre-built client (e.g. a custom-endpoint S3 client) for every URI sharing `base`'s
+    /// `scheme://authority`; any path in `base` is ignored, keys normalise exactly like `resolve`.
+    pub fn register(&self, base: &str, store: Arc<dyn ObjectStore>) -> Result<(), LakeError> {
+        let key = store_key(&Url::parse(base)?);
         let mut stores = self.stores.lock().unwrap_or_else(PoisonError::into_inner);
-        stores.insert(base.trim_end_matches('/').to_owned(), store);
+        stores.insert(key, store);
+        Ok(())
     }
 
     /// Number of distinct pooled clients.
@@ -74,6 +77,18 @@ impl ObjectStoreRegistry {
             registry: self.clone(),
         };
         FileIOBuilder::new(Arc::new(factory)).build()
+    }
+}
+
+fn store_key(url: &Url) -> String {
+    format!("{}://{}", url.scheme(), url.authority())
+}
+
+/// iceberg's delete contract: removing an absent object is a no-op.
+fn ignore_not_found(r: object_store::Result<()>) -> iceberg::Result<()> {
+    match r {
+        Err(object_store::Error::NotFound { .. }) => Ok(()),
+        other => other.map_err(io_err),
     }
 }
 
@@ -159,7 +174,7 @@ impl Storage for ObjectStoreStorage {
 
     async fn delete(&self, path: &str) -> iceberg::Result<()> {
         let (store, p) = resolve(&self.registry, path)?;
-        store.delete(&p).await.map_err(io_err)
+        ignore_not_found(store.delete(&p).await)
     }
 
     async fn delete_prefix(&self, path: &str) -> iceberg::Result<()> {
@@ -167,7 +182,7 @@ impl Storage for ObjectStoreStorage {
         let locations = store.list(Some(&p)).map(|m| m.map(|m| m.location)).boxed();
         let mut deleted = store.delete_stream(locations);
         while let Some(r) = deleted.next().await {
-            r.map_err(io_err)?;
+            ignore_not_found(r.map(drop))?;
         }
         Ok(())
     }

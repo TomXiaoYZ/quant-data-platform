@@ -1,6 +1,9 @@
 //! G0 gate: single-writer CAS commits and open-ecosystem (PyIceberg / DuckDB) interop.
+//!
+//! Catalog legs run on temp SQLite, plus PostgreSQL 16 when `QDP_TEST_PG_URL` is set; the S3 leg runs
+//! whenever `QDP_TEST_S3_ENDPOINT` is set (MinIO in CI).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -13,22 +16,25 @@ use arrow::compute::{cast, concat_batches, sort_to_indices, take_record_batch};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use futures::TryStreamExt;
+use object_store::aws::AmazonS3Builder;
+use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::basic::Compression;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::serialized_reader::ReadOptionsBuilder;
 use qdp_lake::iceberg::expr::Reference;
 use qdp_lake::iceberg::io::FileIO;
 use qdp_lake::iceberg::spec::{
-    BlobMetadata, DataFile, Datum, Literal, ManifestEntry, ManifestStatus, NestedField,
-    PrimitiveType, Schema as IcebergSchema, StatisticsFile, StructType, TableMetadata, Transform,
-    Type, UnboundPartitionSpec,
+    BlobMetadata, DataFile, Datum, Literal, MAIN_BRANCH, ManifestEntry, ManifestStatus,
+    NestedField, PrimitiveType, Schema as IcebergSchema, SnapshotReference, SnapshotRetention,
+    StatisticsFile, StructType, TableMetadata, Transform, Type, UnboundPartitionSpec,
 };
 use qdp_lake::iceberg::table::StaticTable;
 use qdp_lake::iceberg::{MetadataLocation, TableIdent};
 use qdp_lake::{
-    CommitOp, LakeCommitter, LakeError, ObjectStoreRegistry, ParquetWriteOptions,
-    PartitionPredicate, RollingPartitionedWriter, SqlLakeCommitter, WriterRole, arrow_schema,
-    manifest_entries, manifest_files, table_metadata, write_data_file,
+    CommitOp, CommittedSnapshot, LakeCommitter, LakeError, MAX_CAS_RETRIES, ObjectStoreRegistry,
+    ParquetWriteOptions, PartitionPredicate, RollingPartitionedWriter, SqlLakeCommitter,
+    WriterRole, arrow_schema, full_jitter_backoff, manifest_entries, manifest_files,
+    table_metadata, write_data_file,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -59,12 +65,18 @@ struct Lake {
 }
 
 async fn lake() -> Lake {
+    lake_at(None, None).await
+}
+
+/// Catalog on `db_url` (default: temp SQLite) with tables under `warehouse` (default: temp dir).
+async fn lake_at(db_url: Option<&str>, warehouse: Option<String>) -> Lake {
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path().canonicalize().expect("canonical tempdir");
     let db_path = root.join("catalog.db");
-    let warehouse = format!("file://{}/warehouse", root.display());
-    let url = format!("sqlite://{}?mode=rwc", db_path.display());
-    let committer = SqlLakeCommitter::connect(&url, "qdp", &warehouse)
+    let warehouse = warehouse.unwrap_or_else(|| format!("file://{}/warehouse", root.display()));
+    let sqlite = format!("sqlite://{}?mode=rwc", db_path.display());
+    let url = db_url.unwrap_or(&sqlite);
+    let committer = SqlLakeCommitter::connect(url, "qdp", &warehouse)
         .await
         .expect("connect");
     for ddl in DDL {
@@ -79,6 +91,36 @@ async fn lake() -> Lake {
         warehouse,
         committer,
     }
+}
+
+/// A fresh PostgreSQL 16 database for `test` when `QDP_TEST_PG_URL` is set: `(admin pool, url)`.
+async fn pg_database(test: &str) -> Option<(sqlx::AnyPool, String)> {
+    let url = std::env::var("QDP_TEST_PG_URL").ok()?;
+    sqlx::any::install_default_drivers();
+    let admin = sqlx::AnyPool::connect(&url).await.expect("pg admin");
+    let db = format!("qdp_lake_{test}");
+    for sql in [
+        format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"),
+        format!("CREATE DATABASE {db}"),
+    ] {
+        sqlx::query(&sql)
+            .execute(&admin)
+            .await
+            .expect("pg database");
+    }
+    let (base, _) = url
+        .rsplit_once('/')
+        .expect("QDP_TEST_PG_URL names a database");
+    Some((admin, format!("{base}/{db}")))
+}
+
+async fn drop_pg(admin: sqlx::AnyPool, test: &str) {
+    let sql = format!("DROP DATABASE IF EXISTS qdp_lake_{test} WITH (FORCE)");
+    sqlx::query(&sql)
+        .execute(&admin)
+        .await
+        .expect("drop pg database");
+    admin.close().await;
 }
 
 fn field(id: i32, name: &str, ty: PrimitiveType, required: bool) -> Arc<NestedField> {
@@ -186,6 +228,7 @@ async fn write(meta: &TableMetadata, rows: &[Row]) -> DataFile {
 
 fn append(files: Vec<DataFile>, props: &[(&str, &str)]) -> CommitOp {
     CommitOp::FastAppend {
+        branch: MAIN_BRANCH.to_owned(),
         added_files: files,
         properties_patch: patch(props),
     }
@@ -331,7 +374,9 @@ async fn fast_append_and_partition_overwrite_produce_zero_delete_files() {
             WriterRole::Worker,
             TABLE,
             CommitOp::OverwritePartitions {
+                branch: MAIN_BRANCH.to_owned(),
                 partition_filter: day_filter(D1),
+                base_snapshot_id: None,
                 replacement_files: vec![d1_new.clone()],
                 properties_patch: patch(&[("qdp.compaction", "d1-rewritten")]),
             },
@@ -379,7 +424,9 @@ async fn fast_append_and_partition_overwrite_produce_zero_delete_files() {
             WriterRole::Worker,
             TABLE,
             CommitOp::OverwritePartitions {
+                branch: MAIN_BRANCH.to_owned(),
                 partition_filter: day_filter(D1),
+                base_snapshot_id: None,
                 replacement_files: vec![d1_newest.clone()],
                 properties_patch: BTreeMap::new(),
             },
@@ -553,7 +600,12 @@ async fn cas_contention_retries_and_snapshot_tag_rollback_succeed() {
         .fetch_one(pool)
         .await
         .expect("remaining");
-    assert_eq!(remaining, 94, "exactly 1 + 5 CAS attempts");
+    let attempts = 1 + i64::from(MAX_CAS_RETRIES);
+    assert_eq!(
+        remaining,
+        100 - attempts,
+        "exactly 1 + MAX_CAS_RETRIES CAS attempts"
+    );
     sqlx::query("UPDATE cas_contention SET remaining = 0")
         .execute(pool)
         .await
@@ -740,7 +792,9 @@ async fn external_iceberg_readers_match_rows_and_hashes() {
             WriterRole::Worker,
             TABLE,
             CommitOp::OverwritePartitions {
+                branch: MAIN_BRANCH.to_owned(),
                 partition_filter: day_filter(D1),
+                base_snapshot_id: None,
                 replacement_files: vec![f3],
                 properties_patch: patch(&[("qdp.compaction", "d1-rewritten")]),
             },
@@ -1074,11 +1128,20 @@ fn arrow_digest(batches: &[RecordBatch]) -> serde_json::Value {
 }
 
 const DEC_READER_PY: &str = r#"
-import decimal, hashlib, json, sys
+import decimal, hashlib, json, os, sys
 import duckdb, pyarrow as pa
 from pyiceberg.table import StaticTable
 
-meta_uri = sys.argv[1]
+meta_uri, props = sys.argv[1], {}
+con = duckdb.connect()
+con.execute("SET enable_progress_bar = false; INSTALL iceberg; LOAD iceberg;")
+if meta_uri.startswith("s3://"):
+    ep, key, secret, region = (os.environ[k] for k in (
+        "QDP_TEST_S3_ENDPOINT", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_DEFAULT_REGION"))
+    props = {"s3.endpoint": ep, "s3.access-key-id": key, "s3.secret-access-key": secret, "s3.region": region}
+    con.execute("INSTALL httpfs; LOAD httpfs;")
+    con.execute(f"CREATE SECRET (TYPE s3, KEY_ID '{key}', SECRET '{secret}', REGION '{region}', "
+                f"ENDPOINT '{ep.split('://')[1]}', URL_STYLE 'path', USE_SSL false)")
 
 def digest(t):
     t = t.flatten().sort_by("id")
@@ -1092,11 +1155,9 @@ def digest(t):
         hashes[name] = hashlib.sha256(joined.encode()).hexdigest()
     return {"rows": t.num_rows, "hashes": hashes}
 
-con = duckdb.connect()
-con.execute("INSTALL iceberg; LOAD iceberg;")
 local = meta_uri.removeprefix("file://")
 print(json.dumps({
-    "pyiceberg": digest(StaticTable.from_metadata(meta_uri).scan().to_arrow()),
+    "pyiceberg": digest(StaticTable.from_metadata(meta_uri, props).scan().to_arrow()),
     "duckdb": digest(con.execute(f"SELECT * FROM iceberg_scan('{local}')").to_arrow_table()),
 }))
 "#;
@@ -1331,6 +1392,7 @@ async fn metadata_preserves_unknown_v2_fields_and_compact_json() {
             properties: Default::default(),
         }],
     };
+    let retention = SnapshotRetention::branch(Some(5), Some(86_400_000), None);
     let cap = [(
         "write.metadata.previous-versions-max".to_owned(),
         "1".to_owned(),
@@ -1339,6 +1401,7 @@ async fn metadata_preserves_unknown_v2_fields_and_compact_json() {
         .set_properties(cap.into_iter().collect())
         .and_then(|b| b.add_schema(evolved))
         .and_then(|b| b.add_partition_spec(monthly))
+        .and_then(|b| b.set_ref(MAIN_BRANCH, SnapshotReference::new(snap, retention.clone())))
         .map(|b| b.set_statistics(stats))
         .and_then(|b| b.build())
         .expect("external metadata")
@@ -1403,4 +1466,411 @@ async fn metadata_preserves_unknown_v2_fields_and_compact_json() {
         head.metadata_log().len()
     );
     assert_eq!(summary(&head, "total-records"), "7");
+
+    // Appends and rollbacks keep the externally configured main-branch retention.
+    let retention_of =
+        |m: &TableMetadata| serde_json::from_value::<SnapshotReference>(refs(m)["main"].clone());
+    assert_eq!(retention_of(&head).expect("main ref").retention, retention);
+    let rollback = CommitOp::RollbackMainToSnapshot {
+        expected_current_snapshot_id: head.current_snapshot_id().expect("head"),
+        target_snapshot_id: snap,
+    };
+    run(&lake.committer, rollback).await.expect("rollback");
+    let rolled = lake.committer.load_table(TABLE).await.expect("load").1;
+    assert_eq!(
+        retention_of(&rolled).expect("main ref"),
+        SnapshotReference::new(snap, retention)
+    );
+}
+
+async fn run(c: &SqlLakeCommitter, op: CommitOp) -> Result<CommittedSnapshot, LakeError> {
+    c.commit(WriterRole::Worker, TABLE, op).await
+}
+
+fn overwrite(day: i32, base: Option<i64>, files: Vec<DataFile>) -> CommitOp {
+    CommitOp::OverwritePartitions {
+        branch: MAIN_BRANCH.to_owned(),
+        partition_filter: day_filter(day),
+        base_snapshot_id: base,
+        replacement_files: files,
+        properties_patch: BTreeMap::new(),
+    }
+}
+
+/// Live (non-deleted) data files on `branch`'s head: path -> record count.
+async fn live(lake: &Lake, branch: &str) -> BTreeMap<String, u64> {
+    let meta = lake.committer.load_table(TABLE).await.expect("load").1;
+    let (io, mut out) = (lake.committer.file_io(), BTreeMap::new());
+    let snap = meta.snapshot_for_ref(branch).expect("branch head");
+    for mf in manifest_files(io, snap).await.expect("manifest list") {
+        for e in manifest_entries(io, &mf).await.expect("manifest") {
+            if e.status != ManifestStatus::Deleted {
+                out.insert(
+                    e.data_file.file_path().to_owned(),
+                    e.data_file.record_count(),
+                );
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_same_partition_overwrite_rejects_stale_writer_without_data_loss() {
+    let lake = lake().await;
+    let (meta, c) = (create(&lake).await, &lake.committer);
+    let seed = vec![
+        write(&meta, &rows(D1, 0..4, 1.0)).await,
+        write(&meta, &rows(D2, 4..8, 2.0)).await,
+    ];
+    let s0 = run(c, append(seed, &[])).await.expect("seed").snapshot_id;
+
+    // A late D1 file lands after the overwriter read S0: its overwrite must fail fast, not clobber it.
+    let late = write(&meta, &rows(D1, 8..10, 3.0)).await;
+    run(c, append(vec![late.clone()], &[]))
+        .await
+        .expect("late append");
+    let pointer = c.load_table(TABLE).await.expect("load").0;
+    let stale = write(&meta, &rows(D1, 20..21, 4.0)).await;
+    let err = run(c, overwrite(D1, s0, vec![stale.clone()])).await;
+    assert!(
+        matches!(err, Err(LakeError::SemanticConflict(_))),
+        "{err:?}"
+    );
+    assert_eq!(
+        c.load_table(TABLE).await.expect("load").0,
+        pointer,
+        "pointer untouched"
+    );
+    let now = live(&lake, MAIN_BRANCH).await;
+    assert!(now.contains_key(late.file_path()) && !now.contains_key(stale.file_path()));
+
+    // The same stale base merges into an untouched partition; an unknown base is a conflict.
+    let d2 = write(&meta, &rows(D2, 30..33, 5.0)).await;
+    run(c, overwrite(D2, s0, vec![d2.clone()]))
+        .await
+        .expect("disjoint overwrite");
+    let bogus = run(c, overwrite(D2, Some(i64::MAX - 3), vec![])).await;
+    assert!(
+        matches!(bogus, Err(LakeError::SemanticConflict(_))),
+        "{bogus:?}"
+    );
+
+    // Racing append vs. overwrite on one partition from the same base: the append is never lost.
+    for round in 0..6_i64 {
+        let head = c
+            .load_table(TABLE)
+            .await
+            .expect("load")
+            .1
+            .current_snapshot_id();
+        let id = 100 + round * 10;
+        let a = write(&meta, &rows(D1, id..id + 2, 6.0)).await;
+        let o = write(&meta, &rows(D1, id + 5..id + 8, 7.0)).await;
+        let (ra, ro) = tokio::join!(
+            run(c, append(vec![a.clone()], &[])),
+            run(c, overwrite(D1, head, vec![o.clone()])),
+        );
+        ra.expect("append never conflicts semantically");
+        let now = live(&lake, MAIN_BRANCH).await;
+        assert!(
+            now.contains_key(a.file_path()),
+            "round {round}: append survived"
+        );
+        match ro {
+            Ok(_) => assert!(now.contains_key(o.file_path())),
+            Err(LakeError::SemanticConflict(_)) => assert!(!now.contains_key(o.file_path())),
+            Err(e) => panic!("round {round}: {e:?}"),
+        }
+    }
+    let now = live(&lake, MAIN_BRANCH).await;
+    assert!(now.contains_key(d2.file_path()));
+    let head = c.load_table(TABLE).await.expect("load").1;
+    let total: u64 = now.values().sum();
+    assert_eq!(summary(&head, "total-records"), total.to_string());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn sixteen_disjoint_partition_writers_converge_under_cas_contention() {
+    // Full jitter is a pure function of the draw: replayable, capped, and spread over the window.
+    assert_eq!(full_jitter_backoff(42, 3), full_jitter_backoff(42, 3));
+    assert!((0..1_000).all(|d| full_jitter_backoff(d, 0).as_millis() <= 25));
+    assert!((0..1_000).all(|d| full_jitter_backoff(d, 40).as_millis() <= 2_000));
+    let spread: HashSet<_> = (0..64).map(|d| full_jitter_backoff(d, 6)).collect();
+    assert!(spread.len() > 32, "draws spread: {}", spread.len());
+
+    let pg = pg_database("sixteen_writers").await;
+    let legs = std::iter::once(None).chain(pg.as_ref().map(|(_, url)| Some(url.clone())));
+    for url in legs {
+        let lake = lake_at(url.as_deref(), None).await;
+        let meta = create(&lake).await;
+        let days: Vec<(i64, i32)> = (0..16).map(|k| (k, D1 - 15 + k as i32)).collect();
+        let mut seed = Vec::new();
+        for &(k, day) in &days {
+            seed.push(write(&meta, &rows(day, k * 100..k * 100 + 2, 1.0)).await);
+        }
+        let s0 = run(&lake.committer, append(seed, &[]))
+            .await
+            .expect("seed")
+            .snapshot_id;
+        let mut writers = Vec::new();
+        for &(k, day) in &days {
+            let file = write(&meta, &rows(day, 10_000 + k * 10..10_005 + k * 10, 2.0)).await;
+            let op = match k % 2 {
+                0 => overwrite(day, s0, vec![file]),
+                _ => append(vec![file], &[]),
+            };
+            let c = lake.committer.clone().with_backoff_seed(k as u64);
+            writers.push(tokio::spawn(async move { run(&c, op).await }));
+        }
+        let mut attempts = Vec::new();
+        for w in writers {
+            attempts.push(
+                w.await
+                    .expect("join")
+                    .expect("disjoint writer converges")
+                    .attempts,
+            );
+        }
+        assert!(
+            attempts.iter().any(|&a| a > 1),
+            "contention exercised: {attempts:?}"
+        );
+        let head = lake.committer.load_table(TABLE).await.expect("load").1;
+        assert_eq!(head.snapshots().count(), 17);
+        // 16 seeds x 2 rows, minus 8 overwritten seeds, plus 16 writers x 5 rows.
+        assert_eq!(summary(&head, "total-records"), "96");
+        assert_eq!(live(&lake, MAIN_BRANCH).await.values().sum::<u64>(), 96);
+        lake.committer.pool().close().await;
+    }
+    if let Some((admin, _)) = pg {
+        drop_pg(admin, "sixteen_writers").await;
+    }
+}
+
+#[tokio::test]
+async fn replace_files_validates_live_set_and_branch_wap_fast_forwards_atomically() {
+    let lake = lake().await;
+    let (meta, c) = (create(&lake).await, &lake.committer);
+    let (ra, rb, rc) = (
+        rows(D1, 0..3, 1.0),
+        rows(D1, 3..6, 2.0),
+        rows(D2, 6..10, 3.0),
+    );
+    let (a, b) = (write(&meta, &ra).await, write(&meta, &rb).await);
+    let files = vec![a.clone(), b.clone(), write(&meta, &rc).await];
+    let s1 = run(c, append(files, &[("qdp.compaction", "d1-rewritten")])).await;
+    let s1 = s1.expect("append").snapshot_id.expect("s1");
+    let tag = CommitOp::SetSnapshotTag {
+        tag_name: "pre-overwrite".to_owned(),
+        snapshot_id: s1,
+        max_ref_age_ms: 86_400_000,
+    };
+    run(c, tag).await.expect("tag");
+
+    let audit = "audit/run_1";
+    let branch = |name: &str, snapshot_id| CommitOp::CreateBranch {
+        branch: name.to_owned(),
+        snapshot_id,
+    };
+    run(c, branch(audit, s1)).await.expect("create branch");
+    for name in [audit, MAIN_BRANCH, "pre-overwrite", ""] {
+        let r = run(c, branch(name, s1)).await;
+        assert!(
+            matches!(r, Err(LakeError::InvalidRefName(_))),
+            "{name}: {r:?}"
+        );
+    }
+    let dangling = run(c, branch("audit/x", i64::MAX - 1)).await;
+    assert!(matches!(dangling, Err(LakeError::SnapshotNotFound(_))));
+
+    // Write: staged rows land on the audit branch only.
+    let staged = rows(D1, 50..54, 4.0);
+    let stage = CommitOp::FastAppend {
+        branch: audit.to_owned(),
+        added_files: vec![write(&meta, &staged).await],
+        properties_patch: BTreeMap::new(),
+    };
+    run(c, stage).await.expect("staged append");
+    let main_head = c
+        .load_table(TABLE)
+        .await
+        .expect("load")
+        .1
+        .current_snapshot_id();
+    assert_eq!(main_head, Some(s1), "main untouched by the branch write");
+
+    // Audit-side compaction: a + b -> one file, validated against the branch's live set.
+    let merged = write(&meta, &[ra.clone(), rb.clone()].concat()).await;
+    let replace = |doomed: &[&str], add: Vec<DataFile>| CommitOp::ReplaceFiles {
+        branch: audit.to_owned(),
+        files_to_delete: doomed.iter().map(|p| (*p).to_owned()).collect(),
+        files_to_add: add,
+    };
+    let compacted = run(
+        c,
+        replace(&[a.file_path(), b.file_path()], vec![merged.clone()]),
+    )
+    .await;
+    let compacted = compacted.expect("replace").snapshot_id.expect("compacted");
+    let (pointer, m) = c.load_table(TABLE).await.expect("load");
+    let s = m.snapshot_by_id(compacted).expect("snapshot").summary();
+    assert_eq!(s.operation.as_str(), "replace");
+    for (k, v) in [
+        ("total-records", "14"),
+        ("total-data-files", "3"),
+        ("deleted-data-files", "2"),
+        ("added-data-files", "1"),
+    ] {
+        assert_eq!(
+            s.additional_properties.get(k).map(String::as_str),
+            Some(v),
+            "{k}"
+        );
+    }
+    let branch_live = live(&lake, audit).await;
+    assert!(
+        branch_live.contains_key(merged.file_path()) && !branch_live.contains_key(a.file_path())
+    );
+    for doomed in [
+        vec![a.file_path()],
+        vec![merged.file_path(), "file:///nowhere.parquet"],
+    ] {
+        let r = run(c, replace(&doomed, vec![])).await;
+        assert!(matches!(r, Err(LakeError::SemanticConflict(_))), "{r:?}");
+    }
+    assert_eq!(c.load_table(TABLE).await.expect("load").0, pointer);
+
+    // Audit: external readers still see only the published main.
+    let before: Vec<Row> = [ra, rb, rc.clone()].concat();
+    assert_external_view(&lake, &digest(&before), &digest(&before), s1, rc.len()).await;
+
+    // Publish: only a fast-forward moves main, and it copies nothing.
+    let ff = |target: &str, source: &str| CommitOp::FastForwardBranch {
+        target: target.to_owned(),
+        source: source.to_owned(),
+    };
+    let behind = run(c, ff(audit, MAIN_BRANCH)).await;
+    assert!(
+        matches!(behind, Err(LakeError::NotFastForward { .. })),
+        "{behind:?}"
+    );
+    let missing = run(c, ff(MAIN_BRANCH, "audit/missing")).await;
+    assert!(
+        matches!(missing, Err(LakeError::RefNotFound(_))),
+        "{missing:?}"
+    );
+    let published = run(c, ff(MAIN_BRANCH, audit)).await.expect("publish");
+    assert_eq!(published.snapshot_id, Some(compacted));
+    let m2 = c.load_table(TABLE).await.expect("load").1;
+    assert_eq!(
+        m2.snapshots().count(),
+        m.snapshots().count(),
+        "zero-copy publish"
+    );
+    assert_eq!(m2.current_snapshot_id(), Some(compacted));
+    let after: Vec<Row> = [before.clone(), staged].concat();
+    assert_external_view(&lake, &digest(&after), &digest(&before), s1, rc.len()).await;
+
+    let drop = |name: &str| CommitOp::DropBranch {
+        branch: name.to_owned(),
+    };
+    let main = run(c, drop(MAIN_BRANCH)).await;
+    assert!(
+        matches!(main, Err(LakeError::InvalidRefName(_))),
+        "{main:?}"
+    );
+    run(c, drop(audit)).await.expect("drop branch");
+    let refs = refs(&c.load_table(TABLE).await.expect("load").1);
+    let names: HashSet<&str> = refs
+        .as_object()
+        .expect("refs")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(names, HashSet::from([MAIN_BRANCH, "pre-overwrite"]));
+}
+
+/// 40k rows of incompressible synthetic JSON (>10 MiB) so the writer goes multipart.
+fn bulky(day: i32) -> Vec<Row> {
+    let mut out = rows(day, 0..40_000, 1.0);
+    for r in &mut out {
+        let hex = (0..12).map(|k| format!("{:x}", Sha256::digest(format!("{}-{k}", r.id))));
+        r.raw = Some(hex.collect());
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s3_object_store_multipart_and_idempotent_delete_roundtrip() {
+    let pg = pg_database("s3_roundtrip").await;
+    let mut legs = vec![(None, None)];
+    if let Ok(endpoint) = std::env::var("QDP_TEST_S3_ENDPOINT") {
+        let bucket = std::env::var("QDP_TEST_S3_BUCKET").expect("QDP_TEST_S3_BUCKET");
+        let s3 = AmazonS3Builder::from_env()
+            .with_endpoint(endpoint)
+            .with_allow_http(true)
+            .with_bucket_name(&bucket)
+            .build()
+            .expect("s3 client");
+        // Upper-case scheme plus a path still normalise to the `s3://{bucket}` pool key.
+        let base = format!("S3://{bucket}/ignored/path");
+        ObjectStoreRegistry::shared()
+            .register(&base, Arc::new(s3))
+            .expect("register");
+        let prefix = format!("s3://{bucket}/qdp-it-{}", uuid::Uuid::new_v4());
+        legs.push((pg.as_ref().map(|(_, url)| url.clone()), Some(prefix)));
+    }
+    for (db, warehouse) in legs {
+        let lake = lake_at(db.as_deref(), warehouse).await;
+        let meta = create(&lake).await;
+        let want = bulky(D1);
+        let file = write(&meta, &want).await;
+        let registry = ObjectStoreRegistry::shared();
+        let (store, path) = registry.resolve(file.file_path()).expect("resolve");
+        let head = store.head(&path).await.expect("head");
+        assert!(head.size > 10 << 20, "multipart-sized: {}", head.size);
+        assert_eq!(head.size, file.file_size_in_bytes());
+        if lake.warehouse.starts_with("s3://") {
+            let etag = head.e_tag.unwrap_or_default();
+            assert!(etag.contains('-'), "multipart upload etag: {etag}");
+        }
+        let done = run(&lake.committer, append(vec![file.clone()], &[])).await;
+        let pointer = done.expect("append").metadata_location;
+        let io = lake.committer.file_io();
+        let ident = TableIdent::from_strs(["t", "t"]).expect("ident");
+        let table = StaticTable::from_metadata_file(&pointer, ident, io.clone()).await;
+        let scan = table.expect("static table").scan().build().expect("scan");
+        let got: Vec<RecordBatch> = scan
+            .to_arrow()
+            .await
+            .expect("arrow")
+            .try_collect()
+            .await
+            .expect("rows");
+        let want = arrow_digest(&[batch(&want)]);
+        assert_eq!(arrow_digest(&got), want, "iceberg-rust");
+        let external = run_py(DEC_READER_PY, &[&pointer]);
+        assert_eq!(
+            (&external["pyiceberg"], &external["duckdb"]),
+            (&want, &want)
+        );
+
+        // Deletes are idempotent: absent objects and already-emptied prefixes are no-ops.
+        io.delete(file.file_path()).await.expect("delete");
+        assert!(!io.exists(file.file_path()).await.expect("exists"));
+        io.delete(file.file_path()).await.expect("delete absent");
+        for _ in 0..2 {
+            io.delete_prefix(meta.location())
+                .await
+                .expect("delete prefix");
+        }
+        let (store, root) = registry.resolve(&lake.warehouse).expect("resolve");
+        let left: Vec<_> = store.list(Some(&root)).try_collect().await.expect("list");
+        assert!(left.is_empty(), "zero residue: {left:?}");
+        lake.committer.pool().close().await;
+    }
+    if let Some((admin, _)) = pg {
+        drop_pg(admin, "s3_roundtrip").await;
+    }
 }
