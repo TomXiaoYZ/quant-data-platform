@@ -44,6 +44,9 @@ pub fn full_jitter_backoff(draw: u64, retry: u32) -> Duration {
 
 const CAS_SQL: &str = "UPDATE iceberg_tables SET metadata_location = $1, previous_metadata_location = $2 \
      WHERE catalog_name = $3 AND table_namespace = $4 AND table_name = $5 AND metadata_location = $2";
+const EVENT_SQL: &str = "INSERT INTO table_commit_events (table_fqn, snapshot_id, parent_snapshot_id, \
+     operation, writer_id, metadata_location, added_rows, added_files, added_bytes, cas_attempts, committed_at) \
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (table_fqn, snapshot_id) DO NOTHING";
 
 /// Process identity checked against `catalog_table_owners.table_owner` and `writer_identities`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,7 +191,7 @@ pub trait LakeCommitter: Send + Sync {
 }
 
 /// Structured payload recorded into `table_commit_events` after a snapshot-creating CAS succeeds.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct CommitEvent {
     pub snapshot_id: i64,
     pub parent_snapshot_id: Option<i64>,
@@ -378,41 +381,7 @@ impl SqlLakeCommitter {
         Ok((location, meta))
     }
 
-    pub(crate) async fn record_commit_event(
-        &self,
-        table_fqn: &str,
-        writer_id: &str,
-        metadata_location: &str,
-        attempts: u32,
-        ev: &CommitEvent,
-    ) -> Result<(), LakeError> {
-        let committed_at = TimestampUs::from_datetime_utc(Utc::now());
-        with_backend!(self, |pool, c| {
-            sqlx::query(
-                "INSERT INTO table_commit_events (table_fqn, snapshot_id, parent_snapshot_id, \
-                 operation, writer_id, metadata_location, added_rows, added_files, added_bytes, \
-                 cas_attempts, committed_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
-                 ON CONFLICT (table_fqn, snapshot_id) DO NOTHING",
-            )
-            .bind(table_fqn)
-            .bind(ev.snapshot_id)
-            .bind(ev.parent_snapshot_id)
-            .bind(ev.operation)
-            .bind(writer_id)
-            .bind(metadata_location)
-            .bind(ev.added_rows)
-            .bind(ev.added_files)
-            .bind(ev.added_bytes)
-            .bind(attempts as i32)
-            .bind(c::ts(committed_at)?)
-            .execute(pool)
-            .await?;
-        });
-        Ok(())
-    }
-
-    /// Runs the full-jitter CAS loop for a table metadata update and optional `table_commit_events` row.
+    /// Runs the full-jitter CAS loop, committing pointer swap and `table_commit_events` in one tx.
     pub(crate) async fn commit_cas<F, Fut, T>(
         &self,
         caller_role: WriterRole,
@@ -436,28 +405,40 @@ impl SqlLakeCommitter {
                 .with_next_version();
             next.write_to(&self.file_io, &location).await?;
             let metadata_location = location.to_string();
-            let swapped = with_backend!(self, |pool| {
-                sqlx::query(CAS_SQL)
+            let swapped = with_backend!(self, |pool, c| {
+                let mut tx = pool.begin_with(c::BEGIN_WRITE).await?;
+                let rows = sqlx::query(CAS_SQL)
                     .bind(&metadata_location)
                     .bind(&base_location)
                     .bind(&self.catalog_name)
                     .bind(ns)
                     .bind(name)
-                    .execute(pool)
+                    .execute(&mut *tx)
                     .await?
-                    .rows_affected()
+                    .rows_affected();
+                if rows == 1
+                    && let Some(ev) = &event
+                {
+                    let ts = c::ts(TimestampUs::from_datetime_utc(Utc::now()))?;
+                    sqlx::query(EVENT_SQL)
+                        .bind(table_fqn)
+                        .bind(ev.snapshot_id)
+                        .bind(ev.parent_snapshot_id)
+                        .bind(ev.operation)
+                        .bind(caller_role.as_str())
+                        .bind(&metadata_location)
+                        .bind(ev.added_rows)
+                        .bind(ev.added_files)
+                        .bind(ev.added_bytes)
+                        .bind((attempt + 1) as i32)
+                        .bind(ts)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                tx.commit().await?;
+                rows
             });
             if swapped == 1 {
-                if let Some(ev) = &event {
-                    self.record_commit_event(
-                        table_fqn,
-                        caller_role.as_str(),
-                        &metadata_location,
-                        attempt + 1,
-                        ev,
-                    )
-                    .await?;
-                }
                 return Ok(Some((metadata_location, attempt + 1, payload)));
             }
             if attempt < MAX_CAS_RETRIES {

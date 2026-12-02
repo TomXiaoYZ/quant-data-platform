@@ -2,19 +2,16 @@
 //! manifest compaction and sort-aware data file compaction.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use arrow::array::{ArrayRef, RecordBatch, StructArray};
+use arrow::array::{Array, ArrayRef, RecordBatch, StructArray, new_null_array};
 use arrow::compute::{
     SortColumn, SortOptions, concat_batches, lexsort_to_indices, take_record_batch,
 };
-use bytes::Bytes;
+use arrow::datatypes::{DataType, Field, Fields, SchemaRef};
 use chrono::{DateTime, Utc};
-use futures::future::BoxFuture;
-use futures::{FutureExt, TryStreamExt};
-use iceberg::io::FileRead;
+use futures::TryStreamExt;
 use iceberg::spec::{
     DataFile, MAIN_BRANCH, ManifestFile, ManifestStatus, NullOrder, Operation, Schema,
     SnapshotRetention, SortDirection, SortOrder, StructType, TableMetadata, TableProperties,
@@ -23,17 +20,15 @@ use iceberg::spec::{
 use iceberg::transform::create_transform_function;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjPath;
-use parquet::arrow::ParquetRecordBatchStreamBuilder;
-use parquet::arrow::arrow_reader::ArrowReaderOptions;
-use parquet::arrow::async_reader::AsyncFileReader;
-use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
+use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use qdp_catalog::with_backend;
 use url::Url;
 
 use crate::committer::{
     CommitEvent, current_manifests, lineage, new_snapshot_id, refs, writable_branch,
 };
-use crate::writer::rebind;
+use crate::writer::conform;
 use crate::{
     CommitOp, LakeCommitter, LakeError, ParquetWriteOptions, RollingPartitionedWriter,
     SqlLakeCommitter, WriterRole, arrow_schema, manifest_entries, manifest_files,
@@ -199,9 +194,10 @@ impl LakeMaintainer {
             return Ok(rep);
         }
         let (metadata_location, meta) = self.committer.load_table(table_fqn).await?;
+        let retained_snapshot_count = meta.snapshots().count();
         Ok(ExpireSnapshotsReport {
             metadata_location,
-            retained_snapshot_count: meta.snapshots().count(),
+            retained_snapshot_count,
             ..Default::default()
         })
     }
@@ -274,17 +270,16 @@ impl LakeMaintainer {
         self.committer.authorize(role, table_fqn, true).await?;
         let done = self
             .committer
-            .commit_cas(role, table_fqn, |base, loc| {
-                self.apply_rewrite_manifests(base, loc, opts)
+            .commit_cas(role, table_fqn, |b, l| {
+                self.apply_rewrite_manifests(b, l, opts)
             })
             .await?;
-        Ok(done.map_or_else(
-            RewriteManifestsReport::default,
-            |(loc, attempts, mut rep)| {
-                (rep.metadata_location, rep.attempts) = (Some(loc), attempts);
-                rep
-            },
-        ))
+        Ok(
+            done.map_or_else(RewriteManifestsReport::default, |(l, a, mut r)| {
+                (r.metadata_location, r.attempts) = (Some(l), a);
+                r
+            }),
+        )
     }
 
     async fn apply_rewrite_manifests(
@@ -298,10 +293,12 @@ impl LakeMaintainer {
         let Some(head) = base.snapshot_for_ref(&opts.branch).cloned() else {
             return Ok(None);
         };
-        let io = self.committer.file_io();
-        let target = opts.target_manifest_size_bytes as i64;
-        let all = current_manifests(io, Some(&head)).await?;
-        let (cands, mut kept): (Vec<_>, Vec<_>) = all
+        let (io, target) = (
+            self.committer.file_io(),
+            opts.target_manifest_size_bytes as i64,
+        );
+        let (cands, mut kept): (Vec<_>, Vec<_>) = current_manifests(io, Some(&head))
+            .await?
             .into_iter()
             .partition(|m| m.manifest_length < target || m.has_deleted_files());
         if cands.len() < opts.min_manifests_to_rewrite.max(1) {
@@ -312,9 +309,11 @@ impl LakeMaintainer {
         for mf in cands {
             by_spec.entry(mf.partition_spec_id).or_default().push(mf);
         }
-        let sid = new_snapshot_id();
-        let cap = (opts.target_manifest_size_bytes / BYTES_PER_MANIFEST_ENTRY).max(1);
-        let mut added = Vec::new();
+        let (sid, cap, mut added) = (
+            new_snapshot_id(),
+            (opts.target_manifest_size_bytes / BYTES_PER_MANIFEST_ENTRY).max(1),
+            Vec::new(),
+        );
         for (spec_id, mfs) in by_spec {
             let mut entries = Vec::new();
             for mf in mfs {
@@ -339,24 +338,16 @@ impl LakeMaintainer {
         }
         let added_manifests_count = added.len();
         kept.extend(added);
+        let summary = (Operation::Replace, (0, 0));
         let snap = self
             .committer
-            .snapshot(
-                &base,
-                Some(&head),
-                sid,
-                kept,
-                &[],
-                (Operation::Replace, (0, 0)),
-            )
+            .snapshot(&base, Some(&head), sid, kept, &[], summary)
             .await?;
         let ev = CommitEvent {
             snapshot_id: sid,
             parent_snapshot_id: snap.parent_snapshot_id(),
             operation: "replace",
-            added_rows: 0,
-            added_files: 0,
-            added_bytes: 0,
+            ..Default::default()
         };
         let next = base
             .into_builder(Some(base_loc))
@@ -396,26 +387,63 @@ impl LakeMaintainer {
                 }
             }
         }
-        groups.retain(|_, fs| fs.len() >= opts.min_input_files.max(1));
-        if groups.is_empty() {
+        let (min_files, max_bin) = (
+            opts.min_input_files.max(1),
+            (opts.target_file_size_bytes as u64).max(1),
+        );
+        let (mut partitions_rewritten, mut bins) = (0, Vec::new());
+        for files in groups.into_values() {
+            let packed = bin_pack(files, max_bin, min_files);
+            if !packed.is_empty() {
+                partitions_rewritten += 1;
+                bins.extend(packed);
+            }
+        }
+        if bins.is_empty() {
             return Ok(RewriteDataFilesReport::default());
         }
         let schema = arrow_schema(meta.current_schema())?;
         let sorting = parquet_sorting(meta.current_schema(), meta.default_sort_order());
         let mut wopts = opts.write_options.clone();
         wopts.target_file_size_bytes = opts.target_file_size_bytes;
+        wopts.sort_columns.clear();
 
         let (mut to_del, mut to_add, mut rewritten_bytes) = (Vec::new(), Vec::new(), 0_u64);
-        let partitions_rewritten = groups.len();
-        for (_, files) in groups {
+        let (reg, io, ord) = (
+            self.committer.registry(),
+            self.committer.file_io(),
+            meta.default_sort_order(),
+        );
+        for files in bins {
+            let mut w = RollingPartitionedWriter::try_new_with_sorting(
+                reg,
+                &meta,
+                &wopts,
+                sorting.clone(),
+            )?;
+            let mut buf = Vec::new();
             for df in &files {
                 to_del.push(df.file_path().to_owned());
                 rewritten_bytes += df.file_size_in_bytes();
+                let raw = io.new_input(df.file_path())?.read().await?;
+                for batch in ParquetRecordBatchReaderBuilder::try_new(raw)?.build()? {
+                    let batch = project_by_field_id(&batch?, &schema)?;
+                    if ord.is_unsorted() {
+                        w.write(&batch).await?;
+                    } else if batch.num_rows() > 0 {
+                        buf.push(batch);
+                    }
+                }
             }
-            let out = self
-                .compact_partition(&meta, &schema, &wopts, &sorting, &files)
-                .await?;
-            to_add.extend(out);
+            if !ord.is_unsorted() && !buf.is_empty() {
+                let cat = concat_batches(&schema, &buf)?;
+                let sorted = sort_batch(&cat, meta.current_schema(), ord)?;
+                for off in (0..sorted.num_rows()).step_by(SORT_WRITE_CHUNK_ROWS) {
+                    let len = SORT_WRITE_CHUNK_ROWS.min(sorted.num_rows() - off);
+                    w.write(&sorted.slice(off, len)).await?;
+                }
+            }
+            to_add.extend(w.close().await?);
         }
         let added_bytes = to_add.iter().map(DataFile::file_size_in_bytes).sum();
         let (rewritten_files_count, added_files_count) = (to_del.len(), to_add.len());
@@ -437,52 +465,11 @@ impl LakeMaintainer {
             }),
             Err(err) => {
                 for df in &to_add {
-                    let _ = self.committer.file_io().delete(df.file_path()).await;
+                    let _ = io.delete(df.file_path()).await;
                 }
                 Err(err)
             }
         }
-    }
-
-    async fn compact_partition(
-        &self,
-        meta: &TableMetadata,
-        schema: &arrow::datatypes::SchemaRef,
-        wopts: &ParquetWriteOptions,
-        sorting: &Option<Vec<(String, bool, bool)>>,
-        files: &[DataFile],
-    ) -> Result<Vec<DataFile>, LakeError> {
-        let (reg, io, ord) = (
-            self.committer.registry(),
-            self.committer.file_io(),
-            meta.default_sort_order(),
-        );
-        let mut w =
-            RollingPartitionedWriter::try_new_with_sorting(reg, meta, wopts, sorting.clone())?;
-        let mut buf = Vec::new();
-        for df in files {
-            let rd = FileReadAsyncReader {
-                reader: io.new_input(df.file_path())?.reader().await?,
-                file_size: df.file_size_in_bytes(),
-            };
-            let mut stream = ParquetRecordBatchStreamBuilder::new(rd).await?.build()?;
-            while let Some(batch) = stream.try_next().await? {
-                let batch = rebind(&batch, schema)?;
-                if ord.is_unsorted() {
-                    w.write(&batch).await?;
-                } else if batch.num_rows() > 0 {
-                    buf.push(batch);
-                }
-            }
-        }
-        if !ord.is_unsorted() && !buf.is_empty() {
-            let sorted = sort_batch(&concat_batches(schema, &buf)?, meta.current_schema(), ord)?;
-            for off in (0..sorted.num_rows()).step_by(SORT_WRITE_CHUNK_ROWS) {
-                let len = SORT_WRITE_CHUNK_ROWS.min(sorted.num_rows() - off);
-                w.write(&sorted.slice(off, len)).await?;
-            }
-        }
-        w.close().await
     }
 
     async fn lineage_pins(&self, table_fqn: &str) -> Result<HashSet<i64>, LakeError> {
@@ -624,12 +611,10 @@ fn apply_expire(
     if let Some(m) = opts.previous_versions_max {
         b = b.set_properties(HashMap::from([(key.to_owned(), m.max(1).to_string())]))?;
     }
-    for name in &expired_refs {
-        b = b.remove_ref(name);
-    }
-    for &id in &expired_ids {
-        b = b.remove_statistics(id).remove_partition_statistics(id);
-    }
+    b = expired_refs.iter().fold(b, |b, n| b.remove_ref(n));
+    b = expired_ids.iter().fold(b, |b, &id| {
+        b.remove_statistics(id).remove_partition_statistics(id)
+    });
     if !expired_ids.is_empty() {
         b = b.remove_snapshots(&expired_ids);
     }
@@ -642,6 +627,80 @@ fn apply_expire(
         ..Default::default()
     };
     Ok(Some((built.metadata, None, rep)))
+}
+
+fn bin_pack(files: Vec<DataFile>, max_bytes: u64, min_files: usize) -> Vec<Vec<DataFile>> {
+    let (mut bins, mut cur, mut sz) = (Vec::new(), Vec::new(), 0_u64);
+    for df in files {
+        let len = df.file_size_in_bytes();
+        if !cur.is_empty() && sz.saturating_add(len) > max_bytes {
+            if cur.len() >= min_files {
+                bins.push(cur);
+            }
+            (cur, sz) = (Vec::new(), 0);
+        }
+        sz = sz.saturating_add(len);
+        cur.push(df);
+    }
+    if cur.len() >= min_files {
+        bins.push(cur);
+    }
+    bins
+}
+
+fn project_by_field_id(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch, LakeError> {
+    let cols = project_fields(
+        batch.schema().fields(),
+        batch.columns(),
+        target.fields(),
+        batch.num_rows(),
+    )?;
+    Ok(RecordBatch::try_new(target.clone(), cols)?)
+}
+
+fn project_fields(
+    src: &Fields,
+    cols: &[ArrayRef],
+    dst: &Fields,
+    rows: usize,
+) -> Result<Vec<ArrayRef>, LakeError> {
+    let fid = |f: &Field| {
+        f.metadata()
+            .get(PARQUET_FIELD_ID_META_KEY)?
+            .parse::<i32>()
+            .ok()
+    };
+    let by_id: HashMap<i32, usize> = src
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| fid(f).map(|id| (id, i)))
+        .collect();
+    dst.iter()
+        .map(|d| {
+            let idx = fid(d).map_or_else(
+                || src.iter().position(|f| f.name() == d.name()),
+                |id| by_id.get(&id).copied(),
+            );
+            match idx {
+                Some(i) => match (d.data_type(), cols[i].data_type()) {
+                    (DataType::Struct(df), DataType::Struct(sf)) => {
+                        let sa = cols[i]
+                            .as_any()
+                            .downcast_ref::<StructArray>()
+                            .ok_or_else(|| LakeError::InvalidBatch(d.name().clone()))?;
+                        let kids = project_fields(sf, sa.columns(), df, rows)?;
+                        Ok(
+                            Arc::new(StructArray::try_new(df.clone(), kids, sa.nulls().cloned())?)
+                                as ArrayRef,
+                        )
+                    }
+                    _ => conform(d, &cols[i]),
+                },
+                None if d.is_nullable() => Ok(new_null_array(d.data_type(), rows)),
+                None => Err(LakeError::InvalidBatch(format!("missing `{}`", d.name()))),
+            }
+        })
+        .collect()
 }
 
 fn now_epoch_ms() -> i64 {
@@ -661,11 +720,10 @@ fn is_strictly_under(root: &ObjPath, cand: &ObjPath) -> bool {
 }
 
 fn parse_pin(table_fqn: &str, raw: &str) -> Option<i64> {
-    raw.parse::<i64>().ok().or_else(|| {
-        ['@', ':', '#']
-            .into_iter()
-            .find_map(|s| raw.strip_prefix(table_fqn)?.strip_prefix(s)?.parse().ok())
-    })
+    let tail = |s| raw.strip_prefix(table_fqn)?.strip_prefix(s)?.parse().ok();
+    raw.parse()
+        .ok()
+        .or_else(|| ['@', ':', '#'].into_iter().find_map(tail))
 }
 
 fn find_path(st: &StructType, id: i32, out: &mut Vec<String>) -> bool {
@@ -702,13 +760,16 @@ fn parquet_sorting(schema: &Schema, order: &SortOrder) -> Option<Vec<(String, bo
     let mut cols = Vec::new();
     for sf in &order.fields {
         let mut path = Vec::new();
-        if sf.transform != Transform::Identity
-            || !find_path(schema.as_struct(), sf.source_id, &mut path)
-        {
+        let ok = sf.transform == Transform::Identity
+            && find_path(schema.as_struct(), sf.source_id, &mut path);
+        if !ok {
             break;
         }
-        let desc = sf.direction == SortDirection::Descending;
-        cols.push((path.join("."), desc, sf.null_order == NullOrder::First));
+        cols.push((
+            path.join("."),
+            sf.direction == SortDirection::Descending,
+            sf.null_order == NullOrder::First,
+        ));
     }
     (!cols.is_empty()).then_some(cols)
 }
@@ -718,54 +779,21 @@ fn sort_batch(
     schema: &Schema,
     order: &SortOrder,
 ) -> Result<RecordBatch, LakeError> {
-    let mut cols = Vec::with_capacity(order.fields.len());
-    for sf in &order.fields {
-        let raw = col_by_id(batch, schema, sf.source_id)?;
-        let values = match sf.transform {
-            Transform::Identity => raw,
-            _ => create_transform_function(&sf.transform)?.transform(raw)?,
-        };
-        let opts = SortOptions {
-            descending: sf.direction == SortDirection::Descending,
-            nulls_first: sf.null_order == NullOrder::First,
-        };
-        cols.push(SortColumn {
-            values,
-            options: Some(opts),
-        });
-    }
+    let cols: Vec<_> = order
+        .fields
+        .iter()
+        .map(|sf| -> Result<_, LakeError> {
+            let raw = col_by_id(batch, schema, sf.source_id)?;
+            let values = match sf.transform {
+                Transform::Identity => raw,
+                _ => create_transform_function(&sf.transform)?.transform(raw)?,
+            };
+            let options = Some(SortOptions {
+                descending: sf.direction == SortDirection::Descending,
+                nulls_first: sf.null_order == NullOrder::First,
+            });
+            Ok(SortColumn { values, options })
+        })
+        .collect::<Result<_, _>>()?;
     Ok(take_record_batch(batch, &lexsort_to_indices(&cols, None)?)?)
-}
-
-struct FileReadAsyncReader {
-    reader: Box<dyn FileRead>,
-    file_size: u64,
-}
-impl AsyncFileReader for FileReadAsyncReader {
-    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
-        async move {
-            self.reader
-                .read(range)
-                .await
-                .map_err(|e| parquet::errors::ParquetError::External(Box::new(e)))
-        }
-        .boxed()
-    }
-    fn get_metadata<'a>(
-        &'a mut self,
-        options: Option<&'a ArrowReaderOptions>,
-    ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
-        let (opts, size) = (
-            options.map(|o| o.metadata_options().clone()),
-            self.file_size,
-        );
-        async move {
-            let m = ParquetMetaDataReader::new()
-                .with_metadata_options(opts)
-                .load_and_finish(self, size)
-                .await?;
-            Ok(Arc::new(m))
-        }
-        .boxed()
-    }
 }

@@ -88,19 +88,10 @@ impl RollingPartitionedWriter {
         table: &TableMetadata,
         opts: &ParquetWriteOptions,
     ) -> Result<Self, LakeError> {
-        Self::try_new_inner(registry, table, opts, None)
+        Self::try_new_with_sorting(registry, table, opts, None)
     }
 
     pub(crate) fn try_new_with_sorting(
-        registry: &ObjectStoreRegistry,
-        table: &TableMetadata,
-        opts: &ParquetWriteOptions,
-        sorting: Option<Vec<(String, bool, bool)>>,
-    ) -> Result<Self, LakeError> {
-        Self::try_new_inner(registry, table, opts, sorting)
-    }
-
-    fn try_new_inner(
         registry: &ObjectStoreRegistry,
         table: &TableMetadata,
         opts: &ParquetWriteOptions,
@@ -311,7 +302,7 @@ fn check_bitemporal(
 }
 
 /// Binds columns by name onto the table schema so field ids never depend on input order.
-pub(crate) fn rebind(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch, LakeError> {
+fn rebind(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch, LakeError> {
     let columns = (target.fields().iter())
         .map(|field| {
             let idx = batch.schema().index_of(field.name()).map_err(|_| {
@@ -324,7 +315,7 @@ pub(crate) fn rebind(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBa
 }
 
 /// Write boundary: Decimal128 precision / scale must match the table and every value must fit.
-fn conform(field: &Field, col: &ArrayRef) -> Result<ArrayRef, LakeError> {
+pub(crate) fn conform(field: &Field, col: &ArrayRef) -> Result<ArrayRef, LakeError> {
     let (want, got) = (field.data_type(), col.data_type());
     match (want, got) {
         (DataType::Decimal128(p, s), DataType::Decimal128(gp, gs)) => {
