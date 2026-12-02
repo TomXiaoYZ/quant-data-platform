@@ -29,13 +29,16 @@ type Props = HashMap<String, String>;
 
 static SHARED_RESOLVER: LazyLock<ObjectStoreResolver> = LazyLock::new(ObjectStoreResolver::default);
 
-// 优先匹配规范三段 FQN（`catalog.namespace.table`）；仅在单段命名空间、表名不含 `.` 且跨目录唯一时，
-// 才兼容 `qdp-lake` 旧两段 `namespace.table` 登记，杜绝多级命名空间与三段规范 FQN 碰撞越权。
+// 仅当 `catalog_name` 与 `table_name` 均不含 `.` 时，`catalog.namespace.table` 构成严格双射，防止
+// `(qdp, reference, us.cal)` 冒用 `(qdp, reference.us, cal)` 的所有权；无规范记录且单段跨目录唯一时兼容旧两段 FQN。
 const OWNER_JOIN: &str = "FROM iceberg_tables t \
     LEFT JOIN catalog_table_owners o_full \
-      ON o_full.table_fqn = t.catalog_name || '.' || t.table_namespace || '.' || t.table_name \
+      ON t.catalog_name NOT LIKE '%.%' \
+     AND t.table_name NOT LIKE '%.%' \
+     AND o_full.table_fqn = t.catalog_name || '.' || t.table_namespace || '.' || t.table_name \
     LEFT JOIN catalog_table_owners o_short \
       ON o_full.table_fqn IS NULL \
+     AND t.catalog_name NOT LIKE '%.%' \
      AND t.table_namespace NOT LIKE '%.%' \
      AND t.table_name NOT LIKE '%.%' \
      AND o_short.table_fqn = t.table_namespace || '.' || t.table_name \

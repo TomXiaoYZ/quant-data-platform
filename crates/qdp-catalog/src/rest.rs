@@ -353,8 +353,8 @@ fn parse_namespace(raw: &str) -> Result<NamespaceIdent, RestError> {
         return Err(RestError::bad_request("namespace must not be empty"));
     }
     let parts: Vec<String> = raw.split(NS_SEP).map(str::to_owned).collect();
-    if parts.iter().any(|p| p.trim().is_empty()) {
-        return Err(RestError::bad_request("namespace contains empty segment"));
+    if parts.iter().any(|p| p.trim().is_empty() || p.contains('.')) {
+        return Err(RestError::bad_request("invalid namespace segment"));
     }
     NamespaceIdent::from_vec(parts).map_err(|e| RestError::bad_request(e.to_string()))
 }
