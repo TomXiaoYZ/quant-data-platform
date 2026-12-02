@@ -7,7 +7,7 @@ use qdp_control::catalog_store::{
     AccessClass, ConnectorRegistration, InstrumentMapping, InstrumentVersion, KillOrder,
     LineageEdge, LineageNode, TableOwner,
 };
-use qdp_control::{CatalogError, UnityCatalogStore};
+use qdp_control::{CatalogError, QuantAppsError, UnityCatalogStore};
 use qdp_core::{InstrumentId, LicenseClass, TimestampUs};
 use rust_decimal::Decimal;
 use serde_json::json;
@@ -415,7 +415,7 @@ async fn kill_order_log_enforces_monotonic_nonce_and_ten_minute_ttl() {
             .expect("ttl exactly 10 min accepted");
 
         let rejected =
-            |r: Result<(), CatalogError>| matches!(r, Err(CatalogError::KillOrderRejected(_)));
+            |r: Result<(), QuantAppsError>| matches!(r, Err(QuantAppsError::KillOrderRejected(_)));
         assert!(
             rejected(s.append_kill_order(&order(10, "FLATTEN", 1_000)).await),
             "replayed nonce"
@@ -447,7 +447,7 @@ async fn kill_order_log_enforces_monotonic_nonce_and_ten_minute_ttl() {
         bad_signer.signer_method = "password".into();
         assert!(matches!(
             s.append_kill_order(&bad_signer).await,
-            Err(CatalogError::Database(_))
+            Err(QuantAppsError::Catalog(CatalogError::Database(_)))
         ));
 
         let mut ancient = order(11, "FLATTEN", 1_000);
@@ -455,7 +455,9 @@ async fn kill_order_log_enforces_monotonic_nonce_and_ten_minute_ttl() {
             (TimestampUs(i64::MIN), TimestampUs(i64::MIN + 1_000));
         assert!(matches!(
             s.append_kill_order(&ancient).await,
-            Err(CatalogError::TimestampOutOfRange(i64::MIN))
+            Err(QuantAppsError::Catalog(CatalogError::TimestampOutOfRange(
+                i64::MIN
+            )))
         ));
         s.append_kill_order(&order(11, "FLATTEN", 1_000))
             .await

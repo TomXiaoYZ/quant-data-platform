@@ -76,6 +76,9 @@ macro_rules! decode_instrument {
     }};
 }
 
+/// 批量主数据查询每条语句绑定的标的 ID 上限：语句形状固定（满块 + 尾块），单语句准备开销恒定。
+pub const INSTRUMENT_BATCH_CHUNK: usize = 1_000;
+
 const INSTRUMENT_INSERT_SQL: &str = "INSERT INTO instrument_master_scd2 (workspace_id, instrument_id, venue, \
     asset_class, symbol, base_asset, quote_asset, settle_asset, calendar_id, contract_size, tick_size, qty_step, \
     min_order_qty, min_notional_usd, max_leverage, funding_interval_h, copy_trading_eligible, margin_tiers_json, \
@@ -193,7 +196,8 @@ impl CatalogStore {
         })
     }
 
-    /// 批量双时态时点查询：一条 SQL 取回 `instrument_ids` 在 `as_of` 时点各自的生效版本（含改代码后的新代码），
+    /// 批量双时态时点查询：输入 ID 排序去重后按 [`INSTRUMENT_BATCH_CHUNK`] 分块查询（语句形状固定、
+    /// 远离 SQLite 32,766 绑定参数上限），取回各标的在 `as_of` 时点的生效版本（含改代码后的新代码），
     /// 按 `instrument_id` 升序导出为 Arrow `RecordBatch`，供 DataFusion 维表直接关联；未知标的不出行。
     pub async fn get_instruments_as_of_batch(
         &self,
@@ -201,45 +205,55 @@ impl CatalogStore {
         instrument_ids: &[InstrumentId],
         as_of: TimestampUs,
     ) -> Result<RecordBatch, CatalogError> {
+        let mut ids: Vec<i64> = instrument_ids.iter().map(|id| id.as_i64()).collect();
+        ids.sort_unstable();
+        ids.dedup();
         let mut rows = Vec::new();
-        if !instrument_ids.is_empty() {
-            let ids: Vec<String> = (3..instrument_ids.len() + 3)
-                .map(|i| format!("${i}"))
-                .collect();
-            let filter = format!("m.instrument_id IN ({})", ids.join(", "));
+        for chunk in ids.chunks(INSTRUMENT_BATCH_CHUNK) {
+            let params: Vec<String> = (3..chunk.len() + 3).map(|i| format!("${i}")).collect();
+            let filter = format!("m.instrument_id IN ({})", params.join(", "));
             let sql = instrument_as_of_sql(&filter, "m.instrument_id, m.effective_from DESC");
-            rows = with_backend!(self, |pool, c| {
+            with_backend!(self, |pool, c| {
                 let mut query = sqlx::query(&sql)
                     .bind(c::uid(workspace_id))
                     .bind(c::ts(as_of)?);
-                for id in instrument_ids {
-                    query = query.bind(id.as_i64());
+                for id in chunk {
+                    query = query.bind(*id);
                 }
-                let fetched = query.fetch_all(pool).await?;
-                fetched
-                    .into_iter()
-                    .map(|r| Ok(decode_instrument!(r, c)))
-                    .collect::<Result<Vec<_>, CatalogError>>()?
+                for r in query.fetch_all(pool).await? {
+                    rows.push(decode_instrument!(r, c));
+                }
             });
-            rows.dedup_by_key(|v| v.instrument_id);
         }
+        rows.dedup_by_key(|v| v.instrument_id);
         instruments_to_record_batch(&rows)
     }
 }
 
 type Col = (&'static str, ArrayRef, bool);
 
-/// 定点列统一导出为 `Decimal128(38, 10)`（覆盖迁移中全部 `NUMERIC(p, s≤10)` 列）。
+/// 定点列统一导出为 `Decimal128(38, 10)`（覆盖迁移中全部 `NUMERIC(p, s≤10)` 列）：规范化后小数位超过 10
+/// 或放大到 10 位小数后超出 38 位十进制精度时返回 [`CatalogError::Decode`]，绝不静默舍入或缩放。
 fn decimal_col<'a>(
     name: &'static str,
     rows: &'a [InstrumentVersion],
     f: impl Fn(&'a InstrumentVersion) -> Decimal,
 ) -> Result<Col, CatalogError> {
-    let values = rows.iter().map(|v| {
-        let mut d = f(v);
-        d.rescale(10);
-        Some(d.mantissa())
-    });
+    let values = rows
+        .iter()
+        .map(|v| {
+            let d = f(v).normalize();
+            10_i128
+                .checked_pow(10_u32.saturating_sub(d.scale()))
+                .filter(|_| d.scale() <= 10)
+                .and_then(|factor| d.mantissa().checked_mul(factor))
+                .filter(|m| m.unsigned_abs() < 10_u128.pow(38))
+                .map(Some)
+                .ok_or_else(|| {
+                    CatalogError::Decode(format!("{name} {d} exceeds Decimal128(38, 10)"))
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let array = Decimal128Array::from_iter(values).with_precision_and_scale(38, 10)?;
     Ok((name, Arc::new(array), false))
 }
@@ -258,12 +272,13 @@ fn str_col<'a>(
 
 fn ts_col<'a>(
     name: &'static str,
+    nullable: bool,
     rows: &'a [InstrumentVersion],
     f: impl Fn(&'a InstrumentVersion) -> Option<TimestampUs>,
 ) -> Col {
     let values = rows.iter().map(|v| f(v).map(|t| t.0));
     let array = TimestampMicrosecondArray::from_iter(values).with_timezone("UTC");
-    (name, Arc::new(array), true)
+    (name, Arc::new(array), nullable)
 }
 
 /// SCD2 版本列表转 Arrow：时间列为 `Timestamp(Microsecond, "UTC")`，JSON 列为 UTF-8 文本。
@@ -323,11 +338,11 @@ pub fn instruments_to_record_batch(
         str_col("license_class", rows, |v| {
             Some(v.license_class.as_str().to_owned())
         }),
-        ts_col("listed_at", rows, |v| v.listed_at),
-        ts_col("delisted_at", rows, |v| v.delisted_at),
-        ts_col("effective_from", rows, |v| Some(v.effective_from)),
-        ts_col("effective_to", rows, |v| v.effective_to),
-        ts_col("available_at", rows, |v| Some(v.available_at)),
+        ts_col("listed_at", true, rows, |v| v.listed_at),
+        ts_col("delisted_at", true, rows, |v| v.delisted_at),
+        ts_col("effective_from", false, rows, |v| Some(v.effective_from)),
+        ts_col("effective_to", true, rows, |v| v.effective_to),
+        ts_col("available_at", false, rows, |v| Some(v.available_at)),
         str_col("source_batch", rows, s(|v| &v.source_batch)),
     ];
     Ok(RecordBatch::try_from_iter_with_nullable(columns)?)

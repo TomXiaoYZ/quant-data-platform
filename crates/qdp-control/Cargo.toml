@@ -11,6 +11,7 @@ qdp-catalog.workspace = true
 qdp-core.workspace = true
 rust_decimal.workspace = true
 sqlx.workspace = true
+thiserror.workspace = true
 uuid.workspace = true
 [dev-dependencies]
 qdp-catalog = { workspace = true, features = ["test-utils"] }

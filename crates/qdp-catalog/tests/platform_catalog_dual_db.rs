@@ -8,8 +8,9 @@ use std::time::Duration;
 use arrow::array::{Array, AsArray};
 use arrow::datatypes::{DataType, Decimal128Type, Int64Type, TimeUnit, TimestampMicrosecondType};
 use qdp_catalog::{
-    AccessClass, CatalogDbConfig, CatalogError, CatalogStore, InstrumentVersion, LineageDirection,
-    LineageEdge, LineageHop, LineageNode, MAX_LINEAGE_NODES, TableOwner,
+    AccessClass, CatalogDbConfig, CatalogError, CatalogStore, INSTRUMENT_BATCH_CHUNK,
+    InstrumentVersion, LineageDirection, LineageEdge, LineageHop, LineageNode, MAX_LINEAGE_NODES,
+    TableOwner, instruments_to_record_batch,
 };
 use qdp_core::{InstrumentId, LicenseClass, TimestampUs};
 use rust_decimal::Decimal;
@@ -166,6 +167,11 @@ async fn platform_migrations_run_standalone_without_quant_apps() {
         let c3 = "c".repeat(64);
         assert!(s.execute_sql(&entry(&c3, &format!("'{h}'"), 3)).await.is_err(), "fork");
         assert!(s.execute_sql(&entry(&c3, &format!("'{}'", "d".repeat(64)), 3)).await.is_err(), "dangling prev");
+        let orphan = entry(&c3, "NULL", 2).replace("'fam'", "'fam2'");
+        assert!(s.execute_sql(&orphan).await.is_err(), "seq = 2 without prev must be rejected");
+        assert!(s.execute_sql(&entry(&c3, "NULL", 3)).await.is_err(), "chain reset");
+        let genesis_with_prev = entry(&c3, &format!("'{h2}'"), 1).replace("'fam'", "'fam3'");
+        assert!(s.execute_sql(&genesis_with_prev).await.is_err(), "seq = 1 must not have prev");
         assert!(s.execute_sql("UPDATE access_trial_ledger SET family_id = 'x'").await.is_err());
         assert!(s.execute_sql("DELETE FROM access_trial_ledger").await.is_err());
         assert_eq!(count(s, "access_trial_ledger").await, 2);
@@ -308,6 +314,14 @@ async fn high_fanout_lineage_bounds_roundtrips_and_enforces_max_nodes() {
         assert_eq!(capped.hops[0].node, LineageNode::new("indicator", "n1_000"));
         assert_eq!(capped.hops[149], LineageHop { node: LineageNode::new("indicator", "n2_049"), depth: 2 });
 
+        let exact = s.trace_lineage(WS, &root, down, 6, 100).await.expect("exact fill");
+        assert_eq!((exact.hops.len(), exact.round_trips, exact.truncated), (100, 2, true), "LIMIT 1 probe");
+        let edge = |from: i64, to: i64| format!("INSERT INTO lineage_edges (workspace_id, src_kind, src_id, dst_kind, \
+            dst_id, relation, valid_from_snapshot, valid_to_snapshot) VALUES ('{WS}', 'table', 'a', 'table', 'b', 'feeds', {from}, {to})");
+        assert!(s.execute_sql(&edge(5, 3)).await.is_err(), "snapshot range must be ordered");
+        s.execute_sql(&edge(3, 5)).await.expect("ordered snapshot range");
+        let dead_end = s.trace_lineage(WS, &LineageNode::new("table", "a"), down, 3, 1).await.expect("dead end");
+        assert_eq!((dead_end.hops.len(), dead_end.round_trips, dead_end.truncated), (1, 2, false));
         for (depth, nodes) in [(0, 10), (-1, 10), (6, 0)] {
             let empty = s.trace_lineage(WS, &root, down, depth, nodes).await.expect("empty");
             assert_eq!((empty.hops.len(), empty.round_trips), (0, 0));
@@ -443,6 +457,56 @@ async fn batch_instruments_as_of_exports_arrow_record_batch() {
             .as_string::<i32>()
             .clone();
         assert_eq!((base.is_null(0), base.value(2)), (true, "BTC"));
+
+        for name in ["effective_from", "available_at"] {
+            assert!(
+                !schema.field_with_name(name).expect(name).is_nullable(),
+                "{name}"
+            );
+        }
+
+        // 去重 + 跨块：36,000+ 个含重复的 ID 远超 SQLite 32,766 绑定参数上限，结果仍按 ID 升序且无重复。
+        s.upsert_instrument_version(&instrument(1_500, "MSFT", T0, T0))
+            .await
+            .expect("msft");
+        s.upsert_instrument_version(&instrument(30_001, "ETHUSDT", T0, T0))
+            .await
+            .expect("eth");
+        let many: Vec<InstrumentId> = (1..=36_000)
+            .rev()
+            .chain([2, 2, 30_001, 1])
+            .map(InstrumentId)
+            .collect();
+        let big = s
+            .get_instruments_as_of_batch(WS, &many, TimestampUs(T0 + 13 * HOUR))
+            .await
+            .expect("chunked");
+        let big_ids = big
+            .column_by_name("instrument_id")
+            .expect("id")
+            .as_primitive::<Int64Type>()
+            .clone();
+        assert_eq!(big_ids.values().to_vec(), vec![1, 2, 3, 1_500, 30_001]);
+        assert!(many.len() > 32_766 && many.len() > 30 * INSTRUMENT_BATCH_CHUNK);
+
+        // Decimal128(38, 10) 无损转换：超 10 位小数或放大后溢出必须报错，冗余尾零可规范化通过。
+        let dec = |raw: &str| Decimal::from_str(raw).expect("decimal");
+        let with_tick = |tick: Decimal| InstrumentVersion {
+            tick_size: tick,
+            ..instrument(7, "X", T0, T0)
+        };
+        let ok = instruments_to_record_batch(&[with_tick(dec("0.100000000000"))])
+            .expect("trailing zeros");
+        let tick = ok
+            .column_by_name("tick_size")
+            .expect("tick")
+            .as_primitive::<Decimal128Type>()
+            .clone();
+        assert_eq!(tick.value(0), 1_000_000_000);
+        for bad in [dec("0.00000000001"), Decimal::MAX, Decimal::MIN] {
+            let err = instruments_to_record_batch(&[with_tick(bad)]);
+            assert!(matches!(err, Err(CatalogError::Decode(_))), "{bad}");
+        }
 
         let empty = s
             .get_instruments_as_of_batch(WS, &[], TimestampUs(T0))

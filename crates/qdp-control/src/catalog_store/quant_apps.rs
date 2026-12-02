@@ -15,6 +15,21 @@ pub static QUANT_APPS_MIGRATIONS: MigrationSet = MigrationSet {
     sqlite: sqlx::migrate!("../../migrations/quant_apps/sqlite"),
 };
 
+/// 量化应用治理错误：平台目录错误原样包装，交易领域的熔断拒收只在应用层出现。
+#[derive(Debug, thiserror::Error)]
+pub enum QuantAppsError {
+    #[error(transparent)]
+    Catalog(#[from] CatalogError),
+    #[error("kill order rejected: {0}")]
+    KillOrderRejected(String),
+}
+
+impl From<sqlx::Error> for QuantAppsError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::Catalog(e.into())
+    }
+}
+
 /// KillOrder 有效期上限：10 分钟。
 pub const MAX_KILL_TTL_US: i64 = 600_000_000;
 
@@ -118,16 +133,16 @@ impl UnityCatalogStore {
 
     /// 追加 KillOrder：`action` 只允许 `HALT_NEW` / `FLATTEN`，有效期须在 (0, 10 分钟]，
     /// 并在同一事务内（PostgreSQL 先持表锁）校验 `nonce` 严格大于已记录最大值。
-    pub async fn append_kill_order(&self, k: &KillOrder) -> Result<(), CatalogError> {
+    pub async fn append_kill_order(&self, k: &KillOrder) -> Result<(), QuantAppsError> {
         if !matches!(k.action.as_str(), "HALT_NEW" | "FLATTEN") {
-            return Err(CatalogError::KillOrderRejected(format!(
+            return Err(QuantAppsError::KillOrderRejected(format!(
                 "illegal action `{}`",
                 k.action
             )));
         }
         let ttl = k.expires_at.0.saturating_sub(k.issued_at.0);
         if ttl <= 0 || ttl > MAX_KILL_TTL_US {
-            return Err(CatalogError::KillOrderRejected(format!(
+            return Err(QuantAppsError::KillOrderRejected(format!(
                 "ttl {ttl}us outside (0, {MAX_KILL_TTL_US}]us"
             )));
         }
@@ -140,7 +155,7 @@ impl UnityCatalogStore {
                 .fetch_one(&mut *tx)
                 .await?;
             if let Some(max) = max.filter(|m| k.nonce <= *m) {
-                return Err(CatalogError::KillOrderRejected(format!(
+                return Err(QuantAppsError::KillOrderRejected(format!(
                     "nonce {} not greater than recorded max {max}",
                     k.nonce
                 )));

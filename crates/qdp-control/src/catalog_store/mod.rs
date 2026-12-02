@@ -9,7 +9,9 @@ pub use qdp_catalog::{
     InstrumentVersion, LineageDirection, LineageEdge, LineageHop, LineageNode, LineageTrace,
     TableOwner,
 };
-pub use quant_apps::{InstrumentMapping, KillOrder, MAX_KILL_TTL_US, QUANT_APPS_MIGRATIONS};
+pub use quant_apps::{
+    InstrumentMapping, KillOrder, MAX_KILL_TTL_US, QUANT_APPS_MIGRATIONS, QuantAppsError,
+};
 
 /// 平台目录 + 量化应用表的组合仓储；平台方法经 `Deref` 直达 [`CatalogStore`]。
 pub struct UnityCatalogStore {

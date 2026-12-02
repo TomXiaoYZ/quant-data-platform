@@ -19,7 +19,7 @@ use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
 pub use governance::MAX_LINEAGE_NODES;
-pub use instruments::instruments_to_record_batch;
+pub use instruments::{INSTRUMENT_BATCH_CHUNK, instruments_to_record_batch};
 pub use model::{
     AccessClass, ConnectorRegistration, InstrumentVersion, LineageDirection, LineageEdge,
     LineageHop, LineageNode, LineageTrace, TableOwner,
@@ -64,8 +64,6 @@ pub enum CatalogError {
         "connector config contains plaintext secret key `{0}`; store a secret reference instead"
     )]
     PlaintextSecret(String),
-    #[error("kill order rejected: {0}")]
-    KillOrderRejected(String),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
     #[error("timestamp {0}us outside storable range 0000-01-01..=9999-12-31T23:59:59.999999Z")]
@@ -187,8 +185,8 @@ impl CatalogStore {
         self.apply_migrations(&PLATFORM_MIGRATIONS).await
     }
 
-    /// 在单个写事务内（PostgreSQL 先持记录表排他锁）应用 `set` 中尚未记账的版本；
-    /// 已记账版本的校验和不一致时拒绝执行。
+    /// 在单个写事务内（PostgreSQL 先持事务级咨询锁，覆盖记账表首次冷建）应用 `set` 中尚未记账的
+    /// up 版本；已记账版本的校验和不一致时拒绝执行。
     pub async fn apply_migrations(&self, set: &MigrationSet) -> Result<(), CatalogError> {
         let ledger = set.ledger;
         let migrator = match &self.pool {
@@ -203,18 +201,21 @@ impl CatalogStore {
             "INSERT INTO {ledger} (version, description, checksum, applied_at) VALUES ($1, $2, $3, $4)"
         );
         with_backend!(self, |pool, c| {
-            sqlx::raw_sql(&create).execute(pool).await?;
             let mut tx = pool.begin_with(c::BEGIN_WRITE).await?;
-            if let Some(lock) = c::lock_table(ledger) {
+            if let Some(lock) = c::advisory_xact_lock(ledger) {
                 sqlx::raw_sql(&lock).execute(&mut *tx).await?;
             }
+            sqlx::raw_sql(&create).execute(&mut *tx).await?;
             let applied: HashMap<i64, String> =
                 sqlx::query_as(&format!("SELECT version, checksum FROM {ledger}"))
                     .fetch_all(&mut *tx)
                     .await?
                     .into_iter()
                     .collect();
-            for m in migrator.iter() {
+            for m in migrator
+                .iter()
+                .filter(|m| !m.migration_type.is_down_migration())
+            {
                 let checksum: String = m.checksum.iter().map(|b| format!("{b:02x}")).collect();
                 match applied.get(&m.version) {
                     Some(prev) if *prev == checksum => continue,

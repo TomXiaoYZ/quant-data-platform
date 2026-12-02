@@ -26,9 +26,13 @@ pub mod pg {
     pub type Dec = Decimal;
     /// 行锁后缀：SCD2 读取活跃版本时串行化并发写者。
     pub const FOR_UPDATE: &str = " FOR UPDATE";
-    /// 先读后写前持有的表锁（如 `kill_orders_log` 读 `max(nonce)`），防止并发事务读到同一最大值。
+    /// 先读后写前持有的表锁（如读取某表当前最大序号再追加），防止并发事务读到同一最大值。
     pub fn lock_table(table: &str) -> Option<String> {
         Some(format!("LOCK TABLE {table} IN EXCLUSIVE MODE"))
+    }
+    /// 事务级咨询锁：在目标表可能尚不存在时（如首次冷建 `_qdp_platform_migrations`）串行化多实例。
+    pub fn advisory_xact_lock(key: &str) -> Option<String> {
+        Some(format!("SELECT pg_advisory_xact_lock(hashtext('{key}'))"))
     }
     /// 写事务起始语句：PostgreSQL 靠行锁/表锁串行化，普通 `BEGIN` 即可。
     pub const BEGIN_WRITE: &str = "BEGIN";
@@ -82,6 +86,9 @@ pub mod sqlite {
     /// 避免 WAL 下先读后写的快照升级冲突（`SQLITE_BUSY_SNAPSHOT`）。
     pub const FOR_UPDATE: &str = "";
     pub fn lock_table(_table: &str) -> Option<String> {
+        None
+    }
+    pub fn advisory_xact_lock(_key: &str) -> Option<String> {
         None
     }
     pub const BEGIN_WRITE: &str = "BEGIN IMMEDIATE";

@@ -1,6 +1,6 @@
 -- QDP 平台目录 0001（Embedded SQLite）：Iceberg JDBC 目录表 + 大数据底座治理表，零外键指向 migrations/quant_apps。
 -- 类型映射：UUID/TIMESTAMPTZ -> TEXT（小写 UUID / RFC3339 UTC 微秒），JSONB -> TEXT，NUMERIC -> TEXT 定点串。
--- 权威依据：docs/adr/0002-big-data-lakehouse-first-architecture.md D1/D3/D4；SQLite 等价脚本见 migrations/platform/sqlite/。
+-- 权威依据：docs/adr/0002-big-data-lakehouse-first-architecture.md D1/D3/D4；PostgreSQL 16 等价脚本见 migrations/platform/postgres/。
 -- 由 qdp-catalog 的轻量迁移执行器以 `_qdp_platform_migrations` 独立记账。
 
 CREATE TABLE iceberg_tables (
@@ -154,7 +154,7 @@ CREATE TABLE lineage_edges (
     relation              TEXT        NOT NULL,
     run_id                TEXT,
     valid_from_snapshot   BIGINT,
-    valid_to_snapshot     BIGINT,
+    valid_to_snapshot     BIGINT      CHECK (valid_to_snapshot IS NULL OR valid_from_snapshot IS NULL OR valid_to_snapshot >= valid_from_snapshot),
     metadata_json         TEXT        NOT NULL DEFAULT '{}',
     created_at            TEXT        NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now') || '000Z'),
     UNIQUE (workspace_id, src_kind, src_id, dst_kind, dst_id, relation)
@@ -192,7 +192,9 @@ CREATE TABLE access_trial_ledger (
     payload_json          TEXT        NOT NULL DEFAULT '{}',
     receipt_digests_json  TEXT        NOT NULL DEFAULT '[]',
     recorded_at           TEXT        NOT NULL,
-    UNIQUE (workspace_id, family_id, seq)
+    UNIQUE (workspace_id, family_id, seq),
+    -- 每族链首（seq = 1）无前驱，其余条目必须挂前驱，数据库层杜绝断链重置
+    CHECK ((seq = 1 AND prev_sha256 IS NULL) OR (seq > 1 AND prev_sha256 IS NOT NULL))
 );
 CREATE TRIGGER trg_access_trial_ledger_no_update BEFORE UPDATE ON access_trial_ledger
 BEGIN SELECT RAISE(ABORT, 'access_trial_ledger is append-only'); END;

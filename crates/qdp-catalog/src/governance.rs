@@ -227,7 +227,8 @@ impl CatalogStore {
 
     /// 按层 BFS，每层只发一条 `(kind, id) IN (...)` 批量查询，SQL 往返数不超过 `max_depth`；
     /// `visited` 预置起点，环上已访问节点不再入队。每层新节点按 `(kind, id)` 排序后收录，
-    /// 收满 `max_nodes` 即停止并置 `truncated`。`max_depth <= 0` 或 `max_nodes == 0` 返回空结果，
+    /// 收满 `max_nodes` 即停止并置 `truncated`；恰好收满时下一层只发 `LIMIT 1` 探测是否仍有出边
+    /// （保守标记：出边指向已访问节点时也会置位）。`max_depth <= 0` 或 `max_nodes == 0` 返回空结果，
     /// `max_nodes` 超过 [`MAX_LINEAGE_NODES`] 返回 [`CatalogError::InvalidArgument`]。
     pub async fn trace_lineage(
         &self,
@@ -256,10 +257,12 @@ impl CatalogStore {
             let pairs: Vec<String> = (0..frontier.len())
                 .map(|i| format!("(${}, ${})", 2 * i + 2, 2 * i + 3))
                 .collect();
+            let room = max_nodes - trace.hops.len();
             let sql = format!(
                 "SELECT {far}_kind, {far}_id FROM lineage_edges \
-                 WHERE workspace_id = $1 AND ({near}_kind, {near}_id) IN ({})",
-                pairs.join(", ")
+                 WHERE workspace_id = $1 AND ({near}_kind, {near}_id) IN ({}){}",
+                pairs.join(", "),
+                if room == 0 { " LIMIT 1" } else { "" }
             );
             let rows: Vec<(String, String)> = with_backend!(self, |pool, c| {
                 let mut query = sqlx::query_as(&sql).bind(c::uid(workspace_id));
@@ -269,13 +272,16 @@ impl CatalogStore {
                 query.fetch_all(pool).await?
             });
             trace.round_trips += 1;
+            if room == 0 {
+                trace.truncated = !rows.is_empty();
+                break;
+            }
             let mut layer: Vec<LineageNode> = rows
                 .into_iter()
                 .map(|(kind, id)| LineageNode { kind, id })
                 .filter(|node| visited.insert(node.clone()))
                 .collect();
             layer.sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
-            let room = max_nodes - trace.hops.len();
             trace.truncated = layer.len() > room;
             layer.truncate(room);
             trace.hops.extend(layer.iter().map(|node| LineageHop {

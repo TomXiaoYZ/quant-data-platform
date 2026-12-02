@@ -153,7 +153,7 @@ CREATE TABLE lineage_edges (
     relation              TEXT        NOT NULL,
     run_id                TEXT,
     valid_from_snapshot   BIGINT,
-    valid_to_snapshot     BIGINT,
+    valid_to_snapshot     BIGINT      CHECK (valid_to_snapshot IS NULL OR valid_from_snapshot IS NULL OR valid_to_snapshot >= valid_from_snapshot),
     metadata_json         JSONB       NOT NULL DEFAULT '{}'::jsonb,
     created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (workspace_id, src_kind, src_id, dst_kind, dst_id, relation)
@@ -191,7 +191,9 @@ CREATE TABLE access_trial_ledger (
     payload_json          JSONB       NOT NULL DEFAULT '{}'::jsonb,
     receipt_digests_json  JSONB       NOT NULL DEFAULT '[]'::jsonb,
     recorded_at           TIMESTAMPTZ NOT NULL,
-    UNIQUE (workspace_id, family_id, seq)
+    UNIQUE (workspace_id, family_id, seq),
+    -- 每族链首（seq = 1）无前驱，其余条目必须挂前驱，数据库层杜绝断链重置
+    CHECK ((seq = 1 AND prev_sha256 IS NULL) OR (seq > 1 AND prev_sha256 IS NOT NULL))
 );
 CREATE FUNCTION access_trial_ledger_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
