@@ -464,6 +464,43 @@ async fn expire_snapshots_preserves_tags_branches_and_lineage_pins_and_bounds_me
     assert!(post.snapshot_for_ref("release-v1").is_some());
     assert!(post.snapshot_for_ref("audit/pinned").is_some());
     assert!(post.snapshot_for_ref("ephemeral-tag").is_none());
+
+    // Setting previous_versions_max on a fresh table with nothing to expire must still persist it;
+    // repeating with the same value must be a true no-op, and later appends must inherit the bound.
+    let fresh = Lake::new(None, None).await;
+    let fm = fresh.create(None, &[]).await;
+    let pin3 = ExpireSnapshotsOptions {
+        previous_versions_max: Some(3),
+        ..Default::default()
+    };
+    let r1 = fresh
+        .m()
+        .expire_snapshots(WriterRole::Maintainer, TABLE, &pin3)
+        .await
+        .expect("persist previous_versions_max");
+    assert_eq!(r1.attempts, 1);
+    let m1 = fresh.load().await.1;
+    assert_eq!(
+        m1.properties()
+            .get("write.metadata.previous-versions-max")
+            .map(String::as_str),
+        Some("3")
+    );
+    let r2 = fresh
+        .m()
+        .expire_snapshots(WriterRole::Maintainer, TABLE, &pin3)
+        .await
+        .expect("idempotent no-op");
+    assert_eq!(
+        (r2.attempts, r2.metadata_location),
+        (0, r1.metadata_location)
+    );
+    for i in 0..5_i64 {
+        fresh
+            .append(&fm, &[(i, "SYM-A", D1, 10.0 + i as f64)])
+            .await;
+    }
+    assert!(fresh.load().await.1.metadata_log().len() <= 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

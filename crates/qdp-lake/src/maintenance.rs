@@ -598,18 +598,26 @@ fn apply_expire(
     expired_ids.sort_unstable();
 
     let key = TableProperties::PROPERTY_METADATA_PREVIOUS_VERSIONS_MAX;
+    let target_prop = opts.previous_versions_max.map(|m| m.max(1).to_string());
+    let prop_changed = target_prop
+        .as_deref()
+        .is_some_and(|want| base.properties().get(key).map(String::as_str) != Some(want));
     let prev_max = opts
         .previous_versions_max
         .or_else(|| base.properties().get(key).and_then(|v| v.parse().ok()))
         .unwrap_or(TableProperties::PROPERTY_METADATA_PREVIOUS_VERSIONS_MAX_DEFAULT)
         .max(1);
-    if expired_ids.is_empty() && expired_refs.is_empty() && base.metadata_log().len() <= prev_max {
+    if !prop_changed
+        && expired_ids.is_empty()
+        && expired_refs.is_empty()
+        && base.metadata_log().len() <= prev_max
+    {
         return Ok(None);
     }
 
     let mut b = base.into_builder(Some(base_loc));
-    if let Some(m) = opts.previous_versions_max {
-        b = b.set_properties(HashMap::from([(key.to_owned(), m.max(1).to_string())]))?;
+    if let Some(val) = target_prop {
+        b = b.set_properties(HashMap::from([(key.to_owned(), val)]))?;
     }
     b = expired_refs.iter().fold(b, |b, n| b.remove_ref(n));
     b = expired_ids.iter().fold(b, |b, &id| {
