@@ -17,11 +17,12 @@ use datafusion::datasource::MemTable;
 use datafusion::logical_expr::{col as df_col, lit as df_lit};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr_adapter::PhysicalExprAdapterFactory;
-use datafusion::physical_plan::{ExecutionPlan, displayable};
+use datafusion::physical_plan::{ExecutionPlan, displayable, empty::EmptyExec};
 use futures::TryStreamExt;
 use iceberg::spec::{
-    Datum, FieldSummary, ManifestContentType, ManifestFile, NestedField, PartitionSpec,
-    PrimitiveType, Schema, SortOrder, StructType, TableMetadata, Transform, Type,
+    DataContentType, DataFileBuilder, DataFileFormat, Datum, FieldSummary, ManifestContentType,
+    ManifestFile, NestedField, PartitionSpec, PrimitiveType, Schema, SortOrder, Struct, StructType,
+    TableMetadata, Transform, Type,
 };
 use qdp_catalog::{AccessClass, CatalogStore, ObjectStoreResolver, TableOwner};
 use qdp_core::LicenseClass;
@@ -32,7 +33,8 @@ use qdp_lake::{
 use qdp_query::{
     AsofJoinConfig, AsofSortMergeExec, CacheConfig, ExecutionBackend, FieldIdExprAdapterFactory,
     MetadataCache, QueryEngine, QueryEngineConfig, QueryError, ScanTask, SnapshotSelector,
-    cast_decimal_half_up, decode_single_value, manifest_may_match, validate_read_only_sql,
+    cast_decimal_half_up, data_file_may_match, decode_single_value, manifest_may_match,
+    validate_read_only_sql,
 };
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -495,6 +497,113 @@ async fn three_level_pruning_and_l1_cache_hit_ratio_meet_slo() {
     };
     let f7 = [df_col("id").eq(df_lit(7i64))];
     assert!(manifest_may_match(&mf, &n_sp, &n_sc, &f7));
+    // M1: IEEE-754 -0.0/+0.0 equality and NaN bounds must never falsely prune DataFiles.
+    let fp_sc = Schema::builder()
+        .with_fields([Arc::new(NestedField::optional(
+            1,
+            "f",
+            Type::Primitive(PrimitiveType::Double),
+        ))])
+        .build()
+        .expect("fpsc");
+    let mk_fp_df = |lo: f64, hi: f64, nan_cnt: u64| {
+        DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("file:///tmp/fp.parquet".into())
+            .file_format(DataFileFormat::Parquet)
+            .partition(Struct::empty())
+            .record_count(1)
+            .file_size_in_bytes(128)
+            .lower_bounds(std::collections::HashMap::from([(1, Datum::double(lo))]))
+            .upper_bounds(std::collections::HashMap::from([(1, Datum::double(hi))]))
+            .null_value_counts(std::collections::HashMap::from([(1, 0u64)]))
+            .nan_value_counts(std::collections::HashMap::from([(1, nan_cnt)]))
+            .build()
+            .expect("df")
+    };
+    let df_neg0 = mk_fp_df(-0.0, -0.0, 0);
+    assert!(data_file_may_match(
+        &df_neg0,
+        None,
+        &fp_sc,
+        &[df_col("f").eq(df_lit(0.0_f64))]
+    ));
+    assert!(data_file_may_match(
+        &df_neg0,
+        None,
+        &fp_sc,
+        &[df_col("f").gt_eq(df_lit(0.0_f64))]
+    ));
+    let df_pos0 = mk_fp_df(0.0, 0.0, 0);
+    assert!(data_file_may_match(
+        &df_pos0,
+        None,
+        &fp_sc,
+        &[df_col("f").eq(df_lit(-0.0_f64))]
+    ));
+    assert!(data_file_may_match(
+        &df_pos0,
+        None,
+        &fp_sc,
+        &[df_col("f").lt_eq(df_lit(-0.0_f64))]
+    ));
+    let df_nan = mk_fp_df(f64::NAN, f64::NAN, 1);
+    assert!(data_file_may_match(
+        &df_nan,
+        None,
+        &fp_sc,
+        &[df_col("f").eq(df_lit(1.0_f64))]
+    ));
+    assert!(data_file_may_match(
+        &df_nan,
+        None,
+        &fp_sc,
+        &[df_col("f").lt(df_lit(1.0_f64))]
+    ));
+    assert!(data_file_may_match(
+        &df_nan,
+        None,
+        &fp_sc,
+        &[df_col("f").gt(df_lit(1.0_f64))]
+    ));
+    // M2: Float partition summary with contains_null=true, contains_nan=None, no bounds is not all-null.
+    let fp_sp = PartitionSpec::builder(fp_sc.clone())
+        .with_spec_id(0)
+        .add_partition_field("f", "f_part", Transform::Identity)
+        .expect("fp_pf")
+        .build()
+        .expect("fp_sp");
+    let mut mf_fp = mf.clone();
+    mf_fp.partitions = Some(vec![FieldSummary {
+        contains_null: true,
+        contains_nan: None,
+        lower_bound: None,
+        upper_bound: None,
+    }]);
+    assert!(manifest_may_match(
+        &mf_fp,
+        &fp_sp,
+        &fp_sc,
+        &[df_col("f").is_not_null()]
+    ));
+    assert!(manifest_may_match(
+        &mf_fp,
+        &fp_sp,
+        &fp_sc,
+        &[df_col("f").eq(df_lit(f64::NAN))]
+    ));
+    mf_fp.partitions = Some(vec![FieldSummary {
+        contains_null: true,
+        contains_nan: Some(false),
+        lower_bound: None,
+        upper_bound: None,
+    }]);
+    assert!(!manifest_may_match(
+        &mf_fp,
+        &fp_sp,
+        &fp_sc,
+        &[df_col("f").is_not_null()]
+    ));
     let c_cfg = CacheConfig {
         max_entries: 2,
         max_bytes: 1 << 20,
@@ -611,6 +720,27 @@ async fn asof_sort_merge_exec_matches_window_oracle_and_spills_under_64mb() {
         SELECT symbol, trade_id, event_time, right_symbol, right_quote_time, right_seq, right_bid FROM r WHERE rn = 1";
     let oracle = run_sql(&engine, &ctx, oracle_sql).await;
     assert_eq!(rows_hash(&got), rows_hash(&oracle));
+    // L2: reject mismatched partition_keys DataType and incompatible right_available_at_col type.
+    let bad_l = Arc::new(EmptyExec::new(Arc::new(ArrowSchema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("ts", DataType::Int64, false),
+    ]))));
+    let bad_r = Arc::new(EmptyExec::new(Arc::new(ArrowSchema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("rts", DataType::Int64, false),
+        Field::new("av", DataType::Utf8, false),
+    ]))));
+    assert!(
+        AsofSortMergeExec::try_new(
+            Arc::clone(&bad_l) as Arc<dyn ExecutionPlan>,
+            Arc::clone(&bad_r) as Arc<dyn ExecutionPlan>,
+            AsofJoinConfig::new(vec!["k".into()], "ts", "rts"),
+        )
+        .is_err()
+    );
+    let mut bad_av_cfg = AsofJoinConfig::new(vec![], "ts", "rts");
+    bad_av_cfg.right_available_at_col = Some("av".into());
+    assert!(AsofSortMergeExec::try_new(bad_l, bad_r, bad_av_cfg).is_err());
 
     // Delayed available_at retention & distinct right batches sharing column-0 Arc.
     let f64i = |n: &str| Field::new(n, DataType::Int64, false);
@@ -1012,4 +1142,16 @@ async fn sql_guard_and_half_up_ny_calendar_udfs_contract() {
     let ns_q = "SELECT qdp_ny_trading_day(CAST('2025-07-15T20:00:00.000000001Z' AS TIMESTAMP))";
     let ns_b = run_sql(&engine, &ctx, ns_q).await;
     assert_eq!(d32_col(&ns_b[0]).value(0), d32(2025, 7, 16));
+    // L4: untyped SQL NULL literals return typed all-null arrays.
+    let n_dec = run_sql(
+        &engine,
+        &ctx,
+        "SELECT qdp_cast_decimal_half_up(NULL, 18, 2)",
+    )
+    .await;
+    assert_eq!(n_dec[0].column(0).data_type(), &DataType::Decimal128(18, 2));
+    assert!(n_dec[0].column(0).is_null(0));
+    let n_day = run_sql(&engine, &ctx, "SELECT qdp_ny_trading_day(NULL)").await;
+    assert_eq!(n_day[0].column(0).data_type(), &DataType::Date32);
+    assert!(n_day[0].column(0).is_null(0));
 }

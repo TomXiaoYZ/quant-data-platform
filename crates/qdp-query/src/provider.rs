@@ -156,11 +156,11 @@ impl MetadataCache {
             g.2 = g.2.saturating_sub(old);
             g.1.retain(|k| k != &key);
         }
-        while g.0.len() >= self.0.max_entries || g.2 + sz > self.0.max_bytes {
+        while g.0.len() >= self.0.max_entries || g.2.saturating_add(sz) > self.0.max_bytes {
             let Some(k) = g.1.pop_front() else { break };
             g.2 = g.2.saturating_sub(g.0.remove(&k).map_or(0, |(_, ev)| ev));
         }
-        g.2 += sz;
+        g.2 = g.2.saturating_add(sz);
         g.1.push_back(key.clone());
         g.0.insert(key, (val, sz));
     }
@@ -213,7 +213,7 @@ impl ParquetFileReaderFactory for CachedPqFactory {
         if let Some(x) = h {
             r = r.with_footer_size_hint(x);
         }
-        let key = format!("pq:{}/{loc}", self.2.trim_end_matches('/'));
+        let key = format!("pq:{}/{loc}:{sz}", self.2.trim_end_matches('/'));
         Ok(Box::new(CachedReader(r, Arc::clone(&self.1), key)))
     }
 }
@@ -445,7 +445,10 @@ impl IcebergTableProvider {
         let (met, isc, mut kept) = (self.7.metrics(), &self.4, Vec::new());
         for mf in ml.entries() {
             if mf.content != ManifestContentType::Data {
-                continue;
+                return Err(QueryError::Iceberg(iceberg::Error::new(
+                    iceberg::ErrorKind::FeatureUnsupported,
+                    format!("delete manifest unsupported: {}", mf.manifest_path),
+                )));
             }
             let spec = self.2.partition_spec_by_id(mf.partition_spec_id);
             if spec.is_some_and(|s| !manifest_may_match(mf, s, isc, filters)) {
@@ -763,8 +766,9 @@ pub fn manifest_may_match(mf: &ManifestFile, sp: &PSpec, s: &IceSchema, fs: &[Ex
         let d = |o: Option<&Vec<u8>>| o.and_then(|b| decode_single_value(b, &pt));
         let (lo, hi) = (d(sum.lower_bound.as_deref()), d(sum.upper_bound.as_deref()));
         let no_b = sum.lower_bound.is_none() && sum.upper_bound.is_none();
-        let all_n = sum.contains_null && no_b && sum.contains_nan != Some(true);
-        let nan = matches!(pt, PT::Float | PT::Double) && sum.contains_nan != Some(false);
+        let is_fp = matches!(pt, PT::Float | PT::Double);
+        let all_n = sum.contains_null && no_b && (!is_fp || sum.contains_nan == Some(false));
+        let nan = is_fp && sum.contains_nan != Some(false);
         let b = Bounds(lo, hi, sum.contains_null, all_n, nan, pf.transform);
         map.insert(name.to_owned(), b);
     }
@@ -937,6 +941,13 @@ fn cmp_sv(a: &SV, b: &SV) -> Option<Ordering> {
         o => o.clone(),
     };
     match (norm(a), norm(b)) {
+        (SV::Float64(Some(x)), SV::Float64(Some(y))) => {
+            if x.is_nan() || y.is_nan() {
+                None
+            } else {
+                x.partial_cmp(&y)
+            }
+        }
         (SV::TimestampMicrosecond(Some(x), t1), SV::TimestampMicrosecond(Some(y), t2)) => {
             (t1 == t2).then(|| x.cmp(&y))
         }

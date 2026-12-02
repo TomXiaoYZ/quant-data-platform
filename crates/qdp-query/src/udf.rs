@@ -129,6 +129,7 @@ impl ScalarUDFImpl for CastDecUdf {
         let mut out =
             Decimal128Builder::with_capacity(arr.len()).with_data_type(DT::Decimal128(p, s));
         match arr.data_type() {
+            DT::Null => out.append_nulls(arr.len()),
             DT::Float64 | DT::Float32 => {
                 for v in cast(&arr, &DT::Float64)?.as_primitive::<Float64Type>() {
                     out.append_option(v.map(|x| cast_decimal_half_up(x, p, s)).transpose()?);
@@ -159,6 +160,11 @@ impl ScalarUDFImpl for NyDayUdf {
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
         let mut arr = args.args[0].clone().into_array(args.number_rows)?;
+        if *arr.data_type() == DT::Null {
+            let mut out = Date32Builder::with_capacity(arr.len());
+            out.append_nulls(arr.len());
+            return Ok(ColumnarValue::Array(Arc::new(out.finish())));
+        }
         let is_ns = matches!(arr.data_type(), DT::Timestamp(TimeUnit::Nanosecond, _));
         if matches!(arr.data_type(), DT::Timestamp(_, _)) && !is_ns {
             arr = cast(&arr, &DT::Timestamp(TimeUnit::Microsecond, None))?;

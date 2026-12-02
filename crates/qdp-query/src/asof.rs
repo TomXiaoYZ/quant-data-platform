@@ -59,20 +59,32 @@ pub struct AsofSortMergeExec(Plan, Plan, AsofJoinConfig, Arc<PlanProperties>);
 impl AsofSortMergeExec {
     pub fn try_new(left: Plan, right: Plan, cfg: AsofJoinConfig) -> DfResult<Self> {
         let (ls, rs) = (left.schema(), right.schema());
-        for k in cfg.partition_keys.iter().chain([&cfg.left_ts_col]) {
-            ls.index_of(k)?;
+        for k in &cfg.partition_keys {
+            let lt = ls.field_with_name(k)?.data_type();
+            let rt = rs.field_with_name(k)?.data_type();
+            if lt != rt {
+                return exec_err!("mismatched ASOF partition key `{k}` type: {lt} vs {rt}");
+            }
         }
-        let rcols = cfg.partition_keys.iter().chain([&cfg.right_ts_col]);
-        for k in rcols
-            .chain(&cfg.right_tie_breakers)
-            .chain(&cfg.right_available_at_col)
-        {
+        for k in &cfg.right_tie_breakers {
             rs.index_of(k)?;
         }
+        let ok_ts = |dt: &DataType| matches!(dt, DataType::Timestamp(_, _) | DataType::Int64);
+        let same_fam = |a: &DataType, b: &DataType| {
+            ok_ts(a)
+                && ok_ts(b)
+                && matches!(a, DataType::Timestamp(_, _)) == matches!(b, DataType::Timestamp(_, _))
+        };
         let ldt = ls.field_with_name(&cfg.left_ts_col)?.data_type();
         let rdt = rs.field_with_name(&cfg.right_ts_col)?.data_type();
-        if matches!(ldt, DataType::Timestamp(_, _)) != matches!(rdt, DataType::Timestamp(_, _)) {
+        if !same_fam(ldt, rdt) {
             return exec_err!("mismatched ASOF timestamp families: {ldt} vs {rdt}");
+        }
+        if let Some(av) = &cfg.right_available_at_col {
+            let adt = rs.field_with_name(av)?.data_type();
+            if !same_fam(rdt, adt) {
+                return exec_err!("incompatible ASOF available_at `{av}` type: {adt} vs {rdt}");
+            }
         }
         let mut fs: Vec<Field> = ls.fields().iter().map(|f| f.as_ref().clone()).collect();
         for f in rs.fields() {
