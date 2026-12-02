@@ -353,7 +353,11 @@ impl IcebergTableProvider {
         let Some(snap) = &self.3 else {
             return Ok(Vec::new());
         };
-        let p = |b: &[u8]| Ok(ManifestList::parse_with_version(b, FormatVersion::V2)?);
+        let p = |b: &[u8]| {
+            let ml = ManifestList::parse_with_version(b, FormatVersion::V2)?;
+            let sz = (b.len() * 4).max(ml.entries().len() * 512);
+            Ok((ml, sz))
+        };
         let ml = load_cached(&self.6, &self.7, "ml", snap.manifest_list(), p).await?;
         let (met, isc, mut kept) = (self.7.metrics(), &self.4, Vec::new());
         for mf in ml
@@ -367,7 +371,23 @@ impl IcebergTableProvider {
                 continue;
             }
             inc(&met.manifests_kept, 1);
-            let mp = |b: &[u8]| Ok(Manifest::parse_avro(b)?);
+            let mp = |b: &[u8]| {
+                let m = Manifest::parse_avro(b)?;
+                let est: usize = m
+                    .entries()
+                    .iter()
+                    .map(|e| {
+                        let d = e.data_file();
+                        let n = d.lower_bounds().len()
+                            + d.upper_bounds().len()
+                            + d.value_counts().len()
+                            + d.null_value_counts().len()
+                            + d.nan_value_counts().len();
+                        512 + d.file_path().len() + n * 48
+                    })
+                    .sum();
+                Ok((m, est.max(b.len() * 4)))
+            };
             let m = load_cached(&self.6, &self.7, "mf", &mf.manifest_path, mp).await?;
             for e in m.entries() {
                 if !e.is_alive() {
@@ -428,7 +448,7 @@ pub(crate) async fn load_cached<T: Send + Sync + 'static>(
     cache: &Arc<MetadataCache>,
     pfx: &str,
     uri: &str,
-    parse: impl FnOnce(&[u8]) -> Res<T>,
+    parse: impl FnOnce(&[u8]) -> Res<(T, usize)>,
 ) -> Res<Arc<T>> {
     let key = format!("{pfx}:{uri}");
     if let Some(c) = cache.get::<T>(&key) {
@@ -438,8 +458,9 @@ pub(crate) async fn load_cached<T: Send + Sync + 'static>(
     let ms = MeteredObjectStore(store, Arc::clone(cache.metrics()));
     let se = |e: object_store::Error| QueryError::Storage(e.to_string());
     let bytes = ms.get(&path).await.map_err(se)?.bytes().await.map_err(se)?;
-    let val = Arc::new(parse(&bytes)?);
-    cache.put(key, Arc::clone(&val), bytes.len());
+    let (val, est_bytes) = parse(&bytes)?;
+    let val = Arc::new(val);
+    cache.put(key, Arc::clone(&val), est_bytes);
     Ok(val)
 }
 #[async_trait]

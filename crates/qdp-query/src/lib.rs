@@ -147,7 +147,11 @@ impl QueryEngine {
         loc: &str,
         sel: &SnapshotSelector,
     ) -> Result<Arc<IcebergTableProvider>, QueryError> {
-        let p = |b: &[u8]| Ok(serde_json::from_slice::<TableMetadata>(b)?);
+        let p = |b: &[u8]| {
+            let m: TableMetadata = serde_json::from_slice(b)?;
+            let sz = (b.len() * 2).max(m.snapshots().len() * 512);
+            Ok((m, sz))
+        };
         let meta = load_cached(&self.2, &self.3, "tm", loc, p).await?;
         let (r, c) = (self.2.clone(), Arc::clone(&self.3));
         let tp = IcebergTableProvider::try_new(fqn, loc, meta, sel, r, c)?;
@@ -181,11 +185,14 @@ impl QueryEngine {
         cancel: Option<CancellationToken>,
     ) -> Result<SendableRecordBatchStream, QueryError> {
         validate_read_only_sql(sql)?;
+        let tok = cancel.unwrap_or_default();
         let fut = async { ctx.sql(sql).await?.create_physical_plan().await };
-        let plan = timeout(self.0.query_timeout, fut)
-            .await
-            .map_err(|_| QueryError::Timeout)??;
-        self.execute_plan(ctx, plan, cancel)
+        let plan = tokio::select! {
+            biased;
+            () = tok.cancelled() => return Err(QueryError::Cancelled),
+            res = timeout(self.0.query_timeout, fut) => res.map_err(|_| QueryError::Timeout)??,
+        };
+        self.execute_plan(ctx, plan, Some(tok))
     }
     pub fn execute_plan(
         &self,
