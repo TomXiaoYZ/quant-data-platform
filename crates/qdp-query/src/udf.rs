@@ -1,7 +1,6 @@
 //! Deterministic financial UDFs: `qdp_cast_decimal_half_up` and `qdp_ny_trading_day`.
 
-use std::sync::Arc;
-
+use crate::QueryError;
 use arrow::array::{AsArray, Date32Builder, Decimal128Builder};
 use arrow::compute::cast;
 use arrow::datatypes::{DataType as DT, Field, FieldRef, Float64Type, Int64Type, TimeUnit};
@@ -13,9 +12,7 @@ use datafusion::logical_expr::{
     Volatility,
 };
 use qdp_core::{TimestampUs, TradingCalendar, XnysCalendar};
-
-use crate::QueryError;
-
+use std::sync::Arc;
 /// Converts `f64` to unscaled `Decimal128` via `ryu` + decimal-domain `MidpointAwayFromZero`.
 pub fn cast_decimal_half_up(v: f64, p: u8, s: i8) -> Result<i128, QueryError> {
     if !(1..=38).contains(&p) || s < 0 || s as u8 > p || !v.is_finite() {
@@ -23,7 +20,6 @@ pub fn cast_decimal_half_up(v: f64, p: u8, s: i8) -> Result<i128, QueryError> {
     }
     decimal_str_half_up(ryu::Buffer::new().format_finite(v), p, s)
 }
-
 fn decimal_str_half_up(repr: &str, p: u8, s: i8) -> Result<i128, QueryError> {
     let err = || QueryError::InvalidDecimal(format!("`{repr}` invalid for DECIMAL({p},{s})"));
     let (neg, rest) = match repr.strip_prefix('-') {
@@ -64,7 +60,6 @@ fn decimal_str_half_up(repr: &str, p: u8, s: i8) -> Result<i128, QueryError> {
         .then_some(if mag == 0 || !neg { mag } else { -mag })
         .ok_or_else(err)
 }
-
 /// Maps UTC microsecond timestamp to NYSE (`XNYS`) trading date (`Date32` days since 1970-01-01).
 pub fn ny_trading_day(ts_us: i64) -> Result<i32, QueryError> {
     let dt = DateTime::<Utc>::from_timestamp_micros(ts_us)
@@ -83,14 +78,12 @@ pub fn ny_trading_day(ts_us: i64) -> Result<i32, QueryError> {
     }
     Ok(day.num_days_from_ce() - 719_163)
 }
-
 pub fn qdp_cast_decimal_half_up_udf() -> ScalarUDF {
     ScalarUDF::new_from_impl(CastDecUdf(Signature::any(3, Volatility::Immutable)))
 }
 pub fn qdp_ny_trading_day_udf() -> ScalarUDF {
     ScalarUDF::new_from_impl(NyDayUdf(Signature::any(1, Volatility::Immutable)))
 }
-
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct CastDecUdf(Signature);
 impl ScalarUDFImpl for CastDecUdf {
@@ -145,7 +138,6 @@ impl ScalarUDFImpl for CastDecUdf {
         Ok(ColumnarValue::Array(Arc::new(out.finish())))
     }
 }
-
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct NyDayUdf(Signature);
 impl ScalarUDFImpl for NyDayUdf {

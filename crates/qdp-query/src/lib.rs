@@ -3,6 +3,7 @@
 pub mod asof;
 pub mod provider;
 pub mod udf;
+use crate::provider::load_cached;
 pub use asof::{AsofJoinConfig, AsofSortMergeExec};
 use datafusion::error::DataFusionError;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
@@ -30,9 +31,6 @@ use tracing::instrument;
 pub use udf::{
     cast_decimal_half_up, ny_trading_day, qdp_cast_decimal_half_up_udf, qdp_ny_trading_day_udf,
 };
-
-use crate::provider::load_cached;
-
 #[derive(Debug, Error)]
 pub enum QueryError {
     #[error("read-only SQL violation: {0}")]
@@ -62,7 +60,6 @@ pub enum QueryError {
     #[error("serde: {0}")]
     Serde(#[from] serde_json::Error),
 }
-
 impl From<QueryError> for DataFusionError {
     fn from(err: QueryError) -> Self {
         match err {
@@ -71,7 +68,6 @@ impl From<QueryError> for DataFusionError {
         }
     }
 }
-
 #[derive(Debug, Clone)]
 pub struct QueryEngineConfig {
     pub memory_limit_bytes: usize,
@@ -93,7 +89,6 @@ impl QueryEngineConfig {
         }
     }
 }
-
 /// Long-lived process query engine sharing `FairSpillPool`, disk manager, and L1 metadata cache.
 #[derive(Debug, Clone)]
 pub struct QueryEngine(
@@ -102,7 +97,6 @@ pub struct QueryEngine(
     ObjectStoreResolver,
     Arc<MetadataCache>,
 );
-
 impl QueryEngine {
     pub fn try_new(cfg: QueryEngineConfig, res: ObjectStoreResolver) -> Result<Self, QueryError> {
         let dm = DiskManagerBuilder::default()
@@ -215,14 +209,11 @@ impl QueryEngine {
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, guarded)))
     }
 }
-
 /// AST-level read-only SQL gate (`sql_guard`).
 pub mod sql_guard {
+    use crate::QueryError::{self, InvalidSql, ReadOnlyViolation as Ro};
     use datafusion::sql::parser::{DFParser, Statement as DFStmt};
     use datafusion::sql::sqlparser::ast::{Query, SetExpr, Statement as SqlStmt};
-
-    use crate::QueryError::{self, InvalidSql, ReadOnlyViolation as Ro};
-
     /// External SQL boundary: admits one read-only `SELECT`/`WITH ... SELECT` (or `EXPLAIN`).
     pub fn validate_read_only_sql(sql: &str) -> Result<(), QueryError> {
         let s = sql.trim();

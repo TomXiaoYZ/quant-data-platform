@@ -1,13 +1,6 @@
 //! Snapshot-pinned Iceberg `TableProvider`, `PARQUET:field_id` evolution, `ScanTask` & `EmbeddedBackend`.
 
-use std::any::Any;
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fmt::{self, Display};
-use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, PoisonError};
-
+use crate::QueryError;
 use arrow::datatypes::{Field, SchemaRef};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -45,10 +38,14 @@ use parquet::arrow::async_reader::{AsyncFileReader, ParquetObjectReader};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use qdp_catalog::ObjectStoreResolver;
 use serde::{Deserialize, Serialize};
+use std::any::Any;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt::{self, Display};
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, PoisonError};
 use url::Url;
-
-use crate::QueryError;
-
 type Plan = Arc<dyn ExecutionPlan>;
 type PExpr = Arc<dyn PhysicalExpr>;
 type Res<T> = Result<T, QueryError>;
@@ -60,7 +57,6 @@ type LruState = (
 type OsRes<T> = os::Result<T>;
 type OsStream<T> = BoxStream<'static, OsRes<T>>;
 type PqFut<'a, T> = BoxFuture<'a, parquet::errors::Result<T>>;
-
 fn inc(a: &AtomicU64, n: u64) {
     a.fetch_add(n, Relaxed);
 }
@@ -100,7 +96,6 @@ macro_rules! define_metrics {
     };
 }
 define_metrics!(l1_hits l1_misses manifests_pruned manifests_kept data_files_pruned data_files_kept pruned_bytes kept_bytes object_store_bytes_read object_store_reads);
-
 /// Bounded LRU L1 cache keyed exclusively by immutable object URIs.
 pub struct MetadataCache(CacheConfig, Mutex<LruState>, Arc<QueryMetrics>);
 impl fmt::Debug for MetadataCache {
@@ -154,7 +149,6 @@ impl MetadataCache {
         g.0.insert(key, (val, sz));
     }
 }
-
 /// Transparent `ObjectStore` wrapper metering actual underlying bytes read.
 #[derive(Debug)]
 pub struct MeteredObjectStore(pub Arc<dyn ObjectStore>, pub Arc<QueryMetrics>);
@@ -195,7 +189,6 @@ impl ObjectStore for MeteredObjectStore {
         self.0.copy_opts(a, b, o).await
     }
 }
-
 #[derive(Debug)]
 struct CachedParquetReaderFactory(Arc<dyn ObjectStore>, Arc<MetadataCache>, String);
 impl ParquetFileReaderFactory for CachedParquetReaderFactory {
@@ -216,7 +209,6 @@ impl ParquetFileReaderFactory for CachedParquetReaderFactory {
         Ok(Box::new(CachedReader(r, Arc::clone(&self.1), key)))
     }
 }
-
 struct CachedReader(ParquetObjectReader, Arc<MetadataCache>, String);
 impl AsyncFileReader for CachedReader {
     fn get_bytes(&mut self, r: Range<u64>) -> PqFut<'_, Bytes> {
@@ -244,7 +236,6 @@ impl AsyncFileReader for CachedReader {
         .boxed()
     }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotSelector {
     Main,
@@ -299,11 +290,9 @@ impl PhysicalExprAdapter for FieldIdAdapter {
         .data()
     }
 }
-
 fn fid(f: &Field) -> Option<i32> {
     f.metadata().get("PARQUET:field_id")?.parse().ok()
 }
-
 /// Snapshot-pinned DataFusion [`TableProvider`] over an Apache Iceberg v2 table.
 #[derive(Debug, Clone)]
 pub struct IcebergTableProvider(
@@ -434,7 +423,6 @@ impl IcebergTableProvider {
         Ok(out.collect())
     }
 }
-
 pub(crate) async fn load_cached<T: Send + Sync + 'static>(
     res: &ObjectStoreResolver,
     cache: &Arc<MetadataCache>,
@@ -501,7 +489,6 @@ impl TableProvider for IcebergTableProvider {
         build_scan(&fs, a, proj.cloned(), pred, limit, (&self.6, &self.7)).map_err(Into::into)
     }
 }
-
 fn build_scan(
     files: &[(&str, u64)],
     schema: SchemaRef,
@@ -557,7 +544,6 @@ fn build_scan(
         Ok(UnionExec::try_new(plans)?)
     }
 }
-
 /// Self-contained, serializable table-scan shard (also serves as Flight SQL `DoGet` ticket body).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanTask {
@@ -613,7 +599,6 @@ impl ScanTask {
         Ok((arrow, proj))
     }
 }
-
 #[async_trait]
 pub trait ExecutionBackend: Send + Sync {
     async fn execute_tasks(&self, tasks: Vec<ScanTask>) -> Res<BatchStream>;
@@ -636,6 +621,12 @@ impl ExecutionBackend for EmbeddedBackend {
             .map(|t| t.validate().map(|(s, p)| (t, s, p)))
             .collect::<Res<_>>()?;
         let out_schema = Arc::new(val[0].1.project(&val[0].2)?);
+        if val[1..]
+            .iter()
+            .any(|(_, s, p)| s.project(p).ok().as_ref() != Some(&*out_schema))
+        {
+            return Err(QueryError::InvalidScanTask("mismatched task schema".into()));
+        }
         let (ctx, res, cache) = (Arc::clone(&self.0), self.1.clone(), Arc::clone(&self.2));
         let st = futures::stream::iter(val)
             .map(move |(t, s, p)| -> DfResult<BatchStream> {
@@ -710,7 +701,6 @@ pub fn manifest_may_match(
     }
     fs.iter().all(|f| eval_expr(f, &map))
 }
-
 /// Level 2 pruning against Manifest Entry partition values and `DataFile` column statistics.
 pub fn data_file_may_match(
     df: &DataFile,
@@ -759,8 +749,7 @@ pub fn data_file_may_match(
             Literal::Primitive(p) => prim_to_sv(pt.as_ref(), p),
             _ => None,
         });
-        let nan = matches!(v, Some(SV::Float32(Some(x))) if x.is_nan())
-            || matches!(v, Some(SV::Float64(Some(x))) if x.is_nan());
+        let nan = v.as_ref().is_some_and(is_nan_sv);
         if matches!(pf.transform, Tr::Identity) || !map.contains_key(&src.name) {
             let b = Bounds(v.clone(), v, pv.is_none(), pv.is_none(), nan, pf.transform);
             map.insert(src.name.clone(), b);
@@ -821,6 +810,10 @@ fn eval_expr(e: &Expr, m: &BMap) -> bool {
         _ => true,
     }
 }
+fn is_nan_sv(v: &SV) -> bool {
+    matches!(v, SV::Float32(Some(x)) if x.is_nan())
+        || matches!(v, SV::Float64(Some(x)) if x.is_nan())
+}
 fn eval_cmp(col: &str, op: Op, raw: &SV, map: &BMap) -> bool {
     if !matches!(
         op,
@@ -831,6 +824,9 @@ fn eval_cmp(col: &str, op: Op, raw: &SV, map: &BMap) -> bool {
     let Some(b) = map.get(col) else { return true };
     if raw.is_null() || b.3 {
         return false;
+    }
+    if is_nan_sv(raw) {
+        return op != Op::Eq || b.4;
     }
     let Some(lit) = project_lit(raw, b.5) else {
         return true;
