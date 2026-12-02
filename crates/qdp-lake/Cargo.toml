@@ -4,5 +4,26 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+
+[dependencies]
+apache-avro = "0.21"
+arrow = { version = "57", default-features = false }
+async-trait = "0.1"
+bytes = "1"
+object_store = { version = "0.12", features = ["fs", "aws", "gcp"] }
+parquet = { version = "57", default-features = false, features = ["arrow", "async", "object_store", "zstd"] }
+serde.workspace = true
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["any", "postgres", "runtime-tokio", "sqlite", "tls-rustls"] }
+thiserror.workspace = true
+tokio = { version = "1", features = ["time"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+sha2.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
 [lints]
 workspace = true
