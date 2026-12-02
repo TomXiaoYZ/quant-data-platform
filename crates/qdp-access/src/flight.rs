@@ -37,13 +37,6 @@ const INT_ERR: &str = "Access gateway internal error";
 type BoxSt<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 type SRes<T> = Result<Resp<T>, Status>;
 
-fn wrap_tkt(raw: Vec<u8>) -> Vec<u8> {
-    Tsq {
-        statement_handle: raw.into(),
-    }
-    .as_any()
-    .encode_to_vec()
-}
 fn strip<'a>(s: &'a str, a: &str, b: &str) -> Option<&'a str> {
     s.strip_prefix(a)
         .or_else(|| s.strip_prefix(b))
@@ -54,22 +47,31 @@ fn hdr<'a>(md: &'a MetadataMap, k: &str) -> Result<Option<&'a str>, Status> {
     let s = v
         .to_str()
         .map_err(|_| Status::invalid_argument("Non-ASCII"))?;
-    if s.chars().any(char::is_control) {
-        return Err(Status::invalid_argument("Ctrl"));
-    }
-    Ok(Some(s.trim()))
+    (!s.chars().any(char::is_control))
+        .then_some(Some(s.trim()))
+        .ok_or_else(|| Status::invalid_argument("Ctrl"))
 }
 fn mk_info(
     sc: &SchemaRef,
     d: FlightDescriptor,
-    tkt: Vec<u8>,
+    raw: Vec<u8>,
+    wrap: bool,
     meta: Option<&str>,
 ) -> SRes<FlightInfo> {
+    let tkt = if wrap {
+        Tsq {
+            statement_handle: raw.into(),
+        }
+        .as_any()
+        .encode_to_vec()
+    } else {
+        raw
+    };
     let ep = FlightEndpoint::new().with_ticket(Ticket::new(tkt));
-    let mut info = FlightInfo::new()
+    let info = FlightInfo::new()
         .try_with_schema(sc)
         .map_err(|_| Status::internal(INT_ERR))?;
-    info = info.with_descriptor(d).with_endpoint(ep);
+    let mut info = info.with_descriptor(d).with_endpoint(ep);
     if let Some(rj) = meta {
         info = info.with_app_metadata(rj.as_bytes().to_vec());
     }
@@ -85,11 +87,6 @@ pub struct QdpFlightService(AccessGateway);
 impl QdpFlightService {
     pub fn new(gw: AccessGateway) -> Self {
         Self(gw)
-    }
-    pub fn into_server(self) -> FlightServiceServer<Self> {
-        FlightServiceServer::new(self)
-            .max_decoding_message_size(MAX_MSG)
-            .max_encoding_message_size(MAX_MSG)
     }
     fn auth(&self, md: &MetadataMap) -> Result<String, Status> {
         let raw = md.get("authorization").and_then(|v| v.to_str().ok());
@@ -131,7 +128,7 @@ impl QdpFlightService {
         let t = self
             .0
             .issue_metadata_ticket(&ctx.principal, ctx.workspace_id, k)?;
-        mk_info(&sc, d, wrap_tkt(t), None)
+        mk_info(&sc, d, t, true, None)
     }
     async fn sql(
         &self,
@@ -142,12 +139,7 @@ impl QdpFlightService {
     ) -> SRes<FlightInfo> {
         let p = self.0.plan_query(ctx, sql).await?;
         let rj = p.receipt.to_canonical_json()?;
-        let tkt = if wrap {
-            wrap_tkt(p.signed_ticket)
-        } else {
-            p.signed_ticket
-        };
-        mk_info(&p.schema, d, tkt, Some(&rj))
+        mk_info(&p.schema, d, p.signed_ticket, wrap, Some(&rj))
     }
 }
 
@@ -160,7 +152,6 @@ impl FlightService for QdpFlightService {
     type DoActionStream = BoxSt<arrow_flight::Result>;
     type ListActionsStream = BoxSt<ActionType>;
     type DoExchangeStream = BoxSt<FlightData>;
-
     async fn handshake(&self, req: Req<St<HandshakeRequest>>) -> SRes<BoxSt<HandshakeResponse>> {
         let ua = || Status::unauthenticated("Authentication required");
         let auth = req
@@ -179,16 +170,16 @@ impl FlightService for QdpFlightService {
         } else {
             return Err(ua());
         };
+        let p = bearer.as_bytes().to_vec().into();
         let body = HandshakeResponse {
             protocol_version: 0,
-            payload: bearer.as_bytes().to_vec().into(),
+            payload: p,
         };
-        let mut resp = Resp::new(Box::pin(futures::stream::iter(vec![Ok(body)])) as _);
+        let mut resp = Resp::new(Box::pin(futures::stream::iter([Ok(body)])) as _);
         let mv = Mv::try_from(format!("Bearer {bearer}")).map_err(|_| Status::internal(INT_ERR))?;
         resp.metadata_mut().insert("authorization", mv);
         Ok(resp)
     }
-
     async fn get_flight_info(&self, req: Req<FlightDescriptor>) -> SRes<FlightInfo> {
         let ctx = self.req_ctx(req.metadata())?;
         let d = req.into_inner();
@@ -224,7 +215,6 @@ impl FlightService for QdpFlightService {
             .to_owned();
         self.sql(&ctx, &sql, d, false).await
     }
-
     async fn do_get(&self, req: Req<Ticket>) -> SRes<BoxSt<FlightData>> {
         let who = self.auth(req.metadata())?;
         let raw = req.into_inner().ticket;
@@ -242,7 +232,6 @@ impl FlightService for QdpFlightService {
             .build(mapped);
         Ok(Resp::new(Box::pin(enc.map(move |r| r.map_err(|_| ie())))))
     }
-
     async fn list_flights(&self, _: Req<Criteria>) -> SRes<BoxSt<FlightInfo>> {
         Err(Status::unimplemented("no"))
     }
@@ -294,15 +283,16 @@ pub async fn spawn_flight_server(
     let listener = TcpListener::bind(bind).await.map_err(ie)?;
     let addr = listener.local_addr().map_err(ie)?;
     let (tx, rx) = oneshot::channel();
-    let svc = QdpFlightService::new(gw).into_server();
+    let svc = FlightServiceServer::new(QdpFlightService::new(gw))
+        .max_decoding_message_size(MAX_MSG)
+        .max_encoding_message_size(MAX_MSG);
     let join = tokio::spawn(async move {
-        let mut srv = Server::builder()
+        Server::builder()
             .tcp_nodelay(true)
-            .http2_adaptive_window(Some(true));
-        srv = srv
+            .http2_adaptive_window(Some(true))
             .initial_connection_window_size(Some(H2_WIN))
-            .initial_stream_window_size(Some(H2_WIN));
-        srv.add_service(svc)
+            .initial_stream_window_size(Some(H2_WIN))
+            .add_service(svc)
             .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
                 let _ = rx.await;
             })

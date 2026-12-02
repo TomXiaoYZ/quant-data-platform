@@ -2,6 +2,10 @@
 
 use crate::AccessError as AE;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use datafusion::sql::sqlparser::{
+    dialect::GenericDialect,
+    tokenizer::{Token, Tokenizer},
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hmac::{Hmac, Mac};
 use qdp_core::TimestampUs;
@@ -9,7 +13,7 @@ use qdp_query::ScanTask;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt::Write};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -28,23 +32,48 @@ pub fn format_ts_us(ts: TimestampUs) -> Res<String> {
 pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
+/// Token-normalized SQL hash preserving string literals and comment boundaries.
 pub fn normalize_predicate_sha256(sql: &str) -> String {
-    sha256_hex(
-        sql.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .as_bytes(),
-    )
+    let Ok(ts) = Tokenizer::new(&GenericDialect {}, sql).tokenize() else {
+        return sha256_hex(sql.trim().as_bytes());
+    };
+    let mut parts = Vec::with_capacity(ts.len());
+    for t in ts {
+        if !matches!(t, Token::Whitespace(_)) {
+            parts.push(t.to_string());
+        }
+    }
+    sha256_hex(parts.join(" ").as_bytes())
 }
-/// Compact recursively key-sorted JSON (`json.dumps(..., sort_keys=True, separators=(",", ":"))`).
+fn py_json_str(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' | '\\' => o.extend(['\\', ch]),
+            '\x08' => o.push_str("\\b"),
+            '\x0c' => o.push_str("\\f"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (' '..='\x7e').contains(&c) => o.push(c),
+            c => c.encode_utf16(&mut [0u16; 2]).iter().for_each(|u| {
+                let _ = write!(o, "\\u{u:04x}");
+            }),
+        }
+    }
+    o.push('"');
+    o
+}
+/// Python `json.dumps(..., sort_keys=True, separators=(",", ":"))` (`ensure_ascii=True`) parity.
 pub fn canonical_json_string(v: &Value) -> Res<String> {
     Ok(match v {
         Value::Null => "null".into(),
         Value::Bool(b) => (if *b { "true" } else { "false" }).into(),
         Value::Number(n) => n.to_string(),
-        Value::String(s) => serde_json::to_string(s)?,
+        Value::String(s) => py_json_str(s),
         Value::Array(xs) => {
-            let ps: Vec<String> = xs.iter().map(canonical_json_string).collect::<Res<_>>()?;
+            let ps: Vec<_> = xs.iter().map(canonical_json_string).collect::<Res<_>>()?;
             format!("[{}]", ps.join(","))
         }
         Value::Object(m) => {
@@ -52,11 +81,7 @@ pub fn canonical_json_string(v: &Value) -> Res<String> {
             ks.sort_by_key(|(k, _)| *k);
             let mut ps = Vec::with_capacity(ks.len());
             for (k, x) in ks {
-                ps.push(format!(
-                    "{}:{}",
-                    serde_json::to_string(k)?,
-                    canonical_json_string(x)?
-                ));
+                ps.push(format!("{}:{}", py_json_str(k), canonical_json_string(x)?));
             }
             format!("{{{}}}", ps.join(","))
         }

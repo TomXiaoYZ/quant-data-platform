@@ -11,6 +11,18 @@ use sqlx::types::Json;
 use uuid::Uuid;
 
 type Res<T> = Result<T, AE>;
+type OStr = Option<String>;
+type Row<T> = (
+    String,
+    OStr,
+    i64,
+    String,
+    OStr,
+    OStr,
+    Json<Value>,
+    Json<Vec<String>>,
+    T,
+);
 const TAIL_SQL: &str = "SELECT seq, entry_sha256 FROM access_trial_ledger \
     WHERE workspace_id = $1 AND family_id = $2 ORDER BY seq DESC LIMIT 1";
 const INS_SQL: &str = "INSERT INTO access_trial_ledger (entry_sha256, prev_sha256, workspace_id, \
@@ -53,7 +65,6 @@ impl TrialLedger {
     pub fn new(store: CatalogStore) -> Self {
         Self(store)
     }
-
     /// Concurrency-safe append: PG16 `pg_advisory_xact_lock`, SQLite `BEGIN IMMEDIATE`.
     pub async fn append(
         &self,
@@ -65,7 +76,6 @@ impl TrialLedger {
         let (ws, fam, kind) = scope;
         let ts = at.unwrap_or_else(|| TimestampUs::from_datetime_utc(Utc::now()));
         let rec_str = format_ts_us(ts)?;
-        let rcpts: Value = digests.iter().cloned().map(Value::String).collect();
         let is_pg = matches!(self.0.pool(), CatalogPool::Postgres(_));
         let lk = format!("qdp.ledger:{ws}:{fam}");
         let entry = with_backend!(&self.0, |pool, c| {
@@ -74,11 +84,10 @@ impl TrialLedger {
                 let q = sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))").bind(&lk);
                 q.execute(&mut *tx).await?;
             }
-            let tail: Option<(i64, String)> = sqlx::query_as(TAIL_SQL)
+            let q = sqlx::query_as::<_, (i64, String)>(TAIL_SQL)
                 .bind(c::uid(ws))
-                .bind(fam)
-                .fetch_optional(&mut *tx)
-                .await?;
+                .bind(fam);
+            let tail = q.fetch_optional(&mut *tx).await?;
             let (seq, prev) = tail.map_or((1, None), |(s, h)| (s + 1, Some(h.trim().into())));
             let mut e = LedgerEntry {
                 entry_sha256: String::new(),
@@ -102,7 +111,7 @@ impl TrialLedger {
                 .bind(e.seq)
                 .bind(&e.kind)
                 .bind(Json(&e.payload))
-                .bind(Json(&rcpts))
+                .bind(Json(&e.receipt_digests))
                 .bind(c::ts(ts)?);
             q.execute(&mut *tx).await?;
             tx.commit().await?;
@@ -110,22 +119,9 @@ impl TrialLedger {
         });
         Ok(entry)
     }
-
     pub async fn list_entries(&self, ws: Uuid, fam: &str) -> Res<Vec<LedgerEntry>> {
-        type O = Option<String>;
         with_backend!(&self.0, |pool, c| {
-            type R<T> = (
-                String,
-                O,
-                i64,
-                String,
-                O,
-                O,
-                Json<Value>,
-                Json<Vec<String>>,
-                T,
-            );
-            let rows: Vec<R<c::Ts>> = sqlx::query_as(LIST_SQL)
+            let rows: Vec<Row<c::Ts>> = sqlx::query_as(LIST_SQL)
                 .bind(c::uid(ws))
                 .bind(fam)
                 .fetch_all(pool)
@@ -149,7 +145,6 @@ impl TrialLedger {
                 .collect()
         })
     }
-
     pub async fn verify_ledger_chain(&self, ws: Uuid, fam: &str) -> Res<Vec<LedgerEntry>> {
         let entries = self.list_entries(ws, fam).await?;
         let mut prev: Option<String> = None;
@@ -163,7 +158,6 @@ impl TrialLedger {
         }
         Ok(entries)
     }
-
     pub async fn export_jsonl(&self, ws: Uuid, fam: &str) -> Res<String> {
         let mut out = String::new();
         for e in &self.verify_ledger_chain(ws, fam).await? {

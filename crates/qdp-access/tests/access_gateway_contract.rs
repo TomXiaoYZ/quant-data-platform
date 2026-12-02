@@ -2,7 +2,8 @@
 //! concurrent SQL hash-chain ledger + Python JSONL check, and Arrow Flight SQL + PyArrow >= 10M rows/s.
 
 use arrow::array::{
-    Array, Float64Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    Array, BinaryArray, Float64Array, Int64Array, RecordBatch, StringArray,
+    TimestampMicrosecondArray,
 };
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef, TimeUnit};
 use arrow_flight::{
@@ -18,7 +19,8 @@ use futures::TryStreamExt;
 use iceberg::spec::{NestedField, PrimitiveType, Schema as IceSchema, SortOrder, Type};
 use qdp_access::{
     AccessError, AccessGateway, AccessRequestContext, GatewayConfig, HEADER_FAMILY_ID,
-    HEADER_WORKSPACE_ID, HoldoutUnlockToken, ReadReceiptV2, SignedTicket, spawn_flight_server,
+    HEADER_WORKSPACE_ID, HoldoutUnlockToken, ReadReceiptV2, SignedTicket,
+    normalize_predicate_sha256, spawn_flight_server,
 };
 use qdp_catalog::{AccessClass, CatalogDbConfig, CatalogStore, ObjectStoreResolver, TableOwner};
 use qdp_core::LicenseClass;
@@ -260,7 +262,26 @@ async fn protected_holdout_clipping_and_unowned_table_fail_closed() {
         assert_eq!(ids(&gw, &req, "SELECT id FROM silver.open_ref WHERE id IN (SELECT id FROM silver.protected_bars) ORDER BY id").await.1, vec![1, 2]);
         let stp = gw.plan_scan_tasks(&req, "silver.protected_bars", Some(&[0, 3])).await.expect("prot scan");
         let sbs: Vec<RecordBatch> = gw.execute_signed_ticket("alice", &stp.signed_tickets[0], Some(NOW_US)).await.expect("exec").try_collect().await.expect("c");
-        assert_eq!(sbs.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+        assert_eq!((sbs[0].num_columns(), sbs.iter().map(RecordBatch::num_rows).sum::<usize>()), (2, 2));
+
+        // Unlocked ScanTask ticket is clamped to unlock token expiry (shorter than ticket_ttl).
+        let mut short_u = req.clone();
+        short_u.unlock_token = Some(HoldoutUnlockToken::issue(&key(0x11), "alice", WS, vec!["qdp.silver.protected_bars".into()], (BASE_US, NOW_US + 10_000), "short").expect("t"));
+        let usp = gw.plan_scan_tasks(&short_u, "silver.protected_bars", Some(&[0, 3])).await.expect("usp");
+        let ubs: Vec<RecordBatch> = gw.execute_signed_ticket("alice", &usp.signed_tickets[0], Some(NOW_US + 5_000)).await.expect("ok").try_collect().await.expect("c");
+        assert_eq!(ubs.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+        assert!(matches!(gw.execute_signed_ticket("alice", &usp.signed_tickets[0], Some(NOW_US + 20_000)).await, Err(AccessError::InvalidTicket(_))));
+
+        // Empty-snapshot pin preserves 0 rows even after a concurrent FastAppend commits new data.
+        store.register_table_owner(&TableOwner { table_fqn: "silver.empty_t".into(), table_owner: "qdp-worker".into(), access_class: AccessClass::Metered, pit_time_col: "available_at".into(), license_class: LicenseClass::SyntheticPublic }).await.expect("own");
+        c.create_table_with_sort_order(WriterRole::Worker, "silver.empty_t", bar_schema(), &[], SortOrder::unsorted_order(), BTreeMap::new()).await.expect("ce");
+        let pe = gw.plan_query(&req, "SELECT id FROM silver.empty_t").await.expect("pe");
+        assert_eq!(pe.receipt.claim.snapshot_ids.get("qdp.silver.empty_t"), Some(&None));
+        let (_, emeta) = c.load_table("silver.empty_t").await.expect("le");
+        let edf = write_data_file(&emeta, &open_b, &ParquetWriteOptions::default()).await.expect("df");
+        c.commit(WriterRole::Worker, "silver.empty_t", CommitOp::FastAppend { branch: "main".into(), added_files: vec![edf], properties_patch: BTreeMap::new() }).await.expect("cm");
+        let ebs: Vec<RecordBatch> = gw.execute_signed_ticket("alice", &pe.signed_ticket, Some(NOW_US)).await.expect("ex").try_collect().await.expect("c");
+        assert_eq!(ebs.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
 
         // as_of_cutoff cannot exceed holdout, but can tighten it.
         let (mut late, mut early) = (req.clone(), req.clone());
@@ -376,9 +397,12 @@ async fn tampered_or_expired_ticket_rejected_and_receipt_v2_verifies() {
     forged.claim.holdout_unlocked = true;
     assert!(forged.verify_offline(&gw.verifying_key()).is_err());
 
-    // GetTables hides protected & unowned tables.
+    // GetTables hides protected & unowned tables and returns real table schemas when include_schema=true.
     let ti = alice
-        .get_tables(CommandGetTables::default())
+        .get_tables(CommandGetTables {
+            include_schema: true,
+            ..Default::default()
+        })
         .await
         .expect("get_tables");
     let tbs: Vec<RecordBatch> = alice
@@ -396,9 +420,35 @@ async fn tampered_or_expired_ticket_rejected_and_receipt_v2_verifies() {
             .as_any()
             .downcast_ref::<StringArray>()
             .expect("s");
-        listed.extend((0..a.len()).map(|i| a.value(i).to_owned()));
+        let sb = tb
+            .column_by_name("table_schema")
+            .expect("sc")
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .expect("bin");
+        for i in 0..a.len() {
+            listed.push(a.value(i).to_owned());
+            let sc = arrow::ipc::convert::try_schema_from_ipc_buffer(sb.value(i))
+                .or_else(|_| {
+                    arrow::ipc::reader::StreamReader::try_new(
+                        std::io::Cursor::new(sb.value(i)),
+                        None,
+                    )
+                    .map(|r| (*r.schema()).clone())
+                })
+                .expect("decode table_schema");
+            assert_eq!(sc.fields().len(), 4);
+        }
     }
     assert_eq!(listed, vec!["metered_t", "open_t"]);
+    assert_ne!(
+        normalize_predicate_sha256("SELECT id FROM t WHERE symbol = 'A  B'"),
+        normalize_predicate_sha256("SELECT id FROM t WHERE symbol = 'A B'")
+    );
+    assert_eq!(
+        normalize_predicate_sha256("SELECT  id\nFROM t -- c\nWHERE symbol = 'A  B'"),
+        normalize_predicate_sha256("SELECT id FROM t WHERE symbol = 'A  B'")
+    );
 
     // Bit-flipped query ticket, tampered payload, cross-principal impersonation, expired & tampered ScanTask.
     let valid_tkt = info.endpoint[0].ticket.clone().expect("tkt");
@@ -512,7 +562,7 @@ async fn concurrent_sql_hash_chain_ledger_integrity_and_pycompat_jsonl_export() 
         for i in 0..16usize {
             let gwc = Arc::clone(&gw);
             hs.push(tokio::spawn(async move {
-                let mut r = AccessRequestContext::new(format!("analyst-{i}"), WS, "fam-conc");
+                let mut r = AccessRequestContext::new(format!("研究员-{i}"), WS, "fam-conc");
                 r.now_us = Some(NOW_US + i as i64 * 1_000);
                 gwc.plan_query(&r, "SELECT id, close FROM silver.metered_conc").await
             }));
