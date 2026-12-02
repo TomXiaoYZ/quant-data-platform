@@ -9,8 +9,8 @@ mod storage;
 mod writer;
 
 pub use committer::{
-    CommitOp, CommittedSnapshot, LakeCommitter, PartitionPredicate, SqlLakeCommitter, WriterRole,
-    table_metadata,
+    CommitOp, CommittedSnapshot, LakeCommitter, MAX_CAS_RETRIES, OverwriteValidation,
+    PartitionPredicate, SqlLakeCommitter, WriterRole, full_jitter_backoff, table_metadata,
 };
 pub use error::LakeError;
 pub use iceberg;

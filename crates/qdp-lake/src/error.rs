@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-/// Strongly typed lake failures; only CAS contention is retried internally.
+/// Strongly typed lake failures; only CAS pointer contention is retried internally.
 #[derive(Debug, Error)]
 pub enum LakeError {
     #[error("role `{role}` is not the registered single writer of `{table}`")]
@@ -17,8 +17,17 @@ pub enum LakeError {
     InvalidDecimal(String),
     #[error("snapshot {0} does not exist")]
     SnapshotNotFound(i64),
-    #[error("`{0}` is not a valid tag name (empty or reserved branch)")]
+    #[error(
+        "`{0}` is not a valid ref name here (empty, reserved `main`, already exists, or a tag)"
+    )]
     InvalidRefName(String),
+    #[error("ref `{0}` does not exist")]
+    RefNotFound(String),
+    #[error("`{target}` is not an ancestor of `{from}`; fast-forward refused")]
+    NotFastForward { target: String, from: String },
+    /// A concurrent commit touched data this operation validated against; never retried.
+    #[error("semantic conflict: {0}")]
+    SemanticConflict(String),
     #[error("rollback precondition failed: expected current snapshot {expected}, found {actual:?}")]
     SnapshotMismatch { expected: i64, actual: Option<i64> },
     #[error("optimistic CAS on `{0}` lost after all retries")]

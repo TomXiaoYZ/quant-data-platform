@@ -231,14 +231,16 @@ fn writer_properties(
         .set_statistics_enabled(EnabledStatistics::Page)
         // Exact min/max: iceberg drops inexact bounds, qdp truncates strings itself afterwards.
         .set_statistics_truncate_length(None);
+    // Dotted names address nested leaves (`book.venue`), matching `sort_columns`.
+    let leaf = |col: &String| ColumnPath::new(col.split('.').map(str::to_owned).collect());
     for col in &opts.no_stats_columns {
-        let path = ColumnPath::from(col.as_str());
+        let path = leaf(col);
         props = props
             .set_column_statistics_enabled(path.clone(), EnabledStatistics::None)
             .set_column_dictionary_enabled(path, false);
     }
     for col in &opts.bloom_filter_columns {
-        props = props.set_column_bloom_filter_enabled(ColumnPath::from(col.as_str()), true);
+        props = props.set_column_bloom_filter_enabled(leaf(col), true);
     }
     if !opts.sort_columns.is_empty() {
         let descr = ArrowSchemaConverter::new().convert(arrow)?;
