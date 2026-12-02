@@ -30,8 +30,8 @@ use crate::committer::{
 };
 use crate::writer::conform;
 use crate::{
-    CommitOp, LakeCommitter, LakeError, ParquetWriteOptions, RollingPartitionedWriter,
-    SqlLakeCommitter, WriterRole, arrow_schema, manifest_entries, manifest_files,
+    CommitOp, LakeError, ParquetWriteOptions, RollingPartitionedWriter, SqlLakeCommitter,
+    WriterRole, arrow_schema, manifest_entries, manifest_files,
 };
 
 /// Default orphan GC grace period (72 hours, ADR-0002 D4).
@@ -452,7 +452,11 @@ impl LakeMaintainer {
             files_to_delete: to_del,
             files_to_add: to_add.clone(),
         };
-        match self.committer.commit(role, table_fqn, op).await {
+        match self
+            .committer
+            .commit_with_spec(role, table_fqn, op, Some(meta.default_partition_spec_id()))
+            .await
+        {
             Ok(done) => Ok(RewriteDataFilesReport {
                 metadata_location: Some(done.metadata_location),
                 snapshot_id: done.snapshot_id,

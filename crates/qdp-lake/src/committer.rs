@@ -839,15 +839,12 @@ impl SqlLakeCommitter {
             .with_schema_id(meta.current_schema_id())
             .build())
     }
-}
-
-#[async_trait]
-impl LakeCommitter for SqlLakeCommitter {
-    async fn commit(
+    pub(crate) async fn commit_with_spec(
         &self,
         caller_role: WriterRole,
         table_fqn: &str,
         op: CommitOp,
+        expected_spec_id: Option<i32>,
     ) -> Result<CommittedSnapshot, LakeError> {
         let allow_maint = matches!(op, CommitOp::ReplaceFiles { .. });
         self.authorize(caller_role, table_fqn, allow_maint).await?;
@@ -857,6 +854,14 @@ impl LakeCommitter for SqlLakeCommitter {
                 let op = op.clone();
                 let branch = branch.clone();
                 async move {
+                    if let Some(want) = expected_spec_id
+                        && base.default_partition_spec_id() != want
+                    {
+                        return Err(LakeError::SemanticConflict(format!(
+                            "default partition spec changed from {want} to {}",
+                            base.default_partition_spec_id()
+                        )));
+                    }
                     let (next, event) = self.apply(base, &base_location, &op).await?;
                     let snap = next.snapshot_for_ref(&branch).map(|s| s.snapshot_id());
                     Ok(Some((next, event, snap)))
@@ -869,6 +874,19 @@ impl LakeCommitter for SqlLakeCommitter {
             snapshot_id,
             attempts,
         })
+    }
+}
+
+#[async_trait]
+impl LakeCommitter for SqlLakeCommitter {
+    async fn commit(
+        &self,
+        caller_role: WriterRole,
+        table_fqn: &str,
+        op: CommitOp,
+    ) -> Result<CommittedSnapshot, LakeError> {
+        self.commit_with_spec(caller_role, table_fqn, op, None)
+            .await
     }
 }
 
