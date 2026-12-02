@@ -647,16 +647,13 @@ impl ExecutionBackend for EmbeddedBackend {
         Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, st)))
     }
 }
-
 type BMap = HashMap<String, Bounds>;
 struct Bounds(Option<SV>, Option<SV>, bool, bool, bool, Tr);
-
 /// Decodes Iceberg v2 Appendix D binary single-value serialization into a [`SV`].
 pub fn decode_single_value(bytes: &[u8], ty: &PT) -> Option<SV> {
     let d = Datum::try_from_bytes(bytes, ty.clone()).ok()?;
     prim_to_sv(Some(d.data_type()), d.literal())
 }
-
 fn prim_to_sv(ty: Option<&PT>, lit: &PL) -> Option<SV> {
     Some(match (ty, lit) {
         (_, PL::Boolean(b)) => SV::Boolean(Some(*b)),
@@ -825,6 +822,12 @@ fn eval_expr(e: &Expr, m: &BMap) -> bool {
     }
 }
 fn eval_cmp(col: &str, op: Op, raw: &SV, map: &BMap) -> bool {
+    if !matches!(
+        op,
+        Op::Eq | Op::NotEq | Op::Lt | Op::LtEq | Op::Gt | Op::GtEq
+    ) {
+        return true;
+    }
     let Some(b) = map.get(col) else { return true };
     if raw.is_null() || b.3 {
         return false;

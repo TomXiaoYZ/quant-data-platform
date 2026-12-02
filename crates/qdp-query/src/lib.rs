@@ -3,22 +3,7 @@
 pub mod asof;
 pub mod provider;
 pub mod udf;
-
 pub use asof::{AsofJoinConfig, AsofSortMergeExec};
-pub use provider::{
-    CacheConfig, EmbeddedBackend, ExecutionBackend, FieldIdExprAdapterFactory,
-    IcebergTableProvider, MetadataCache, MeteredObjectStore, QueryMetrics, QueryMetricsSnapshot,
-    ScanTask, SnapshotSelector, data_file_may_match, decode_single_value, manifest_may_match,
-};
-pub use sql_guard::validate_read_only_sql;
-pub use udf::{
-    cast_decimal_half_up, ny_trading_day, qdp_cast_decimal_half_up_udf, qdp_ny_trading_day_udf,
-};
-
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
-
 use datafusion::error::DataFusionError;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::FairSpillPool;
@@ -28,11 +13,23 @@ use datafusion::physical_plan::{ExecutionPlan, execute_stream, stream::RecordBat
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::TryStreamExt;
 use iceberg::spec::TableMetadata;
+pub use provider::{
+    CacheConfig, EmbeddedBackend, ExecutionBackend, FieldIdExprAdapterFactory,
+    IcebergTableProvider, MetadataCache, MeteredObjectStore, QueryMetrics, QueryMetricsSnapshot,
+    ScanTask, SnapshotSelector, data_file_may_match, decode_single_value, manifest_may_match,
+};
 use qdp_catalog::ObjectStoreResolver;
+pub use sql_guard::validate_read_only_sql;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::instrument;
+pub use udf::{
+    cast_decimal_half_up, ny_trading_day, qdp_cast_decimal_half_up_udf, qdp_ny_trading_day_udf,
+};
 
 use crate::provider::load_cached;
 
