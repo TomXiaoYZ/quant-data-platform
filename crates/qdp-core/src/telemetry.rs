@@ -18,18 +18,29 @@ pub mod span {
     pub const INGEST_WAL_SEGMENT: &str = "qdp.ingest.wal_segment";
 }
 
-/// Span and event field keys shared by every span above.
-pub mod field {
+/// Bounded, low-cardinality attribute keys; the only keys allowed on metric instruments.
+/// Spans and events may carry them too.
+pub mod metric_attr {
     pub const TABLE: &str = "qdp.table";
     pub const TABLE_OWNER: &str = "qdp.table.owner";
     pub const ACCESS_CLASS: &str = "qdp.table.access_class";
+    pub const ROLE: &str = "qdp.role";
+    pub const OUTCOME: &str = "qdp.outcome";
+
+    /// Every metric attribute key, for exporters that whitelist metric dimensions.
+    pub const ALL: [&str; 5] = [TABLE, TABLE_OWNER, ACCESS_CLASS, ROLE, OUTCOME];
+}
+
+/// Unbounded or per-event field keys for spans and events only; never use them as metric
+/// attributes, or every snapshot, partition and trial becomes its own time series.
+pub mod span_field {
     pub const SNAPSHOT_ID: &str = "qdp.snapshot.id";
     pub const PARTITION: &str = "qdp.partition";
-    pub const ROLE: &str = "qdp.role";
     pub const TRIAL_ID: &str = "qdp.trial.id";
     pub const ROWS: &str = "qdp.rows";
     pub const BYTES: &str = "qdp.bytes";
-    pub const OUTCOME: &str = "qdp.outcome";
+
+    pub const ALL: [&str; 5] = [SNAPSHOT_ID, PARTITION, TRIAL_ID, ROWS, BYTES];
 }
 
 /// Metric instrument names with their UCUM unit.
@@ -60,8 +71,12 @@ pub struct TableCommitMetrics {
 
 impl TableCommitMetrics {
     /// `(metric name, value)` pairs in the instrument units declared in [`metric`].
+    /// The freshness lag saturates instead of overflowing on sentinel timestamps.
     pub fn metric_points(&self) -> [(&'static str, f64); 6] {
-        let lag_us = self.committed_at.0 - self.data_available_upto.0;
+        let lag_us = self
+            .committed_at
+            .0
+            .saturating_sub(self.data_available_upto.0);
         [
             (metric::COMMIT_DURATION.0, self.duration_us as f64 / 1e6),
             (metric::COMMIT_ROWS.0, self.added_rows as f64),

@@ -36,7 +36,7 @@ Modern quantitative teams and solo researchers face a painful structural split:
 
 ![5-Layer Lakehouse & Quant Unity Catalog](./docs/assets/qdp-lakehouse-unity-catalog.svg)
 
-### 2. 7×24 Authoritative Stream Seal & Fail-Closed Ingestion (`qdp-runner`)
+### 2. 7×24 Authoritative Stream Seal & Fail-Closed Ingestion (`qdp-ingest`)
 - **Authoritative Bar Sealing**: Combines real-time WebSocket feeds (MarkPrice, BBO, kline confirm) with `close + δ` authoritative REST verification to advance a monotonic `sealed_upto` watermark.
 - **Zero Dirty Recursive State**: During network disconnects, `sealed_upto` halts in place so stateful recursive indicators never ingest partial or gapped bars. A `DATA_DEGRADED` hard decision gate at rebalance time forces `HOLD` until gaps are backfilled while server-side `MarkPrice` stops remain active.
 
@@ -74,7 +74,7 @@ Per [ADR-0002](./docs/adr/0002-big-data-lakehouse-first-architecture.md), one Ca
 | `qdp-etl` / `qdp-quality` / `qdp-scheduler` | Transform, typestate quality gates, partition-lease scheduling |
 | `qdp-control` / `qdp-cli` | Control API and the unified `qdp --roles ...` static binary |
 
-Transitional shells `qdp-cleanroom`, `qdp-connectors` and `qdp-runner` still live in `crates/` and fold into `qdp-access`, `apps/qdp-trial-judge`, `qdp-ingest` and `apps/qdp-sim` in later milestones.
+`qdp-control` still holds the catalog migrations and repository code; milestone M0-3b splits it into `qdp-catalog` and `qdp-api`. External Python and notebook clients read through standard Flight SQL / ADBC rather than a bespoke binding.
 
 **Quant Application Suite (`apps/*`)**
 
@@ -88,25 +88,6 @@ Transitional shells `qdp-cleanroom`, `qdp-connectors` and `qdp-runner` still liv
 | `qdp-sim` | Paper simulation and venue rehearsal |
 | `qdp-exec` | Air-gapped live execution with zero inbound ports |
 
----|---|---|
-| `qdp-core` | Domain | `ClosedBar`/`PartialBar` types, `AsOfCtx`, SCD2 Instrument Master, NYSE/Crypto calendars, watermarks |
-| `qdp-lake` | Storage | Apache Iceberg v2 reader & single-writer Partition-Atomic Committer (`file://` / `gs://` / `s3://`), `SqlCatalog` CAS |
-| `qdp-query` | Compute | Embedded Apache DataFusion engine, `FairSpillPool`, snapshot-pinned views, read-only SQL guard, PIT UDFs |
-| `qdp-connectors` | Ingestion | Async batch & stream connectors (equities, regulatory filings zip/gzip, derivatives WS+REST, synthetic generator) |
-| `qdp-etl` | Transform | Streaming filing state-transition RLE compressor, XBRL parser, `Decimal128` corporate action adjustment engine |
-| `qdp-quality` | Governance | Compile-time typestate quality gate (`Staged → Gate::enforce → Committable`) blocking corrupt partitions |
-| `qdp-scheduler` | Orchestration | `sqlx` partition matrix, NYSE half-day & 24×7 crypto calendar triggers, DAG dependencies, retries & SSE progress |
-| `qdp-indicators` | Features | Single `Indicator` incremental fold trait (scalar + discrete `Tag` regime bands), checkpoint serialization |
-| `qdp-causal-ir` | Compiler | `Causal-IR v2` parser, 7 static causal type rules, 3-axis dynamic perturbation audit, NL-to-DSL workflow |
-| `qdp-cleanroom` | Epistemics | `GuardedMarketReader`, Ed25519 `ReadReceipt v2`, `MeteredTrialLedger` (`LORD++` / `BigRational` Gram gate), `forward_watchdog` |
-| `qdp-strategy` | Alpha | `Strategy` trait, `DecisionCtx` (truncated at construction), `TargetPortfolio` |
-| `qdp-bt` | Backtest | Deterministic event-driven & Rayon batch kernel, linear perpetual & yield-collateral accounting primitives |
-| `qdp-runner` | Streaming | 7×24 collector, REST authoritative seal, `DATA_DEGRADED` gate, `Paper-Sim` shadow race & `Paper-Venue` engine |
-| `qdp-control` | Control | `axum` REST/SSE API, `rust-embed` React 18 5-workspace UI, native Rust MCP JSON-RPC server, WebAuthn challenge |
-| `qdp-exec` | Live | Air-gapped execution skeleton, `VenueAdapter`, durable intent WAL, stop readback, Unit NAV breaker, mailbox verifier |
-| `qdp-cli` | Binary | Unified `qdp` static binary (`serve`, `worker`, `runner`, `exec`, `demo`, `migrate`, `verify`, `sign`, `kill`) |
-
-*(Optional `bindings/qdp-py` provides a thin `PyO3` client wheel for external Jupyter/marimo notebooks without introducing any server-side Python runtime.)*
 
 ---
 

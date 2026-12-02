@@ -28,8 +28,9 @@ jobs:
       # Unity Catalog 双后端集成测试：未设置时只跑 SQLite，CI 必须两端都跑。
       QDP_TEST_PG_URL: postgres://postgres:qdp_test@localhost:5432/qdp_test
       # S3 兼容对象存储基线：临时无状态 MinIO，供 S3 后端测试读取以下变量。
-      # 官方 minio/minio 镜像已停止在 Docker Hub 发布，这里用社区维护的同源构建并固定版本。
-      QDP_TEST_MINIO_IMAGE: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+      # 官方 minio/minio 镜像已停止在 Docker Hub 发布，这里用社区维护的同源构建，
+      # 并钉死多架构 OCI index 的不可变摘要，防止上游 tag 被覆盖。
+      QDP_TEST_MINIO_IMAGE: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
       QDP_TEST_S3_ENDPOINT: http://127.0.0.1:9000
       QDP_TEST_S3_BUCKET: qdp-ci-lake
       AWS_ACCESS_KEY_ID: qdpci

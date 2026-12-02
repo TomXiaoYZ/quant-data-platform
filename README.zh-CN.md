@@ -36,7 +36,7 @@
 
 ![五层时态湖仓与 Quant Unity Catalog](./docs/assets/qdp-lakehouse-unity-catalog.svg)
 
-### 2. 7×24 权威封存流采集与断流防脏状态机（`qdp-runner`）
+### 2. 7×24 权威封存流采集与断流防脏状态机（`qdp-ingest`）
 - **收盘权威封存（Authoritative Seal）**：融合实时 WebSocket 流（标记价、盘口、K 线收盘信号）与收盘后 `close + δ` 秒权威 REST 核验，单调推进 `sealed_upto` 水位线并落盘 Arrow IPC 热段、每小时提交 `stream_bronze`、每日自动压实合并小文件。
 - **断流零脏状态**：网络中断产生缺口时，`sealed_upto` 原地冻结，递归状态指标绝不吃进残缺 Bar；调仓时刻由 `DATA_DEGRADED` 硬决策门接管（超时未封存强制输出 `HOLD`，交易所服务端 `MarkPrice` 保护止损照常生效）。
 
@@ -74,7 +74,7 @@
 | `qdp-etl` / `qdp-quality` / `qdp-scheduler` | 清洗加工、Typestate 质量门、分区租约调度 |
 | `qdp-control` / `qdp-cli` | 控制 API 与统一的 `qdp --roles ...` 静态二进制 |
 
-过渡期旧空壳 `qdp-cleanroom`、`qdp-connectors`、`qdp-runner` 仍在 `crates/`，后续里程碑并入 `qdp-access`、`apps/qdp-trial-judge`、`qdp-ingest` 与 `apps/qdp-sim`。
+`qdp-control` 目前承载目录迁移与仓储代码，M0-3b 拆分为 `qdp-catalog` 与 `qdp-api`。外部 Python 与 Notebook 客户端经标准 Flight SQL / ADBC 读取，不再维护专用绑定。
 
 **量化应用套件（`apps/*`）**
 
@@ -88,23 +88,6 @@
 | `qdp-sim` | 仿真盘与交易所演练 |
 | `qdp-exec` | 零入站端口的隔离实盘执行 |
 
----|---|---|
-| `qdp-core` | 基础领域 | `ClosedBar`/`PartialBar`、`AsOfCtx`、SCD2 标的主数据、美股半日市与加密日历、许可分类、封存水位线 |
-| `qdp-lake` | 存储目录 | Apache Iceberg v2 读取与表级单写者分区原子提交器（`file://`/`gs://`/`s3://`）、`SqlCatalog` CAS、Tag 与压实 |
-| `qdp-query` | 分析查询 | 内嵌 Apache DataFusion、`FairSpillPool` 内存池、快照绑定视图、只读 SQL 门禁、PIT 金融自定义函数 |
-| `qdp-connectors` | 数据接入 | 纯 Rust 异步批/流连接器（股票与公司行动、监管披露流式解压、衍生品 WS+REST、100% 合成跨资产流生成器） |
-| `qdp-etl` | 清洗复权 | 监管披露状态跃迁流式 RLE 无损压缩、XBRL 流式解析、`Decimal128` 公司行动精确复权引擎 |
-| `qdp-quality` | 数据质量 | 编译期 Typestate 质量阻断门（`Staged → Gate::enforce → Committable`，未过门禁编译期禁止提交） |
-| `qdp-scheduler` | 编排调度 | `sqlx` 分区状态矩阵、金融日历触发器、强类型拓扑依赖、断点续传重试与 Web SSE 实时进度流 |
-| `qdp-indicators` | 特征内核 | 唯一增量 `Indicator` Trait（支持标量与多字段离散 `Tag` 状态色带）、检查点序列化与续算等价证明 |
-| `qdp-causal-ir` | 因果编译 | `Causal-IR v2` 解析器、7 条静态因果类型规则、3 轴动态不变性测试引擎、NL 三态工作流 |
-| `qdp-cleanroom` | 统计免疫 | `GuardedMarketReader`、`ReadReceipt v2`、`MeteredTrialLedger`（`LORD++` / 精确增量门）、`forward_watchdog` |
-| `qdp-strategy` | 策略契约 | `Strategy` Trait、构造期硬截断 `DecisionCtx`、多袖口 `TargetPortfolio` |
-| `qdp-bt` | 回测内核 | 确定性事件与 Rayon 并行回测引擎、线性永续与生息抵押品会计原语 |
-| `qdp-runner` | 流与仿真 | 7×24 采集封存、`DATA_DEGRADED` 硬决策门、`Paper-Sim` 多策略赛马与 `Paper-Venue` 演练引擎 |
-| `qdp-control` | 控制与IDE | `axum` REST/SSE API、`rust-embed` 内嵌 React 18 五大工作面、纯 Rust MCP 服务、WebAuthn 挑战接口 |
-| `qdp-exec` | 隔离实盘 | 零信任实盘骨架、`VenueAdapter`、持久意图 WAL、止损回读、Unit NAV 本地熔断、签名信箱拉取器 |
-| `qdp-cli` | 顶层入口 | 单一静态二进制 `qdp`（`serve` / `worker` / `runner` / `exec` / `demo` / `migrate` / `verify` / `sign` / `kill`） |
 
 ---
 

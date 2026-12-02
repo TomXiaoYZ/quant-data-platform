@@ -1776,15 +1776,7 @@ name = "qdp-causal-ir"
 version = "0.1.0"
 
 [[package]]
-name = "qdp-cleanroom"
-version = "0.1.0"
-
-[[package]]
 name = "qdp-cli"
-version = "0.1.0"
-
-[[package]]
-name = "qdp-connectors"
 version = "0.1.0"
 
 [[package]]
@@ -1857,10 +1849,6 @@ version = "0.1.0"
 
 [[package]]
 name = "qdp-query"
-version = "0.1.0"
-
-[[package]]
-name = "qdp-runner"
 version = "0.1.0"
 
 [[package]]

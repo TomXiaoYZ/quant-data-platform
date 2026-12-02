@@ -37,7 +37,7 @@ status: active
 | Platform Core | `crates/*` | 大数据湖仓本体：类型、目录、存储、访问网关、查询、摄取、加工、质量、调度、API 与 `qdp` 二进制 | 是 |
 | Quant Application Suite | `apps/*` | 平台消费者：指标、因果编译、试验判官、策略、回测、仿真、隔离实盘 | 依赖平台 |
 
-门禁实现：`scripts/check_layer_deps.py` 解析 `cargo metadata --no-deps`，违规时打印具体依赖边并以退出码 1 阻断；它在 `qdp-core` 集成测试与 `ci-rust.yml` 中各跑一次，测试里带一个反向依赖的负向夹具。
+门禁实现：`scripts/check_layer_deps.py` 用 `cargo metadata --no-deps` 构建工作区内部依赖有向图，从每个 `crates/*` 包出发遍历可达性，任何经中间包抵达 `apps/*` 的路径都打印完整依赖链并以退出码 1 阻断；不在 `crates/` 或 `apps/` 下的工作区成员同样直接拒绝。它在 `qdp-core` 集成测试与 `ci-rust.yml` 中各跑一次，测试带直接反向依赖与跨桥接包传递依赖两个负向夹具。
 
 目标 Crate 拓扑与当前迁移状态：
 
@@ -46,16 +46,17 @@ status: active
 | `qdp-core` | crates | 时态类型、`PriceDomain`、`AsOfCtx`、日历、遥测命名契约 | 已落地 |
 | `qdp-catalog` | crates | 表注册、单写者归属、`access_class`、唯一连接工厂、只读 Iceberg REST | 空壳；M0-3b 从 `qdp-control` 抽离 |
 | `qdp-lake` | crates | Iceberg v2 提交内核与 `maintenance` 子模块 | 已落地提交器；M0-2b 起补统计与维护 |
-| `qdp-access` | crates | 数据访问网关：PIT 与留出期裁剪、`ReadReceiptV2`、`ScanTask` 签名、试验账本 | 空壳；M0-5' 吸收 `qdp-cleanroom` 的读侧 |
+| `qdp-access` | crates | 数据访问网关：PIT 与留出期裁剪、`ReadReceiptV2`、`ScanTask` 签名、试验账本 | 空壳；M0-5' 落地读侧守卫与回执 |
 | `qdp-query` | crates | 常驻 DataFusion 会话、统计剪枝、元数据缓存、`AsofSortMergeExec`、Flight SQL | 空壳；M0-4' |
-| `qdp-ingest` | crates | 批连接器与流采集、对象存储 WAL 段 | 空壳；M1 吸收 `qdp-connectors` 与 `qdp-runner` 采集侧 |
+| `qdp-ingest` | crates | 批连接器与流采集、对象存储 WAL 段 | 空壳；M1 落地连接器与流采集 |
 | `qdp-etl` / `qdp-quality` / `qdp-scheduler` | crates | 加工、Typestate 质量门与分支 WAP、分区租约调度 | 空壳 |
 | `qdp-api` + `qdp-cli` | crates | 控制 API 与 `qdp --roles ...` 单二进制 | `qdp-cli` 已有；`qdp-api` 于 M0-3b 从 `qdp-control` 拆出 |
 | `qdp-indicators` / `qdp-causal-ir` | apps | 单一 `Indicator::update` fold 与因果编译器 | 空壳，已迁入 `apps/` |
-| `qdp-trial-judge` | apps | 有效试验数、DSR/PSR、LORD++ 在线 FDR | 空壳；M0-5' 吸收 `qdp-cleanroom` 的判官侧 |
-| `qdp-strategy` / `qdp-bt` / `qdp-sim` / `qdp-exec` | apps | 策略、回测、仿真盘、零入站隔离实盘 | 空壳，已迁入 `apps/` |
+| `qdp-trial-judge` | apps | 有效试验数、DSR/PSR、LORD++ 在线 FDR | 本 PR 新建空壳；M0-5' 落地判官 |
+| `qdp-strategy` / `qdp-bt` / `qdp-exec` | apps | 策略、回测、零入站隔离实盘 | 空壳，已迁入 `apps/` |
+| `qdp-sim` | apps | 仿真盘与交易所演练 | 本 PR 新建空壳 |
 
-过渡期仍留在 `crates/` 的旧空壳（`qdp-cleanroom`、`qdp-connectors`、`qdp-runner`）与已有实质代码的 `qdp-control`，按上表在对应卡里合并或拆分后删除；它们不依赖 `apps/*`，门禁照常生效。应用侧迁移脚本将独立到 `migrations/quant_apps/`（随 M0-3b）。
+原零代码空壳 `qdp-cleanroom`、`qdp-connectors`、`qdp-runner` 已在 M0-6 删除，职责分别由 `qdp-access` + `apps/qdp-trial-judge`、`qdp-ingest`、`apps/qdp-sim` 承接；`crates/*` 收敛为 11 个成员。已有实质代码的 `qdp-control` 暂留，M0-3b 拆为 `qdp-catalog` 与 `qdp-api`。应用侧迁移脚本将独立到 `migrations/quant_apps/`（随 M0-3b）。
 
 ### D2 存储引擎：规范层借力、提交与维护内核自持
 
@@ -97,11 +98,11 @@ M0–M2 只开放**只读** Iceberg REST Catalog（写端点返回 `405`）。�
 
 ### D8 横切基线（M0-6 落地）
 
-- **价格域**：`qdp_core::PriceDomain { PositiveOnly, Signed }`。`ClosedBar::try_new_with_domain` 与 `PartialBar::seal_with_domain` 必须显式传入；`Signed` 放行零与负值（利率、价差、负价期货），但继续校验有限值与 OHLC 包络。`ClosedBar::try_new` 保留为正价入口。价格域随 `ClosedBar` 一起序列化，反序列化按记录的价格域重新校验，签名域 K 线可以往返且不能被改标。
+- **价格域**：`qdp_core::PriceDomain { PositiveOnly, Signed }`。`ClosedBar::try_new_with_domain` 与 `PartialBar::seal_with_domain` 必须显式传入；`Signed` 放行零与负值（利率、价差、负价期货），但继续校验有限值与 OHLC 包络。`PositiveOnly` 下 `open`/`high`/`low`/`close` 与 `mark_close` 必须严格为正，任何价格域下 `volume` 与 `turnover` 不得为负，`NonPositivePrice` 错误携带具体字段名。`PartialBar::seal_with_domain` 额外校验封存输入与盘中快照的标的、`open_time` 一致，且 `observed_at` 不早于 `open_time`。`ClosedBar::try_new` 保留为正价入口。价格域随 `ClosedBar` 一起序列化，反序列化按记录的价格域重新校验，签名域 K 线可以往返且不能被改标。
 - **PIT 参考实现**：`InMemoryAsOfCtx` 定位为测试参考实现，插入与查询都用 `partition_point` 二分，查询以借用 `&str` 进行、零堆分配；生产读取走湖表支撑的上下文。
-- **遥测命名契约**：`qdp_core::telemetry` 定义 span 名、span 字段键与指标名（含 UCUM 单位），以及每次表提交产出的 `TableCommitMetrics` 结构化事件（耗时、行数、文件数、字节数、CAS 尝试次数、新鲜度滞后）。各 Crate 接入 `tracing` 与 OTel 导出时只引用这些常量。
-- **供应链门禁**：根目录 `deny.toml` 只允许常见宽松开源许可，显式封禁 `duckdb`、`libduckdb-sys`、`openssl-sys`；CI 执行 `cargo deny check licenses bans`。
-- **S3 兼容对象存储 CI**：`ci-rust.yml` 在测试任务里启动无状态临时 MinIO，完成建桶、写入、列举、读回比对与删除的冒烟校验，并以 `QDP_TEST_S3_ENDPOINT`、`QDP_TEST_S3_BUCKET` 等环境变量提供给后续 S3 后端测试。官方 `minio/minio` 镜像已停止在 Docker Hub 发布，CI 固定使用社区维护的同源构建版本。
+- **遥测命名契约**：`qdp_core::telemetry` 定义 span 名、指标名（含 UCUM 单位）与两类字段键：`metric_attr` 是允许进入指标维度的有界低基数标签（表、归属、访问级别、角色、结果）；`span_field` 只用于 span 与事件（快照 ID、分区、试验 ID、行数、字节数），禁止作为指标标签以免时间序列基数爆炸。每次表提交产出 `TableCommitMetrics` 结构化事件（耗时、行数、文件数、字节数、CAS 尝试次数、新鲜度滞后），滞后按饱和减法计算，极端时间戳不会溢出。各 Crate 接入 `tracing` 与 OTel 导出时只引用这些常量。
+- **供应链门禁**：根目录 `deny.toml` 只允许常见宽松开源许可，显式封禁 `duckdb`、`libduckdb-sys`、`openssl-sys`、`openssl` 与 `native-tls`（后者在 macOS/Windows 上不经 `openssl-sys` 也会引入系统 TLS 栈），TLS 统一走 `rustls`；CI 执行 `cargo deny check licenses bans`。
+- **S3 兼容对象存储 CI**：`ci-rust.yml` 在测试任务里启动无状态临时 MinIO，完成建桶、写入、列举、读回比对与删除的冒烟校验，并以 `QDP_TEST_S3_ENDPOINT`、`QDP_TEST_S3_BUCKET` 等环境变量提供给后续 S3 后端测试。官方 `minio/minio` 镜像已停止在 Docker Hub 发布，CI 使用社区维护的同源构建，并钉死多架构 OCI index 的 `@sha256` 摘要。`qdp-lake` 解除并行隔离后（M0-2b 收口），必须新增读取 `QDP_TEST_S3_ENDPOINT` 的 Rust `object_store` S3 端到端提交测试，把这条冒烟升级为真实提交路径验证。
 
 ## 质量场景
 
@@ -126,7 +127,7 @@ M0–M2 只开放**只读** Iceberg REST Catalog（写端点返回 `405`）。�
 ## 后果与权衡
 
 - **正面**：平台可脱离量化应用独立发行与评估；外部引擎通过标准 Iceberg REST 与 Flight SQL 接入，读取计量不可旁路；同一协议从笔记本伸缩到多节点。
-- **代价**：引入一张 Spike 卡的进度风险与可能的工具链升级；外部引擎读 `metered`/`protected` 表只能经 Flight SQL/ADBC；过渡期 `crates/` 下仍有待合并的旧空壳。
+- **代价**：引入一张 Spike 卡的进度风险与可能的工具链升级；外部引擎读 `metered`/`protected` 表只能经 Flight SQL/ADBC；`qdp-control` 拆分前，目录代码暂不在 `qdp-catalog`。
 - **被否决的备选**：全量采用 `iceberg` 的 Transaction（缺覆写与重写，扩展点不可达）；继续全自研规范层；全读写 REST + 前缀凭据隔离留出期；1–5 分钟直接 `FastAppend`；提前开发分布式 Shuffle。
 
 ## 与 ADR-0001 的关系

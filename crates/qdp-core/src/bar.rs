@@ -95,8 +95,19 @@ impl ClosedBar {
                 available_at,
             });
         }
-        if domain == PriceDomain::PositiveOnly && input.low <= 0.0 {
-            return Err(CoreInvariantError::NonPositivePrice { low: input.low });
+        if domain == PriceDomain::PositiveOnly {
+            let prices = [
+                ("low", Some(input.low)),
+                ("open", Some(input.open)),
+                ("close", Some(input.close)),
+                ("high", Some(input.high)),
+                ("mark_close", input.mark_close),
+            ];
+            for (field, value) in prices.into_iter().filter_map(|(f, p)| Some((f, p?))) {
+                if value <= 0.0 {
+                    return Err(CoreInvariantError::NonPositivePrice { field, value });
+                }
+            }
         }
         if input.low > input.open.min(input.close) || input.high < input.open.max(input.close) {
             return Err(CoreInvariantError::InvalidOhlcEnvelope {
@@ -110,6 +121,9 @@ impl ClosedBar {
             return Err(CoreInvariantError::NegativeVolume {
                 volume: input.volume,
             });
+        }
+        if let Some(turnover) = input.turnover.filter(|t| *t < 0.0) {
+            return Err(CoreInvariantError::NegativeTurnover { turnover });
         }
         Ok(Self {
             bar: input,
@@ -149,12 +163,28 @@ pub struct PartialBar {
 }
 
 impl PartialBar {
-    /// Seals the window into a [`ClosedBar`]; the snapshot quotes must also fit `domain`.
+    /// Seals this window into a [`ClosedBar`]: `input` must describe the same instrument and
+    /// `open_time`, the snapshot must not predate the window, and its quotes must fit `domain`.
     pub fn seal_with_domain(
         &self,
         input: ClosedBarInput,
         domain: PriceDomain,
     ) -> Result<ClosedBar, CoreInvariantError> {
+        if self.instrument_id != input.instrument_id {
+            let field = "instrument_id";
+            return Err(CoreInvariantError::SealMismatch { field });
+        }
+        if self.open_time != input.open_time {
+            let field = "open_time";
+            return Err(CoreInvariantError::SealMismatch { field });
+        }
+        if self.observed_at < self.open_time {
+            let (open_time, observed_at) = (self.open_time.0, self.observed_at.0);
+            return Err(CoreInvariantError::ObservedBeforeOpen {
+                open_time,
+                observed_at,
+            });
+        }
         let quotes = [
             ("last_price", Some(self.last_price)),
             ("mark_price", self.mark_price),
@@ -166,7 +196,10 @@ impl PartialBar {
                 return Err(CoreInvariantError::NonFiniteValue { field });
             }
             if domain == PriceDomain::PositiveOnly && price <= 0.0 {
-                return Err(CoreInvariantError::NonPositivePrice { low: price });
+                return Err(CoreInvariantError::NonPositivePrice {
+                    field,
+                    value: price,
+                });
             }
         }
         ClosedBar::try_new_with_domain(input, domain)

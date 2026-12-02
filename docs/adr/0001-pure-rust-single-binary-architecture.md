@@ -25,7 +25,7 @@ status: active
 - 全平台服务端、数据接入与清洗管道、调度器、查询引擎、指标编译器、回测、模拟盘与实盘执行内核统一收敛进单一 Cargo Workspace（16 个核心 Crate），全局强制启用 `unsafe_code = "forbid"`。
 - 前端 Web 控制台（React 18 + TypeScript）构建为静态资源后通过 `rust-embed` 直接编入同一个静态二进制 `qdp`（约 65 MB），实现零 Docker、零外部运行时依赖的秒级冷启动体验；面向外部 Notebook 研究者的 Python 支持仅以轻量客户端 `PyO3` Wheel（`bindings/qdp-py`）形式提供。
 
-> **修订说明（2026-12-01）**：“单一 Workspace、16 个核心 Crate 平铺”已由 [ADR-0002](./0002-big-data-lakehouse-first-architecture.md) D1 修订为 `crates/*` 平台底座 + `apps/*` 量化应用的双层单向依赖拓扑；纯 Rust、零 JVM、零捆绑 C++ 与单二进制原则不变。
+> **修订说明（2026-12-01）**：“单一 Workspace、16 个核心 Crate 平铺”已由 [ADR-0002](./0002-big-data-lakehouse-first-architecture.md) D1 修订为 `crates/*` 平台底座 + `apps/*` 量化应用的双层单向依赖拓扑；纯 Rust、零 JVM、零捆绑 C++ 与单二进制原则不变。外部 Python 与 Notebook 研究者改经标准 Flight SQL / ADBC 读取（经 `qdp-access` 网关计量），不再维护 `bindings/qdp-py` 专用绑定。
 
 ### 2. 纯 Rust `Apache DataFusion` + 单写者 Iceberg v2 分区原子提交器
 - **弃用 Trino 与捆绑 C++ 的 `duckdb-rs`**：服务端 SQL 查询与分区转换统一采用 100% 纯 Rust `Apache DataFusion`，通过 `FairSpillPool` 与 `DiskManager` 实现字节级内存上限与 SSD 溢出控制，并彻底消除 C++ 交叉编译与 `libstdc++` 动态库耦合。

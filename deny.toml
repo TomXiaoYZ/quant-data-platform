@@ -29,4 +29,7 @@ deny = [
     { crate = "libduckdb-sys", reason = "bundles the DuckDB C++ engine" },
     # TLS goes through rustls; no system OpenSSL linkage.
     { crate = "openssl-sys", reason = "links system OpenSSL; use rustls" },
+    { crate = "openssl", reason = "links system OpenSSL; use rustls" },
+    # native-tls uses Security.framework / SChannel on macOS / Windows without openssl-sys.
+    { crate = "native-tls", reason = "uses the OS TLS stack; use rustls" },
 ]

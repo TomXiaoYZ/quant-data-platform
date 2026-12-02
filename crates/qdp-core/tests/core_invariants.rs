@@ -517,6 +517,131 @@ fn signed_price_domain_accepts_negative_rates_and_checks_ohlc_bounds() {
         broken_quote.seal_with_domain(negative, Signed),
         Err(CoreInvariantError::NonFiniteValue { field: "bid_price" })
     );
+    assert_eq!(
+        partial.seal_with_domain(negative, PositiveOnly),
+        Err(CoreInvariantError::NonPositivePrice {
+            field: "last_price",
+            value: -0.30
+        })
+    );
+
+    // Positive domain names the offending field, including the optional mark price.
+    let equity = sample_bar_input();
+    for mark in [0.0, -1.0] {
+        let input = ClosedBarInput {
+            mark_close: Some(mark),
+            ..equity
+        };
+        assert_eq!(
+            ClosedBar::try_new(input),
+            Err(CoreInvariantError::NonPositivePrice {
+                field: "mark_close",
+                value: mark
+            })
+        );
+        assert!(ClosedBar::try_new_with_domain(input, Signed).is_ok());
+    }
+    // Turnover may never be negative, whatever the price domain.
+    let neg_turnover = ClosedBarInput {
+        turnover: Some(-500.0),
+        ..equity
+    };
+    for domain in [PositiveOnly, Signed] {
+        assert_eq!(
+            ClosedBar::try_new_with_domain(neg_turnover, domain),
+            Err(CoreInvariantError::NegativeTurnover { turnover: -500.0 })
+        );
+    }
+
+    // Sealing must stay inside the partial bar's own instrument and window.
+    let other_inst = ClosedBarInput {
+        instrument_id: InstrumentId::from_canonical_key("RATE:US:SOFR"),
+        ..negative
+    };
+    assert_eq!(
+        partial.seal_with_domain(other_inst, Signed),
+        Err(CoreInvariantError::SealMismatch {
+            field: "instrument_id"
+        })
+    );
+    let other_window = ClosedBarInput {
+        open_time: TimestampUs(negative.open_time.0 + 3_600_000_000),
+        close_time: TimestampUs(negative.close_time.0 + 3_600_000_000),
+        available_at: TimestampUs(negative.available_at.0 + 3_600_000_000),
+        ..negative
+    };
+    assert_eq!(
+        partial.seal_with_domain(other_window, Signed),
+        Err(CoreInvariantError::SealMismatch { field: "open_time" })
+    );
+    let early = PartialBar {
+        observed_at: TimestampUs(partial.open_time.0 - 1),
+        ..partial
+    };
+    assert_eq!(
+        early.seal_with_domain(negative, Signed),
+        Err(CoreInvariantError::ObservedBeforeOpen {
+            open_time: partial.open_time.0,
+            observed_at: partial.open_time.0 - 1
+        })
+    );
+}
+
+#[test]
+fn telemetry_separates_low_cardinality_metric_attrs_and_saturates_lag() {
+    use qdp_core::telemetry::{TableCommitMetrics, metric, metric_attr, span_field};
+
+    // No unbounded key may be usable as a metric attribute, and the two sets are disjoint.
+    for key in [
+        span_field::SNAPSHOT_ID,
+        span_field::PARTITION,
+        span_field::TRIAL_ID,
+    ] {
+        assert!(
+            !metric_attr::ALL.contains(&key),
+            "{key} must stay span-only"
+        );
+    }
+    assert!(
+        span_field::ALL
+            .iter()
+            .all(|k| !metric_attr::ALL.contains(k))
+    );
+    assert!(
+        metric_attr::ALL
+            .iter()
+            .chain(&span_field::ALL)
+            .all(|k| k.starts_with("qdp."))
+    );
+
+    let commit = TableCommitMetrics {
+        table: "silver.equity_bar_1d".into(),
+        owner: "qdp-worker".into(),
+        snapshot_id: 42,
+        committed_at: utc(2024, 7, 2, 20, 30, 0),
+        data_available_upto: utc(2024, 7, 2, 20, 20, 0),
+        added_files: 3,
+        added_rows: 1_000,
+        added_bytes: 65_536,
+        cas_attempts: 2,
+        duration_us: 1_500_000,
+    };
+    let points = commit.metric_points();
+    assert!(points.contains(&(metric::COMMIT_DURATION.0, 1.5)));
+    assert!(points.contains(&(metric::COMMIT_CAS_ATTEMPTS.0, 2.0)));
+    assert!(points.contains(&(metric::TABLE_FRESHNESS_LAG.0, 600.0)));
+
+    // Sentinel timestamps saturate instead of overflowing (debug builds would panic).
+    let lag = |committed_at: i64, upto: i64| {
+        let m = TableCommitMetrics {
+            committed_at: TimestampUs(committed_at),
+            data_available_upto: TimestampUs(upto),
+            ..commit.clone()
+        };
+        m.metric_points()[5].1
+    };
+    assert_eq!(lag(i64::MAX, i64::MIN), i64::MAX as f64 / 1e6);
+    assert_eq!(lag(i64::MIN, i64::MAX), i64::MIN as f64 / 1e6);
 }
 
 #[test]
@@ -589,29 +714,76 @@ fn workspace_platform_crates_never_depend_on_apps_layer() {
     );
     assert!(String::from_utf8_lossy(&real.stdout).contains("0 crates->apps edges"));
 
-    // Negative fixture: a platform crate with a dev-dependency on an app must be caught.
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("layer-gate-fixture");
-    let manifest = |dir: &str, extra: &str| {
-        let pkg = root.join(dir);
-        fs::create_dir_all(pkg.join("src")).expect("fixture dir");
-        fs::write(pkg.join("src/lib.rs"), "").expect("fixture lib");
-        let name = dir.rsplit('/').next().expect("package name");
-        let toml = format!("[package]\nname = \"{name}\"\nedition = \"2024\"\n{extra}");
-        fs::write(pkg.join("Cargo.toml"), toml).expect("fixture manifest");
+    // Negative fixtures, each in a fresh throwaway workspace under the cargo target tmpdir.
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("layer-gate-fixture");
+    let fixture = |case: &str, members: &str, pkgs: &[(&str, &str)]| {
+        let root = base.join(case);
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("fixture root");
+        let ws = format!("[workspace]\nresolver = \"3\"\nmembers = [{members}]\n");
+        fs::write(root.join("Cargo.toml"), ws).expect("fixture workspace");
+        for (dir, extra) in pkgs {
+            let pkg = root.join(dir);
+            fs::create_dir_all(pkg.join("src")).expect("fixture dir");
+            fs::write(pkg.join("src/lib.rs"), "").expect("fixture lib");
+            let name = dir.rsplit('/').next().expect("package name");
+            let toml = format!("[package]\nname = \"{name}\"\nedition = \"2024\"\n{extra}");
+            fs::write(pkg.join("Cargo.toml"), toml).expect("fixture manifest");
+        }
+        let out = run_layer_gate(&root.join("Cargo.toml"));
+        fs::remove_dir_all(&root).expect("fixture cleanup");
+        assert_eq!(out.status.code(), Some(1), "{case} must fail the gate");
+        String::from_utf8_lossy(&out.stderr).into_owned()
     };
-    fs::create_dir_all(&root).expect("fixture root");
-    fs::write(
-        root.join("Cargo.toml"),
-        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\", \"apps/*\"]\n",
-    )
-    .expect("fixture workspace");
-    manifest("apps/fixture-app", "");
-    manifest(
-        "crates/fixture-platform",
-        "[dev-dependencies]\nfixture-app = { path = \"../../apps/fixture-app\" }\n",
+    let app = ("apps/fixture-app", "");
+
+    // Direct dev-dependency from a platform crate on an app.
+    let direct = fixture(
+        "direct",
+        "\"crates/*\", \"apps/*\"",
+        &[
+            app,
+            (
+                "crates/fixture-platform",
+                "[dev-dependencies]\nfixture-app = { path = \"../../apps/fixture-app\" }\n",
+            ),
+        ],
     );
-    let bad = run_layer_gate(&root.join("Cargo.toml"));
-    fs::remove_dir_all(&root).expect("fixture cleanup");
-    assert_eq!(bad.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&bad.stderr).contains("fixture-platform -> fixture-app (dev)"));
+    assert!(
+        direct.contains("fixture-platform -> fixture-app (dev)"),
+        "{direct}"
+    );
+
+    // Transitive path through a local bridge package that is neither crates/ nor apps/.
+    let bridged = fixture(
+        "bridged",
+        "\"crates/*\", \"apps/*\"",
+        &[
+            app,
+            (
+                "bridge/fixture-bridge",
+                "[dependencies]\nfixture-app = { path = \"../../apps/fixture-app\" }\n",
+            ),
+            (
+                "crates/fixture-platform",
+                "[build-dependencies]\nfixture-bridge = { path = \"../../bridge/fixture-bridge\" }\n",
+            ),
+        ],
+    );
+    assert!(
+        bridged.contains("fixture-platform -> fixture-bridge (build) -> fixture-app (normal)"),
+        "{bridged}"
+    );
+    // The bridge sits inside the workspace root, so cargo makes it an implicit member.
+    assert!(
+        bridged.contains("unclassified workspace member fixture-bridge"),
+        "{bridged}"
+    );
+
+    // A declared member outside crates/ and apps/ is rejected on its own.
+    let stray = fixture("stray", "\"tools/*\"", &[("tools/fixture-tool", "")]);
+    assert!(
+        stray.contains("unclassified workspace member fixture-tool"),
+        "{stray}"
+    );
 }
