@@ -18,8 +18,8 @@ use ed25519_dalek::SigningKey;
 use futures::TryStreamExt;
 use iceberg::spec::{NestedField, PrimitiveType, Schema as IceSchema, SortOrder, Type};
 use qdp_access::{
-    AccessError, AccessGateway, AccessRequestContext, GatewayConfig, HEADER_FAMILY_ID,
-    HEADER_WORKSPACE_ID, HoldoutUnlockToken, ReadReceiptV2, SignedTicket,
+    AccessError, AccessGateway, AccessRequestContext, GatewayConfig, HEADER_ALLOWED_LICENSES,
+    HEADER_FAMILY_ID, HEADER_WORKSPACE_ID, HoldoutUnlockToken, ReadReceiptV2, SignedTicket,
     normalize_predicate_sha256, spawn_flight_server,
 };
 use qdp_catalog::{AccessClass, CatalogDbConfig, CatalogStore, ObjectStoreResolver, TableOwner};
@@ -234,6 +234,7 @@ async fn protected_holdout_clipping_and_unowned_table_fail_closed() {
 
         seed_table(store, &c, "silver.unowned_bars", None, bar_schema(), &open_b).await;
         seed_table(store, &c, "silver.open_ref", Some((AccessClass::Open, LicenseClass::SyntheticPublic)), bar_schema(), &open_b).await;
+        seed_table(store, &c, "silver.unknown_lic", Some((AccessClass::Open, LicenseClass::Unknown)), bar_schema(), &open_b).await;
         seed_table(store, &c, "silver.protected_bars", Some((AccessClass::Protected, LicenseClass::InternalResearchOnly)), bar_schema(), &prot_b).await;
         seed_table(store, &c, "silver.protected_no_pit", Some((AccessClass::Protected, LicenseClass::InternalResearchOnly)), nopit_sc, &nopit_b).await;
 
@@ -241,27 +242,53 @@ async fn protected_holdout_clipping_and_unowned_table_fail_closed() {
         let mut req = AccessRequestContext::new("alice", WS, "fam-holdout");
         req.now_us = Some(NOW_US);
 
-        // Unowned table, out-of-policy license, and missing PIT column fail closed.
+        // Unowned table, out-of-policy license (no privilege escalation!), EXPLAIN, and missing PIT fail closed.
         let e = gw.plan_query(&req, "SELECT id FROM silver.unowned_bars").await.expect_err("unowned");
         assert!(matches!(e, AccessError::UnownedTable(_)) && e.to_grpc_status().code() == Code::PermissionDenied);
+        let ee = gw.plan_query(&req, "EXPLAIN SELECT id FROM silver.open_ref").await.expect_err("explain");
+        assert!(matches!(ee, AccessError::InvalidArgument(_)) && ee.to_grpc_status().code() == Code::InvalidArgument);
+        assert!(matches!(gw.plan_query(&req, "EXPLAIN ANALYZE SELECT id FROM silver.open_ref").await, Err(AccessError::InvalidArgument(_))));
+
         let mut r_lic = req.clone();
         r_lic.allowed_licenses = Some(vec![LicenseClass::SyntheticPublic]);
+        assert_eq!(ids(&gw, &r_lic, "SELECT id FROM silver.open_ref ORDER BY id").await.1, vec![1, 2, 3, 4, 5]);
         assert!(matches!(gw.plan_query(&r_lic, "SELECT id FROM silver.protected_bars").await, Err(AccessError::LicenseDenied { .. })));
-        let mut rcfg = GatewayConfig::new("qdp", key(0x11), [0x42; 32]);
+        let mut r_unk = req.clone();
+        r_unk.allowed_licenses = Some(vec![LicenseClass::Unknown, LicenseClass::InternalResearchOnly]);
+        assert!(matches!(gw.plan_query(&r_unk, "SELECT id FROM silver.unknown_lic").await, Err(AccessError::LicenseDenied { .. })));
+
+        let mut rcfg = GatewayConfig::new("qdp", key(0x11), [0x42; 32])
+            .with_basic_credential("analyst", "secret", "alice", "tok-alice");
         (rcfg.default_allowed_licenses, rcfg.holdout_cutoff_us) = (vec![LicenseClass::SyntheticPublic], Some(HOLDOUT_US));
         let rgw = AccessGateway::new(store.clone(), QueryEngine::try_new(QueryEngineConfig::with_spill_dir(tmp.path().join("sp2")), ObjectStoreResolver::new()).expect("e"), rcfg);
         assert!(matches!(rgw.plan_query(&req, "SELECT id FROM silver.protected_bars").await, Err(AccessError::LicenseDenied { .. })));
-        let mut r_ok = req.clone();
-        r_ok.allowed_licenses = Some(vec![LicenseClass::InternalResearchOnly]);
-        assert_eq!(ids(&rgw, &r_ok, "SELECT id FROM silver.protected_bars ORDER BY id").await.1, vec![1, 2]);
+        assert!(matches!(rgw.plan_query(&r_unk, "SELECT id FROM silver.protected_bars").await, Err(AccessError::LicenseDenied { .. })));
+
+        // Flight SQL gRPC adversarial check: x-qdp-allowed-licenses cannot widen default_allowed_licenses, subset narrowing works.
+        let fsrv = spawn_flight_server(rgw.clone(), "127.0.0.1:0".parse::<SocketAddr>().expect("a")).await.expect("fsrv");
+        let mut fcli = FlightSqlServiceClient::new(chan(&fsrv.grpc_uri()).await);
+        fcli.handshake("analyst", "secret").await.expect("hs");
+        fcli.set_header(HEADER_WORKSPACE_ID, WS.to_string());
+        fcli.set_header(HEADER_FAMILY_ID, "fam-lic-grpc");
+        fcli.set_header(HEADER_ALLOWED_LICENSES, "unknown, internal_research_only");
+        assert!(matches!(fcli.execute("SELECT id FROM silver.protected_bars".into(), None).await, Err(arrow_flight::error::FlightError::Tonic(s)) if s.code() == Code::PermissionDenied));
+        fcli.set_header(HEADER_ALLOWED_LICENSES, "synthetic_public");
+        assert!(fcli.execute("SELECT id FROM silver.open_ref".into(), None).await.is_ok());
+        assert!(matches!(fcli.execute("SELECT id FROM silver.protected_bars".into(), None).await, Err(arrow_flight::error::FlightError::Tonic(s)) if s.code() == Code::PermissionDenied));
+        assert!(matches!(fcli.execute("EXPLAIN SELECT id FROM silver.open_ref".into(), None).await, Err(arrow_flight::error::FlightError::Tonic(s)) if s.code() == Code::InvalidArgument));
+        fsrv.shutdown().await;
         assert!(matches!(gw.plan_query(&req, "SELECT id FROM silver.protected_no_pit").await, Err(AccessError::MissingPitColumn { .. })));
 
-        // Unbypassable holdout + NULL clipping across direct, COUNT(*), hostile WHERE, CTE, JOIN, subquery, ScanTask.
+        // Unbypassable holdout + NULL clipping across direct, COUNT(*), hostile WHERE, div-by-zero side channel, CTE, JOIN, subquery, ScanTask.
         let (r1, got) = ids(&gw, &req, "SELECT id FROM silver.protected_bars ORDER BY id").await;
         assert_eq!(got, vec![1, 2]);
         assert!(!r1.claim.holdout_unlocked && r1.ledger_entry_sha256.is_some());
         assert_eq!(ids(&gw, &req, "SELECT COUNT(*) FROM silver.protected_bars").await.1, vec![2]);
         assert!(ids(&gw, &req, "SELECT id FROM silver.protected_bars WHERE available_at > TIMESTAMP '2024-01-03T00:00:00Z' OR available_at IS NULL").await.1.is_empty());
+        assert_eq!(ids(&gw, &req, "SELECT id FROM silver.protected_bars WHERE 1 / (CASE WHEN available_at > TIMESTAMP '2024-01-03T00:00:00Z' THEN 0 ELSE 1 END) = 1 ORDER BY id").await.1, vec![1, 2]);
+        assert_eq!(ids(&gw, &req, "SELECT id FROM silver.protected_bars WHERE 1 / (CASE WHEN close > 25.0 THEN 0 ELSE 1 END) = 1 ORDER BY id").await.1, vec![1, 2]);
+        assert_eq!(ids(&gw, &req, "SELECT id FROM silver.protected_bars WHERE 1 / (CASE WHEN available_at IS NULL THEN 0 ELSE 1 END) = 1 ORDER BY id").await.1, vec![1, 2]);
+        assert_eq!(ids(&gw, &req, "SELECT id, 1 / (CASE WHEN available_at > TIMESTAMP '2024-01-03T00:00:00Z' THEN 0 ELSE 1 END) AS ok FROM silver.protected_bars ORDER BY id").await.1, vec![1, 2]);
         assert_eq!(ids(&gw, &req, "WITH p AS (SELECT id, close FROM silver.protected_bars) SELECT id FROM p ORDER BY id").await.1, vec![1, 2]);
         assert_eq!(ids(&gw, &req, "SELECT r.id FROM silver.open_ref r JOIN silver.protected_bars p ON r.id = p.id ORDER BY r.id").await.1, vec![1, 2]);
         assert_eq!(ids(&gw, &req, "SELECT id FROM silver.open_ref WHERE id IN (SELECT id FROM silver.protected_bars) ORDER BY id").await.1, vec![1, 2]);
@@ -307,10 +334,12 @@ async fn protected_holdout_clipping_and_unowned_table_fail_closed() {
         assert_eq!(ids(&gw, &late, "SELECT id FROM silver.protected_bars ORDER BY id").await.1, vec![1, 2]);
         assert_eq!(ids(&gw, &early, "SELECT id FROM silver.protected_bars ORDER BY id").await.1, vec![1]);
 
-        // Bad / expired / wrong-scope unlock tokens rejected fail-closed.
+        // Bad / expired / not-yet-valid / short-FQN / wrong-scope unlock tokens rejected fail-closed.
         for bad_tok in [
             HoldoutUnlockToken::issue(&key(0x99), "alice", WS, vec!["qdp.silver.protected_bars".into()], (BASE_US, NOW_US + DAY_US), "bad-key").expect("t"),
             HoldoutUnlockToken::issue(&key(0x11), "alice", WS, vec!["qdp.silver.protected_bars".into()], (BASE_US, NOW_US - 1), "expired").expect("t"),
+            HoldoutUnlockToken::issue(&key(0x11), "alice", WS, vec!["qdp.silver.protected_bars".into()], (NOW_US + 1, NOW_US + DAY_US), "not-before").expect("t"),
+            HoldoutUnlockToken::issue(&key(0x11), "alice", WS, vec!["silver.protected_bars".into()], (BASE_US, NOW_US + DAY_US), "short-fqn").expect("t"),
             HoldoutUnlockToken::issue(&key(0x11), "alice", WS, vec!["qdp.silver.other".into()], (BASE_US, NOW_US + DAY_US), "wrong-tbl").expect("t"),
         ] {
             let mut br = req.clone();
@@ -318,11 +347,12 @@ async fn protected_holdout_clipping_and_unowned_table_fail_closed() {
             assert!(matches!(gw.plan_query(&br, "SELECT id FROM silver.protected_bars").await, Err(AccessError::InvalidUnlockToken(_))));
         }
 
-        // Valid Ed25519 unlock token unlocks protected rows and records holdout_unlocked=true in SQL ledger.
+        // Valid Ed25519 unlock token unlocks protected rows (still rejects partial-unlock JOIN with another protected table).
         let mut unl = req.clone();
         unl.unlock_token = Some(
             HoldoutUnlockToken::issue(&key(0x11), "alice", WS, vec!["qdp.silver.protected_bars".into()], (BASE_US, NOW_US + DAY_US), "oos-eval").expect("t"),
         );
+        assert!(matches!(gw.plan_query(&unl, "SELECT p.id FROM silver.protected_bars p JOIN silver.protected_no_pit n ON p.id = n.id").await, Err(AccessError::InvalidUnlockToken(_))));
         let (ru, all) = ids(&gw, &unl, "SELECT id FROM silver.protected_bars ORDER BY id").await;
         assert_eq!(all, vec![1, 2, 3, 4, 5]);
         assert!(ru.claim.holdout_unlocked);
@@ -593,7 +623,7 @@ async fn concurrent_sql_hash_chain_ledger_integrity_and_pycompat_jsonl_export() 
         let entries = gw.ledger().verify_ledger_chain(WS, "fam-conc").await.expect("chain");
         assert_eq!(entries.len(), 16);
         // Append floating-point golden vectors (scientific/boundary/neg-zero) and verify Python hash parity.
-        gw.ledger().append((WS, "fam-conc", "read_receipt"), serde_json::json!({"floats": [0.0, 1.0, 1e-4, 9.999e-5, 1e-6, 1.23e-6, 1e15, 1e16, 1e20, -1e-6, -1e20]}), vec![], None).await.expect("flt");
+        gw.ledger().append((WS, "fam-conc", "read_receipt"), serde_json::json!({"floats": [-0.0, 0.0, 1.0, 1e-4, 9.999e-5, 1e-6, 1.23e-6, 1e15, 1e16, 1e20, -1e-6, -1e20]}), vec![], None).await.expect("flt");
         let entries = gw.ledger().verify_ledger_chain(WS, "fam-conc").await.expect("chain17");
         assert_eq!(entries.len(), 17);
         assert!(entries[0].seq == 1 && entries[0].prev_sha256.is_none());

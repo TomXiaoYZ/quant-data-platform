@@ -66,7 +66,7 @@ fn py_json_num(n: &serde_json::Number, pg_dec: bool) -> String {
     };
     let (sign, abs) = (if f.is_sign_negative() { "-" } else { "" }, f.abs());
     if abs == 0.0 {
-        return format!("{sign}0.0");
+        return "0.0".into();
     }
     let sci = format!("{abs:e}");
     let Some((m, Some(exp))) = sci.split_once('e').map(|(m, e)| (m, e.parse::<i32>().ok())) else {
@@ -84,6 +84,18 @@ fn py_json_num(n: &serde_json::Number, pg_dec: bool) -> String {
         ..=0 => format!("{sign}0.{}{d}", z((-pt) as usize)),
         p if (p as usize) >= d.len() => format!("{sign}{d}{}.0", z(p as usize - d.len())),
         p => format!("{sign}{}.{}", &d[..p as usize], &d[p as usize..]),
+    }
+}
+pub(crate) fn normalize_neg_zero(v: &mut Value) {
+    match v {
+        Value::Number(n) if !n.is_i64() && !n.is_u64() && n.as_f64() == Some(0.0) => {
+            if let Some(pos) = serde_json::Number::from_f64(0.0) {
+                *n = pos;
+            }
+        }
+        Value::Array(xs) => xs.iter_mut().for_each(normalize_neg_zero),
+        Value::Object(m) => m.values_mut().for_each(normalize_neg_zero),
+        _ => {}
     }
 }
 pub fn canonical_json_string(v: &Value) -> Res<String> {
@@ -161,12 +173,13 @@ impl HoldoutUnlockToken {
         t.signature_hex = hex::encode(key.sign(&dom_bytes(U_DOM, &t)?).to_bytes());
         Ok(t)
     }
-    pub fn verify_for_table(&self, vk: &VerifyingKey, a: (&str, Uuid, &str, &str, i64)) -> Res<()> {
+    pub fn verify_for_table(&self, vk: &VerifyingKey, a: (&str, Uuid, &str, i64)) -> Res<()> {
         let bad = |m: &str| AE::InvalidUnlockToken(m.into());
         verify_ed25519(U_DOM, self, &self.signature_hex, vk).map_err(|_| bad("sig"))?;
-        let in_t = self.allowed_tables.iter().any(|t| t == a.2 || t == a.3);
+        let in_t = self.allowed_tables.iter().any(|t| t == a.2);
         let ok = self.issued_at_us <= self.expires_at_us
-            && a.4 <= self.expires_at_us
+            && a.3 >= self.issued_at_us
+            && a.3 <= self.expires_at_us
             && self.principal == a.0
             && self.workspace_id == a.1
             && in_t;

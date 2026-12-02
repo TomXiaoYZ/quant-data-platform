@@ -1,7 +1,7 @@
 //! Authoritative append-only SQL hash-chain ledger over `access_trial_ledger` (PG16 + SQLite).
 
 use crate::AccessError as AE;
-use crate::crypto::{canon, canonical_json_string, format_ts_us, sha256_hex};
+use crate::crypto::{canon, canonical_json_string, format_ts_us, normalize_neg_zero, sha256_hex};
 use chrono::Utc;
 use qdp_catalog::{CatalogPool, CatalogStore, with_backend};
 use qdp_core::TimestampUs;
@@ -62,11 +62,12 @@ impl TrialLedger {
     pub async fn append(
         &self,
         scope: (Uuid, &str, &str),
-        payload: Value,
+        mut payload: Value,
         digests: Vec<String>,
         at: Option<TimestampUs>,
     ) -> Res<LedgerEntry> {
         let (ws, fam, kind) = scope;
+        normalize_neg_zero(&mut payload);
         let ts = at.unwrap_or_else(|| TimestampUs::from_datetime_utc(Utc::now()));
         let rec_str = format_ts_us(ts)?;
         let is_pg = matches!(self.0.pool(), CatalogPool::Postgres(_));

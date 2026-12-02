@@ -14,7 +14,7 @@ use datafusion::execution::{SendableRecordBatchStream as BatchStream, TaskContex
 use datafusion::logical_expr::{Expr, Operator as Op, TableProviderFilterPushDown, col, lit};
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, IsNotNullExpr, Literal};
 use datafusion::physical_plan::{
-    ExecutionPlan, PhysicalExpr,
+    DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties,
     filter::FilterExecBuilder,
     stream::RecordBatchStreamAdapter,
     streaming::{PartitionStream, StreamingTableExec},
@@ -88,8 +88,9 @@ impl GatewayConfig {
         self
     }
     fn check_lic(&self, req_lics: Option<&[LicenseClass]>, own: &TableOwner, fqn: &str) -> Res<()> {
-        let ok = req_lics.unwrap_or(&self.default_allowed_licenses);
-        if ok.contains(&own.license_class) {
+        let ok = self.default_allowed_licenses.contains(&own.license_class)
+            && req_lics.is_none_or(|r| r.contains(&own.license_class));
+        if ok {
             return Ok(());
         }
         Err(AE::LicenseDenied {
@@ -101,15 +102,15 @@ impl GatewayConfig {
         &self,
         req: &Req,
         own: &TableOwner,
-        fqns: (&str, &str),
+        fqn: &str,
         sc: &SchemaRef,
         now: i64,
     ) -> Res<(Option<i64>, bool)> {
-        self.check_lic(req.allowed_licenses.as_deref(), own, fqns.0)?;
+        self.check_lic(req.allowed_licenses.as_deref(), own, fqn)?;
         let (mut cut, mut unl) = (req.as_of_cutoff_us, false);
         if own.access_class == AccessClass::Protected {
             if let Some(tok) = &req.unlock_token {
-                let a = (&*req.principal, req.workspace_id, fqns.0, fqns.1, now);
+                let a = (&*req.principal, req.workspace_id, fqn, now);
                 tok.verify_for_table(&self.unlock_verifying_key, a)?;
                 unl = true;
             } else {
@@ -120,7 +121,7 @@ impl GatewayConfig {
             }
         }
         if cut.is_some() {
-            pit_col_idx(sc, fqns.0, &own.pit_time_col)?;
+            pit_col_idx(sc, fqn, &own.pit_time_col)?;
         }
         Ok((cut, unl))
     }
@@ -182,6 +183,9 @@ impl AccessGateway {
     }
     pub fn verifying_key(&self) -> VerifyingKey {
         self.2.signing_key.verifying_key()
+    }
+    pub fn default_allowed_licenses(&self) -> &[LicenseClass] {
+        &self.2.default_allowed_licenses
     }
     pub fn ledger(&self) -> TrialLedger {
         TrialLedger::new(self.0.clone())
@@ -254,13 +258,13 @@ impl AccessGateway {
     ) -> Res<PlannedScanTasks> {
         let (now, cat) = (req.now_us.unwrap_or_else(now_us), &self.2.catalog_name);
         let (ns, name) = parse_table(cat, fqn)?;
-        let (short, fqn) = (format!("{ns}.{name}"), format!("{cat}.{ns}.{name}"));
+        let fqn = format!("{cat}.{ns}.{name}");
         let found = self
             .timed(self.load_iceberg((cat, &ns, &name), None))
             .await?;
         let (prov, own, _) = found.ok_or_else(|| AE::TableNotFound(fqn.clone()))?;
         let sc = prov.schema();
-        let (cut, unl) = self.2.eval_policy(req, &own, (&fqn, &short), &sc, now)?;
+        let (cut, unl) = self.2.eval_policy(req, &own, &fqn, &sc, now)?;
         let out_p: Vec<usize> =
             p.map_or_else(|| (0..sc.fields().len()).collect(), <[usize]>::to_vec);
         let (mut scan_p, mut fs, mut pit_col) = (out_p.clone(), Vec::new(), None);
@@ -457,13 +461,14 @@ impl AccessGateway {
             .into_iter()
             .map(|(k, v)| (k, v.into_iter().collect()))
             .collect();
+        let files_json = canonical_json_string(&serde_json::to_value(&files)?)?;
         let claim = ReadReceiptClaim {
             principal: req.principal.clone(),
             workspace_id: req.workspace_id,
             family_id: req.family_id.clone(),
             table_fqns: log.snaps.keys().cloned().collect(),
             snapshot_ids: log.snaps,
-            files_digest: sha256_hex(files.join("\n").as_bytes()),
+            files_digest: sha256_hex(files_json.as_bytes()),
             projected_columns: cols,
             normalized_predicate_sha256: pred,
             effective_cutoff_us: log.cut,
@@ -690,7 +695,7 @@ impl SchemaProvider for GuardedSchema {
         };
         let sc = inner.schema();
         let pol =
-            gw.2.eval_policy(&ctx.1, &own, (&fqn, &short), &sc, ctx.2)
+            gw.2.eval_policy(&ctx.1, &own, &fqn, &sc, ctx.2)
                 .map_err(ext)?;
         let gt = GuardedTable((fqn, own, loc), (iceberg, inner), pol, Arc::clone(&ctx.4));
         Ok(Some(Arc::new(gt)))
@@ -709,6 +714,9 @@ impl TableProvider for GuardedTable {
         self.1.1.table_type()
     }
     fn supports_filters_pushdown(&self, f: &[&Expr]) -> DfResult<Vec<TableProviderFilterPushDown>> {
+        if self.2.0.is_some() {
+            return Ok(vec![TableProviderFilterPushDown::Inexact; f.len()]);
+        }
         self.1.1.supports_filters_pushdown(f)
     }
     async fn scan(
@@ -725,8 +733,8 @@ impl TableProvider for GuardedTable {
         let clip = match self.2.0 {
             Some(c) => {
                 let (i, e) = build_clip(&sc, fqn, pit_col, c).map_err(ext)?;
-                eff.push(e);
-                Some((i, c))
+                eff.push(e.clone());
+                Some((i, c, e))
             }
             None => None,
         };
@@ -762,7 +770,7 @@ impl TableProvider for GuardedTable {
                 g.cut = Some(g.cut.map_or(c, |x| x.min(c)));
             }
         }
-        let Some((pit_idx, cutoff)) = clip else {
+        let Some((pit_idx, cutoff, clip_expr)) = clip else {
             return self.1.1.scan(st, proj, &eff, lim).await;
         };
         let (scan_p, pit_pos, post_p) = match proj {
@@ -776,13 +784,42 @@ impl TableProvider for GuardedTable {
                 ),
             },
         };
-        let plan = self.1.1.scan(st, scan_p.as_ref(), &eff, None).await?;
+        let plan = self
+            .1
+            .1
+            .scan(st, scan_p.as_ref(), std::slice::from_ref(&clip_expr), None)
+            .await?;
         let pred = clip_phys_expr(&plan.schema(), (pit_pos, pit_col), cutoff)?;
         let mut b = FilterExecBuilder::new(pred, plan).with_fetch(lim);
         if let Some(p) = post_p {
             b = b.apply_projection(Some(p))?;
         }
-        Ok(Arc::new(b.build()?))
+        Ok(Arc::new(ClipBarrierExec(Arc::new(b.build()?))))
+    }
+}
+#[derive(Debug)]
+struct ClipBarrierExec(Plan);
+impl DisplayAs for ClipBarrierExec {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClipBarrierExec")
+    }
+}
+impl ExecutionPlan for ClipBarrierExec {
+    fn name(&self) -> &str {
+        "ClipBarrierExec"
+    }
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.0.properties()
+    }
+    fn children(&self) -> Vec<&Plan> {
+        vec![&self.0]
+    }
+    fn with_new_children(self: Arc<Self>, mut ch: Vec<Plan>) -> DfResult<Plan> {
+        let c = ch.pop().ok_or_else(|| DfErr::Internal("child".into()))?;
+        Ok(Arc::new(Self(c)))
+    }
+    fn execute(&self, part: usize, ctx: Arc<TaskContext>) -> DfResult<BatchStream> {
+        self.0.execute(part, ctx)
     }
 }
 fn pit_col_idx(sc: &SchemaRef, fqn: &str, col_name: &str) -> Res<usize> {
@@ -833,8 +870,23 @@ fn no_ctrl(s: &str, ws: bool) -> Res<()> {
     Ok(())
 }
 fn validate_sql(sql: &str) -> Res<()> {
+    use datafusion::sql::parser::{DFParser, Statement as DFStmt};
+    use datafusion::sql::sqlparser::ast::Statement as SqlStmt;
     no_ctrl(sql, true)?;
-    Ok(qdp_query::validate_read_only_sql(sql)?)
+    qdp_query::validate_read_only_sql(sql)?;
+    let stmts = DFParser::parse_sql(sql.trim())
+        .map_err(|e| AE::Query(qdp_query::QueryError::InvalidSql(e.to_string())))?;
+    let is_explain = stmts.iter().any(|s| match s {
+        DFStmt::Explain(_) => true,
+        DFStmt::Statement(st) => matches!(st.as_ref(), SqlStmt::Explain { .. }),
+        _ => false,
+    });
+    if is_explain {
+        return Err(AE::InvalidArgument(
+            "EXPLAIN is not allowed on access gateway".into(),
+        ));
+    }
+    Ok(())
 }
 fn parse_table(cat: &str, fqn: &str) -> Res<(String, String)> {
     match fqn.split('.').collect::<Vec<_>>().as_slice() {

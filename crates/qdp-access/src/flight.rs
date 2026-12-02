@@ -106,11 +106,15 @@ impl QdpFlightService {
             ctx.unlock_token = Some(HoldoutUnlockToken::from_b64(s)?);
         }
         if let Some(s) = hdr(md, HEADER_ALLOWED_LICENSES)? {
-            let ls = s.split(',').map(str::trim).filter(|p| !p.is_empty());
-            ctx.allowed_licenses = Some(
-                ls.map(|p| LicenseClass::from_str(p).map_err(|_| inv("lic")))
-                    .collect::<Result<_, _>>()?,
-            );
+            let mut lics = Vec::new();
+            for p in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                let lic = LicenseClass::from_str(p).map_err(|_| inv("lic"))?;
+                if !self.0.default_allowed_licenses().contains(&lic) {
+                    return Err(Status::permission_denied("License class not permitted"));
+                }
+                lics.push(lic);
+            }
+            ctx.allowed_licenses = Some(lics);
         }
         Ok(ctx)
     }
