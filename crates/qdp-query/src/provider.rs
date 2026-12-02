@@ -1,13 +1,19 @@
 //! Snapshot-pinned Iceberg `TableProvider`, `PARQUET:field_id` evolution, `ScanTask` & `EmbeddedBackend`.
 
 use crate::QueryError;
-use arrow::datatypes::{Field, SchemaRef};
+use arrow::array::{
+    Array, ArrayRef, GenericListArray, MapArray, OffsetSizeTrait, RecordBatch, StructArray,
+    new_null_array,
+};
+use arrow::datatypes::{DataType as DT, Field, FieldRef, Schema, SchemaRef};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{Datelike, NaiveDate};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion::common::{DFSchema, DataFusionError, Result as DfResult, ScalarValue as SV};
+use datafusion::common::{
+    DFSchema, DataFusionError as DfErr, Result as DfResult, ScalarValue as SV,
+};
 use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfigBuilder, ParquetFileReaderFactory, ParquetSource,
 };
@@ -16,7 +22,7 @@ use datafusion::execution::{
     SendableRecordBatchStream as BatchStream, TaskContext, object_store::ObjectStoreUrl,
 };
 use datafusion::logical_expr::{
-    Cast, Expr, Operator as Op, TableProviderFilterPushDown, TryCast, and,
+    Cast, ColumnarValue, Expr, Operator as Op, TableProviderFilterPushDown, TryCast, and,
 };
 use datafusion::physical_expr::expressions::{self, CastExpr, Column};
 use datafusion::physical_expr_adapter::{PhysicalExprAdapter, PhysicalExprAdapterFactory};
@@ -29,8 +35,9 @@ use futures::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture, stream::Box
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::{
     DataFile, Datum, FormatVersion, Literal, Manifest, ManifestContentType, ManifestFile,
-    ManifestList, PartitionSpec, PrimitiveLiteral as PL, PrimitiveType as PT, Schema as IceSchema,
-    SchemaRef as IceSchemaRef, SnapshotRef, TableMetadata, Transform as Tr, Type,
+    ManifestList, PartitionField, PartitionSpec, PrimitiveLiteral as PL, PrimitiveType as PT,
+    Schema as IceSchema, SchemaRef as IceSchemaRef, SnapshotRef, TableMetadata, Transform as Tr,
+    Type,
 };
 use object_store::{self as os, ObjectStore, ObjectStoreExt, path::Path as P};
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
@@ -42,6 +49,7 @@ use std::any::Any;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::{self, Display};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -49,16 +57,27 @@ use url::Url;
 type Plan = Arc<dyn ExecutionPlan>;
 type PExpr = Arc<dyn PhysicalExpr>;
 type Res<T> = Result<T, QueryError>;
-type LruState = (
-    HashMap<String, (Arc<dyn Any + Send + Sync>, usize)>,
-    VecDeque<String>,
-    usize,
-);
+type Val = (Arc<dyn Any + Send + Sync>, usize);
+type LruState = (HashMap<String, Val>, VecDeque<String>, usize);
+type Cache = Arc<MetadataCache>;
+type Resv = ObjectStoreResolver;
+type TC = Arc<TaskContext>;
+type PSpec = PartitionSpec;
 type OsRes<T> = os::Result<T>;
 type OsStream<T> = BoxStream<'static, OsRes<T>>;
 type PqFut<'a, T> = BoxFuture<'a, parquet::errors::Result<T>>;
+type Mp = Box<dyn os::MultipartUpload>;
+type PM = ExecutionPlanMetricsSet;
+type DynPq = Box<dyn AsyncFileReader + Send>;
+type PFile = PartitionedFile;
+type Files<'a> = &'a [(&'a str, u64)];
+type OptAr<'a> = Option<&'a ArrowReaderOptions>;
 fn inc(a: &AtomicU64, n: u64) {
     a.fetch_add(n, Relaxed);
+}
+fn inc2(a: &AtomicU64, b: &AtomicU64, n: u64) {
+    inc(a, 1);
+    inc(b, n);
 }
 #[derive(Debug, Clone)]
 pub struct CacheConfig {
@@ -132,17 +151,14 @@ impl MetadataCache {
         if self.0.max_entries == 0 || sz > self.0.max_bytes {
             return;
         }
-        let key = key.into();
-        let mut g = self.lock();
+        let (key, mut g) = (key.into(), self.lock());
         if let Some((_, old)) = g.0.remove(&key) {
             g.2 = g.2.saturating_sub(old);
             g.1.retain(|k| k != &key);
         }
         while g.0.len() >= self.0.max_entries || g.2 + sz > self.0.max_bytes {
             let Some(k) = g.1.pop_front() else { break };
-            if let Some((_, ev)) = g.0.remove(&k) {
-                g.2 = g.2.saturating_sub(ev);
-            }
+            g.2 = g.2.saturating_sub(g.0.remove(&k).map_or(0, |(_, ev)| ev));
         }
         g.2 += sz;
         g.1.push_back(key.clone());
@@ -162,18 +178,17 @@ impl ObjectStore for MeteredObjectStore {
     async fn put_opts(&self, l: &P, p: os::PutPayload, o: os::PutOptions) -> OsRes<os::PutResult> {
         self.0.put_opts(l, p, o).await
     }
-    async fn put_multipart_opts(
-        &self,
-        l: &P,
-        o: os::PutMultipartOptions,
-    ) -> OsRes<Box<dyn os::MultipartUpload>> {
+    async fn put_multipart_opts(&self, l: &P, o: os::PutMultipartOptions) -> OsRes<Mp> {
         self.0.put_multipart_opts(l, o).await
     }
     async fn get_opts(&self, l: &P, o: os::GetOptions) -> OsRes<os::GetResult> {
         let r = self.0.get_opts(l, o).await?;
         let n = r.range.end.saturating_sub(r.range.start);
-        inc(&self.1.object_store_reads, 1);
-        inc(&self.1.object_store_bytes_read, n);
+        inc2(
+            &self.1.object_store_reads,
+            &self.1.object_store_bytes_read,
+            n,
+        );
         Ok(r)
     }
     fn delete_stream(&self, l: OsStream<P>) -> OsStream<P> {
@@ -190,40 +205,27 @@ impl ObjectStore for MeteredObjectStore {
     }
 }
 #[derive(Debug)]
-struct CachedParquetReaderFactory(Arc<dyn ObjectStore>, Arc<MetadataCache>, String);
-impl ParquetFileReaderFactory for CachedParquetReaderFactory {
-    fn create_reader(
-        &self,
-        _: usize,
-        pf: PartitionedFile,
-        hint: Option<usize>,
-        _: &ExecutionPlanMetricsSet,
-    ) -> DfResult<Box<dyn AsyncFileReader + Send>> {
-        let loc = pf.object_meta.location;
-        let mut r = ParquetObjectReader::new(Arc::clone(&self.0), loc.clone())
-            .with_file_size(pf.object_meta.size);
-        if let Some(h) = hint {
-            r = r.with_footer_size_hint(h);
+struct CachedPqFactory(Arc<dyn ObjectStore>, Cache, String);
+impl ParquetFileReaderFactory for CachedPqFactory {
+    fn create_reader(&self, _: usize, pf: PFile, h: Option<usize>, _: &PM) -> DfResult<DynPq> {
+        let (loc, sz) = (pf.object_meta.location, pf.object_meta.size);
+        let mut r = ParquetObjectReader::new(Arc::clone(&self.0), loc.clone()).with_file_size(sz);
+        if let Some(x) = h {
+            r = r.with_footer_size_hint(x);
         }
         let key = format!("pq:{}/{loc}", self.2.trim_end_matches('/'));
         Ok(Box::new(CachedReader(r, Arc::clone(&self.1), key)))
     }
 }
-struct CachedReader(ParquetObjectReader, Arc<MetadataCache>, String);
+struct CachedReader(ParquetObjectReader, Cache, String);
 impl AsyncFileReader for CachedReader {
     fn get_bytes(&mut self, r: Range<u64>) -> PqFut<'_, Bytes> {
         self.0.get_bytes(r)
     }
-    fn get_byte_ranges(&mut self, rs: Vec<Range<u64>>) -> PqFut<'_, Vec<Bytes>>
-    where
-        Self: Send,
-    {
+    fn get_byte_ranges(&mut self, rs: Vec<Range<u64>>) -> PqFut<'_, Vec<Bytes>> {
         self.0.get_byte_ranges(rs)
     }
-    fn get_metadata<'a>(
-        &'a mut self,
-        _: Option<&'a ArrowReaderOptions>,
-    ) -> PqFut<'a, Arc<ParquetMetaData>> {
+    fn get_metadata<'a>(&'a mut self, _: OptAr<'a>) -> PqFut<'a, Arc<ParquetMetaData>> {
         async move {
             if let Some(m) = self.1.get::<ParquetMetaData>(&self.2) {
                 return Ok(m);
@@ -248,12 +250,8 @@ pub enum SnapshotSelector {
 pub struct FieldIdExprAdapterFactory;
 impl PhysicalExprAdapterFactory for FieldIdExprAdapterFactory {
     fn create(&self, l: SchemaRef, p: SchemaRef) -> DfResult<Arc<dyn PhysicalExprAdapter>> {
-        let mut m = HashMap::new();
-        for (i, f) in p.fields().iter().enumerate() {
-            if let Some(id) = fid(f) {
-                m.insert(id, i);
-            }
-        }
+        let it = p.fields().iter().enumerate();
+        let m = it.filter_map(|(i, f)| fid(f).map(|id| (id, i))).collect();
         Ok(Arc::new(FieldIdAdapter(l, p, m)))
     }
 }
@@ -262,10 +260,8 @@ struct FieldIdAdapter(SchemaRef, SchemaRef, HashMap<i32, usize>);
 impl PhysicalExprAdapter for FieldIdAdapter {
     fn rewrite(&self, expr: PExpr) -> DfResult<PExpr> {
         expr.transform(|node| {
-            let Some(li) = node
-                .downcast_ref::<Column>()
-                .and_then(|c| self.0.index_of(c.name()).ok())
-            else {
+            let c = node.downcast_ref::<Column>();
+            let Some(li) = c.and_then(|c| self.0.index_of(c.name()).ok()) else {
                 return Ok(Transformed::no(node));
             };
             let lf = self.0.field(li);
@@ -274,14 +270,20 @@ impl PhysicalExprAdapter for FieldIdAdapter {
                 _ => self.1.index_of(lf.name()).ok(),
             };
             let Some(pi) = pi else {
-                let lit = expressions::lit(SV::try_from(lf.data_type())?);
-                return Ok(Transformed::yes(lit));
+                return Ok(Transformed::yes(expressions::lit(SV::try_from(
+                    lf.data_type(),
+                )?)));
             };
-            let pf = self.1.field(pi);
+            let (pf, dt) = (self.1.field(pi), lf.data_type());
             let pc: PExpr = Arc::new(Column::new(pf.name(), pi));
-            let dt = lf.data_type();
-            let out = if pf.data_type() == dt {
+            let nested = matches!(
+                dt,
+                DT::Struct(_) | DT::List(_) | DT::LargeList(_) | DT::Map(..)
+            );
+            let out: PExpr = if pf.data_type() == dt {
                 pc
+            } else if nested {
+                Arc::new(ReconcileExpr(pc, Arc::new(lf.clone())))
             } else {
                 Arc::new(CastExpr::new(pc, dt.clone(), None))
             };
@@ -290,60 +292,140 @@ impl PhysicalExprAdapter for FieldIdAdapter {
         .data()
     }
 }
+#[derive(Debug, Clone, Eq)]
+struct ReconcileExpr(PExpr, FieldRef);
+impl PartialEq for ReconcileExpr {
+    fn eq(&self, o: &Self) -> bool {
+        self.0.eq(&o.0) && self.1 == o.1
+    }
+}
+impl Hash for ReconcileExpr {
+    fn hash<H: Hasher>(&self, s: &mut H) {
+        self.0.hash(s);
+        self.1.hash(s);
+    }
+}
+impl Display for ReconcileExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "reconcile({})", self.0)
+    }
+}
+impl PhysicalExpr for ReconcileExpr {
+    fn return_field(&self, _: &Schema) -> DfResult<FieldRef> {
+        Ok(Arc::clone(&self.1))
+    }
+    fn evaluate(&self, batch: &RecordBatch) -> DfResult<ColumnarValue> {
+        let dt = self.1.data_type();
+        match self.0.evaluate(batch)? {
+            ColumnarValue::Array(a) => Ok(ColumnarValue::Array(reconcile_array(&a, dt)?)),
+            ColumnarValue::Scalar(v) => {
+                let a = reconcile_array(&v.to_array_of_size(1)?, dt)?;
+                Ok(ColumnarValue::Scalar(SV::try_from_array(&a, 0)?))
+            }
+        }
+    }
+    fn children(&self) -> Vec<&PExpr> {
+        vec![&self.0]
+    }
+    fn with_new_children(self: Arc<Self>, ch: Vec<PExpr>) -> DfResult<PExpr> {
+        let [c]: [PExpr; 1] = ch
+            .try_into()
+            .map_err(|_| DfErr::Internal("bad children".into()))?;
+        Ok(Arc::new(Self(c, Arc::clone(&self.1))))
+    }
+    fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Display::fmt(self, f)
+    }
+}
+fn dn<T: 'static>(a: &ArrayRef) -> DfResult<&T> {
+    a.as_any()
+        .downcast_ref()
+        .ok_or_else(|| DfErr::Internal("array type mismatch".into()))
+}
+fn rec_list<O: OffsetSizeTrait>(a: &ArrayRef, df: &FieldRef) -> DfResult<ArrayRef> {
+    let la = dn::<GenericListArray<O>>(a)?;
+    let v = reconcile_array(la.values(), df.data_type())?;
+    let (o, n) = (la.offsets().clone(), la.nulls().cloned());
+    let out = GenericListArray::<O>::try_new(df.clone(), o, v, n)?;
+    Ok(Arc::new(out))
+}
+fn reconcile_array(arr: &ArrayRef, target: &DT) -> DfResult<ArrayRef> {
+    match (target, arr.data_type()) {
+        (t, s) if t == s => Ok(Arc::clone(arr)),
+        (DT::Struct(df), DT::Struct(sf)) => {
+            let sa = dn::<StructArray>(arr)?;
+            let it = sf.iter().enumerate();
+            let by_id: HashMap<i32, usize> =
+                it.filter_map(|(i, f)| fid(f).map(|id| (id, i))).collect();
+            let mut kids = Vec::with_capacity(df.len());
+            for d in df {
+                let idx = match (fid(d), by_id.is_empty()) {
+                    (Some(id), false) => by_id.get(&id).copied(),
+                    _ => sf.iter().position(|f| f.name() == d.name()),
+                };
+                kids.push(match idx {
+                    Some(i) => reconcile_array(&sa.columns()[i], d.data_type())?,
+                    None if d.is_nullable() => new_null_array(d.data_type(), arr.len()),
+                    None => return Err(DfErr::Plan(format!("missing `{}`", d.name()))),
+                });
+            }
+            let out = StructArray::try_new(df.clone(), kids, sa.nulls().cloned())?;
+            Ok(Arc::new(out))
+        }
+        (DT::List(df), DT::List(_)) => rec_list::<i32>(arr, df),
+        (DT::LargeList(df), DT::LargeList(_)) => rec_list::<i64>(arr, df),
+        (DT::Map(df, sorted), DT::Map(_, _)) => {
+            let ma = dn::<MapArray>(arr)?;
+            let e: ArrayRef = Arc::new(ma.entries().clone());
+            let sa = dn::<StructArray>(&reconcile_array(&e, df.data_type())?)?.clone();
+            let (o, n) = (ma.offsets().clone(), ma.nulls().cloned());
+            Ok(Arc::new(MapArray::try_new(df.clone(), o, sa, n, *sorted)?))
+        }
+        _ => Ok(arrow::compute::cast(arr, target)?),
+    }
+}
 fn fid(f: &Field) -> Option<i32> {
     f.metadata().get("PARQUET:field_id")?.parse().ok()
 }
+type Meta = Arc<TableMetadata>;
+type Snap = Option<SnapshotRef>;
 /// Snapshot-pinned DataFusion [`TableProvider`] over an Apache Iceberg v2 table.
 #[derive(Debug, Clone)]
 pub struct IcebergTableProvider(
     String,
     String,
-    Arc<TableMetadata>,
-    Option<SnapshotRef>,
+    Meta,
+    Snap,
     IceSchemaRef,
     SchemaRef,
-    ObjectStoreResolver,
-    Arc<MetadataCache>,
+    Resv,
+    Cache,
 );
 impl IcebergTableProvider {
     pub fn try_new(
         fqn: impl Into<String>,
-        meta_loc: impl Into<String>,
+        loc: impl Into<String>,
         meta: Arc<TableMetadata>,
         sel: &SnapshotSelector,
-        res: ObjectStoreResolver,
-        cache: Arc<MetadataCache>,
+        res: Resv,
+        cache: Cache,
     ) -> Res<Self> {
+        use SnapshotSelector as S;
         let miss = || QueryError::SnapshotNotFound(format!("{sel:?}"));
         let snap = match sel {
-            SnapshotSelector::Main => meta.current_snapshot().cloned(),
-            SnapshotSelector::SnapshotId(id) => {
-                Some(meta.snapshot_by_id(*id).cloned().ok_or_else(miss)?)
-            }
-            SnapshotSelector::Branch(n) | SnapshotSelector::Tag(n) => {
-                Some(meta.snapshot_for_ref(n).cloned().ok_or_else(miss)?)
-            }
+            S::Main => meta.current_snapshot().cloned(),
+            S::SnapshotId(id) => Some(meta.snapshot_by_id(*id).cloned().ok_or_else(miss)?),
+            S::Branch(n) | S::Tag(n) => Some(meta.snapshot_for_ref(n).cloned().ok_or_else(miss)?),
         };
-        let ischema = match sel {
-            SnapshotSelector::Main => meta.current_schema().clone(),
-            _ => snap
-                .as_ref()
-                .and_then(|s| s.schema_id())
-                .and_then(|i| meta.schema_by_id(i))
-                .unwrap_or_else(|| meta.current_schema())
-                .clone(),
-        };
-        let arrow = Arc::new(schema_to_arrow_schema(&ischema)?);
-        Ok(Self(
-            fqn.into(),
-            meta_loc.into(),
-            meta,
-            snap,
-            ischema,
-            arrow,
-            res,
-            cache,
-        ))
+        let sid = snap.as_ref().and_then(|s| s.schema_id());
+        let isc = match (sel, sid.and_then(|i| meta.schema_by_id(i))) {
+            (S::Main, _) | (_, None) => meta.current_schema(),
+            (_, Some(s)) => s,
+        }
+        .clone();
+        let ar = Arc::new(schema_to_arrow_schema(&isc)?);
+        let (f, l) = (fqn.into(), loc.into());
+        Ok(Self(f, l, meta, snap, isc, ar, res, cache))
     }
     pub fn snapshot_id(&self) -> Option<i64> {
         self.3.as_ref().map(|s| s.snapshot_id())
@@ -358,13 +440,12 @@ impl IcebergTableProvider {
             let sz = (b.len() * 4).max(ml.entries().len() * 512);
             Ok((ml, sz))
         };
-        let ml = load_cached(&self.6, &self.7, "ml", snap.manifest_list(), p).await?;
+        let ml = load_cached((&self.6, &self.7), ("ml", snap.manifest_list()), p).await?;
         let (met, isc, mut kept) = (self.7.metrics(), &self.4, Vec::new());
-        for mf in ml
-            .entries()
-            .iter()
-            .filter(|m| m.content == ManifestContentType::Data)
-        {
+        for mf in ml.entries() {
+            if mf.content != ManifestContentType::Data {
+                continue;
+            }
             let spec = self.2.partition_spec_by_id(mf.partition_spec_id);
             if spec.is_some_and(|s| !manifest_may_match(mf, s, isc, filters)) {
                 inc(&met.manifests_pruned, 1);
@@ -373,35 +454,24 @@ impl IcebergTableProvider {
             inc(&met.manifests_kept, 1);
             let mp = |b: &[u8]| {
                 let m = Manifest::parse_avro(b)?;
-                let est: usize = m
-                    .entries()
-                    .iter()
-                    .map(|e| {
-                        let d = e.data_file();
-                        let n = d.lower_bounds().len()
-                            + d.upper_bounds().len()
-                            + d.value_counts().len()
-                            + d.null_value_counts().len()
-                            + d.nan_value_counts().len();
-                        512 + d.file_path().len() + n * 48
-                    })
-                    .sum();
+                let mut est = 0usize;
+                for e in m.entries() {
+                    let d = e.data_file();
+                    let n =
+                        d.lower_bounds().len() + d.upper_bounds().len() + d.value_counts().len();
+                    let m2 = d.null_value_counts().len() + d.nan_value_counts().len();
+                    est += 512 + d.file_path().len() + (n + m2) * 48;
+                }
                 Ok((m, est.max(b.len() * 4)))
             };
-            let m = load_cached(&self.6, &self.7, "mf", &mf.manifest_path, mp).await?;
-            for e in m.entries() {
-                if !e.is_alive() {
-                    continue;
-                }
-                let df = e.data_file();
-                let sz = df.file_size_in_bytes();
+            let m = load_cached((&self.6, &self.7), ("mf", &mf.manifest_path), mp).await?;
+            for e in m.entries().iter().filter(|e| e.is_alive()) {
+                let (df, sz) = (e.data_file(), e.data_file().file_size_in_bytes());
                 if data_file_may_match(df, spec.map(Arc::as_ref), isc, filters) {
-                    inc(&met.data_files_kept, 1);
-                    inc(&met.kept_bytes, sz);
+                    inc2(&met.data_files_kept, &met.kept_bytes, sz);
                     kept.push(df.clone());
                 } else {
-                    inc(&met.data_files_pruned, 1);
-                    inc(&met.pruned_bytes, sz);
+                    inc2(&met.data_files_pruned, &met.pruned_bytes, sz);
                 }
             }
         }
@@ -409,10 +479,9 @@ impl IcebergTableProvider {
     }
     /// Splits a pruned scan into deterministic, self-contained [`ScanTask`] shards.
     pub async fn plan_scan_tasks(&self, proj: Option<&[usize]>, fs: &[Expr]) -> Res<Vec<ScanTask>> {
+        let bad = QueryError::InvalidScanTask;
         if !fs.is_empty() {
-            return Err(QueryError::InvalidScanTask(
-                "filtered scan tasks unsupported".into(),
-            ));
+            return Err(bad("filtered scan tasks unsupported".into()));
         }
         let Some(sid) = self.snapshot_id() else {
             return Ok(Vec::new());
@@ -420,13 +489,13 @@ impl IcebergTableProvider {
         let files = self.prune_data_files(fs).await?;
         let sjson = serde_json::to_string(self.4.as_ref())?;
         let mut fids = Vec::new();
-        if let Some(idx) = proj {
-            for &i in idx {
-                let err = || QueryError::InvalidScanTask(format!("col {i}"));
-                fids.push(fid(self.5.field(i)).ok_or_else(err)?);
+        match proj {
+            Some(idx) => {
+                for &i in idx {
+                    fids.push(fid(self.5.field(i)).ok_or_else(|| bad(format!("col {i}")))?);
+                }
             }
-        } else {
-            fids.extend(self.4.as_struct().fields().iter().map(|f| f.id));
+            None => fids.extend(self.4.as_struct().fields().iter().map(|f| f.id)),
         }
         let out = files.into_iter().enumerate().map(|(i, df)| ScanTask {
             task_id: format!("{}:{sid}:{i}", self.0),
@@ -444,10 +513,8 @@ impl IcebergTableProvider {
     }
 }
 pub(crate) async fn load_cached<T: Send + Sync + 'static>(
-    res: &ObjectStoreResolver,
-    cache: &Arc<MetadataCache>,
-    pfx: &str,
-    uri: &str,
+    (res, cache): (&Resv, &Cache),
+    (pfx, uri): (&str, &str),
     parse: impl FnOnce(&[u8]) -> Res<(T, usize)>,
 ) -> Res<Arc<T>> {
     let key = format!("{pfx}:{uri}");
@@ -458,9 +525,9 @@ pub(crate) async fn load_cached<T: Send + Sync + 'static>(
     let ms = MeteredObjectStore(store, Arc::clone(cache.metrics()));
     let se = |e: object_store::Error| QueryError::Storage(e.to_string());
     let bytes = ms.get(&path).await.map_err(se)?.bytes().await.map_err(se)?;
-    let (val, est_bytes) = parse(&bytes)?;
-    let val = Arc::new(val);
-    cache.put(key, Arc::clone(&val), est_bytes);
+    let (v, est) = parse(&bytes)?;
+    let val = Arc::new(v);
+    cache.put(key, Arc::clone(&val), est);
     Ok(val)
 }
 #[async_trait]
@@ -471,11 +538,8 @@ impl TableProvider for IcebergTableProvider {
     fn table_type(&self) -> TableType {
         TableType::Base
     }
-    fn supports_filters_pushdown(
-        &self,
-        fs: &[&Expr],
-    ) -> DfResult<Vec<TableProviderFilterPushDown>> {
-        Ok(vec![TableProviderFilterPushDown::Inexact; fs.len()])
+    fn supports_filters_pushdown(&self, f: &[&Expr]) -> DfResult<Vec<TableProviderFilterPushDown>> {
+        Ok(vec![TableProviderFilterPushDown::Inexact; f.len()])
     }
     async fn scan(
         &self,
@@ -484,10 +548,7 @@ impl TableProvider for IcebergTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Plan> {
-        let files = self
-            .prune_data_files(filters)
-            .await
-            .map_err(DataFusionError::from)?;
+        let files = self.prune_data_files(filters).await.map_err(DfErr::from)?;
         if files.is_empty() {
             let s = match proj {
                 Some(i) => Arc::new(self.5.project(i)?),
@@ -500,41 +561,31 @@ impl TableProvider for IcebergTableProvider {
             .iter()
             .cloned()
             .reduce(and)
-            .map(|e| st.create_physical_expr(e, &dfs));
-        let pred = pred.transpose()?;
+            .map(|e| st.create_physical_expr(e, &dfs))
+            .transpose()?;
         let fs: Vec<_> = files
             .iter()
             .map(|d| (d.file_path(), d.file_size_in_bytes()))
             .collect();
-        let a = Arc::clone(&self.5);
-        build_scan(&fs, a, proj.cloned(), pred, limit, (&self.6, &self.7)).map_err(Into::into)
+        let opt = (proj.cloned(), pred, limit);
+        build_scan(&fs, Arc::clone(&self.5), opt, (&self.6, &self.7)).map_err(Into::into)
     }
 }
-fn build_scan(
-    files: &[(&str, u64)],
-    schema: SchemaRef,
-    proj: Option<Vec<usize>>,
-    pred: Option<PExpr>,
-    limit: Option<usize>,
-    (res, cache): (&ObjectStoreResolver, &Arc<MetadataCache>),
-) -> Res<Plan> {
+type ScanOpt = (Option<Vec<usize>>, Option<PExpr>, Option<usize>);
+fn build_scan(files: Files<'_>, s: SchemaRef, opt: ScanOpt, rc: (&Resv, &Cache)) -> Res<Plan> {
+    let ((proj, pred, limit), (res, cache)) = (opt, rc);
     let mut by_auth: BTreeMap<String, Vec<(&str, u64)>> = BTreeMap::new();
     for &(u, sz) in files {
         let p = Url::parse(u).map_err(|e| QueryError::Storage(e.to_string()))?;
-        let pfx = format!("{}://{}", p.scheme(), p.authority());
-        by_auth.entry(pfx).or_default().push((u, sz));
+        let k = format!("{}://{}", p.scheme(), p.authority());
+        by_auth.entry(k).or_default().push((u, sz));
     }
     let mut plans = Vec::with_capacity(by_auth.len());
     for (pfx, grp) in by_auth {
-        let raw = res.resolve(grp[0].0)?.0;
-        let st: Arc<dyn ObjectStore> =
-            Arc::new(MeteredObjectStore(raw, Arc::clone(cache.metrics())));
-        let fac = Arc::new(CachedParquetReaderFactory(
-            st,
-            Arc::clone(cache),
-            pfx.clone(),
-        ));
-        let mut src = ParquetSource::new(Arc::clone(&schema))
+        let (raw, m) = (res.resolve(grp[0].0)?.0, Arc::clone(cache.metrics()));
+        let st: Arc<dyn ObjectStore> = Arc::new(MeteredObjectStore(raw, m));
+        let fac = Arc::new(CachedPqFactory(st, Arc::clone(cache), pfx.clone()));
+        let mut src = ParquetSource::new(Arc::clone(&s))
             .with_pushdown_filters(true)
             .with_reorder_filters(true)
             .with_enable_page_index(true)
@@ -559,10 +610,9 @@ fn build_scan(
             .build();
         plans.push(DataSourceExec::from_data_source(cfg) as Plan);
     }
-    if plans.len() == 1 {
-        Ok(plans.swap_remove(0))
-    } else {
-        Ok(UnionExec::try_new(plans)?)
+    match plans.len() {
+        1 => Ok(plans.swap_remove(0)),
+        _ => Ok(UnionExec::try_new(plans)?),
     }
 }
 /// Self-contained, serializable table-scan shard (also serves as Flight SQL `DoGet` ticket body).
@@ -626,37 +676,39 @@ pub trait ExecutionBackend: Send + Sync {
 }
 #[derive(Debug, Clone)]
 pub struct EmbeddedBackend(
-    pub(crate) Arc<TaskContext>,
-    pub(crate) ObjectStoreResolver,
-    pub(crate) Arc<MetadataCache>,
+    pub(crate) TC,
+    pub(crate) Resv,
+    pub(crate) Cache,
     pub(crate) usize,
 );
 #[async_trait]
 impl ExecutionBackend for EmbeddedBackend {
     async fn execute_tasks(&self, tasks: Vec<ScanTask>) -> Res<BatchStream> {
+        let bad = |m: &str| QueryError::InvalidScanTask(m.into());
         if tasks.is_empty() {
-            return Err(QueryError::InvalidScanTask("empty task list".into()));
+            return Err(bad("empty task list"));
         }
-        let val: Vec<_> = tasks
-            .into_iter()
-            .map(|t| t.validate().map(|(s, p)| (t, s, p)))
-            .collect::<Res<_>>()?;
-        let out_schema = Arc::new(val[0].1.project(&val[0].2)?);
+        let mut val = Vec::with_capacity(tasks.len());
+        for t in tasks {
+            let (s, p) = t.validate()?;
+            val.push((t, s, p));
+        }
+        let out_s = Arc::new(val[0].1.project(&val[0].2)?);
         if val[1..]
             .iter()
-            .any(|(_, s, p)| s.project(p).ok().as_ref() != Some(&*out_schema))
+            .any(|(_, s, p)| s.project(p).ok().as_ref() != Some(&*out_s))
         {
-            return Err(QueryError::InvalidScanTask("mismatched task schema".into()));
+            return Err(bad("mismatched task schema"));
         }
         let (ctx, res, cache) = (Arc::clone(&self.0), self.1.clone(), Arc::clone(&self.2));
         let st = futures::stream::iter(val)
             .map(move |(t, s, p)| -> DfResult<BatchStream> {
                 let f = [(t.file_path.as_str(), t.file_size_bytes)];
-                let plan = build_scan(&f, s, Some(p), None, None, (&res, &cache))?;
+                let plan = build_scan(&f, s, (Some(p), None, None), (&res, &cache))?;
                 execute_stream(plan, Arc::clone(&ctx))
             })
             .try_flatten_unordered(Some(self.3));
-        Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, st)))
+        Ok(Box::pin(RecordBatchStreamAdapter::new(out_s, st)))
     }
 }
 type BMap = HashMap<String, Bounds>;
@@ -679,37 +731,36 @@ fn prim_to_sv(ty: Option<&PT>, lit: &PL) -> Option<SV> {
         (_, PL::Float(v)) => SV::Float32(Some(v.0)),
         (_, PL::Double(v)) => SV::Float64(Some(v.0)),
         (_, PL::String(s)) => SV::Utf8(Some(s.clone())),
-        (Some(PT::Decimal { precision, scale }), PL::Int128(v)) => SV::Decimal128(
-            Some(*v),
-            u8::try_from(*precision).ok()?,
-            i8::try_from(*scale).ok()?,
-        ),
+        (
+            Some(PT::Decimal {
+                precision: p,
+                scale: s,
+            }),
+            PL::Int128(v),
+        ) => SV::Decimal128(Some(*v), u8::try_from(*p).ok()?, i8::try_from(*s).ok()?),
         (_, PL::Int128(v)) => SV::Decimal128(Some(*v), 38, 0),
         _ => return None,
     })
 }
+fn part_src<'a>(pf: &PartitionField, s: &'a IceSchema) -> Option<(&'a str, PT)> {
+    let f = (!matches!(pf.transform, Tr::Void))
+        .then(|| s.as_struct().fields().iter().find(|f| f.id == pf.source_id))??;
+    match pf.transform.result_type(&f.field_type).ok()? {
+        Type::Primitive(pt) => Some((&f.name, pt)),
+        _ => None,
+    }
+}
 /// Level 1 pruning against Manifest-List `field 507` partition summaries.
-pub fn manifest_may_match(
-    mf: &ManifestFile,
-    spec: &PartitionSpec,
-    s: &IceSchema,
-    fs: &[Expr],
-) -> bool {
+pub fn manifest_may_match(mf: &ManifestFile, sp: &PSpec, s: &IceSchema, fs: &[Expr]) -> bool {
     let Some(sums) = &mf.partitions else {
         return true;
     };
-    if fs.is_empty() || sums.len() != spec.fields().len() {
+    if fs.is_empty() || sums.len() != sp.fields().len() {
         return true;
     }
     let mut map = HashMap::new();
-    for (pf, sum) in spec.fields().iter().zip(sums) {
-        if matches!(pf.transform, Tr::Void) {
-            continue;
-        }
-        let Some(src) = s.field_by_id(pf.source_id) else {
-            continue;
-        };
-        let Ok(Type::Primitive(pt)) = pf.transform.result_type(&src.field_type) else {
+    for (pf, sum) in sp.fields().iter().zip(sums) {
+        let Some((name, pt)) = part_src(pf, s) else {
             continue;
         };
         let d = |o: Option<&Vec<u8>>| o.and_then(|b| decode_single_value(b, &pt));
@@ -718,32 +769,28 @@ pub fn manifest_may_match(
         let all_n = sum.contains_null && no_b && sum.contains_nan != Some(true);
         let nan = matches!(pt, PT::Float | PT::Double) && sum.contains_nan != Some(false);
         let b = Bounds(lo, hi, sum.contains_null, all_n, nan, pf.transform);
-        map.insert(src.name.clone(), b);
+        map.insert(name.to_owned(), b);
     }
     fs.iter().all(|f| eval_expr(f, &map))
 }
 /// Level 2 pruning against Manifest Entry partition values and `DataFile` column statistics.
-pub fn data_file_may_match(
-    df: &DataFile,
-    spec: Option<&PartitionSpec>,
-    s: &IceSchema,
-    fs: &[Expr],
-) -> bool {
+pub fn data_file_may_match(df: &DataFile, sp: Option<&PSpec>, s: &IceSchema, fs: &[Expr]) -> bool {
     if fs.is_empty() {
         return true;
     }
     let mut map = HashMap::new();
-    let stat = |m: &HashMap<i32, Datum>, id| {
+    let st = |m: &HashMap<i32, Datum>, id| {
         m.get(&id)
             .and_then(|d| prim_to_sv(Some(d.data_type()), d.literal()))
     };
     for f in s.as_struct().fields() {
-        let (lo, hi) = (stat(df.lower_bounds(), f.id), stat(df.upper_bounds(), f.id));
-        let (ns, vcs) = (
-            df.null_value_counts().get(&f.id).copied(),
-            df.value_counts(),
-        );
-        let vs = vcs.get(&f.id).copied().unwrap_or(df.record_count());
+        let (lo, hi) = (st(df.lower_bounds(), f.id), st(df.upper_bounds(), f.id));
+        let ns = df.null_value_counts().get(&f.id).copied();
+        let vs = df
+            .value_counts()
+            .get(&f.id)
+            .copied()
+            .unwrap_or(df.record_count());
         let all_n = ns.is_some_and(|n| vs > 0 && n >= vs);
         let fp = matches!(*f.field_type, Type::Primitive(PT::Float | PT::Double));
         let nan = fp && df.nan_value_counts().get(&f.id).is_none_or(|&n| n > 0);
@@ -752,37 +799,29 @@ pub fn data_file_may_match(
             map.insert(f.name.clone(), b);
         }
     }
-    let parts = spec
+    for (pf, pv) in sp
         .into_iter()
-        .flat_map(|sp| sp.fields().iter().zip(df.partition().fields()));
-    for (pf, pv) in parts {
-        let Some(src) = (!matches!(pf.transform, Tr::Void))
-            .then(|| s.field_by_id(pf.source_id))
-            .flatten()
-        else {
+        .flat_map(|p| p.fields().iter().zip(df.partition().fields()))
+    {
+        let Some((name, pt)) = part_src(pf, s) else {
             continue;
         };
-        let pt = match pf.transform.result_type(&src.field_type).ok() {
-            Some(Type::Primitive(p)) => Some(p),
-            _ => None,
-        };
         let v = pv.as_ref().and_then(|l| match l {
-            Literal::Primitive(p) => prim_to_sv(pt.as_ref(), p),
+            Literal::Primitive(p) => prim_to_sv(Some(&pt), p),
             _ => None,
         });
         let nan = v.as_ref().is_some_and(is_nan_sv);
-        if matches!(pf.transform, Tr::Identity) || !map.contains_key(&src.name) {
+        if matches!(pf.transform, Tr::Identity) || !map.contains_key(name) {
             let b = Bounds(v.clone(), v, pv.is_none(), pv.is_none(), nan, pf.transform);
-            map.insert(src.name.clone(), b);
+            map.insert(name.to_owned(), b);
         }
     }
     fs.iter().all(|f| eval_expr(f, &map))
 }
 fn col_of(e: &Expr) -> Option<&str> {
-    if let Expr::Column(c) = e {
-        Some(c.name())
-    } else {
-        None
+    match e {
+        Expr::Column(c) => Some(c.name()),
+        _ => None,
     }
 }
 fn lit_of(e: &Expr) -> Option<SV> {
@@ -836,10 +875,9 @@ fn is_nan_sv(v: &SV) -> bool {
         || matches!(v, SV::Float64(Some(x)) if x.is_nan())
 }
 fn eval_cmp(col: &str, op: Op, raw: &SV, map: &BMap) -> bool {
-    if !matches!(
-        op,
-        Op::Eq | Op::NotEq | Op::Lt | Op::LtEq | Op::Gt | Op::GtEq
-    ) {
+    use Op::{Eq, Gt, GtEq, Lt, LtEq, NotEq};
+    use Ordering as O;
+    if !matches!(op, Eq | NotEq | Lt | LtEq | Gt | GtEq) {
         return true;
     }
     let Some(b) = map.get(col) else { return true };
@@ -847,7 +885,7 @@ fn eval_cmp(col: &str, op: Op, raw: &SV, map: &BMap) -> bool {
         return false;
     }
     if is_nan_sv(raw) {
-        return op != Op::Eq || b.4;
+        return op != Eq || b.4;
     }
     let Some(lit) = project_lit(raw, b.5) else {
         return true;
@@ -855,9 +893,9 @@ fn eval_cmp(col: &str, op: Op, raw: &SV, map: &BMap) -> bool {
     let (op, rel) = match b.5 {
         Tr::Identity => (op, false),
         Tr::Year | Tr::Month | Tr::Day | Tr::Truncate(_) => match op {
-            Op::Lt => (Op::LtEq, true),
-            Op::Gt => (Op::GtEq, true),
-            Op::NotEq => return true,
+            Lt => (LtEq, true),
+            Gt => (GtEq, true),
+            NotEq => return true,
             o => (o, false),
         },
         _ => return true,
@@ -865,14 +903,12 @@ fn eval_cmp(col: &str, op: Op, raw: &SV, map: &BMap) -> bool {
     let clo = b.0.as_ref().and_then(|lo| cmp_sv(&lit, lo));
     let chi = b.1.as_ref().and_then(|hi| cmp_sv(&lit, hi));
     match op {
-        Op::Eq => clo != Some(Ordering::Less) && chi != Some(Ordering::Greater),
-        Op::NotEq if !rel => {
-            clo != Some(Ordering::Equal) || chi != Some(Ordering::Equal) || b.2 || b.4
-        }
-        Op::Lt => clo.is_none_or(|c| c == Ordering::Greater),
-        Op::LtEq => clo != Some(Ordering::Less),
-        Op::Gt => b.4 || chi.is_none_or(|c| c == Ordering::Less),
-        Op::GtEq => b.4 || chi != Some(Ordering::Greater),
+        Eq => clo != Some(O::Less) && chi != Some(O::Greater),
+        NotEq if !rel => clo != Some(O::Equal) || chi != Some(O::Equal) || b.2 || b.4,
+        Lt => clo.is_none_or(|c| c == O::Greater),
+        LtEq => clo != Some(O::Less),
+        Gt => b.4 || chi.is_none_or(|c| c == O::Less),
+        GtEq => b.4 || chi != Some(O::Greater),
         _ => true,
     }
 }

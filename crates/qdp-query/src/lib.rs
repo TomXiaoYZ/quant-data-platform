@@ -89,18 +89,20 @@ impl QueryEngineConfig {
         }
     }
 }
+type Res<T> = Result<T, QueryError>;
+type Plan = Arc<dyn ExecutionPlan>;
+type BatchStream = SendableRecordBatchStream;
+type Cache = Arc<MetadataCache>;
+type Resv = ObjectStoreResolver;
+type Ctx = SessionContext;
+type Tok = Option<CancellationToken>;
 /// Long-lived process query engine sharing `FairSpillPool`, disk manager, and L1 metadata cache.
 #[derive(Debug, Clone)]
-pub struct QueryEngine(
-    QueryEngineConfig,
-    Arc<RuntimeEnv>,
-    ObjectStoreResolver,
-    Arc<MetadataCache>,
-);
+pub struct QueryEngine(QueryEngineConfig, Arc<RuntimeEnv>, Resv, Cache);
 impl QueryEngine {
-    pub fn try_new(cfg: QueryEngineConfig, res: ObjectStoreResolver) -> Result<Self, QueryError> {
-        let dm = DiskManagerBuilder::default()
-            .with_mode(DiskManagerMode::Directories(vec![cfg.spill_dir.clone()]));
+    pub fn try_new(cfg: QueryEngineConfig, res: ObjectStoreResolver) -> Res<Self> {
+        let dirs = DiskManagerMode::Directories(vec![cfg.spill_dir.clone()]);
+        let dm = DiskManagerBuilder::default().with_mode(dirs);
         let pool = Arc::new(FairSpillPool::new(cfg.memory_limit_bytes));
         let rt = RuntimeEnvBuilder::new()
             .with_memory_pool(pool)
@@ -116,21 +118,17 @@ impl QueryEngine {
         self.3.metrics().snapshot()
     }
     pub fn new_session(&self) -> SessionContext {
-        let (mem, parts) = (self.0.memory_limit_bytes, self.0.target_partitions.max(1));
-        let bs = self
-            .0
-            .batch_size
-            .min(if mem <= 128 << 20 { 1_024 } else { usize::MAX });
+        let (mem, p) = (self.0.memory_limit_bytes, self.0.target_partitions.max(1));
+        let cap = if mem <= 128 << 20 { 1_024 } else { usize::MAX };
+        let bs = self.0.batch_size.min(cap);
         let mut cfg = SessionConfig::new()
             .with_batch_size(bs)
-            .with_target_partitions(parts);
+            .with_target_partitions(p);
         let ex = &mut cfg.options_mut().execution;
-        ex.sort_spill_reservation_bytes = (mem / (parts * 32)).clamp(256 << 10, 10 << 20);
-        ex.parquet.pushdown_filters = true;
-        ex.parquet.reorder_filters = true;
-        ex.parquet.enable_page_index = true;
-        ex.parquet.pruning = true;
-        ex.parquet.bloom_filter_on_read = true;
+        ex.sort_spill_reservation_bytes = (mem / (p * 32)).clamp(256 << 10, 10 << 20);
+        let pq = &mut ex.parquet;
+        (pq.pushdown_filters, pq.reorder_filters) = (true, true);
+        (pq.enable_page_index, pq.pruning, pq.bloom_filter_on_read) = (true, true, true);
         let st = SessionStateBuilder::new()
             .with_default_features()
             .with_config(cfg)
@@ -146,31 +144,31 @@ impl QueryEngine {
         fqn: impl Into<String>,
         loc: &str,
         sel: &SnapshotSelector,
-    ) -> Result<Arc<IcebergTableProvider>, QueryError> {
+    ) -> Res<Arc<IcebergTableProvider>> {
         let p = |b: &[u8]| {
             let m: TableMetadata = serde_json::from_slice(b)?;
             let sz = (b.len() * 2).max(m.snapshots().len() * 512);
             Ok((m, sz))
         };
-        let meta = load_cached(&self.2, &self.3, "tm", loc, p).await?;
-        let (r, c) = (self.2.clone(), Arc::clone(&self.3));
-        let tp = IcebergTableProvider::try_new(fqn, loc, meta, sel, r, c)?;
+        let meta = load_cached((&self.2, &self.3), ("tm", loc), p).await?;
+        let tp = IcebergTableProvider::try_new(
+            fqn,
+            loc,
+            meta,
+            sel,
+            self.2.clone(),
+            Arc::clone(&self.3),
+        )?;
         Ok(Arc::new(tp))
     }
     pub fn embedded_backend(&self) -> EmbeddedBackend {
-        let n = self.0.target_partitions.max(1);
-        EmbeddedBackend(
+        let (t, n) = (
             self.new_session().task_ctx(),
-            self.2.clone(),
-            Arc::clone(&self.3),
-            n,
-        )
+            self.0.target_partitions.max(1),
+        );
+        EmbeddedBackend(t, self.2.clone(), Arc::clone(&self.3), n)
     }
-    pub fn optimize_physical_plan(
-        &self,
-        ctx: &SessionContext,
-        mut plan: Arc<dyn ExecutionPlan>,
-    ) -> Result<Arc<dyn ExecutionPlan>, QueryError> {
+    pub fn optimize_physical_plan(&self, ctx: &Ctx, mut plan: Plan) -> Res<Plan> {
         let st = ctx.state();
         for rule in st.physical_optimizers() {
             plan = rule.optimize(plan, st.config_options())?;
@@ -178,12 +176,7 @@ impl QueryEngine {
         Ok(plan)
     }
     #[instrument(name = "qdp.query.execute", skip(self, ctx, cancel))]
-    pub async fn execute_sql(
-        &self,
-        ctx: &SessionContext,
-        sql: &str,
-        cancel: Option<CancellationToken>,
-    ) -> Result<SendableRecordBatchStream, QueryError> {
+    pub async fn execute_sql(&self, ctx: &Ctx, sql: &str, cancel: Tok) -> Res<BatchStream> {
         validate_read_only_sql(sql)?;
         let tok = cancel.unwrap_or_default();
         let fut = async { ctx.sql(sql).await?.create_physical_plan().await };
@@ -194,15 +187,9 @@ impl QueryEngine {
         };
         self.execute_plan(ctx, plan, Some(tok))
     }
-    pub fn execute_plan(
-        &self,
-        ctx: &SessionContext,
-        plan: Arc<dyn ExecutionPlan>,
-        cancel: Option<CancellationToken>,
-    ) -> Result<SendableRecordBatchStream, QueryError> {
+    pub fn execute_plan(&self, ctx: &Ctx, plan: Plan, cancel: Tok) -> Res<BatchStream> {
         let inner = execute_stream(plan, ctx.task_ctx())?;
-        let schema = inner.schema();
-        let deadline = Instant::now() + self.0.query_timeout;
+        let (schema, deadline) = (inner.schema(), Instant::now() + self.0.query_timeout);
         let tok = cancel.unwrap_or_default();
         let guarded = futures::stream::try_unfold((inner, tok), move |(mut st, tok)| async move {
             let item = tokio::select! {
@@ -224,14 +211,12 @@ pub mod sql_guard {
     /// External SQL boundary: admits one read-only `SELECT`/`WITH ... SELECT` (or `EXPLAIN`).
     pub fn validate_read_only_sql(sql: &str) -> Result<(), QueryError> {
         let s = sql.trim();
-        if s.is_empty() {
-            return Err(Ro("empty SQL".into()));
-        }
-        let stmts = DFParser::parse_sql(s).map_err(|e| InvalidSql(e.to_string()))?;
-        if stmts.len() != 1 {
+        let stmts = (!s.is_empty())
+            .then(|| DFParser::parse_sql(s).map_err(|e| InvalidSql(e.to_string())))
+            .ok_or_else(|| Ro("empty SQL".into()))??;
+        let [mut cur] = stmts.iter().collect::<Vec<_>>()[..] else {
             return Err(Ro(format!("got {} statements", stmts.len())));
-        }
-        let mut cur = &stmts[0];
+        };
         while let DFStmt::Explain(ex) = cur {
             cur = &ex.statement;
         }
@@ -248,9 +233,10 @@ pub mod sql_guard {
         }
     }
     fn check_q(q: &Query) -> Result<(), QueryError> {
-        for cte in q.with.iter().flat_map(|w| &w.cte_tables) {
-            check_q(&cte.query)?;
-        }
+        q.with
+            .iter()
+            .flat_map(|w| &w.cte_tables)
+            .try_for_each(|c| check_q(&c.query))?;
         check_set(&q.body)
     }
     fn check_set(body: &SetExpr) -> Result<(), QueryError> {

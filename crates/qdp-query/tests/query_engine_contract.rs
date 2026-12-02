@@ -5,21 +5,23 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, Date32Array, Decimal128Array, Float64Array, Int64Array, RecordBatch, StringArray,
-    TimestampMicrosecondArray,
+    StructArray, TimestampMicrosecondArray,
 };
 use arrow::compute::concat_batches;
-use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
+use arrow::datatypes::{DataType, Field, Fields, Schema as ArrowSchema, TimeUnit};
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use chrono::{Datelike, NaiveDate, TimeZone, Utc};
 use datafusion::catalog::TableProvider;
 use datafusion::common::ScalarValue;
 use datafusion::datasource::MemTable;
+use datafusion::logical_expr::{col as df_col, lit as df_lit};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion::physical_plan::{ExecutionPlan, displayable};
 use futures::TryStreamExt;
 use iceberg::spec::{
-    Datum, NestedField, PrimitiveType, Schema, SortOrder, TableMetadata, Transform, Type,
+    Datum, FieldSummary, ManifestContentType, ManifestFile, NestedField, PartitionSpec,
+    PrimitiveType, Schema, SortOrder, StructType, TableMetadata, Transform, Type,
 };
 use qdp_catalog::{AccessClass, CatalogStore, ObjectStoreResolver, TableOwner};
 use qdp_core::LicenseClass;
@@ -30,7 +32,7 @@ use qdp_lake::{
 use qdp_query::{
     AsofJoinConfig, AsofSortMergeExec, CacheConfig, ExecutionBackend, FieldIdExprAdapterFactory,
     MetadataCache, QueryEngine, QueryEngineConfig, QueryError, ScanTask, SnapshotSelector,
-    cast_decimal_half_up, decode_single_value, validate_read_only_sql,
+    cast_decimal_half_up, decode_single_value, manifest_may_match, validate_read_only_sql,
 };
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -398,14 +400,106 @@ async fn three_level_pruning_and_l1_cache_hit_ratio_meet_slo() {
             .to_string()
             .contains("NULL")
     );
-
-    let small = MetadataCache::new(
-        CacheConfig {
-            max_entries: 2,
-            max_bytes: 1 << 20,
-        },
-        Arc::clone(engine.metrics()),
+    let nf = |n, dt, id| Field::new(n, dt, true).with_metadata(fid_meta(id));
+    let p_bk = Fields::from(vec![
+        nf("price", DataType::Int64, "11"),
+        nf("tag", DataType::Utf8, "13"),
+    ]);
+    let l_bk = Fields::from(vec![
+        nf("price", DataType::Int64, "12"),
+        nf("label", DataType::Utf8, "13"),
+    ]);
+    let ps = Arc::new(ArrowSchema::new(vec![nf(
+        "book",
+        DataType::Struct(p_bk.clone()),
+        "10",
+    )]));
+    let ls = Arc::new(ArrowSchema::new(vec![nf(
+        "book",
+        DataType::Struct(l_bk),
+        "10",
+    )]));
+    let cols: Vec<Arc<dyn Array>> = vec![
+        Arc::new(Int64Array::from(vec![999])),
+        Arc::new(StringArray::from(vec!["alpha"])),
+    ];
+    let rb = RecordBatch::try_new(
+        Arc::clone(&ps),
+        vec![Arc::new(
+            StructArray::try_new(p_bk, cols, None).expect("sa"),
+        )],
+    )
+    .expect("rb");
+    let sad = FieldIdExprAdapterFactory.create(ls, ps).expect("sad");
+    let out_arr = sad
+        .rewrite(Arc::new(Column::new("book", 0)))
+        .expect("rw")
+        .evaluate(&rb)
+        .expect("ev")
+        .into_array(1)
+        .expect("a");
+    let out_sa = out_arr.as_any().downcast_ref::<StructArray>().expect("sa");
+    assert!(out_sa.column(0).is_null(0));
+    assert_eq!(
+        out_sa
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("s")
+            .value(0),
+        "alpha"
     );
+    let rl = |id, n| {
+        Arc::new(NestedField::required(
+            id,
+            n,
+            Type::Primitive(PrimitiveType::Long),
+        ))
+    };
+    let bk_t = Type::Struct(StructType::new(vec![rl(3, "id")]));
+    let bk_f = Arc::new(NestedField::required(2, "book", bk_t));
+    let n_sc = Schema::builder()
+        .with_fields([rl(1, "id"), bk_f])
+        .build()
+        .expect("nsc");
+    let n_sp = PartitionSpec::builder(n_sc.clone())
+        .with_spec_id(0)
+        .add_partition_field("book.id", "book_id", Transform::Identity)
+        .expect("pf")
+        .build()
+        .expect("sp");
+    let b5 = Datum::long(5).to_bytes().expect("b5");
+    let fs5 = FieldSummary {
+        contains_null: false,
+        contains_nan: None,
+        lower_bound: Some(b5.clone()),
+        upper_bound: Some(b5),
+    };
+    let mf = ManifestFile {
+        manifest_path: "file:///tmp/m.avro".into(),
+        manifest_length: 1,
+        partition_spec_id: 0,
+        content: ManifestContentType::Data,
+        sequence_number: 1,
+        min_sequence_number: 1,
+        added_snapshot_id: 1,
+        added_files_count: Some(1),
+        existing_files_count: Some(0),
+        deleted_files_count: Some(0),
+        added_rows_count: Some(1),
+        existing_rows_count: Some(0),
+        deleted_rows_count: Some(0),
+        partitions: Some(vec![fs5]),
+        key_metadata: None,
+        first_row_id: None,
+    };
+    let f7 = [df_col("id").eq(df_lit(7i64))];
+    assert!(manifest_may_match(&mf, &n_sp, &n_sc, &f7));
+    let c_cfg = CacheConfig {
+        max_entries: 2,
+        max_bytes: 1 << 20,
+    };
+    let small = MetadataCache::new(c_cfg, Arc::clone(engine.metrics()));
     let tm = Arc::new(meta);
     for k in ["tm:1", "tm:2", "tm:3"] {
         small.put(k, Arc::clone(&tm), 100);
@@ -475,17 +569,12 @@ async fn asof_sort_merge_exec_matches_window_oracle_and_spills_under_64mb() {
         ],
     )
     .expect("r");
-    ctx.register_table(
-        "trades",
+    let (lt, rt) = (
         Arc::new(MemTable::try_new(ls, vec![vec![lb]]).expect("l")),
-    )
-    .expect("reg");
-    ctx.register_table(
-        "quotes",
         Arc::new(MemTable::try_new(rs, vec![vec![rb]]).expect("r")),
-    )
-    .expect("reg");
-
+    );
+    ctx.register_table("trades", lt).expect("reg");
+    ctx.register_table("quotes", rt).expect("reg");
     let lp = ctx
         .table("trades")
         .await
@@ -502,12 +591,8 @@ async fn asof_sort_merge_exec_matches_window_oracle_and_spills_under_64mb() {
         .expect("rp");
     let mut acfg = AsofJoinConfig::new(vec!["symbol".into()], "event_time", "quote_time");
     acfg.right_tie_breakers = vec!["seq".into()];
-    let opt = engine
-        .optimize_physical_plan(
-            &ctx,
-            Arc::new(AsofSortMergeExec::try_new(lp, rp, acfg).expect("asof")),
-        )
-        .expect("opt");
+    let p = Arc::new(AsofSortMergeExec::try_new(lp, rp, acfg).expect("asof"));
+    let opt = engine.optimize_physical_plan(&ctx, p).expect("opt");
     assert!(
         displayable(opt.as_ref())
             .indent(true)
@@ -530,43 +615,38 @@ async fn asof_sort_merge_exec_matches_window_oracle_and_spills_under_64mb() {
     assert_eq!(rows_hash(&got), rows_hash(&oracle));
 
     // Delayed available_at retention & distinct right batches sharing column-0 Arc.
-    let dls = Arc::new(ArrowSchema::new(vec![
-        Field::new("sym", DataType::Utf8, false),
-        Field::new("ts", DataType::Int64, false),
-    ]));
+    let f64i = |n: &str| Field::new(n, DataType::Int64, false);
+    let fstr = |n: &str| Field::new(n, DataType::Utf8, false);
+    let i64a = |v: Vec<i64>| Arc::new(Int64Array::from(v)) as Arc<dyn Array>;
+    let dls = Arc::new(ArrowSchema::new(vec![fstr("sym"), f64i("ts")]));
     let drs = Arc::new(ArrowSchema::new(vec![
-        Field::new("sym", DataType::Utf8, false),
-        Field::new("rts", DataType::Int64, false),
-        Field::new("av", DataType::Int64, false),
-        Field::new("val", DataType::Int64, false),
+        fstr("sym"),
+        f64i("rts"),
+        f64i("av"),
+        f64i("val"),
     ]));
-    let shared_sym: Arc<dyn Array> = Arc::new(StringArray::from(vec!["A"]));
+    let sh: Arc<dyn Array> = Arc::new(StringArray::from(vec!["A"]));
     let dlb = RecordBatch::try_new(
         Arc::clone(&dls),
         vec![
             Arc::new(StringArray::from(vec!["A", "A", "A"])),
-            Arc::new(Int64Array::from(vec![10, 20, 30])),
+            i64a(vec![10, 20, 30]),
         ],
     )
     .expect("dl");
     let drb1 = RecordBatch::try_new(
         Arc::clone(&drs),
         vec![
-            Arc::clone(&shared_sym),
-            Arc::new(Int64Array::from(vec![5])),
-            Arc::new(Int64Array::from(vec![15])),
-            Arc::new(Int64Array::from(vec![101])),
+            Arc::clone(&sh),
+            i64a(vec![5]),
+            i64a(vec![15]),
+            i64a(vec![101]),
         ],
     )
     .expect("dr1");
     let drb2 = RecordBatch::try_new(
         Arc::clone(&drs),
-        vec![
-            shared_sym,
-            Arc::new(Int64Array::from(vec![25])),
-            Arc::new(Int64Array::from(vec![25])),
-            Arc::new(Int64Array::from(vec![202])),
-        ],
+        vec![sh, i64a(vec![25]), i64a(vec![25]), i64a(vec![202])],
     )
     .expect("dr2");
     let dctx = engine.new_session();
@@ -574,12 +654,12 @@ async fn asof_sort_merge_exec_matches_window_oracle_and_spills_under_64mb() {
         "dl",
         Arc::new(MemTable::try_new(dls, vec![vec![dlb]]).expect("m")),
     )
-    .expect("reg");
+    .expect("r");
     dctx.register_table(
         "dr",
         Arc::new(MemTable::try_new(drs, vec![vec![drb1, drb2]]).expect("m")),
     )
-    .expect("reg");
+    .expect("r");
     let dlp = dctx
         .table("dl")
         .await
@@ -596,29 +676,23 @@ async fn asof_sort_merge_exec_matches_window_oracle_and_spills_under_64mb() {
         .expect("p");
     let mut dcfg = AsofJoinConfig::new(vec!["sym".into()], "ts", "rts");
     dcfg.right_available_at_col = Some("av".into());
-    let dopt = engine
-        .optimize_physical_plan(
-            &dctx,
-            Arc::new(AsofSortMergeExec::try_new(dlp, drp, dcfg).expect("a")),
-        )
-        .expect("opt");
+    let plan = Arc::new(AsofSortMergeExec::try_new(dlp, drp, dcfg).expect("a"));
+    let dopt = engine.optimize_physical_plan(&dctx, plan).expect("opt");
     let dgot: Vec<RecordBatch> = engine
         .execute_plan(&dctx, dopt, None)
         .expect("e")
         .try_collect()
         .await
         .expect("c");
-    let vals: Vec<Option<i64>> = dgot
-        .iter()
-        .flat_map(|b| {
+    let mut vals = Vec::new();
+    for b in &dgot {
+        vals.extend(
             b.column(5)
                 .as_any()
                 .downcast_ref::<Int64Array>()
-                .expect("i64")
-                .iter()
-                .collect::<Vec<_>>()
-        })
-        .collect();
+                .expect("i64"),
+        );
+    }
     assert_eq!(vals, vec![None, Some(101), Some(202)]);
 
     // 64 MiB FairSpillPool spill + > 10,000 rows streaming with zero truncation & zero OOM.
@@ -867,49 +941,44 @@ async fn sql_guard_and_half_up_ny_calendar_udfs_contract() {
     let exps: Vec<i128> = (-100..=100)
         .map(|k| i128::from(k) * 100 + if k >= 0 { 1 } else { -1 })
         .collect();
-    let vb = RecordBatch::try_new(
-        Arc::new(ArrowSchema::new(vec![Field::new(
-            "v",
-            DataType::Float64,
-            false,
-        )])),
-        vec![Arc::new(Float64Array::from(vals))],
-    )
-    .expect("vb");
-    ctx.register_table(
-        "mid",
-        Arc::new(MemTable::try_new(vb.schema(), vec![vec![vb]]).expect("mt")),
-    )
-    .expect("reg");
+    let vs = Arc::new(ArrowSchema::new(vec![Field::new(
+        "v",
+        DataType::Float64,
+        false,
+    )]));
+    let vb = RecordBatch::try_new(vs, vec![Arc::new(Float64Array::from(vals))]).expect("vb");
+    let mt = Arc::new(MemTable::try_new(vb.schema(), vec![vec![vb]]).expect("mt"));
+    ctx.register_table("mid", mt).expect("reg");
     let out = run_sql(
         &engine,
         &ctx,
         "SELECT qdp_cast_decimal_half_up(v, 18, 2) FROM mid",
     )
     .await;
-    let got: Vec<i128> = out
-        .iter()
-        .flat_map(|b| {
+    let mut got = Vec::new();
+    for b in &out {
+        got.extend(
             b.column(0)
                 .as_any()
                 .downcast_ref::<Decimal128Array>()
                 .expect("d")
                 .iter()
-                .flatten()
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    assert_eq!(got, exps);
-    for r in [
-        cast_decimal_half_up(1.0, 0, 0),
-        cast_decimal_half_up(1.0, 39, 2),
-        cast_decimal_half_up(1.0, 10, -1),
-        cast_decimal_half_up(f64::NAN, 18, 2),
-        cast_decimal_half_up(999.99, 4, 2),
-    ] {
-        assert!(matches!(r, Err(QueryError::InvalidDecimal(_))));
+                .flatten(),
+        );
     }
-
+    assert_eq!(got, exps);
+    for (v, p, s) in [
+        (1.0, 0, 0),
+        (1.0, 39, 2),
+        (1.0, 10, -1),
+        (f64::NAN, 18, 2),
+        (999.99, 4, 2),
+    ] {
+        assert!(matches!(
+            cast_decimal_half_up(v, p, s),
+            Err(QueryError::InvalidDecimal(_))
+        ));
+    }
     let utc = |y, m, d, hh, mm, ss| {
         Utc.with_ymd_and_hms(y, m, d, hh, mm, ss)
             .single()
@@ -926,35 +995,24 @@ async fn sql_guard_and_half_up_ny_calendar_udfs_contract() {
         (utc(2025, 7, 3, 17, 0, 1), d32(2025, 7, 7)),
         (utc(2025, 1, 9, 15, 0, 0), d32(2025, 1, 10)),
     ];
-    let tb = RecordBatch::try_new(
-        Arc::new(ArrowSchema::new(vec![Field::new(
-            "ts",
-            DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
-            false,
-        )])),
-        vec![Arc::new(
-            TimestampMicrosecondArray::from_iter_values(cases.iter().map(|c| c.0))
-                .with_timezone("+00:00"),
-        )],
-    )
-    .expect("tb");
-    ctx.register_table(
-        "cal",
-        Arc::new(MemTable::try_new(tb.schema(), vec![vec![tb]]).expect("mt")),
-    )
-    .expect("reg");
+    let t_dt = DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()));
+    let ts_a = TimestampMicrosecondArray::from_iter_values(cases.iter().map(|c| c.0))
+        .with_timezone("+00:00");
+    let ts_s = Arc::new(ArrowSchema::new(vec![Field::new("ts", t_dt, false)]));
+    let tb = RecordBatch::try_new(ts_s, vec![Arc::new(ts_a)]).expect("tb");
+    let cmt = Arc::new(MemTable::try_new(tb.schema(), vec![vec![tb]]).expect("mt"));
+    ctx.register_table("cal", cmt).expect("reg");
     let cout = run_sql(&engine, &ctx, "SELECT qdp_ny_trading_day(ts) FROM cal").await;
-    let gdays: Vec<i32> = cout
-        .iter()
-        .flat_map(|b| {
+    let mut gdays = Vec::new();
+    for b in &cout {
+        gdays.extend(
             b.column(0)
                 .as_any()
                 .downcast_ref::<Date32Array>()
                 .expect("d")
                 .iter()
-                .flatten()
-                .collect::<Vec<_>>()
-        })
-        .collect();
+                .flatten(),
+        );
+    }
     assert_eq!(gdays, cases.iter().map(|c| c.1).collect::<Vec<_>>());
 }

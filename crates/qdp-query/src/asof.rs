@@ -9,8 +9,7 @@ use datafusion::execution::{SendableRecordBatchStream as BatchStream, TaskContex
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, CastExpr, col};
 use datafusion::physical_expr::{
-    EquivalenceProperties, LexRequirement, OrderingRequirements, PhysicalExpr,
-    PhysicalSortRequirement,
+    EquivalenceProperties, LexRequirement, OrderingRequirements, PhysicalSortRequirement,
 };
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -24,14 +23,8 @@ use std::{fmt, sync::Arc};
 use tokio::sync::mpsc;
 type Plan = Arc<dyn ExecutionPlan>;
 type TsVec = Vec<Option<i128>>;
-type RCur = (
-    RecordBatch,
-    Option<Rows>,
-    TsVec,
-    Option<TsVec>,
-    Option<Rows>,
-    usize,
-);
+type ORows = Option<Rows>;
+type RCur = (RecordBatch, ORows, TsVec, Option<TsVec>, ORows, usize);
 type BestRow = (Vec<u8>, i128, Vec<u8>, u64, RecordBatch);
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
@@ -81,22 +74,18 @@ impl AsofSortMergeExec {
         if matches!(ldt, DataType::Timestamp(_, _)) != matches!(rdt, DataType::Timestamp(_, _)) {
             return exec_err!("mismatched ASOF timestamp families: {ldt} vs {rdt}");
         }
-        let mut fields: Vec<Field> = ls.fields().iter().map(|f| f.as_ref().clone()).collect();
-        for rf in rs.fields() {
-            fields.push(Field::new(
-                format!("right_{}", rf.name()),
-                rf.data_type().clone(),
-                true,
-            ));
+        let mut fs: Vec<Field> = ls.fields().iter().map(|f| f.as_ref().clone()).collect();
+        for f in rs.fields() {
+            let n = format!("right_{}", f.name());
+            fs.push(Field::new(n, f.data_type().clone(), true));
         }
-        let eq = EquivalenceProperties::new(Arc::new(Schema::new(fields)));
+        let eq = EquivalenceProperties::new(Arc::new(Schema::new(fs)));
         let part = left.output_partitioning().clone();
         let p = PlanProperties::new(eq, part, EmissionType::Incremental, Boundedness::Bounded);
         Ok(Self(left, right, cfg, Arc::new(p)))
     }
     fn req(&self, s: &SchemaRef, ts: &str, right: bool) -> Option<OrderingRequirements> {
-        let asc = Some(SortOptions::new(false, false));
-        let req = |e| PhysicalSortRequirement::new(e, asc);
+        let req = |e| PhysicalSortRequirement::new(e, Some(SortOptions::new(false, false)));
         let mut r = Vec::new();
         for c in &self.2.partition_keys {
             r.push(req(col(c, s).ok()?));
@@ -112,13 +101,10 @@ impl AsofSortMergeExec {
                 ave = Arc::new(CastExpr::new(ave, ns.clone(), None));
                 rse = Arc::new(CastExpr::new(rse, ns, None));
             }
-            let cmp = Arc::new(BinaryExpr::new(
-                Arc::clone(&ave),
-                Operator::Gt,
-                Arc::clone(&rse),
-            ));
+            let (a, b) = (Arc::clone(&ave), Arc::clone(&rse));
+            let cmp = Arc::new(BinaryExpr::new(a, Operator::Gt, b));
             let eff = CaseExpr::try_new(None, vec![(cmp, ave)], Some(rse)).ok()?;
-            r.push(req(Arc::new(eff) as Arc<dyn PhysicalExpr>));
+            r.push(req(Arc::new(eff)));
         }
         r.push(req(tse));
         if right {
@@ -177,7 +163,7 @@ impl ExecutionPlan for AsofSortMergeExec {
         let (tx, rx) = mpsc::channel::<DfResult<RecordBatch>>(2);
         let out_t = Arc::clone(&out);
         let guard = AbortOnDrop(tokio::spawn(async move {
-            if let Err(e) = run_merge(ls, rs, cfg, out_t, &tx).await {
+            if let Err(e) = run_merge((ls, rs), cfg, out_t, &tx).await {
                 let _ = tx.send(Err(e)).await;
             }
         }));
@@ -187,58 +173,46 @@ impl ExecutionPlan for AsofSortMergeExec {
         Ok(Box::pin(RecordBatchStreamAdapter::new(out, st)))
     }
 }
+type Tx = mpsc::Sender<DfResult<RecordBatch>>;
+type Pair = (BatchStream, BatchStream);
 async fn run_merge(
-    mut lstream: BatchStream,
-    mut rstream: BatchStream,
+    (mut ls, mut rs): Pair,
     cfg: AsofJoinConfig,
     out: SchemaRef,
-    tx: &mpsc::Sender<DfResult<RecordBatch>>,
+    tx: &Tx,
 ) -> DfResult<()> {
-    let (ls, rs) = (lstream.schema(), rstream.schema());
-    let (mut lk, mut rk, mut sf) = (Vec::new(), Vec::new(), Vec::new());
-    for k in &cfg.partition_keys {
-        let li = ls.index_of(k)?;
-        lk.push(li);
-        rk.push(rs.index_of(k)?);
-        sf.push(SortField::new(ls.field(li).data_type().clone()));
-    }
-    let (mut tk, mut tsf) = (Vec::new(), Vec::new());
-    for c in &cfg.right_tie_breakers {
-        let i = rs.index_of(c)?;
-        tk.push(i);
-        tsf.push(SortField::new(rs.field(i).data_type().clone()));
-    }
-    let (lts_c, rts_c) = (
-        ls.index_of(&cfg.left_ts_col)?,
-        rs.index_of(&cfg.right_ts_col)?,
-    );
-    let rav_c = cfg
-        .right_available_at_col
-        .as_deref()
-        .map(|c| rs.index_of(c))
-        .transpose()?;
-    let sc: i128 = if matches!(ls.field(lts_c).data_type(), DataType::Int64) {
-        1
+    let (lsc, rsc) = (ls.schema(), rs.schema());
+    let (lk, sf) = idx_cols(&lsc, &cfg.partition_keys)?;
+    let (rk, _) = idx_cols(&rsc, &cfg.partition_keys)?;
+    let (tk, tsf) = idx_cols(&rsc, &cfg.right_tie_breakers)?;
+    let lts_c = lsc.index_of(&cfg.left_ts_col)?;
+    let rts_c = rsc.index_of(&cfg.right_ts_col)?;
+    let rav_c = match cfg.right_available_at_col.as_deref() {
+        Some(c) => Some(rsc.index_of(c)?),
+        None => None,
+    };
+    let sc = if matches!(lsc.field(lts_c).data_type(), DataType::Int64) {
+        1i128
     } else {
         1_000
     };
     let (mut conv, mut tconv) = (RowConverter::new(sf)?, RowConverter::new(tsf)?);
     let (mut nulls, mut nf) = (Vec::new(), Vec::new());
-    for f in rs.fields() {
+    for f in rsc.fields() {
         nulls.push(new_null_array(f.data_type(), 1));
         nf.push(f.as_ref().clone().with_nullable(true));
     }
     let null_r = RecordBatch::try_new(Arc::new(Schema::new(nf)), nulls)?;
-    let (mut rcur, mut rdone, mut ord) = (None::<RCur>, false, 0u64);
-    let mut best: Option<BestRow> = None;
-    while let Some(lb) = lstream.try_next().await? {
+    let (mut rcur, mut rdone, mut ord, mut best) = (None::<RCur>, false, 0u64, None::<BestRow>);
+    let cut = cfg.as_of_cutoff_us.map(|c| i128::from(c) * sc);
+    let win = cfg.max_lookback_us.map(|w| i128::from(w) * sc);
+    while let Some(lb) = ls.try_next().await? {
         if lb.num_rows() == 0 {
             continue;
         }
         let lkeys = conv_keys(&mut conv, &lb, &lk)?;
         let lts = extract_ts(lb.column(lts_c))?;
-        let mut refs: Vec<(u64, RecordBatch)> = vec![(0, null_r.clone())];
-        let mut picks = Vec::with_capacity(lb.num_rows());
+        let (mut refs, mut picks) = (vec![(0, null_r.clone())], Vec::with_capacity(lb.num_rows()));
         for (li, &lt_opt) in lts.iter().enumerate() {
             let lkey = lkeys
                 .as_ref()
@@ -247,7 +221,7 @@ async fn run_merge(
             loop {
                 while !rdone && rcur.as_ref().is_none_or(|c| c.5 >= c.0.num_rows()) {
                     rcur = None;
-                    let Some(rb) = rstream.try_next().await? else {
+                    let Some(rb) = rs.try_next().await? else {
                         rdone = true;
                         break;
                     };
@@ -274,7 +248,6 @@ async fn run_merge(
                     break;
                 };
                 let av = rc.3.as_ref().and_then(|v| v[rc.5]);
-                let cut = cfg.as_of_cutoff_us.map(|c| i128::from(c) * sc);
                 if cut.map_or(rts.max(av.unwrap_or(rts)), |_| rts) > lt {
                     break;
                 }
@@ -300,15 +273,9 @@ async fn run_merge(
                     .iter()
                     .map(|c| interleave(&[c.as_ref()], &[(0, row)]))
                     .collect();
-                best = Some((
-                    lkey.clone(),
-                    rts,
-                    tie,
-                    co,
-                    RecordBatch::try_new(rb.schema(), cs?)?,
-                ));
+                let one = RecordBatch::try_new(rb.schema(), cs?)?;
+                best = Some((lkey.clone(), rts, tie, co, one));
             }
-            let win = cfg.max_lookback_us.map(|w| i128::from(w) * sc);
             let pick = match (&best, lt_opt) {
                 (Some((bk, bts, _, bo, rb)), Some(lt))
                     if *bk == lkey
@@ -335,6 +302,17 @@ async fn run_merge(
         }
     }
     Ok(())
+}
+fn idx_cols(s: &SchemaRef, names: &[String]) -> DfResult<(Vec<usize>, Vec<SortField>)> {
+    let idx: Vec<_> = names
+        .iter()
+        .map(|c| s.index_of(c))
+        .collect::<Result<_, _>>()?;
+    let sf = idx
+        .iter()
+        .map(|&i| SortField::new(s.field(i).data_type().clone()))
+        .collect();
+    Ok((idx, sf))
 }
 fn conv_keys(conv: &mut RowConverter, b: &RecordBatch, cols: &[usize]) -> DfResult<Option<Rows>> {
     if cols.is_empty() {
