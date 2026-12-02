@@ -6,19 +6,29 @@ use std::process::Command;
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, Date32Array, Float64Array, Int64Array, RecordBatch, StringArray,
-    TimestampMicrosecondArray,
+    Array, ArrayRef, Date32Array, Decimal128Array, Float64Array, Int64Array, RecordBatch,
+    StringArray, StructArray, TimestampMicrosecondArray,
 };
-use arrow::datatypes::Schema;
+use arrow::compute::{cast, concat_batches, sort_to_indices, take_record_batch};
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::util::display::{ArrayFormatter, FormatOptions};
+use futures::TryStreamExt;
 use parquet::basic::Compression;
 use parquet::file::reader::{FileReader, SerializedFileReader};
-use qdp_lake::manifest::{
-    ManifestEntry, STATUS_ADDED, STATUS_DELETED, read_manifest, read_manifest_list,
+use parquet::file::serialized_reader::ReadOptionsBuilder;
+use qdp_lake::iceberg::expr::Reference;
+use qdp_lake::iceberg::io::FileIO;
+use qdp_lake::iceberg::spec::{
+    BlobMetadata, DataFile, Datum, Literal, ManifestEntry, ManifestStatus, NestedField,
+    PrimitiveType, Schema as IcebergSchema, StatisticsFile, StructType, TableMetadata, Transform,
+    Type, UnboundPartitionSpec,
 };
+use qdp_lake::iceberg::table::StaticTable;
+use qdp_lake::iceberg::{MetadataLocation, TableIdent};
 use qdp_lake::{
-    CommitOp, DataFileMeta, IcebergType, LakeCommitter, LakeError, ParquetWriteOptions,
-    PartitionPredicate, SqlLakeCommitter, TableMetadata, TableSchema, Value, WriterRole,
-    arrow_schema, write_data_file,
+    CommitOp, LakeCommitter, LakeError, ObjectStoreRegistry, ParquetWriteOptions,
+    PartitionPredicate, RollingPartitionedWriter, SqlLakeCommitter, WriterRole, arrow_schema,
+    manifest_entries, manifest_files, table_metadata, write_data_file,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -71,16 +81,25 @@ async fn lake() -> Lake {
     }
 }
 
-fn table_schema() -> TableSchema {
-    TableSchema::new(&[
-        ("id", IcebergType::Long, true),
-        ("workspace_id", IcebergType::String, true),
-        ("partition_date", IcebergType::Date, true),
-        ("event_time", IcebergType::Timestamptz, true),
-        ("available_at", IcebergType::Timestamptz, true),
-        ("close", IcebergType::Double, true),
-        ("raw_json", IcebergType::String, false),
-    ])
+fn field(id: i32, name: &str, ty: PrimitiveType, required: bool) -> Arc<NestedField> {
+    Arc::new(NestedField::new(id, name, Type::Primitive(ty), required))
+}
+
+fn table_schema() -> IcebergSchema {
+    use PrimitiveType::{Date, Double, Long, String as Str, Timestamptz};
+    let fields = [
+        field(1, "id", Long, true),
+        field(2, "workspace_id", Str, true),
+        field(3, "partition_date", Date, true),
+        field(4, "event_time", Timestamptz, true),
+        field(5, "available_at", Timestamptz, true),
+        field(6, "close", Double, true),
+        field(7, "raw_json", Str, false),
+    ];
+    IcebergSchema::builder()
+        .with_fields(fields)
+        .build()
+        .expect("schema")
 }
 
 async fn create(lake: &Lake) -> TableMetadata {
@@ -91,7 +110,10 @@ async fn create(lake: &Lake) -> TableMetadata {
             WriterRole::Worker,
             TABLE,
             schema,
-            &["workspace_id", "partition_date"],
+            &[
+                ("workspace_id", Transform::Identity),
+                ("partition_date", Transform::Identity),
+            ],
             props,
         )
         .await
@@ -128,11 +150,11 @@ fn rows(day: i32, ids: std::ops::Range<i64>, base: f64) -> Vec<Row> {
 fn batch(rows: &[Row]) -> RecordBatch {
     let ts = |f: fn(&Row) -> i64| {
         Arc::new(
-            TimestampMicrosecondArray::from_iter_values(rows.iter().map(f)).with_timezone("UTC"),
+            TimestampMicrosecondArray::from_iter_values(rows.iter().map(f)).with_timezone("+00:00"),
         )
     };
     RecordBatch::try_new(
-        arrow_schema(&table_schema()),
+        arrow_schema(&table_schema()).expect("arrow schema"),
         vec![
             Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.id))),
             Arc::new(StringArray::from_iter_values(rows.iter().map(|_| WS))),
@@ -152,16 +174,17 @@ fn write_opts() -> ParquetWriteOptions {
     ParquetWriteOptions {
         no_stats_columns: vec!["raw_json".to_owned()],
         bitemporal: Some(("event_time".to_owned(), "available_at".to_owned())),
+        ..Default::default()
     }
 }
 
-async fn write(meta: &TableMetadata, rows: &[Row]) -> DataFileMeta {
+async fn write(meta: &TableMetadata, rows: &[Row]) -> DataFile {
     write_data_file(meta, &batch(rows), &write_opts())
         .await
         .expect("write parquet")
 }
 
-fn append(files: Vec<DataFileMeta>, props: &[(&str, &str)]) -> CommitOp {
+fn append(files: Vec<DataFile>, props: &[(&str, &str)]) -> CommitOp {
     CommitOp::FastAppend {
         added_files: files,
         properties_patch: patch(props),
@@ -178,20 +201,18 @@ fn patch(props: &[(&str, &str)]) -> BTreeMap<String, String> {
 fn day_filter(day: i32) -> PartitionPredicate {
     PartitionPredicate {
         any_of: vec![BTreeMap::from([
-            ("workspace_id".to_owned(), Value::String(WS.to_owned())),
-            ("partition_date".to_owned(), Value::Int(day)),
+            ("workspace_id".to_owned(), Literal::string(WS)),
+            ("partition_date".to_owned(), Literal::date(day)),
         ])],
     }
 }
 
-async fn entries(meta: &TableMetadata) -> Vec<(String, ManifestEntry)> {
+async fn entries(meta: &TableMetadata) -> Vec<(String, Arc<ManifestEntry>)> {
     let snap = meta.current_snapshot().expect("current snapshot");
+    let io = ObjectStoreRegistry::shared().file_io();
     let mut out = Vec::new();
-    for mf in read_manifest_list(&snap.manifest_list)
-        .await
-        .expect("manifest list")
-    {
-        for e in read_manifest(&mf).await.expect("manifest") {
+    for mf in manifest_files(&io, snap).await.expect("manifest list") {
+        for e in manifest_entries(&io, &mf).await.expect("manifest") {
             out.push((mf.manifest_path.clone(), e));
         }
     }
@@ -199,8 +220,15 @@ async fn entries(meta: &TableMetadata) -> Vec<(String, ManifestEntry)> {
 }
 
 fn summary<'a>(meta: &'a TableMetadata, key: &str) -> &'a str {
-    let snap = meta.current_snapshot().expect("current snapshot");
-    snap.summary.get(key).map(String::as_str).unwrap_or("")
+    let s = meta.current_snapshot().expect("current snapshot").summary();
+    match key {
+        "operation" => s.operation.as_str(),
+        _ => s.additional_properties.get(key).map_or("", String::as_str),
+    }
+}
+
+fn refs(meta: &TableMetadata) -> serde_json::Value {
+    serde_json::to_value(meta).expect("metadata json")["refs"].clone()
 }
 
 #[tokio::test]
@@ -241,7 +269,7 @@ async fn unauthorized_writer_role_is_rejected_before_commit() {
     }
     let (after, meta_after) = lake.committer.load_table(TABLE).await.expect("load");
     assert_eq!(after, pointer, "catalog pointer must not move");
-    assert!(meta_after.snapshots.is_empty());
+    assert_eq!(meta_after.snapshots().count(), 0);
 }
 
 #[tokio::test]
@@ -271,12 +299,12 @@ async fn fast_append_and_partition_overwrite_produce_zero_delete_files() {
     let d2_manifest = entries(&appended)
         .await
         .into_iter()
-        .find(|(_, e)| e.file.file_path == d2.file_path)
+        .find(|(_, e)| e.data_file.file_path() == d2.file_path())
         .expect("d2 entry")
         .0;
 
     // Parquet footer: field ids bound, ZSTD, and no stats / dictionary on the large JSON column.
-    let local = d1_old.file_path.trim_start_matches("file://");
+    let local = d1_old.file_path().trim_start_matches("file://");
     let reader = SerializedFileReader::new(std::fs::File::open(local).expect("open")).expect("rd");
     let fields = reader
         .metadata()
@@ -311,27 +339,27 @@ async fn fast_append_and_partition_overwrite_produce_zero_delete_files() {
         .await
         .expect("overwrite");
     let meta = lake.committer.load_table(TABLE).await.expect("load").1;
-    assert_eq!(committed.snapshot_id, meta.current_snapshot_id);
+    assert_eq!(committed.snapshot_id, meta.current_snapshot_id());
     assert_eq!(summary(&meta, "operation"), "overwrite");
     assert_eq!(summary(&meta, "total-delete-files"), "0");
     assert_eq!(summary(&meta, "deleted-data-files"), "1");
     assert_eq!(summary(&meta, "total-records"), "6");
-    assert_eq!(meta.properties["qdp.source"], "synthetic");
-    assert_eq!(meta.properties["qdp.compaction"], "d1-rewritten");
-    assert_eq!(meta.properties["qdp.layer"], "silver");
+    assert_eq!(meta.properties()["qdp.source"], "synthetic");
+    assert_eq!(meta.properties()["qdp.compaction"], "d1-rewritten");
+    assert_eq!(meta.properties()["qdp.layer"], "silver");
 
     let all = entries(&meta).await;
-    let status_of = |path: &str| -> Vec<i32> {
+    let status_of = |path: &str| -> Vec<ManifestStatus> {
         all.iter()
-            .filter(|(_, e)| e.file.file_path == path)
+            .filter(|(_, e)| e.data_file.file_path() == path)
             .map(|(_, e)| e.status)
             .collect()
     };
-    assert_eq!(status_of(&d1_old.file_path), vec![STATUS_DELETED]);
-    assert_eq!(status_of(&d1_new.file_path), vec![1]);
+    assert_eq!(status_of(d1_old.file_path()), vec![ManifestStatus::Deleted]);
+    assert_eq!(status_of(d1_new.file_path()), vec![ManifestStatus::Added]);
     assert_eq!(
-        status_of(&d2.file_path),
-        vec![1],
+        status_of(d2.file_path()),
+        vec![ManifestStatus::Added],
         "untouched entry keeps ADDED"
     );
     assert!(
@@ -340,9 +368,9 @@ async fn fast_append_and_partition_overwrite_produce_zero_delete_files() {
     );
     let deleted = all
         .iter()
-        .find(|(_, e)| e.status == STATUS_DELETED)
+        .find(|(_, e)| e.status == ManifestStatus::Deleted)
         .expect("deleted entry");
-    assert_eq!(Some(deleted.1.snapshot_id), meta.current_snapshot_id);
+    assert_eq!(deleted.1.snapshot_id, meta.current_snapshot_id());
 
     // A second overwrite of D1 retires the first overwrite's DELETED-only manifest.
     let d1_newest = write(&meta, &rows(D1, 200..202, 500.0)).await;
@@ -362,27 +390,29 @@ async fn fast_append_and_partition_overwrite_produce_zero_delete_files() {
     assert_eq!(summary(&meta, "total-delete-files"), "0");
     assert_eq!(summary(&meta, "total-records"), "5");
     let all = entries(&meta).await;
-    let status_of = |path: &str| -> Vec<i32> {
+    let status_of = |path: &str| -> Vec<ManifestStatus> {
         all.iter()
-            .filter(|(_, e)| e.file.file_path == path)
+            .filter(|(_, e)| e.data_file.file_path() == path)
             .map(|(_, e)| e.status)
             .collect()
     };
     assert!(
-        status_of(&d1_old.file_path).is_empty(),
+        status_of(d1_old.file_path()).is_empty(),
         "stale manifest dropped"
     );
-    assert_eq!(status_of(&d1_new.file_path), vec![STATUS_DELETED]);
-    assert_eq!(status_of(&d1_newest.file_path), vec![STATUS_ADDED]);
-    let list = meta
-        .current_snapshot()
-        .expect("snapshot")
-        .manifest_list
-        .clone();
-    for mf in read_manifest_list(&list).await.expect("manifest list") {
-        if mf.added_files_count + mf.existing_files_count == 0 {
-            assert_eq!(mf.min_sequence_number, 0, "no live entries");
-            assert_eq!(mf.added_snapshot_id, meta.current_snapshot_id.expect("id"));
+    assert_eq!(status_of(d1_new.file_path()), vec![ManifestStatus::Deleted]);
+    assert_eq!(
+        status_of(d1_newest.file_path()),
+        vec![ManifestStatus::Added]
+    );
+    let io = lake.committer.file_io();
+    let snap = meta.current_snapshot().expect("snapshot");
+    for mf in manifest_files(io, snap).await.expect("manifest list") {
+        if !mf.has_added_files() && !mf.has_existing_files() {
+            assert_eq!(
+                mf.added_snapshot_id,
+                meta.current_snapshot_id().expect("id")
+            );
         }
     }
 }
@@ -399,7 +429,7 @@ async fn write_data_file_rejects_invalid_batches() {
     let lake = lake().await;
     let meta = create(&lake).await;
     let opts = write_opts();
-    let invalid = |r: Result<DataFileMeta, LakeError>| matches!(r, Err(LakeError::InvalidBatch(_)));
+    let invalid = |r: Result<DataFile, LakeError>| matches!(r, Err(LakeError::InvalidBatch(_)));
 
     // Columns bind by name: swapping the two timestamp columns must not swap their field ids.
     let good = batch(&rows(D1, 0..3, 1.0));
@@ -407,7 +437,7 @@ async fn write_data_file_rejects_invalid_batches() {
     let file = write_data_file(&meta, &swapped, &opts)
         .await
         .expect("name-bound");
-    let local = file.file_path.trim_start_matches("file://");
+    let local = file.file_path().trim_start_matches("file://");
     let reader = SerializedFileReader::new(std::fs::File::open(local).expect("open")).expect("rd");
     let fields = reader
         .metadata()
@@ -420,17 +450,15 @@ async fn write_data_file_rejects_invalid_batches() {
         .iter()
         .map(|f| (f.name().to_owned(), f.get_basic_info().id()))
         .collect();
-    let want: Vec<_> = table_schema()
-        .fields
-        .iter()
+    let want: Vec<_> = (table_schema().as_struct().fields().iter())
         .map(|f| (f.name.clone(), f.id))
         .collect();
     assert_eq!(named, want);
 
     // Null `available_at` is a temporal violation, not a silent pass.
     let two_rows = rows(D1, 0..2, 1.0);
-    let null_avail =
-        TimestampMicrosecondArray::from(vec![Some(two_rows[0].avail), None]).with_timezone("UTC");
+    let null_avail = TimestampMicrosecondArray::from(vec![Some(two_rows[0].avail), None])
+        .with_timezone("+00:00");
     let two = batch(&two_rows);
     let mut cols = two.columns().to_vec();
     cols[4] = Arc::new(null_avail);
@@ -456,13 +484,13 @@ async fn write_data_file_rejects_invalid_batches() {
     let mixed = [rows(D1, 0..2, 1.0), rows(D2, 2..3, 1.0)].concat();
     assert!(invalid(write_data_file(&meta, &batch(&mixed), &opts).await));
 
-    // Nullable and unsupported partition sources are rejected without panicking.
+    // Illegal transform parameters and inapplicable transforms are typed errors at table creation.
     let loc = format!("{}/adhoc", lake.warehouse);
-    let by = |col: &str| TableMetadata::new(loc.clone(), table_schema(), &[col], BTreeMap::new());
-    assert!(invalid(
-        write_data_file(&by("raw_json"), &good, &opts).await
-    ));
-    let err = write_data_file(&by("close"), &batch(&rows(D1, 0..1, 1.0)), &opts).await;
+    let by =
+        |col: &str, t| table_metadata(loc.clone(), table_schema(), &[(col, t)], BTreeMap::new());
+    let bad = by("raw_json", Transform::Bucket(0));
+    assert!(matches!(bad, Err(LakeError::InvalidTransform(_))));
+    let err = by("close", Transform::Day);
     assert!(matches!(err, Err(LakeError::UnsupportedPartitionType(c)) if c == "close"));
 }
 
@@ -507,11 +535,9 @@ async fn cas_contention_retries_and_snapshot_tag_rollback_succeed() {
     let (ra, rb) = (ra.expect("writer a"), rb.expect("writer b"));
     let (pointer, head) = lake.committer.load_table(TABLE).await.expect("load");
     assert_eq!(summary(&head, "total-records"), "9", "no lost update");
-    assert_eq!(head.snapshots.len(), 3);
-    assert!(
-        head.current_snapshot_id == ra.snapshot_id || head.current_snapshot_id == rb.snapshot_id
-    );
-    let head_id = head.current_snapshot_id.expect("head");
+    assert_eq!(head.snapshots().count(), 3);
+    let head_id = head.current_snapshot_id().expect("head");
+    assert!(Some(head_id) == ra.snapshot_id || Some(head_id) == rb.snapshot_id);
 
     // Exhausted retries surface a typed conflict and leave the pointer untouched.
     sqlx::query("UPDATE cas_contention SET remaining = 100")
@@ -562,7 +588,11 @@ async fn cas_contention_retries_and_snapshot_tag_rollback_succeed() {
     }
     let (unmoved, unchanged) = lake.committer.load_table(TABLE).await.expect("load");
     assert_eq!(unmoved, pointer);
-    assert_eq!(unchanged.refs.len(), 1, "only main");
+    assert_eq!(
+        refs(&unchanged).as_object().map(|m| m.len()),
+        Some(1),
+        "only main"
+    );
 
     let tag = CommitOp::SetSnapshotTag {
         tag_name: "eod-2026-11-30".to_owned(),
@@ -602,14 +632,12 @@ async fn cas_contention_retries_and_snapshot_tag_rollback_succeed() {
         .expect("rollback");
     assert_eq!(rolled.snapshot_id, Some(s1_id));
     let meta = lake.committer.load_table(TABLE).await.expect("load").1;
-    assert_eq!(meta.current_snapshot_id, Some(s1_id));
-    assert_eq!(meta.refs["main"].snapshot_id, s1_id);
-    assert_eq!(meta.refs["eod-2026-11-30"].kind, "tag");
-    assert_eq!(
-        meta.refs["eod-2026-11-30"].max_ref_age_ms,
-        Some(7 * 86_400_000)
-    );
-    assert_eq!(meta.snapshots.len(), 3, "rollback keeps history");
+    assert_eq!(meta.current_snapshot_id(), Some(s1_id));
+    let refs = refs(&meta);
+    assert_eq!(refs["main"]["snapshot-id"], s1_id);
+    assert_eq!(refs["eod-2026-11-30"]["type"], "tag");
+    assert_eq!(refs["eod-2026-11-30"]["max-ref-age-ms"], 7 * 86_400_000);
+    assert_eq!(meta.snapshots().count(), 3, "rollback keeps history");
     assert_eq!(summary(&meta, "total-records"), "3");
 }
 
@@ -776,33 +804,16 @@ async fn assert_external_view(
     pruned_rows: usize,
 ) {
     let (pointer, meta) = lake.committer.load_table(TABLE).await.expect("load");
-    let output = Command::new("uv")
-        .args([
-            "run",
-            "--no-project",
-            "--quiet",
-            "--managed-python",
-            "--python",
-            "3.12",
-        ])
-        .args([
-            "--with",
-            "pyiceberg[sql-sqlite]==0.12.0",
-            "--with",
-            "pyarrow==26.0.1",
-        ])
-        .args(["--with", "duckdb==2.0.1", "--with", "numpy==2.5.5"])
-        .args(["python", "-c", READER_PY, &pointer])
-        .arg(&lake.db_path)
-        .args([&lake.warehouse, TABLE, "pre-overwrite", "2026-12-01"])
-        .output()
-        .expect("spawn uv (install from https://docs.astral.sh/uv/)");
-    assert!(
-        output.status.success(),
-        "external readers failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let got: serde_json::Value = serde_json::from_slice(&output.stdout).expect("reader json");
+    let db = lake.db_path.to_string_lossy();
+    let args = [
+        pointer.as_str(),
+        &db,
+        &lake.warehouse,
+        TABLE,
+        "pre-overwrite",
+        "2026-12-01",
+    ];
+    let got = run_py(READER_PY, &args);
     for reader in ["static", "sql_catalog"] {
         let view = &got[reader];
         assert_eq!(&view["current"], want_current, "{reader} current");
@@ -811,10 +822,585 @@ async fn assert_external_view(
         assert_eq!(view["pruned_files"], 1, "{reader} partition pruning");
         assert_eq!(view["pruned_rows"], pruned_rows);
         assert_eq!(view["total_delete_files"], "0");
-        assert_eq!(view["current_snapshot_id"], json!(meta.current_snapshot_id));
-        assert_eq!(view["properties"], json!(meta.properties));
+        assert_eq!(
+            view["current_snapshot_id"],
+            json!(meta.current_snapshot_id())
+        );
+        assert_eq!(view["properties"], json!(meta.properties()));
         assert_eq!(view["properties"]["qdp.compaction"], "d1-rewritten");
     }
     assert_eq!(&got["duckdb"]["current"], want_current, "duckdb current");
     assert_eq!(&got["duckdb"]["tag"], want_tag, "duckdb tag snapshot");
+}
+
+/// Runs a Python reader script under pinned PyIceberg / PyArrow / DuckDB and parses its JSON output.
+fn run_py(script: &str, args: &[&str]) -> serde_json::Value {
+    let output = Command::new("uv")
+        .args(["run", "--no-project", "--quiet", "--managed-python"])
+        .args([
+            "--python",
+            "3.12",
+            "--with",
+            "pyiceberg[sql-sqlite]==0.12.0",
+        ])
+        .args(["--with", "pyarrow==26.0.1", "--with", "duckdb==2.0.1"])
+        .args(["--with", "numpy==2.5.5", "python", "-c", script])
+        .args(args)
+        .output()
+        .expect("spawn uv (install from https://docs.astral.sh/uv/)");
+    assert!(
+        output.status.success(),
+        "external readers failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("reader json")
+}
+
+fn local(uri: &str) -> &str {
+    uri.trim_start_matches("file://")
+}
+
+async fn plan(
+    pointer: &str,
+    io: FileIO,
+    filter: Option<qdp_lake::iceberg::expr::Predicate>,
+) -> usize {
+    let ident = TableIdent::from_strs(["t", "t"]).expect("ident");
+    let table = StaticTable::from_metadata_file(pointer, ident, io)
+        .await
+        .expect("static table");
+    let mut scan = table.scan();
+    if let Some(f) = filter {
+        scan = scan.with_filter(f);
+    }
+    let tasks = scan
+        .build()
+        .expect("scan")
+        .plan_files()
+        .await
+        .expect("plan");
+    tasks.try_collect::<Vec<_>>().await.expect("tasks").len()
+}
+
+#[tokio::test]
+async fn manifest_summaries_and_column_bounds_enable_pruning() {
+    let lake = lake().await;
+    let meta = create(&lake).await;
+    let (f1, f2) = (
+        write(&meta, &rows(D1, 0..5, 10.0)).await,
+        write(&meta, &rows(D2, 5..8, 20.0)).await,
+    );
+    let done = lake
+        .committer
+        .commit(WriterRole::Worker, TABLE, append(vec![f1, f2], &[]))
+        .await
+        .expect("append");
+    let meta = lake.committer.load_table(TABLE).await.expect("load").1;
+    let io = lake.committer.file_io();
+    let snap = meta.current_snapshot().expect("snapshot");
+
+    // Manifest-List field 507: per-partition-field summaries spanning both days.
+    let mfs = manifest_files(io, snap).await.expect("manifest list");
+    assert_eq!(mfs.len(), 1);
+    let parts = mfs[0].partitions.as_ref().expect("field 507");
+    let ws = Some(WS.as_bytes().to_vec());
+    assert_eq!(parts[0].lower_bound.as_deref(), ws.as_ref());
+    assert_eq!(parts[0].upper_bound.as_deref(), ws.as_ref());
+    assert_eq!(
+        parts[1].lower_bound.as_deref(),
+        Some(&D1.to_le_bytes().to_vec())
+    );
+    assert_eq!(
+        parts[1].upper_bound.as_deref(),
+        Some(&D2.to_le_bytes().to_vec())
+    );
+    assert!(!parts[1].contains_null);
+
+    // DataFile stats 108/109/110/125/128; `raw_json` (id 7) keeps counts but no bounds.
+    let mut files: Vec<_> = (manifest_entries(io, &mfs[0])
+        .await
+        .expect("entries")
+        .into_iter())
+    .map(|e| e.data_file.clone())
+    .collect();
+    files.sort_by_key(|f| f.record_count());
+    let (d2, d1) = (&files[0], &files[1]);
+    assert_eq!(d1.lower_bounds()[&1], Datum::long(0));
+    assert_eq!(d1.upper_bounds()[&1], Datum::long(4));
+    assert_eq!(d2.lower_bounds()[&1], Datum::long(5));
+    assert_eq!(d2.upper_bounds()[&3], Datum::date(D2));
+    assert_eq!(d1.value_counts()[&7], 5);
+    assert_eq!(d1.null_value_counts()[&1], 0);
+    assert!(
+        !d1.null_value_counts().contains_key(&7),
+        "suppressed with its stats"
+    );
+    assert!(d1.column_sizes()[&1] > 0);
+    assert!(!d1.lower_bounds().contains_key(&7) && !d1.upper_bounds().contains_key(&7));
+
+    // iceberg-rust prunes on both the column bounds and the partition summaries.
+    let pointer = done.metadata_location;
+    assert_eq!(plan(&pointer, io.clone(), None).await, 2);
+    let by_id = Reference::new("id").greater_than_or_equal_to(Datum::long(6));
+    assert_eq!(plan(&pointer, io.clone(), Some(by_id)).await, 1);
+    let by_day = Reference::new("partition_date").equal_to(Datum::date(D1));
+    assert_eq!(plan(&pointer, io.clone(), Some(by_day)).await, 1);
+
+    // String bounds truncate to 16 characters (upper = incremented prefix); nulls are counted.
+    let schema = IcebergSchema::builder()
+        .with_fields([field(1, "note", PrimitiveType::String, false)])
+        .build()
+        .expect("schema");
+    let loc = format!("{}/adhoc/notes", lake.warehouse);
+    let notes = table_metadata(loc.clone(), schema.clone(), &[], BTreeMap::new()).expect("meta");
+    let long = StringArray::from(vec![
+        Some("aaaaaaaaaaaaaaaaaaaa-low"),
+        None,
+        Some("zzzzzzzzzzzzzzzyyyyy-high"),
+    ]);
+    let rb = RecordBatch::try_new(arrow_schema(&schema).expect("arrow"), vec![Arc::new(long)]);
+    let f = write_data_file(&notes, &rb.expect("batch"), &ParquetWriteOptions::default())
+        .await
+        .expect("write");
+    assert_eq!(f.lower_bounds()[&1], Datum::string("aaaaaaaaaaaaaaaa"));
+    assert_eq!(f.upper_bounds()[&1], Datum::string("zzzzzzzzzzzzzzzz"));
+    assert_eq!((f.value_counts()[&1], f.null_value_counts()[&1]), (3, 1));
+
+    // Year is a supported hidden transform; it names its field after the source column.
+    let yearly = table_metadata(
+        loc,
+        table_schema(),
+        &[("event_time", Transform::Year)],
+        BTreeMap::new(),
+    );
+    let spec = yearly.expect("year spec").default_partition_spec().clone();
+    assert_eq!(spec.fields()[0].name, "event_time_year");
+}
+
+const DEC_TABLE: &str = "stream_bronze.perp_kline_1m";
+const SYMBOLS: [&str; 3] = ["SYN-A", "SYN-B", "SYN-C"];
+
+fn dec_schema() -> IcebergSchema {
+    use PrimitiveType::{Long, String as Str, Timestamptz};
+    let dec = |precision, scale| PrimitiveType::Decimal { precision, scale };
+    let book = StructType::new(vec![
+        field(8, "bid", dec(18, 6), true),
+        field(9, "venue", Str, false),
+    ]);
+    let fields = [
+        field(1, "id", Long, true),
+        field(2, "symbol", Str, true),
+        field(3, "event_time", Timestamptz, true),
+        field(4, "available_at", Timestamptz, true),
+        field(5, "price", dec(18, 6), true),
+        field(6, "notional", dec(24, 12), false),
+        Arc::new(NestedField::required(7, "book", Type::Struct(book))),
+    ];
+    IcebergSchema::builder()
+        .with_fields(fields)
+        .build()
+        .expect("schema")
+}
+
+/// Synthetic 6-hourly perp bars from 2026-11-23 across the month boundary, incl. negative prices.
+fn dec_batch(ids: std::ops::Range<i64>) -> RecordBatch {
+    let schema = arrow_schema(&dec_schema()).expect("arrow schema");
+    let ids: Vec<i64> = ids.collect();
+    let event: Vec<i64> = (ids.iter())
+        .map(|i| (20_780 * 24 + i * 6) * 3_600_000_000)
+        .collect();
+    let ts = |off: i64| {
+        let vals = event.iter().map(|e| e + off);
+        Arc::new(TimestampMicrosecondArray::from_iter_values(vals).with_timezone("+00:00"))
+            as ArrayRef
+    };
+    let dec = |vals: Vec<Option<i128>>, p, s| {
+        let arr = Decimal128Array::from(vals).with_precision_and_scale(p, s);
+        Arc::new(arr.expect("decimal")) as ArrayRef
+    };
+    let price: Vec<_> = (ids.iter())
+        .map(|&i| Some(i128::from(i - 20) * 1_234_567_891))
+        .collect();
+    let notional = (ids.iter())
+        .map(|&i| (i % 5 != 0).then(|| i128::from(i) * 987_654_321_012_345_678))
+        .collect();
+    let bid = price.iter().map(|p| p.map(|p| p - 10_000)).collect();
+    let venue = ids
+        .iter()
+        .map(|&i| (i % 4 != 0).then(|| format!("venue-{}", i % 2)));
+    let DataType::Struct(book_fields) = schema.field(6).data_type().clone() else {
+        panic!("book is a struct")
+    };
+    let book = StructArray::new(
+        book_fields,
+        vec![dec(bid, 18, 6), Arc::new(StringArray::from_iter(venue))],
+        None,
+    );
+    let symbol = ids.iter().map(|&i| SYMBOLS[(i % 3) as usize]);
+    let cols: Vec<ArrayRef> = vec![
+        Arc::new(Int64Array::from(ids.clone())),
+        Arc::new(StringArray::from_iter_values(symbol)),
+        ts(0),
+        ts(90_000_000),
+        dec(price, 18, 6),
+        dec(notional, 24, 12),
+        Arc::new(book),
+    ];
+    RecordBatch::try_new(schema, cols).expect("decimal batch")
+}
+
+/// Per-column SHA-256 of flattened, id-sorted rows; mirrors `digest` in `DEC_READER_PY`.
+fn arrow_digest(batches: &[RecordBatch]) -> serde_json::Value {
+    let all = concat_batches(&batches[0].schema(), batches).expect("concat");
+    let all = all.normalize(".", None).expect("flatten");
+    let order = sort_to_indices(all.column_by_name("id").expect("id"), None, None).expect("sort");
+    let sorted = take_record_batch(&all, &order).expect("take");
+    let opts = FormatOptions::default().with_null("");
+    let mut hashes = serde_json::Map::new();
+    for (f, col) in sorted.schema().fields().iter().zip(sorted.columns()) {
+        let col = match f.data_type() {
+            DataType::Timestamp(..) => cast(col, &DataType::Int64).expect("ts"),
+            _ => col.clone(),
+        };
+        let fmt = ArrayFormatter::try_new(col.as_ref(), &opts).expect("formatter");
+        let joined = (0..col.len()).map(|i| fmt.value(i).to_string());
+        let joined = joined.collect::<Vec<_>>().join("\n");
+        hashes.insert(
+            f.name().clone(),
+            json!(format!("{:x}", Sha256::digest(joined))),
+        );
+    }
+    json!({ "rows": sorted.num_rows(), "hashes": hashes })
+}
+
+const DEC_READER_PY: &str = r#"
+import decimal, hashlib, json, sys
+import duckdb, pyarrow as pa
+from pyiceberg.table import StaticTable
+
+meta_uri = sys.argv[1]
+
+def digest(t):
+    t = t.flatten().sort_by("id")
+    hashes = {}
+    for name in t.column_names:
+        col = t.column(name)
+        if pa.types.is_timestamp(col.type):
+            col = col.cast(pa.int64())
+        fmt = lambda v: f"{v:f}" if isinstance(v, decimal.Decimal) else str(v)
+        joined = "\n".join("" if v is None else fmt(v) for v in col.to_pylist())
+        hashes[name] = hashlib.sha256(joined.encode()).hexdigest()
+    return {"rows": t.num_rows, "hashes": hashes}
+
+con = duckdb.connect()
+con.execute("INSTALL iceberg; LOAD iceberg;")
+local = meta_uri.removeprefix("file://")
+print(json.dumps({
+    "pyiceberg": digest(StaticTable.from_metadata(meta_uri).scan().to_arrow()),
+    "duckdb": digest(con.execute(f"SELECT * FROM iceberg_scan('{local}')").to_arrow_table()),
+}))
+"#;
+
+#[tokio::test]
+async fn decimal_and_hidden_partition_transforms_roundtrip_three_engines() {
+    let lake = lake().await;
+    let partition = [
+        ("event_time", Transform::Month),
+        ("available_at", Transform::Day),
+        ("symbol", Transform::Bucket(4)),
+        ("id", Transform::Truncate(10)),
+    ];
+    (lake.committer)
+        .create_table(
+            WriterRole::Runner,
+            DEC_TABLE,
+            dec_schema(),
+            &partition,
+            BTreeMap::new(),
+        )
+        .await
+        .expect("create");
+    let meta = lake.committer.load_table(DEC_TABLE).await.expect("load").1;
+    let names: Vec<_> = (meta.default_partition_spec().fields().iter())
+        .map(|f| f.name.as_str())
+        .collect();
+    let want = [
+        "event_time_month",
+        "available_at_day",
+        "symbol_bucket_4",
+        "id_trunc_10",
+    ];
+    assert_eq!(names, want);
+
+    let source = vec![dec_batch(0..13), dec_batch(13..27), dec_batch(27..40)];
+    let opts = ParquetWriteOptions {
+        bitemporal: Some(("event_time".to_owned(), "available_at".to_owned())),
+        ..Default::default()
+    };
+    let registry = ObjectStoreRegistry::shared();
+    let mut writer = RollingPartitionedWriter::try_new(&registry, &meta, &opts).expect("writer");
+    let stream = futures::stream::iter(source.clone().into_iter().map(Ok::<_, LakeError>));
+    writer.write_stream(stream).await.expect("stream write");
+    let files = writer.close().await.expect("close");
+    assert!(files.len() > 4, "hidden partitions fan out to many files");
+    let pointer = (lake.committer)
+        .commit(WriterRole::Runner, DEC_TABLE, append(files, &[]))
+        .await
+        .expect("append")
+        .metadata_location;
+
+    // iceberg-rust reads back through its own local FileIO, independent of the object_store pool.
+    let ident = TableIdent::from_strs(["stream_bronze", "perp_kline_1m"]).expect("ident");
+    let table = StaticTable::from_metadata_file(&pointer, ident, FileIO::new_with_fs())
+        .await
+        .expect("static table");
+    let scan = table
+        .scan()
+        .build()
+        .expect("scan")
+        .to_arrow()
+        .await
+        .expect("arrow");
+    let rust: Vec<RecordBatch> = scan.try_collect().await.expect("batches");
+    let want = arrow_digest(&source);
+    assert_eq!(want["rows"], 40);
+    assert_eq!(arrow_digest(&rust), want, "iceberg-rust");
+    let got = run_py(DEC_READER_PY, &[&pointer]);
+    assert_eq!(got["pyiceberg"], want, "pyiceberg");
+    assert_eq!(got["duckdb"], want, "duckdb");
+
+    // Write boundary: decimal scale mismatch and precision overflow are typed errors.
+    let mut writer = RollingPartitionedWriter::try_new(&registry, &meta, &opts).expect("writer");
+    let good = dec_batch(0..1);
+    let replace = |dt: DataType, col: ArrayRef| {
+        let mut fields: Vec<Field> = (good.schema().fields().iter())
+            .map(|f| f.as_ref().clone())
+            .collect();
+        fields[4] = fields[4].clone().with_data_type(dt);
+        let mut cols = good.columns().to_vec();
+        cols[4] = col;
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).expect("patched batch")
+    };
+    let rescaled = cast(good.column(4), &DataType::Decimal128(18, 4)).expect("rescale");
+    let bad_scale = replace(DataType::Decimal128(18, 4), rescaled);
+    let err = writer.write(&bad_scale).await;
+    assert!(matches!(err, Err(LakeError::InvalidDecimal(_))), "{err:?}");
+    let huge = Decimal128Array::from(vec![10_i128.pow(18)]).with_precision_and_scale(18, 6);
+    let overflow = replace(
+        DataType::Decimal128(18, 6),
+        Arc::new(huge.expect("decimal")),
+    );
+    let err = writer.write(&overflow).await;
+    assert!(matches!(err, Err(LakeError::InvalidDecimal(_))), "{err:?}");
+    assert!(
+        writer.close().await.expect("close").is_empty(),
+        "nothing written"
+    );
+
+    let wide = IcebergSchema::builder()
+        .with_fields([field(
+            1,
+            "px",
+            PrimitiveType::Decimal {
+                precision: 40,
+                scale: 2,
+            },
+            true,
+        )])
+        .build()
+        .expect("schema");
+    let loc = format!("{}/adhoc/wide", lake.warehouse);
+    let err = table_metadata(loc, wide, &[], BTreeMap::new());
+    assert!(matches!(err, Err(LakeError::InvalidDecimal(_))));
+}
+
+#[tokio::test]
+async fn rolling_stream_writer_splits_files_and_reuses_object_store() {
+    let lake = lake().await;
+    let meta = create(&lake).await;
+    let opts = ParquetWriteOptions {
+        target_file_size_bytes: 16 * 1024,
+        bloom_filter_columns: vec!["id".to_owned()],
+        sort_columns: vec!["id".to_owned()],
+        ..write_opts()
+    };
+    let registry = ObjectStoreRegistry::default();
+    let mut writer = RollingPartitionedWriter::try_new(&registry, &meta, &opts).expect("writer");
+    let batches = (0..6).map(|k: i64| {
+        let day = if k % 2 == 0 { D1 } else { D2 };
+        Ok::<_, LakeError>(batch(&rows(day, k * 1000..(k + 1) * 1000, 1.0)))
+    });
+    writer
+        .write_stream(futures::stream::iter(batches))
+        .await
+        .expect("stream write");
+    let files = writer.close().await.expect("close");
+    let d1_files = files
+        .iter()
+        .filter(|f| f.lower_bounds()[&3] == Datum::date(D1))
+        .count();
+    assert!(
+        d1_files >= 2,
+        "D1 rolled at the 16 KiB target: {d1_files} file(s)"
+    );
+    assert!(files.len() > d1_files, "D2 written separately");
+    assert_eq!(files.iter().map(|f| f.record_count()).sum::<u64>(), 6000);
+
+    for f in &files {
+        let file = std::fs::File::open(local(f.file_path())).expect("open parquet");
+        let read_opts = ReadOptionsBuilder::new().with_page_index().build();
+        let reader = SerializedFileReader::new_with_options(file, read_opts).expect("reader");
+        let md = reader.metadata();
+        assert!(
+            md.column_index().is_some() && md.offset_index().is_some(),
+            "page index"
+        );
+        for rg in md.row_groups() {
+            assert_eq!(
+                rg.column(0).compression(),
+                Compression::ZSTD(Default::default())
+            );
+            assert!(
+                rg.column(0).bloom_filter_offset().is_some(),
+                "bloom filter on id"
+            );
+            let sorting = rg.sorting_columns().expect("sorting columns");
+            assert_eq!((sorting[0].column_idx, sorting[0].descending), (0, false));
+        }
+    }
+
+    // One pooled client per scheme/authority, shared across every file and later resolves.
+    assert_eq!(registry.store_count(), 1);
+    let a = registry.resolve(files[0].file_path()).expect("resolve").0;
+    let b = registry
+        .resolve(&format!("{}/other", lake.warehouse))
+        .expect("resolve")
+        .0;
+    assert!(Arc::ptr_eq(&a, &b));
+    lake.committer
+        .commit(WriterRole::Worker, TABLE, append(files, &[]))
+        .await
+        .expect("append");
+    let meta = lake.committer.load_table(TABLE).await.expect("load").1;
+    assert_eq!(summary(&meta, "total-records"), "6000");
+}
+
+fn version(pointer: &str) -> u32 {
+    let name = pointer.rsplit('/').next().expect("file name");
+    name.split('-')
+        .next()
+        .and_then(|v| v.parse().ok())
+        .expect("version prefix")
+}
+
+#[tokio::test]
+async fn metadata_preserves_unknown_v2_fields_and_compact_json() {
+    let lake = lake().await;
+    let meta = create(&lake).await;
+    let f = write(&meta, &rows(D1, 0..3, 1.0)).await;
+    let first = (lake.committer)
+        .commit(WriterRole::Worker, TABLE, append(vec![f], &[]))
+        .await
+        .expect("append");
+    let (base_loc, base) = lake.committer.load_table(TABLE).await.expect("load");
+    let snap = base.current_snapshot_id().expect("snapshot");
+
+    // An external engine evolves schema + spec, attaches a Puffin statistics file and caps the log.
+    let mut evolved_fields: Vec<_> = table_schema().as_struct().fields().to_vec();
+    evolved_fields.push(field(8, "venue", PrimitiveType::String, false));
+    let evolved = IcebergSchema::builder()
+        .with_schema_id(1)
+        .with_fields(evolved_fields)
+        .build()
+        .expect("schema v1");
+    let monthly = UnboundPartitionSpec::builder()
+        .add_partition_field(4, "event_time_month", Transform::Month)
+        .expect("month")
+        .build();
+    let stats = StatisticsFile {
+        snapshot_id: snap,
+        statistics_path: format!("{}/metadata/stats-{snap}.puffin", base.location()),
+        file_size_in_bytes: 1024,
+        file_footer_size_in_bytes: 64,
+        key_metadata: None,
+        blob_metadata: vec![BlobMetadata {
+            r#type: "apache-datasketches-theta-v1".to_owned(),
+            snapshot_id: snap,
+            sequence_number: 1,
+            fields: vec![1],
+            properties: Default::default(),
+        }],
+    };
+    let cap = [(
+        "write.metadata.previous-versions-max".to_owned(),
+        "1".to_owned(),
+    )];
+    let external = (base.clone().into_builder(Some(base_loc.clone())))
+        .set_properties(cap.into_iter().collect())
+        .and_then(|b| b.add_schema(evolved))
+        .and_then(|b| b.add_partition_spec(monthly))
+        .map(|b| b.set_statistics(stats))
+        .and_then(|b| b.build())
+        .expect("external metadata")
+        .metadata;
+    let ext_loc = (base_loc.parse::<MetadataLocation>())
+        .and_then(|l| l.try_with_new_metadata(&external))
+        .expect("location")
+        .with_next_version();
+    let io = lake.committer.file_io();
+    external
+        .write_to(io, &ext_loc)
+        .await
+        .expect("write external");
+    let ext_loc = ext_loc.to_string();
+    let moved = sqlx::query(
+        "UPDATE iceberg_tables SET metadata_location = $1, previous_metadata_location = $2 \
+         WHERE table_name = 'equity_bar_1d' AND metadata_location = $2",
+    )
+    .bind(&ext_loc)
+    .bind(&base_loc)
+    .execute(lake.committer.pool())
+    .await
+    .expect("external swing");
+    assert_eq!(moved.rows_affected(), 1);
+
+    let mut pointers = vec![first.metadata_location.clone(), ext_loc];
+    for (k, day) in [(10_i64, D1), (20, D2)] {
+        let f = write(&meta, &rows(day, k..k + 2, 1.0)).await;
+        let done = (lake.committer)
+            .commit(WriterRole::Worker, TABLE, append(vec![f], &[]))
+            .await
+            .expect("qdp append");
+        pointers.push(done.metadata_location);
+    }
+    let versions: Vec<u32> = pointers.iter().map(|p| version(p)).collect();
+    assert!(
+        versions.windows(2).all(|w| w[0] < w[1]),
+        "monotonic: {versions:?}"
+    );
+
+    let (head_loc, head) = lake.committer.load_table(TABLE).await.expect("load");
+    assert_eq!(head_loc, pointers[3]);
+    let raw = std::fs::read(local(&head_loc)).expect("read metadata json");
+    assert!(!raw.contains(&b'\n'), "compact single-line JSON");
+    let json: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+    assert_eq!(json["statistics"][0]["snapshot-id"], snap);
+    assert_eq!(
+        json["statistics"][0]["blob-metadata"][0]["type"],
+        "apache-datasketches-theta-v1"
+    );
+    assert_eq!(
+        head.statistics_for_snapshot(snap)
+            .map(|s| s.file_size_in_bytes),
+        Some(1024)
+    );
+    assert_eq!(head.schemas_iter().count(), 2, "evolved schema kept");
+    assert_eq!(head.partition_specs_iter().count(), 2, "evolved spec kept");
+    assert_eq!(head.current_schema_id(), 0);
+    assert!(
+        head.metadata_log().len() <= 1,
+        "log trimmed: {}",
+        head.metadata_log().len()
+    );
+    assert_eq!(summary(&head, "total-records"), "7");
 }

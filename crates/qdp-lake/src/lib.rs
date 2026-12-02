@@ -1,36 +1,44 @@
-//! Apache Iceberg v2 single-writer lakehouse committer and catalog.
+//! Apache Iceberg v2 single-writer lakehouse committer and catalog on iceberg-rust 0.11.
+//!
+//! iceberg-rust owns the spec model, Avro manifests and metadata JSON; every byte reaches storage
+//! through the pooled `object_store` adapter in [`ObjectStoreRegistry`].
 
-pub mod committer;
-pub mod error;
-pub mod manifest;
-pub mod metadata;
-pub mod parquet_io;
+mod committer;
+mod error;
+mod storage;
+mod writer;
 
 pub use committer::{
     CommitOp, CommittedSnapshot, LakeCommitter, PartitionPredicate, SqlLakeCommitter, WriterRole,
+    table_metadata,
 };
 pub use error::LakeError;
-pub use metadata::{DataFileMeta, IcebergType, TableMetadata, TableSchema, Value};
-pub use parquet_io::{ParquetWriteOptions, arrow_schema, write_data_file};
+pub use iceberg;
+pub use storage::ObjectStoreRegistry;
+pub use writer::{ParquetWriteOptions, RollingPartitionedWriter, arrow_schema, write_data_file};
 
-use bytes::Bytes;
-use object_store::{ObjectStore, path::Path};
-use url::Url;
+use std::sync::Arc;
 
-/// Resolves `file://`, `gs://` or `s3://` URIs; cloud credentials come from process env vars.
-pub(crate) fn store_for(uri: &str) -> Result<(Box<dyn ObjectStore>, Path), LakeError> {
-    let url = Url::parse(uri)?;
-    let opts = std::env::vars().map(|(k, v)| (k.to_ascii_lowercase(), v));
-    Ok(object_store::parse_url_opts(&url, opts)?)
+use iceberg::io::FileIO;
+use iceberg::spec::{FormatVersion, Manifest, ManifestEntry, ManifestFile, ManifestList, Snapshot};
+
+/// Manifest-list entries of a snapshot, including their field-507 partition summaries.
+pub async fn manifest_files(
+    file_io: &FileIO,
+    snapshot: &Snapshot,
+) -> Result<Vec<ManifestFile>, LakeError> {
+    let bytes = file_io.new_input(snapshot.manifest_list())?.read().await?;
+    Ok(ManifestList::parse_with_version(&bytes, FormatVersion::V2)?
+        .consume_entries()
+        .into_iter()
+        .collect())
 }
 
-pub(crate) async fn put(uri: &str, bytes: Vec<u8>) -> Result<(), LakeError> {
-    let (store, path) = store_for(uri)?;
-    store.put(&path, Bytes::from(bytes).into()).await?;
-    Ok(())
-}
-
-pub(crate) async fn get(uri: &str) -> Result<Bytes, LakeError> {
-    let (store, path) = store_for(uri)?;
-    Ok(store.get(&path).await?.bytes().await?)
+/// Raw entries of one manifest (sequence numbers and snapshot ids not inherited).
+pub async fn manifest_entries(
+    file_io: &FileIO,
+    manifest: &ManifestFile,
+) -> Result<Vec<Arc<ManifestEntry>>, LakeError> {
+    let bytes = file_io.new_input(&manifest.manifest_path)?.read().await?;
+    Ok(Manifest::parse_avro(&bytes)?.entries().to_vec())
 }

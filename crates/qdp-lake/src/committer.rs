@@ -1,20 +1,24 @@
 //! Single-writer partition-atomic committer over a SQL `iceberg_tables` catalog (G0 protocol).
+//!
+//! Iceberg v2 metadata, manifests and manifest lists are built and serialised by iceberg-rust; this
+//! module owns only the writer authorisation, the copy-on-write partition overwrite and the CAS loop.
 
-use std::collections::BTreeMap;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap};
+use std::str::FromStr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use iceberg::MetadataLocation;
+use iceberg::io::FileIO;
+use iceberg::spec::{
+    DataFile, FormatVersion, Literal, ManifestFile, ManifestListWriter, ManifestStatus,
+    ManifestWriterBuilder, Operation, PrimitiveType, Schema, Snapshot, SnapshotReference,
+    SnapshotRetention, SortOrder, Summary, TableMetadata, TableMetadataBuilder, Transform, Type,
+    UnboundPartitionSpec,
+};
 use sqlx::AnyPool;
 
-use crate::manifest::{
-    ManifestEntry, ManifestFile, STATUS_ADDED, STATUS_DELETED, STATUS_EXISTING, read_manifest,
-    read_manifest_list, write_manifest, write_manifest_list,
-};
-use crate::metadata::{
-    DataFileMeta, MetadataLogEntry, Snapshot, SnapshotRef, TableMetadata, TableSchema, Value,
-    now_ms,
-};
-use crate::{LakeError, get, put};
+use crate::{LakeError, ObjectStoreRegistry, manifest_entries, manifest_files};
 
 /// Backoff before each CAS retry; at most `BACKOFF_MS.len()` retries follow the first attempt.
 const BACKOFF_MS: [u64; 5] = [50, 150, 400, 1000, 2500];
@@ -40,30 +44,37 @@ impl WriterRole {
     }
 }
 
-/// Matches a data file whose partition equals every pair of at least one listed tuple.
+/// Matches a data file whose partition equals every `(partition field name, value)` pair of at least
+/// one listed tuple, evaluated against the spec the file was written with.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PartitionPredicate {
-    pub any_of: Vec<BTreeMap<String, Value>>,
+    pub any_of: Vec<BTreeMap<String, Literal>>,
 }
 
 impl PartitionPredicate {
-    pub fn matches(&self, partition: &BTreeMap<String, Value>) -> bool {
-        self.any_of
-            .iter()
-            .any(|want| want.iter().all(|(k, v)| partition.get(k) == Some(v)))
+    fn matches(&self, meta: &TableMetadata, spec_id: i32, file: &DataFile) -> bool {
+        let Some(spec) = meta.partition_spec_by_id(spec_id) else {
+            return false;
+        };
+        let values = file.partition().fields();
+        let value_of = |name: &str| {
+            let idx = spec.fields().iter().position(|f| f.name == name)?;
+            values.get(idx)?.as_ref()
+        };
+        (self.any_of.iter()).any(|want| want.iter().all(|(k, v)| value_of(k) == Some(v)))
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum CommitOp {
     FastAppend {
-        added_files: Vec<DataFileMeta>,
+        added_files: Vec<DataFile>,
         properties_patch: BTreeMap<String, String>,
     },
     /// Copy-on-write: matched live files become DELETED(2) entries, replacements ADDED(1); zero delete files.
     OverwritePartitions {
         partition_filter: PartitionPredicate,
-        replacement_files: Vec<DataFileMeta>,
+        replacement_files: Vec<DataFile>,
         properties_patch: BTreeMap<String, String>,
     },
     SetSnapshotTag {
@@ -101,6 +112,7 @@ pub struct SqlLakeCommitter {
     pool: AnyPool,
     catalog_name: String,
     warehouse: String,
+    file_io: FileIO,
 }
 
 impl SqlLakeCommitter {
@@ -115,11 +127,17 @@ impl SqlLakeCommitter {
             pool: AnyPool::connect(database_url).await?,
             catalog_name: catalog_name.to_owned(),
             warehouse: warehouse.trim_end_matches('/').to_owned(),
+            file_io: ObjectStoreRegistry::shared().file_io(),
         })
     }
 
     pub fn pool(&self) -> &AnyPool {
         &self.pool
+    }
+
+    /// The pooled `object_store`-backed I/O every metadata, manifest and data file goes through.
+    pub fn file_io(&self) -> &FileIO {
+        &self.file_io
     }
 
     async fn authorize(&self, role: WriterRole, table_fqn: &str) -> Result<(), LakeError> {
@@ -143,15 +161,17 @@ impl SqlLakeCommitter {
         &self,
         caller_role: WriterRole,
         table_fqn: &str,
-        schema: TableSchema,
-        partition_cols: &[&str],
+        schema: Schema,
+        partition: &[(&str, Transform)],
         properties: BTreeMap<String, String>,
     ) -> Result<String, LakeError> {
         self.authorize(caller_role, table_fqn).await?;
         let (ns, name) = split_fqn(table_fqn);
         let location = format!("{}/{ns}/{name}", self.warehouse);
-        let meta = TableMetadata::new(location, schema, partition_cols, properties);
-        let metadata_location = write_metadata(&meta).await?;
+        let meta = table_metadata(location, schema, partition, properties)?;
+        let metadata_location = MetadataLocation::try_new_with_metadata(&meta)?;
+        meta.write_to(&self.file_io, &metadata_location).await?;
+        let metadata_location = metadata_location.to_string();
         let inserted = sqlx::query(
             "INSERT INTO iceberg_tables (catalog_name, table_namespace, table_name, metadata_location, \
              previous_metadata_location, iceberg_type) VALUES ($1, $2, $3, $4, NULL, 'TABLE') \
@@ -182,8 +202,217 @@ impl SqlLakeCommitter {
         .bind(name)
         .fetch_one(&self.pool)
         .await?;
-        let meta = serde_json::from_slice(&get(&location).await?)?;
+        let meta = TableMetadata::read_from(&self.file_io, &location).await?;
         Ok((location, meta))
+    }
+
+    /// Builds the next metadata version for `op` on top of `base` (pure apart from new files).
+    async fn apply(
+        &self,
+        base: TableMetadata,
+        base_location: &str,
+        op: &CommitOp,
+    ) -> Result<TableMetadata, LakeError> {
+        let snapshot_id = (uuid::Uuid::new_v4().as_u64_pair().0 & i64::MAX as u64) as i64;
+        let (patch, snapshot) = match op {
+            CommitOp::FastAppend {
+                added_files,
+                properties_patch,
+            } => {
+                let kept = current_manifests(&self.file_io, &base).await?;
+                let summary = (Operation::Append, (0, 0));
+                let snap = self
+                    .snapshot(&base, snapshot_id, kept, added_files, summary)
+                    .await?;
+                (properties_patch, Some(snap))
+            }
+            CommitOp::OverwritePartitions {
+                partition_filter,
+                replacement_files,
+                properties_patch,
+            } => {
+                let (manifests, deleted) = self
+                    .rewrite_matched(&base, snapshot_id, partition_filter)
+                    .await?;
+                let summary = (Operation::Overwrite, deleted);
+                let snap = self
+                    .snapshot(&base, snapshot_id, manifests, replacement_files, summary)
+                    .await?;
+                (properties_patch, Some(snap))
+            }
+            CommitOp::SetSnapshotTag {
+                tag_name,
+                snapshot_id,
+                max_ref_age_ms,
+            } => {
+                if tag_name.is_empty() || tag_name == "main" {
+                    return Err(LakeError::InvalidRefName(tag_name.clone()));
+                }
+                require_snapshot(&base, *snapshot_id)?;
+                let retention = SnapshotRetention::Tag {
+                    max_ref_age_ms: Some(*max_ref_age_ms),
+                };
+                let tag = SnapshotReference::new(*snapshot_id, retention);
+                let builder = base.into_builder(Some(base_location.to_owned()));
+                return Ok(builder.set_ref(tag_name, tag)?.build()?.metadata);
+            }
+            CommitOp::RollbackMainToSnapshot {
+                expected_current_snapshot_id,
+                target_snapshot_id,
+            } => {
+                if base.current_snapshot_id() != Some(*expected_current_snapshot_id) {
+                    return Err(LakeError::SnapshotMismatch {
+                        expected: *expected_current_snapshot_id,
+                        actual: base.current_snapshot_id(),
+                    });
+                }
+                require_snapshot(&base, *target_snapshot_id)?;
+                let main = SnapshotReference::new(
+                    *target_snapshot_id,
+                    SnapshotRetention::branch(None, None, None),
+                );
+                let builder = base.into_builder(Some(base_location.to_owned()));
+                return Ok(builder.set_ref("main", main)?.build()?.metadata);
+            }
+        };
+        let mut builder = base.into_builder(Some(base_location.to_owned()));
+        if !patch.is_empty() {
+            builder = builder.set_properties(patch.clone().into_iter().collect())?;
+        }
+        if let Some(snap) = snapshot {
+            builder = builder.set_branch_snapshot(snap, "main")?;
+        }
+        Ok(builder.build()?.metadata)
+    }
+
+    /// Rewrites only manifests holding a matched live file: matches become DELETED, the rest EXISTING.
+    async fn rewrite_matched(
+        &self,
+        meta: &TableMetadata,
+        snapshot_id: i64,
+        filter: &PartitionPredicate,
+    ) -> Result<(Vec<ManifestFile>, (u64, u64)), LakeError> {
+        let mut manifests = Vec::new();
+        let mut deleted = (0, 0);
+        for mf in current_manifests(&self.file_io, meta).await? {
+            let mut live = manifest_entries(&self.file_io, &mf).await?;
+            live.retain(|e| e.status != ManifestStatus::Deleted);
+            let spec_id = mf.partition_spec_id;
+            if !live
+                .iter()
+                .any(|e| filter.matches(meta, spec_id, &e.data_file))
+            {
+                manifests.push(mf); // untouched partitions: reuse the manifest as-is
+                continue;
+            }
+            let mut writer = self.manifest_writer(meta, snapshot_id, spec_id)?;
+            for e in live {
+                let seq = e.sequence_number.unwrap_or(mf.sequence_number);
+                let file_seq = e.file_sequence_number.unwrap_or(seq);
+                let df = e.data_file.clone();
+                if filter.matches(meta, spec_id, &df) {
+                    deleted.0 += 1;
+                    deleted.1 += df.record_count();
+                    writer.add_delete_file(df, seq, Some(file_seq))?;
+                } else {
+                    let added_by = e.snapshot_id.unwrap_or(mf.added_snapshot_id);
+                    writer.add_existing_file(df, added_by, seq, Some(file_seq))?;
+                }
+            }
+            manifests.push(writer.write_manifest_file().await?);
+        }
+        Ok((manifests, deleted))
+    }
+
+    fn manifest_writer(
+        &self,
+        meta: &TableMetadata,
+        snapshot_id: i64,
+        spec_id: i32,
+    ) -> Result<iceberg::spec::ManifestWriter, LakeError> {
+        let spec = meta
+            .partition_spec_by_id(spec_id)
+            .ok_or_else(|| LakeError::InvalidBatch(format!("unknown partition spec {spec_id}")))?;
+        let path = format!(
+            "{}/metadata/{}-m0.avro",
+            meta.location(),
+            uuid::Uuid::new_v4()
+        );
+        let output = self.file_io.new_output(path)?;
+        let schema = meta.current_schema().clone();
+        Ok(
+            ManifestWriterBuilder::new(output, Some(snapshot_id), schema, (**spec).clone())
+                .build_v2_data(),
+        )
+    }
+
+    /// Writes the ADDED manifest (default spec) plus the manifest list; returns the snapshot.
+    async fn snapshot(
+        &self,
+        meta: &TableMetadata,
+        snapshot_id: i64,
+        mut manifests: Vec<ManifestFile>,
+        added: &[DataFile],
+        (operation, (deleted_files, deleted_records)): (Operation, (u64, u64)),
+    ) -> Result<Snapshot, LakeError> {
+        let seq = meta.next_sequence_number();
+        if !added.is_empty() {
+            let spec_id = meta.default_partition_spec_id();
+            let mut writer = self.manifest_writer(meta, snapshot_id, spec_id)?;
+            for f in added {
+                writer.add_file(f.clone(), seq)?;
+            }
+            manifests.insert(0, writer.write_manifest_file().await?);
+        }
+        let parent = meta.current_snapshot_id();
+        let list_path = format!(
+            "{}/metadata/snap-{snapshot_id}-{}.avro",
+            meta.location(),
+            uuid::Uuid::new_v4()
+        );
+        let out = self.file_io.new_output(&list_path)?.writer().await?;
+        let mut list = ManifestListWriter::v2(out, snapshot_id, parent, seq);
+        list.add_manifests(manifests.into_iter())?;
+        list.close().await?;
+
+        let prev_total = |key: &str| -> u64 {
+            (meta.current_snapshot())
+                .and_then(|s| s.summary().additional_properties.get(key)?.parse().ok())
+                .unwrap_or(0)
+        };
+        let added_files = added.len() as u64;
+        let added_records: u64 = added.iter().map(DataFile::record_count).sum();
+        let total_files = prev_total("total-data-files") + added_files - deleted_files;
+        let total_records = prev_total("total-records") + added_records - deleted_records;
+        let additional_properties: HashMap<String, String> = [
+            ("added-data-files", added_files),
+            ("added-records", added_records),
+            ("deleted-data-files", deleted_files),
+            ("deleted-records", deleted_records),
+            ("total-data-files", total_files),
+            ("total-records", total_records),
+            ("total-delete-files", 0),
+            ("total-position-deletes", 0),
+            ("total-equality-deletes", 0),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_string()))
+        .collect();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        Ok(Snapshot::builder()
+            .with_snapshot_id(snapshot_id)
+            .with_parent_snapshot_id(parent)
+            .with_sequence_number(seq)
+            .with_timestamp_ms(now_ms.max(meta.last_updated_ms()))
+            .with_manifest_list(list_path)
+            .with_summary(Summary {
+                operation,
+                additional_properties,
+            })
+            .with_schema_id(meta.current_schema_id())
+            .build())
     }
 }
 
@@ -200,8 +429,13 @@ impl LakeCommitter for SqlLakeCommitter {
         for attempt in 0..=BACKOFF_MS.len() {
             // Every attempt re-reads the latest pointer and rebuilds manifests on top of it.
             let (base_location, base) = self.load_table(table_fqn).await?;
-            let next = apply(base, &base_location, &op).await?;
-            let metadata_location = write_metadata(&next).await?;
+            let next = self.apply(base, &base_location, &op).await?;
+            // The version derives from the current pointer, so it rises even after the log is trimmed.
+            let location = MetadataLocation::from_str(&base_location)?
+                .try_with_new_metadata(&next)?
+                .with_next_version();
+            next.write_to(&self.file_io, &location).await?;
+            let metadata_location = location.to_string();
             let swapped = sqlx::query(CAS_SQL)
                 .bind(&metadata_location)
                 .bind(&base_location)
@@ -214,7 +448,7 @@ impl LakeCommitter for SqlLakeCommitter {
             if swapped == 1 {
                 return Ok(CommittedSnapshot {
                     metadata_location,
-                    snapshot_id: next.current_snapshot_id,
+                    snapshot_id: next.current_snapshot_id(),
                     attempts: attempt as u32 + 1,
                 });
             }
@@ -226,187 +460,74 @@ impl LakeCommitter for SqlLakeCommitter {
     }
 }
 
+/// Fresh v2 metadata with hidden partition transforms named after their source columns.
+pub fn table_metadata(
+    location: String,
+    schema: Schema,
+    partition: &[(&str, Transform)],
+    properties: BTreeMap<String, String>,
+) -> Result<TableMetadata, LakeError> {
+    for id in 1..=schema.highest_field_id() {
+        let ty = schema.field_by_id(id).map(|f| f.field_type.as_ref());
+        if let Some(Type::Primitive(PrimitiveType::Decimal { precision, scale })) = ty
+            && (!(1..=38).contains(precision) || scale > precision)
+        {
+            let msg = format!("field {id} is decimal({precision},{scale})");
+            return Err(LakeError::InvalidDecimal(msg));
+        }
+    }
+    let mut spec = UnboundPartitionSpec::builder();
+    for (col, transform) in partition {
+        let field = schema
+            .field_by_name(col)
+            .ok_or_else(|| LakeError::InvalidTransform(format!("unknown column `{col}`")))?;
+        let name = match transform {
+            Transform::Identity => (*col).to_owned(),
+            Transform::Bucket(0) | Transform::Truncate(0) => {
+                return Err(LakeError::InvalidTransform(format!(
+                    "{transform} on `{col}`"
+                )));
+            }
+            Transform::Bucket(n) => format!("{col}_bucket_{n}"),
+            Transform::Truncate(w) => format!("{col}_trunc_{w}"),
+            other => format!("{col}_{other}"),
+        };
+        if transform.result_type(&field.field_type).is_err() {
+            return Err(LakeError::UnsupportedPartitionType((*col).to_owned()));
+        }
+        spec = spec.add_partition_field(field.id, name, *transform)?;
+    }
+    let builder = TableMetadataBuilder::new(
+        schema,
+        spec.build(),
+        SortOrder::unsorted_order(),
+        location,
+        FormatVersion::V2,
+        properties.into_iter().collect(),
+    )?;
+    Ok(builder.build()?.metadata)
+}
+
 fn split_fqn(table_fqn: &str) -> (&str, &str) {
     table_fqn.rsplit_once('.').unwrap_or(("", table_fqn))
 }
 
-async fn write_metadata(meta: &TableMetadata) -> Result<String, LakeError> {
-    let version = meta.metadata_log.len() + 1;
-    let location = format!(
-        "{}/metadata/v{version}-{}.metadata.json",
-        meta.location,
-        uuid::Uuid::new_v4()
-    );
-    put(&location, serde_json::to_vec_pretty(meta)?).await?;
-    Ok(location)
-}
-
 /// Boundary check: refs may only point at snapshots recorded in `meta`.
 fn require_snapshot(meta: &TableMetadata, id: i64) -> Result<(), LakeError> {
-    meta.snapshot(id)
+    meta.snapshot_by_id(id)
         .map(|_| ())
         .ok_or(LakeError::SnapshotNotFound(id))
 }
 
 /// Current manifests minus DELETED-only ones, which belong solely to the snapshot that wrote them.
-async fn current_manifests(meta: &TableMetadata) -> Result<Vec<ManifestFile>, LakeError> {
+async fn current_manifests(
+    file_io: &FileIO,
+    meta: &TableMetadata,
+) -> Result<Vec<ManifestFile>, LakeError> {
     let Some(s) = meta.current_snapshot() else {
         return Ok(Vec::new());
     };
-    let mut manifests = read_manifest_list(&s.manifest_list).await?;
-    manifests.retain(|m| m.added_files_count + m.existing_files_count > 0);
+    let mut manifests = manifest_files(file_io, s).await?;
+    manifests.retain(|m| m.has_added_files() || m.has_existing_files());
     Ok(manifests)
-}
-
-/// Builds the next metadata version for `op` on top of `meta` (pure apart from new files).
-async fn apply(
-    mut meta: TableMetadata,
-    base_location: &str,
-    op: &CommitOp,
-) -> Result<TableMetadata, LakeError> {
-    meta.metadata_log.push(MetadataLogEntry {
-        timestamp_ms: meta.last_updated_ms,
-        metadata_file: base_location.to_owned(),
-    });
-    meta.last_updated_ms = now_ms();
-    let snapshot_id = (uuid::Uuid::new_v4().as_u64_pair().0 & i64::MAX as u64) as i64;
-    match op {
-        CommitOp::FastAppend {
-            added_files,
-            properties_patch,
-        } => {
-            meta.properties.extend(properties_patch.clone());
-            let kept = current_manifests(&meta).await?;
-            add_snapshot(meta, snapshot_id, "append", kept, added_files, (0, 0)).await
-        }
-        CommitOp::OverwritePartitions {
-            partition_filter,
-            replacement_files,
-            properties_patch,
-        } => {
-            meta.properties.extend(properties_patch.clone());
-            let seq = meta.last_sequence_number + 1;
-            let mut manifests = Vec::new();
-            let mut deleted = (0, 0);
-            for mf in current_manifests(&meta).await? {
-                let mut live = read_manifest(&mf).await?;
-                live.retain(|e| e.status != STATUS_DELETED);
-                if !live
-                    .iter()
-                    .any(|e| partition_filter.matches(&e.file.partition))
-                {
-                    manifests.push(mf); // untouched partitions: reuse the manifest as-is
-                    continue;
-                }
-                for e in &mut live {
-                    e.status = STATUS_EXISTING;
-                    if partition_filter.matches(&e.file.partition) {
-                        (e.status, e.snapshot_id) = (STATUS_DELETED, snapshot_id);
-                        deleted.0 += 1;
-                        deleted.1 += e.file.record_count;
-                    }
-                }
-                manifests.push(write_manifest(&meta, snapshot_id, seq, &live).await?);
-            }
-            let added = replacement_files;
-            add_snapshot(meta, snapshot_id, "overwrite", manifests, added, deleted).await
-        }
-        CommitOp::SetSnapshotTag {
-            tag_name,
-            snapshot_id,
-            max_ref_age_ms,
-        } => {
-            if tag_name.is_empty() || tag_name == "main" {
-                return Err(LakeError::InvalidRefName(tag_name.clone()));
-            }
-            require_snapshot(&meta, *snapshot_id)?;
-            meta.refs.insert(
-                tag_name.clone(),
-                SnapshotRef {
-                    snapshot_id: *snapshot_id,
-                    kind: "tag".to_owned(),
-                    max_ref_age_ms: Some(*max_ref_age_ms),
-                },
-            );
-            Ok(meta)
-        }
-        CommitOp::RollbackMainToSnapshot {
-            expected_current_snapshot_id,
-            target_snapshot_id,
-        } => {
-            if meta.current_snapshot_id != Some(*expected_current_snapshot_id) {
-                return Err(LakeError::SnapshotMismatch {
-                    expected: *expected_current_snapshot_id,
-                    actual: meta.current_snapshot_id,
-                });
-            }
-            require_snapshot(&meta, *target_snapshot_id)?;
-            meta.set_main(*target_snapshot_id);
-            Ok(meta)
-        }
-    }
-}
-
-/// Writes the ADDED manifest and manifest list, appends the snapshot and moves `main` to it.
-async fn add_snapshot(
-    mut meta: TableMetadata,
-    snapshot_id: i64,
-    operation: &str,
-    mut manifests: Vec<ManifestFile>,
-    added: &[DataFileMeta],
-    (deleted_files, deleted_records): (i64, i64),
-) -> Result<TableMetadata, LakeError> {
-    let seq = meta.last_sequence_number + 1;
-    if !added.is_empty() {
-        let entries: Vec<ManifestEntry> = added
-            .iter()
-            .map(|file| ManifestEntry {
-                status: STATUS_ADDED,
-                snapshot_id,
-                sequence_number: seq,
-                file_sequence_number: seq,
-                file: file.clone(),
-            })
-            .collect();
-        manifests.insert(0, write_manifest(&meta, snapshot_id, seq, &entries).await?);
-    }
-    let parent = meta.current_snapshot_id;
-    let manifest_list = write_manifest_list(&meta, snapshot_id, parent, seq, &manifests).await?;
-    let prev_total = |key: &str| -> i64 {
-        meta.current_snapshot()
-            .and_then(|s| s.summary.get(key))
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
-    };
-    let added_files = added.len() as i64;
-    let added_records: i64 = added.iter().map(|f| f.record_count).sum();
-    let total_files = prev_total("total-data-files") + added_files - deleted_files;
-    let total_records = prev_total("total-records") + added_records - deleted_records;
-    let summary = [
-        ("operation", operation.to_owned()),
-        ("added-data-files", added_files.to_string()),
-        ("added-records", added_records.to_string()),
-        ("deleted-data-files", deleted_files.to_string()),
-        ("deleted-records", deleted_records.to_string()),
-        ("total-data-files", total_files.to_string()),
-        ("total-records", total_records.to_string()),
-        ("total-delete-files", "0".to_owned()),
-        ("total-position-deletes", "0".to_owned()),
-        ("total-equality-deletes", "0".to_owned()),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_owned(), v))
-    .collect();
-    meta.snapshots.push(Snapshot {
-        snapshot_id,
-        parent_snapshot_id: parent,
-        sequence_number: seq,
-        timestamp_ms: meta.last_updated_ms,
-        manifest_list,
-        summary,
-        schema_id: meta.current_schema_id,
-    });
-    meta.last_sequence_number = seq;
-    meta.set_main(snapshot_id);
-    Ok(meta)
 }
