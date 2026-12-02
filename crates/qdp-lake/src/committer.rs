@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use iceberg::MetadataLocation;
 use iceberg::io::FileIO;
 use iceberg::spec::{
-    DataFile, FormatVersion, Literal, MAIN_BRANCH, ManifestFile, ManifestListWriter,
+    DataFile, FormatVersion, Literal, MAIN_BRANCH, ManifestEntry, ManifestFile, ManifestListWriter,
     ManifestStatus, ManifestWriterBuilder, Operation, PrimitiveType, Schema, Snapshot,
     SnapshotReference, SnapshotRetention, SortOrder, Summary, TableMetadata, TableMetadataBuilder,
     Transform, Type, UnboundPartitionSpec,
@@ -80,6 +80,16 @@ impl PartitionPredicate {
     }
 }
 
+/// Conflict check of an overwrite against the branch state its writer read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverwriteValidation {
+    /// Blind overwrite: whatever the matched partitions hold at commit time is replaced.
+    Unchecked,
+    /// Any file added or deleted in a matched partition after this snapshot is a `SemanticConflict`
+    /// (Iceberg `validateNoConflictingDataFiles`); `None` means the writer read an empty branch.
+    Since(Option<i64>),
+}
+
 /// One atomic table change. Data operations target a named `branch` (`MAIN_BRANCH` for readers);
 /// committing to a missing branch creates it from an empty parent.
 #[derive(Debug, Clone)]
@@ -90,16 +100,15 @@ pub enum CommitOp {
         properties_patch: BTreeMap<String, String>,
     },
     /// Copy-on-write: matched live files become DELETED(2) entries, replacements ADDED(1); zero delete files.
-    /// With `base_snapshot_id`, any file added or deleted in a matched partition between that snapshot
-    /// and the branch head is a `SemanticConflict` (Iceberg `validateNoConflictingDataFiles`).
     OverwritePartitions {
         branch: String,
         partition_filter: PartitionPredicate,
-        base_snapshot_id: Option<i64>,
+        validation: OverwriteValidation,
         replacement_files: Vec<DataFile>,
         properties_patch: BTreeMap<String, String>,
     },
-    /// Compaction: every `files_to_delete` path must be live on the branch head, else `SemanticConflict`.
+    /// Compaction: `files_to_delete` must be distinct, non-empty and all live on the branch head, else
+    /// `SemanticConflict` before anything is written.
     ReplaceFiles {
         branch: String,
         files_to_delete: Vec<String>,
@@ -114,15 +123,27 @@ pub enum CommitOp {
         expected_current_snapshot_id: i64,
         target_snapshot_id: i64,
     },
-    /// New branch at an existing snapshot; existing ref names are rejected.
+    /// New branch at an existing snapshot; existing ref names and `main` are rejected (an empty `main`
+    /// is first published with `FastForwardBranch`).
     CreateBranch { branch: String, snapshot_id: i64 },
-    /// Zero-copy publish: moves `target` to the head of `source` iff `target` is its ancestor.
+    /// Zero-copy publish: moves branch `target` to the head of branch `source` iff `target` is its
+    /// ancestor; a missing `target` is created.
     FastForwardBranch { target: String, source: String },
     /// Removes a branch ref (snapshots stay until expiry); `main` cannot be dropped.
     DropBranch { branch: String },
 }
 
 impl CommitOp {
+    /// The branch a data operation writes a snapshot to.
+    fn data_branch(&self) -> Option<&str> {
+        match self {
+            Self::FastAppend { branch, .. }
+            | Self::OverwritePartitions { branch, .. }
+            | Self::ReplaceFiles { branch, .. } => Some(branch),
+            _ => None,
+        }
+    }
+
     /// The branch whose head `CommittedSnapshot::snapshot_id` reports.
     fn reported_branch(&self) -> &str {
         match self {
@@ -277,6 +298,10 @@ impl SqlLakeCommitter {
         let snapshot_id = (uuid::Uuid::new_v4().as_u64_pair().0 & i64::MAX as u64) as i64;
         let builder = |meta: TableMetadata| meta.into_builder(Some(base_location.to_owned()));
         let head_of = |branch: &str| base.snapshot_for_ref(branch).cloned();
+        let refs = refs(&base)?;
+        if let Some(branch) = op.data_branch() {
+            writable_branch(&refs, branch)?;
+        }
         let (branch, patch, snapshot) = match op {
             CommitOp::FastAppend {
                 branch,
@@ -301,18 +326,19 @@ impl SqlLakeCommitter {
             CommitOp::OverwritePartitions {
                 branch,
                 partition_filter,
-                base_snapshot_id,
+                validation,
                 replacement_files,
                 properties_patch,
             } => {
                 let head = head_of(branch);
                 let matches = |spec_id, f: &DataFile| partition_filter.matches(&base, spec_id, f);
-                if let Some(from) = base_snapshot_id {
+                if let OverwriteValidation::Since(from) = validation {
                     self.validate_unchanged_since(&base, head.as_deref(), *from, matches)
                         .await?;
                 }
+                let live = self.live_manifests(head.as_deref()).await?;
                 let (manifests, deleted) = self
-                    .rewrite_matched(&base, head.as_deref(), snapshot_id, matches)
+                    .rewrite_matched(&base, live, snapshot_id, matches)
                     .await?;
                 let summary = (Operation::Overwrite, deleted);
                 let snap = self
@@ -334,18 +360,29 @@ impl SqlLakeCommitter {
             } => {
                 let head = head_of(branch);
                 let doomed: HashSet<&str> = files_to_delete.iter().map(String::as_str).collect();
-                let (manifests, deleted) = self
-                    .rewrite_matched(&base, head.as_deref(), snapshot_id, |_, f| {
-                        doomed.contains(f.file_path())
-                    })
-                    .await?;
-                if deleted.0 != doomed.len() as u64 {
+                if doomed.is_empty() || doomed.len() != files_to_delete.len() {
                     return Err(LakeError::SemanticConflict(format!(
-                        "only {} of {} files to replace are live on `{branch}`",
-                        deleted.0,
+                        "files to replace must be non-empty and distinct, got {} paths ({} distinct)",
+                        files_to_delete.len(),
                         doomed.len()
                     )));
                 }
+                // The whole live set is checked before any rewritten manifest reaches storage.
+                let live = self.live_manifests(head.as_deref()).await?;
+                let found = (live.iter().flat_map(|(_, es)| es))
+                    .filter(|e| doomed.contains(e.data_file.file_path()))
+                    .count();
+                if found != doomed.len() {
+                    return Err(LakeError::SemanticConflict(format!(
+                        "only {found} of {} files to replace are live on `{branch}`",
+                        doomed.len()
+                    )));
+                }
+                let (manifests, deleted) = self
+                    .rewrite_matched(&base, live, snapshot_id, |_, f| {
+                        doomed.contains(f.file_path())
+                    })
+                    .await?;
                 let summary = (Operation::Replace, deleted);
                 let snap = self
                     .snapshot(
@@ -364,7 +401,8 @@ impl SqlLakeCommitter {
                 snapshot_id,
                 max_ref_age_ms,
             } => {
-                if tag_name.is_empty() || tag_name == MAIN_BRANCH {
+                let branch = refs.get(tag_name).is_some_and(SnapshotReference::is_branch);
+                if tag_name.is_empty() || tag_name == MAIN_BRANCH || branch {
                     return Err(LakeError::InvalidRefName(tag_name.clone()));
                 }
                 require_snapshot(&base, *snapshot_id)?;
@@ -385,7 +423,7 @@ impl SqlLakeCommitter {
                     });
                 }
                 require_snapshot(&base, *target_snapshot_id)?;
-                let retention = retention_of(&refs(&base)?, MAIN_BRANCH);
+                let retention = retention_of(&refs, MAIN_BRANCH);
                 let main = SnapshotReference::new(*target_snapshot_id, retention);
                 return Ok(builder(base).set_ref(MAIN_BRANCH, main)?.build()?.metadata);
             }
@@ -393,7 +431,7 @@ impl SqlLakeCommitter {
                 branch,
                 snapshot_id,
             } => {
-                if branch.is_empty() || refs(&base)?.contains_key(branch) {
+                if branch.is_empty() || branch == MAIN_BRANCH || refs.contains_key(branch) {
                     return Err(LakeError::InvalidRefName(branch.clone()));
                 }
                 require_snapshot(&base, *snapshot_id)?;
@@ -402,13 +440,13 @@ impl SqlLakeCommitter {
                 return Ok(builder(base).set_ref(branch, new)?.build()?.metadata);
             }
             CommitOp::FastForwardBranch { target, source } => {
-                let refs = refs(&base)?;
-                let to = (refs.get(source))
-                    .ok_or_else(|| LakeError::RefNotFound(source.clone()))?
-                    .snapshot_id;
-                if refs.get(target).is_some_and(|r| !r.is_branch()) {
-                    return Err(LakeError::InvalidRefName(target.clone()));
+                writable_branch(&refs, target)?;
+                let from =
+                    (refs.get(source)).ok_or_else(|| LakeError::RefNotFound(source.clone()))?;
+                if !from.is_branch() {
+                    return Err(LakeError::InvalidRefName(source.clone()));
                 }
+                let to = from.snapshot_id;
                 if let Some(from) = refs.get(target)
                     && !lineage(&base, Some(to)).any(|s| s.snapshot_id() == from.snapshot_id)
                 {
@@ -421,9 +459,12 @@ impl SqlLakeCommitter {
                 return Ok(builder(base).set_ref(target, moved)?.build()?.metadata);
             }
             CommitOp::DropBranch { branch } => {
-                let tag = refs(&base)?.get(branch).is_some_and(|r| !r.is_branch());
-                if branch == MAIN_BRANCH || tag {
+                writable_branch(&refs, branch)?;
+                if branch == MAIN_BRANCH {
                     return Err(LakeError::InvalidRefName(branch.clone()));
+                }
+                if !refs.contains_key(branch) {
+                    return Err(LakeError::RefNotFound(branch.clone()));
                 }
                 return Ok(builder(base).remove_ref(branch).build()?.metadata);
             }
@@ -438,18 +479,18 @@ impl SqlLakeCommitter {
             .metadata)
     }
 
-    /// Fails if any snapshot after `from` up to `head` added or deleted a file `matches` selects,
-    /// or if `from` is not an ancestor of `head` at all.
+    /// Fails if any snapshot after `from` (the whole lineage when `None`) up to `head` added or
+    /// deleted a file `matches` selects, or if `from` is not an ancestor of `head` at all.
     async fn validate_unchanged_since(
         &self,
         meta: &TableMetadata,
         head: Option<&Snapshot>,
-        from: i64,
+        from: Option<i64>,
         matches: impl Fn(i32, &DataFile) -> bool,
     ) -> Result<(), LakeError> {
         for snap in lineage(meta, head.map(Snapshot::snapshot_id)) {
             let id = snap.snapshot_id();
-            if id == from {
+            if from == Some(id) {
                 return Ok(());
             }
             for mf in manifest_files(&self.file_io, snap).await? {
@@ -461,31 +502,46 @@ impl SqlLakeCommitter {
                         && matches(mf.partition_spec_id, &e.data_file)
                     {
                         return Err(LakeError::SemanticConflict(format!(
-                            "snapshot {id} changed `{}` after base snapshot {from}",
+                            "snapshot {id} changed `{}` after base snapshot {from:?}",
                             e.data_file.file_path()
                         )));
                     }
                 }
             }
         }
-        Err(LakeError::SemanticConflict(format!(
-            "base snapshot {from} is not an ancestor of the branch head"
-        )))
+        match from {
+            None => Ok(()),
+            Some(from) => Err(LakeError::SemanticConflict(format!(
+                "base snapshot {from} is not an ancestor of the branch head"
+            ))),
+        }
+    }
+
+    /// Branch-head manifests with their non-DELETED entries, read before anything is written.
+    async fn live_manifests(
+        &self,
+        head: Option<&Snapshot>,
+    ) -> Result<Vec<(ManifestFile, Vec<Arc<ManifestEntry>>)>, LakeError> {
+        let mut out = Vec::new();
+        for mf in current_manifests(&self.file_io, head).await? {
+            let mut live = manifest_entries(&self.file_io, &mf).await?;
+            live.retain(|e| e.status != ManifestStatus::Deleted);
+            out.push((mf, live));
+        }
+        Ok(out)
     }
 
     /// Rewrites only manifests holding a matched live file: matches become DELETED, the rest EXISTING.
     async fn rewrite_matched(
         &self,
         meta: &TableMetadata,
-        head: Option<&Snapshot>,
+        live_manifests: Vec<(ManifestFile, Vec<Arc<ManifestEntry>>)>,
         snapshot_id: i64,
         matches: impl Fn(i32, &DataFile) -> bool,
     ) -> Result<(Vec<ManifestFile>, (u64, u64)), LakeError> {
         let mut manifests = Vec::new();
         let mut deleted = (0, 0);
-        for mf in current_manifests(&self.file_io, head).await? {
-            let mut live = manifest_entries(&self.file_io, &mf).await?;
-            live.retain(|e| e.status != ManifestStatus::Deleted);
+        for (mf, live) in live_manifests {
             let spec_id = mf.partition_spec_id;
             if !live.iter().any(|e| matches(spec_id, &e.data_file)) {
                 manifests.push(mf); // untouched partitions: reuse the manifest as-is
@@ -726,6 +782,14 @@ fn lineage(meta: &TableMetadata, head: Option<i64>) -> impl Iterator<Item = &Sna
 fn refs(meta: &TableMetadata) -> Result<HashMap<String, SnapshotReference>, LakeError> {
     let mut json = serde_json::to_value(meta)?;
     Ok(serde_json::from_value(json["refs"].take())?)
+}
+
+/// Boundary check: snapshots and branch moves need a non-empty name that is not a tag.
+fn writable_branch(refs: &HashMap<String, SnapshotReference>, name: &str) -> Result<(), LakeError> {
+    if name.is_empty() || refs.get(name).is_some_and(|r| !r.is_branch()) {
+        return Err(LakeError::InvalidRefName(name.to_owned()));
+    }
+    Ok(())
 }
 
 /// Keeps a ref's existing retention when it is re-pointed; new branches get the defaults.

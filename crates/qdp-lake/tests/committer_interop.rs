@@ -32,9 +32,9 @@ use qdp_lake::iceberg::table::StaticTable;
 use qdp_lake::iceberg::{MetadataLocation, TableIdent};
 use qdp_lake::{
     CommitOp, CommittedSnapshot, LakeCommitter, LakeError, MAX_CAS_RETRIES, ObjectStoreRegistry,
-    ParquetWriteOptions, PartitionPredicate, RollingPartitionedWriter, SqlLakeCommitter,
-    WriterRole, arrow_schema, full_jitter_backoff, manifest_entries, manifest_files,
-    table_metadata, write_data_file,
+    OverwriteValidation, ParquetWriteOptions, PartitionPredicate, RollingPartitionedWriter,
+    SqlLakeCommitter, WriterRole, arrow_schema, full_jitter_backoff, manifest_entries,
+    manifest_files, table_metadata, write_data_file,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -376,7 +376,7 @@ async fn fast_append_and_partition_overwrite_produce_zero_delete_files() {
             CommitOp::OverwritePartitions {
                 branch: MAIN_BRANCH.to_owned(),
                 partition_filter: day_filter(D1),
-                base_snapshot_id: None,
+                validation: OverwriteValidation::Unchecked,
                 replacement_files: vec![d1_new.clone()],
                 properties_patch: patch(&[("qdp.compaction", "d1-rewritten")]),
             },
@@ -426,7 +426,7 @@ async fn fast_append_and_partition_overwrite_produce_zero_delete_files() {
             CommitOp::OverwritePartitions {
                 branch: MAIN_BRANCH.to_owned(),
                 partition_filter: day_filter(D1),
-                base_snapshot_id: None,
+                validation: OverwriteValidation::Unchecked,
                 replacement_files: vec![d1_newest.clone()],
                 properties_patch: BTreeMap::new(),
             },
@@ -794,7 +794,7 @@ async fn external_iceberg_readers_match_rows_and_hashes() {
             CommitOp::OverwritePartitions {
                 branch: MAIN_BRANCH.to_owned(),
                 partition_filter: day_filter(D1),
-                base_snapshot_id: None,
+                validation: OverwriteValidation::Unchecked,
                 replacement_files: vec![f3],
                 properties_patch: patch(&[("qdp.compaction", "d1-rewritten")]),
             },
@@ -1491,10 +1491,16 @@ fn overwrite(day: i32, base: Option<i64>, files: Vec<DataFile>) -> CommitOp {
     CommitOp::OverwritePartitions {
         branch: MAIN_BRANCH.to_owned(),
         partition_filter: day_filter(day),
-        base_snapshot_id: base,
+        validation: OverwriteValidation::Since(base),
         replacement_files: files,
         properties_patch: BTreeMap::new(),
     }
+}
+
+/// Files under the table's `metadata/` directory, to prove a rejected commit wrote nothing.
+fn metadata_files(meta: &TableMetadata) -> usize {
+    let dir = format!("{}/metadata", local(meta.location()));
+    std::fs::read_dir(dir).expect("metadata dir").count()
 }
 
 /// Live (non-deleted) data files on `branch`'s head: path -> record count.
@@ -1519,6 +1525,28 @@ async fn live(lake: &Lake, branch: &str) -> BTreeMap<String, u64> {
 async fn concurrent_same_partition_overwrite_rejects_stale_writer_without_data_loss() {
     let lake = lake().await;
     let (meta, c) = (create(&lake).await, &lake.committer);
+
+    // Empty base: the overwriter read an empty table, then a first D1 snapshot landed concurrently.
+    let first = write(&meta, &rows(D1, 60..62, 0.5)).await;
+    run(c, append(vec![first.clone()], &[]))
+        .await
+        .expect("first snapshot");
+    let pointer = c.load_table(TABLE).await.expect("load").0;
+    let blind = write(&meta, &rows(D1, 70..71, 0.5)).await;
+    let err = run(c, overwrite(D1, None, vec![blind.clone()])).await;
+    assert!(
+        matches!(err, Err(LakeError::SemanticConflict(_))),
+        "{err:?}"
+    );
+    assert_eq!(c.load_table(TABLE).await.expect("load").0, pointer);
+    let fresh = write(&meta, &rows(D2, 80..81, 0.5)).await;
+    run(c, overwrite(D2, None, vec![fresh.clone()]))
+        .await
+        .expect("disjoint empty-base overwrite");
+    let now = live(&lake, MAIN_BRANCH).await;
+    assert!(now.contains_key(first.file_path()) && now.contains_key(fresh.file_path()));
+    assert!(!now.contains_key(blind.file_path()));
+
     let seed = vec![
         write(&meta, &rows(D1, 0..4, 1.0)).await,
         write(&meta, &rows(D2, 4..8, 2.0)).await,
@@ -1684,6 +1712,41 @@ async fn replace_files_validates_live_set_and_branch_wap_fast_forwards_atomicall
     let dangling = run(c, branch("audit/x", i64::MAX - 1)).await;
     assert!(matches!(dangling, Err(LakeError::SnapshotNotFound(_))));
 
+    // Branches and tags never overwrite each other; data ops need a named, non-tag branch.
+    let (pointer, m) = c.load_table(TABLE).await.expect("load");
+    let files_before = metadata_files(&m);
+    let retag = CommitOp::SetSnapshotTag {
+        tag_name: audit.to_owned(),
+        snapshot_id: s1,
+        max_ref_age_ms: 1,
+    };
+    let mut refused = vec![retag];
+    for name in ["", "pre-overwrite"] {
+        refused.push(CommitOp::FastAppend {
+            branch: name.to_owned(),
+            added_files: vec![a.clone()],
+            properties_patch: BTreeMap::new(),
+        });
+        refused.push(CommitOp::OverwritePartitions {
+            branch: name.to_owned(),
+            partition_filter: day_filter(D1),
+            validation: OverwriteValidation::Unchecked,
+            replacement_files: vec![a.clone()],
+            properties_patch: BTreeMap::new(),
+        });
+        refused.push(CommitOp::ReplaceFiles {
+            branch: name.to_owned(),
+            files_to_delete: vec![a.file_path().to_owned()],
+            files_to_add: vec![b.clone()],
+        });
+    }
+    for op in refused {
+        let r = run(c, op).await;
+        assert!(matches!(r, Err(LakeError::InvalidRefName(_))), "{r:?}");
+    }
+    let (now, m) = c.load_table(TABLE).await.expect("load");
+    assert_eq!((now, metadata_files(&m)), (pointer, files_before));
+
     // Write: staged rows land on the audit branch only.
     let staged = rows(D1, 50..54, 4.0);
     let stage = CommitOp::FastAppend {
@@ -1732,14 +1795,19 @@ async fn replace_files_validates_live_set_and_branch_wap_fast_forwards_atomicall
     assert!(
         branch_live.contains_key(merged.file_path()) && !branch_live.contains_key(a.file_path())
     );
+    // Stale, empty or duplicate delete sets fail before any rewritten manifest is written.
+    let files_before = metadata_files(&m);
     for doomed in [
         vec![a.file_path()],
         vec![merged.file_path(), "file:///nowhere.parquet"],
+        vec![],
+        vec![merged.file_path(), merged.file_path()],
     ] {
         let r = run(c, replace(&doomed, vec![])).await;
         assert!(matches!(r, Err(LakeError::SemanticConflict(_))), "{r:?}");
     }
     assert_eq!(c.load_table(TABLE).await.expect("load").0, pointer);
+    assert_eq!(metadata_files(&m), files_before, "zero orphan manifests");
 
     // Audit: external readers still see only the published main.
     let before: Vec<Row> = [ra, rb, rc.clone()].concat();
@@ -1779,11 +1847,16 @@ async fn replace_files_validates_live_set_and_branch_wap_fast_forwards_atomicall
     for op in [
         drop(MAIN_BRANCH),
         drop("pre-overwrite"),
+        drop(""),
         ff("pre-overwrite", MAIN_BRANCH),
+        ff(audit, "pre-overwrite"),
+        ff("", audit),
     ] {
         let r = run(c, op).await;
         assert!(matches!(r, Err(LakeError::InvalidRefName(_))), "{r:?}");
     }
+    let gone = run(c, drop("audit/missing")).await;
+    assert!(matches!(gone, Err(LakeError::RefNotFound(_))), "{gone:?}");
     run(c, drop(audit)).await.expect("drop branch");
     let refs = refs(&c.load_table(TABLE).await.expect("load").1);
     let names: HashSet<&str> = refs
@@ -1793,6 +1866,24 @@ async fn replace_files_validates_live_set_and_branch_wap_fast_forwards_atomicall
         .map(String::as_str)
         .collect();
     assert_eq!(names, HashSet::from([MAIN_BRANCH, "pre-overwrite"]));
+
+    // An empty table's first publish: stage on a branch, then fast-forward the absent `main` to it.
+    let fresh = lake_at(None, None).await;
+    let (meta, c) = (create(&fresh).await, &fresh.committer);
+    let first = CommitOp::FastAppend {
+        branch: audit.to_owned(),
+        added_files: vec![write(&meta, &rows(D1, 0..2, 1.0)).await],
+        properties_patch: BTreeMap::new(),
+    };
+    let staged = run(c, first).await.expect("first staged snapshot");
+    let head = staged.snapshot_id.expect("audit head");
+    let r = run(c, branch(MAIN_BRANCH, head)).await;
+    assert!(matches!(r, Err(LakeError::InvalidRefName(_))), "{r:?}");
+    let published = run(c, ff(MAIN_BRANCH, audit)).await.expect("first publish");
+    assert_eq!(published.snapshot_id, Some(head));
+    let m = c.load_table(TABLE).await.expect("load").1;
+    assert_eq!(m.current_snapshot_id(), Some(head));
+    assert_eq!(live(&fresh, MAIN_BRANCH).await.values().sum::<u64>(), 2);
 }
 
 /// 40k rows of incompressible synthetic JSON (>10 MiB) so the writer goes multipart.
