@@ -1760,7 +1760,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "qdp-access"
+version = "0.1.0"
+
+[[package]]
 name = "qdp-bt"
+version = "0.1.0"
+
+[[package]]
+name = "qdp-catalog"
 version = "0.1.0"
 
 [[package]]
@@ -1768,15 +1776,7 @@ name = "qdp-causal-ir"
 version = "0.1.0"
 
 [[package]]
-name = "qdp-cleanroom"
-version = "0.1.0"
-
-[[package]]
 name = "qdp-cli"
-version = "0.1.0"
-
-[[package]]
-name = "qdp-connectors"
 version = "0.1.0"
 
 [[package]]
@@ -1801,6 +1801,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "serde",
+ "serde_json",
  "sha2",
  "thiserror",
 ]
@@ -1815,6 +1816,10 @@ version = "0.1.0"
 
 [[package]]
 name = "qdp-indicators"
+version = "0.1.0"
+
+[[package]]
+name = "qdp-ingest"
 version = "0.1.0"
 
 [[package]]
@@ -1847,15 +1852,19 @@ name = "qdp-query"
 version = "0.1.0"
 
 [[package]]
-name = "qdp-runner"
-version = "0.1.0"
-
-[[package]]
 name = "qdp-scheduler"
 version = "0.1.0"
 
 [[package]]
+name = "qdp-sim"
+version = "0.1.0"
+
+[[package]]
 name = "qdp-strategy"
+version = "0.1.0"
+
+[[package]]
+name = "qdp-trial-judge"
 version = "0.1.0"
 
 [[package]]

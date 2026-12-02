@@ -10,29 +10,49 @@ pub trait AsOfCtx: Send + Sync {
     fn is_in_pit_universe(&self, universe_id: &str, inst: InstrumentId) -> bool;
 }
 
-type Series<K, V> = BTreeMap<K, Vec<(TimestampUs, V)>>;
+/// Time-ordered facts; equal timestamps keep insertion order so the later insert wins.
+#[derive(Debug, Clone)]
+struct Timeline<V>(Vec<(TimestampUs, V)>);
 
-fn push<K: Ord, V>(map: &mut Series<K, V>, key: K, ts: TimestampUs, val: V) {
-    let entries = map.entry(key).or_default();
-    entries.push((ts, val));
-    entries.sort_by_key(|(t, _)| *t);
+impl<V> Default for Timeline<V> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
 }
 
-fn latest<'a, K: Ord, V>(map: &'a Series<K, V>, key: &K, cutoff: TimestampUs) -> Option<&'a V> {
-    map.get(key)?
-        .iter()
-        .rev()
-        .find(|(t, _)| *t <= cutoff)
-        .map(|(_, v)| v)
+impl<V> Timeline<V> {
+    fn insert(&mut self, ts: TimestampUs, val: V) {
+        let at = self.0.partition_point(|(t, _)| *t <= ts);
+        self.0.insert(at, (ts, val));
+    }
+
+    fn latest(&self, cutoff: TimestampUs) -> Option<&V> {
+        let visible = self.0.partition_point(|(t, _)| *t <= cutoff);
+        self.0[..visible].last().map(|(_, v)| v)
+    }
 }
 
-/// Deterministic in-memory [`AsOfCtx`] reference implementation.
+/// Outer key is owned once at insert time; lookups borrow `&str` and allocate nothing.
+type Series<K, V> = BTreeMap<String, BTreeMap<K, Timeline<V>>>;
+
+fn push<K: Ord, V>(map: &mut Series<K, V>, outer: &str, inner: K, ts: TimestampUs, val: V) {
+    map.entry(outer.to_owned())
+        .or_default()
+        .entry(inner)
+        .or_default()
+        .insert(ts, val);
+}
+
+/// Deterministic in-memory [`AsOfCtx`] reference implementation for tests and examples.
+///
+/// Inserts binary-search their slot and queries binary-search the cutoff, so out-of-order
+/// inserts are fine; production reads go through lake-backed contexts instead.
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryAsOfCtx {
     cutoff_time: TimestampUs,
-    f64s: Series<(String, String), f64>,
-    strs: Series<(String, String), String>,
-    univ: Series<(String, InstrumentId), bool>,
+    f64s: Series<String, f64>,
+    strs: Series<String, String>,
+    univ: Series<InstrumentId, bool>,
 }
 
 impl InMemoryAsOfCtx {
@@ -44,15 +64,15 @@ impl InMemoryAsOfCtx {
     }
 
     pub fn insert_f64(&mut self, src: &str, field: &str, ts: TimestampUs, val: f64) {
-        push(&mut self.f64s, (src.into(), field.into()), ts, val);
+        push(&mut self.f64s, src, field.to_owned(), ts, val);
     }
 
     pub fn insert_str(&mut self, src: &str, field: &str, ts: TimestampUs, val: &str) {
-        push(&mut self.strs, (src.into(), field.into()), ts, val.into());
+        push(&mut self.strs, src, field.to_owned(), ts, val.to_owned());
     }
 
     pub fn set_universe_member(&mut self, uid: &str, inst: InstrumentId, ts: TimestampUs, m: bool) {
-        push(&mut self.univ, (uid.into(), inst), ts, m);
+        push(&mut self.univ, uid, inst, ts, m);
     }
 }
 
@@ -62,19 +82,26 @@ impl AsOfCtx for InMemoryAsOfCtx {
     }
 
     fn get_asof_f64(&self, source: &str, field: &str) -> Option<f64> {
-        let key = (source.into(), field.into());
-        latest(&self.f64s, &key, self.cutoff_time).copied()
+        self.f64s
+            .get(source)?
+            .get(field)?
+            .latest(self.cutoff_time)
+            .copied()
     }
 
     fn get_asof_str(&self, source: &str, field: &str) -> Option<&str> {
-        let key = (source.into(), field.into());
-        latest(&self.strs, &key, self.cutoff_time).map(String::as_str)
+        self.strs
+            .get(source)?
+            .get(field)?
+            .latest(self.cutoff_time)
+            .map(String::as_str)
     }
 
     fn is_in_pit_universe(&self, universe_id: &str, inst: InstrumentId) -> bool {
-        let key = (universe_id.into(), inst);
-        latest(&self.univ, &key, self.cutoff_time)
-            .copied()
-            .unwrap_or(false)
+        self.univ
+            .get(universe_id)
+            .and_then(|members| members.get(&inst))
+            .and_then(|timeline| timeline.latest(self.cutoff_time))
+            .is_some_and(|member| *member)
     }
 }

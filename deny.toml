@@ -1,0 +1,35 @@
+# cargo-deny policy: `cargo deny check licenses bans` runs in CI (.github/workflows/ci-rust.yml).
+
+[graph]
+all-features = true
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # Invariant 1: SQL runs on pure-Rust DataFusion; no bundled C++ query engine.
+    { crate = "duckdb", reason = "bundles the DuckDB C++ engine" },
+    { crate = "libduckdb-sys", reason = "bundles the DuckDB C++ engine" },
+    # TLS goes through rustls; no system OpenSSL linkage.
+    { crate = "openssl-sys", reason = "links system OpenSSL; use rustls" },
+    { crate = "openssl", reason = "links system OpenSSL; use rustls" },
+    # native-tls uses Security.framework / SChannel on macOS / Windows without openssl-sys.
+    { crate = "native-tls", reason = "uses the OS TLS stack; use rustls" },
+]

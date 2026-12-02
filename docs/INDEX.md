@@ -16,6 +16,7 @@ review_by: 2027-03-01
 | 想知道什么 | 去哪看 |
 |---|---|
 | 为什么选择 100% 纯血 Rust 单二进制、Apache DataFusion 与读取计量式 Cleanroom | [ADR-0001：纯血 Rust 单二进制与读取计量式架构](./adr/0001-pure-rust-single-binary-architecture.md) |
+| 为什么拆成 `crates/*` 湖仓底座 + `apps/*` 量化应用、三级访问矩阵、1 分钟 WAL + 15 分钟入湖、S1–S13 质量场景与首期 1–5 TB 容量包络 | [ADR-0002：大数据湖仓底座优先的双层架构](./adr/0002-big-data-lakehouse-first-architecture.md) |
 
 ## 核心子系统全景导览（Architecture Overviews）
 
