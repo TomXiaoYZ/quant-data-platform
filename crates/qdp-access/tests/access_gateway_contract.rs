@@ -165,11 +165,9 @@ async fn seed_table(
 }
 
 fn gateway(store: &CatalogStore, tmp: &TempDir) -> AccessGateway {
-    let eng = QueryEngine::try_new(
-        QueryEngineConfig::with_spill_dir(tmp.path().join("spill")),
-        ObjectStoreResolver::new(),
-    )
-    .expect("eng");
+    let mut qcfg = QueryEngineConfig::with_spill_dir(tmp.path().join("spill"));
+    qcfg.batch_size = 65_536;
+    let eng = QueryEngine::try_new(qcfg, ObjectStoreResolver::new()).expect("eng");
     let mut cfg = GatewayConfig::new("qdp", key(0x11), [0x42; 32])
         .with_basic_credential("analyst", "secret", "alice", "tok-alice")
         .with_basic_credential("bob", "secret2", "bob", "tok-bob");
@@ -282,6 +280,12 @@ async fn protected_holdout_clipping_and_unowned_table_fail_closed() {
         c.commit(WriterRole::Worker, "silver.empty_t", CommitOp::FastAppend { branch: "main".into(), added_files: vec![edf], properties_patch: BTreeMap::new() }).await.expect("cm");
         let ebs: Vec<RecordBatch> = gw.execute_signed_ticket("alice", &pe.signed_ticket, Some(NOW_US)).await.expect("ex").try_collect().await.expect("c");
         assert_eq!(ebs.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+
+        // Upgrading Open -> Metered after plan_query blocks un-ledgered ticket execution fail-closed.
+        let po = gw.plan_query(&req, "SELECT id FROM silver.open_ref").await.expect("po");
+        assert!(po.receipt.ledger_entry_sha256.is_none());
+        store.register_table_owner(&TableOwner { table_fqn: "silver.open_ref".into(), table_owner: "qdp-worker".into(), access_class: AccessClass::Metered, pit_time_col: "available_at".into(), license_class: LicenseClass::SyntheticPublic }).await.expect("upg");
+        assert!(matches!(gw.execute_signed_ticket("alice", &po.signed_ticket, Some(NOW_US)).await, Err(AccessError::PermissionDenied(_))));
 
         // as_of_cutoff cannot exceed holdout, but can tighten it.
         let (mut late, mut early) = (req.clone(), req.clone());

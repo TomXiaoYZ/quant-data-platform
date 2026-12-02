@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::types::Json;
 use uuid::Uuid;
-
 type Res<T> = Result<T, AE>;
 type OStr = Option<String>;
 type Row<T> = (
@@ -31,7 +30,6 @@ const INS_SQL: &str = "INSERT INTO access_trial_ledger (entry_sha256, prev_sha25
 const LIST_SQL: &str = "SELECT entry_sha256, prev_sha256, seq, kind, candidate_id, verdict, \
     payload_json, receipt_digests_json, recorded_at FROM access_trial_ledger \
     WHERE workspace_id = $1 AND family_id = $2 ORDER BY seq ASC";
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerEntry {
     pub entry_sha256: String,
@@ -58,7 +56,6 @@ impl LedgerEntry {
         canonical_json_string(&serde_json::to_value(self)?)
     }
 }
-
 #[derive(Debug, Clone)]
 pub struct TrialLedger(CatalogStore);
 impl TrialLedger {

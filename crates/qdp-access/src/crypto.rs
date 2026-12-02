@@ -16,13 +16,11 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fmt::Write};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
-
 type Res<T> = Result<T, AE>;
 type OStr = Option<String>;
 const RECEIPT_DOM: &[u8] = b"qdp.read_receipt.v2:";
 const UNLOCK_DOM: &[u8] = b"qdp.holdout_unlock.v1:";
 const TICKET_DOM: &[u8] = b"qdp.ticket.v1:";
-
 pub fn format_ts_us(ts: TimestampUs) -> Res<String> {
     let dt = ts
         .to_datetime_utc()
@@ -109,7 +107,6 @@ fn verify_ed25519<T: Serialize>(dom: &[u8], val: &T, sig: &str, vk: &VerifyingKe
     vk.verify_strict(&msg, &Signature::from_bytes(&b))
         .map_err(|_| AE::InvalidReceipt("sig".into()))
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HoldoutUnlockToken {
     pub principal: String,
@@ -173,7 +170,6 @@ impl HoldoutUnlockToken {
         serde_json::from_slice(&raw).map_err(|_| AE::InvalidUnlockToken("json".into()))
     }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadReceiptClaim {
     pub principal: String,
@@ -193,7 +189,6 @@ impl ReadReceiptClaim {
         Ok(sha256_hex(to_canon(self)?.as_bytes()))
     }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadReceiptV2 {
     #[serde(flatten)]
@@ -223,7 +218,6 @@ impl ReadReceiptV2 {
         serde_json::from_slice(b).map_err(|_| AE::InvalidReceipt("json".into()))
     }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MetaKind {
     Catalogs,
@@ -232,7 +226,7 @@ pub enum MetaKind {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TicketKind {
-    Query(String, BTreeMap<String, Option<i64>>, Option<i64>, OStr),
+    Query(String, BTreeMap<String, OStr>, Option<i64>, OStr, bool),
     ScanTask(ScanTask, OStr, Vec<usize>),
     Metadata(MetaKind),
 }
@@ -254,7 +248,6 @@ pub struct SignedTicket {
     pub payload_b64: String,
     pub mac_hex: String,
 }
-
 #[derive(Clone)]
 pub struct TicketSigner([u8; 32]);
 impl std::fmt::Debug for TicketSigner {

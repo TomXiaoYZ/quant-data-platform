@@ -3,8 +3,7 @@
 use crate::crypto::*;
 use crate::{AccessError as AE, TrialLedger};
 use arrow::{
-    array::{BooleanArray, RecordBatch},
-    compute::filter_record_batch,
+    array::RecordBatch,
     datatypes::{DataType as DT, Schema, SchemaRef, TimeUnit as TU},
 };
 use arrow_flight::sql::metadata::{GetCatalogsBuilder, GetDbSchemasBuilder, GetTablesBuilder};
@@ -13,17 +12,19 @@ use chrono::Utc;
 use datafusion::{
     catalog::*,
     common::{DataFusionError as DfErr, Result as DfResult, ScalarValue as SV},
-    datasource::{TableType, empty::EmptyTable},
-    execution::SendableRecordBatchStream as BatchStream,
+    datasource::TableType,
+    execution::{SendableRecordBatchStream as BatchStream, TaskContext},
     logical_expr::{Expr, Operator as Op, TableProviderFilterPushDown, col, lit},
     physical_expr::expressions::{BinaryExpr, Column, IsNotNullExpr, Literal},
     physical_plan::{
-        ExecutionPlan, PhysicalExpr, filter::FilterExecBuilder, stream::RecordBatchStreamAdapter,
+        ExecutionPlan, PhysicalExpr,
+        filter::FilterExecBuilder,
+        stream::RecordBatchStreamAdapter,
+        streaming::{PartitionStream, StreamingTableExec},
     },
     prelude::SessionContext,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use futures::StreamExt;
 use qdp_catalog::{AccessClass, CatalogStore, TableOwner, with_backend};
 use qdp_core::{LicenseClass, TimestampUs};
 use qdp_query::{
@@ -37,7 +38,6 @@ use std::{
 use subtle::ConstantTimeEq;
 use tracing::instrument;
 use uuid::Uuid;
-
 type Res<T> = Result<T, AE>;
 type Plan = Arc<dyn ExecutionPlan>;
 type PExpr = Arc<dyn PhysicalExpr>;
@@ -45,15 +45,13 @@ type TProv = Arc<dyn TableProvider>;
 type CatProv = Arc<dyn CatalogProvider>;
 type ExtraMap = Arc<RwLock<HashMap<String, TProv>>>;
 type AuditRef = Arc<Mutex<AuditLog>>;
-type SnapMap = BTreeMap<String, Option<i64>>;
-
+type LocMap = BTreeMap<String, Option<String>>;
 const ALL_LICENSES: &[LicenseClass] = &[
     LicenseClass::SyntheticPublic,
     LicenseClass::PublicRedistributable,
     LicenseClass::InternalResearchOnly,
     LicenseClass::PersonalNonRedistributable,
 ];
-
 #[derive(Clone)]
 pub struct GatewayConfig {
     pub catalog_name: String,
@@ -132,7 +130,6 @@ impl GatewayConfig {
         Ok((cut, unl))
     }
 }
-
 #[derive(Debug, Clone, Default)]
 pub struct AccessRequestContext {
     pub principal: String,
@@ -153,7 +150,6 @@ impl AccessRequestContext {
         }
     }
 }
-
 #[derive(Debug, Clone)]
 pub struct PlannedAccessQuery {
     pub schema: SchemaRef,
@@ -166,17 +162,16 @@ pub struct PlannedScanTasks {
     pub receipt: ReadReceiptV2,
     pub signed_tickets: Vec<Vec<u8>>,
 }
-
 #[derive(Debug, Clone, Default)]
 struct AuditLog {
-    snaps: SnapMap,
+    snaps: BTreeMap<String, Option<i64>>,
+    locs: LocMap,
     cols: BTreeMap<String, BTreeSet<String>>,
     files: BTreeSet<String>,
     cut: Option<i64>,
     unl: bool,
     met: bool,
 }
-
 #[derive(Debug, Clone)]
 pub struct AccessGateway(
     CatalogStore,
@@ -235,7 +230,7 @@ impl AccessGateway {
         let df = ctx.sql(sql).await.map_err(AE::from_df)?;
         let plan = df.create_physical_plan().await.map_err(AE::from_df)?;
         let log = audit.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let snaps = log.snaps.clone();
+        let (locs, met) = (log.locs.clone(), log.met);
         let receipt = self
             .record(req, log, normalize_predicate_sha256(sql), now)
             .await?;
@@ -250,7 +245,7 @@ impl AccessGateway {
             req.workspace_id,
             req.family_id.as_str(),
         );
-        let k = TicketKind::Query(sql.into(), snaps, req.as_of_cutoff_us, ub64);
+        let k = TicketKind::Query(sql.into(), locs, req.as_of_cutoff_us, ub64, met);
         let signed_ticket = self.sign_ticket(who, (now, max_exp), Some(&receipt), k)?;
         let schema = plan.schema();
         Ok(PlannedAccessQuery {
@@ -268,10 +263,8 @@ impl AccessGateway {
         let (now, cat) = (req.now_us.unwrap_or_else(now_us), &self.2.catalog_name);
         let (ns, name) = parse_table(cat, fqn_in)?;
         let (short, fqn) = (format!("{ns}.{name}"), format!("{cat}.{ns}.{name}"));
-        let found = self
-            .load_iceberg((cat, &ns, &name), &SnapshotSelector::Main)
-            .await?;
-        let (prov, own) = found.ok_or_else(|| AE::TableNotFound(fqn.clone()))?;
+        let found = self.load_iceberg((cat, &ns, &name), None).await?;
+        let (prov, own, _) = found.ok_or_else(|| AE::TableNotFound(fqn.clone()))?;
         let sc = prov.schema();
         let (cut, unl) = self.2.eval_policy(req, &own, (&fqn, &short), &sc, now)?;
         let out_p: Vec<usize> = proj.map_or_else(|| (0..sc.fields().len()).collect(), |p| p.into());
@@ -284,11 +277,8 @@ impl AccessGateway {
                 scan_p.push(idx);
             }
         }
-        let kept_v = prov.prune_data_files(&fs).await?;
-        let kept: BTreeSet<_> = kept_v
-            .into_iter()
-            .map(|f| f.file_path().to_owned())
-            .collect();
+        let kept = prov.prune_data_files(&fs).await?;
+        let kept: BTreeSet<_> = kept.into_iter().map(|f| f.file_path().to_owned()).collect();
         let raw = prov.plan_scan_tasks(Some(&scan_p), &[]).await?;
         let tasks: Vec<_> = raw
             .into_iter()
@@ -300,6 +290,7 @@ impl AccessGateway {
             .collect();
         let log = AuditLog {
             snaps: BTreeMap::from([(fqn.clone(), prov.snapshot_id())]),
+            locs: BTreeMap::new(),
             cols: BTreeMap::from([(fqn.clone(), col_names(&sc, Some(&out_p)))]),
             files,
             cut,
@@ -309,12 +300,12 @@ impl AccessGateway {
         let pred = sha256_hex(format!("scan_task:{fqn}").as_bytes());
         let receipt = self.record(req, log, pred, now).await?;
         let max_exp = req.unlock_token.as_ref().map(|u| u.expires_at_us);
-        let mut signed_tickets = Vec::with_capacity(tasks.len());
         let who = (
             req.principal.as_str(),
             req.workspace_id,
             req.family_id.as_str(),
         );
+        let mut signed_tickets = Vec::with_capacity(tasks.len());
         for task in tasks {
             let k = TicketKind::ScanTask(task, pit_col.clone(), (0..out_p.len()).collect());
             signed_tickets.push(self.sign_ticket(who, (now, max_exp), Some(&receipt), k)?);
@@ -339,7 +330,7 @@ impl AccessGateway {
         let now = now_in.unwrap_or_else(now_us);
         let p = self.3.verify(raw, who, now)?;
         match p.kind {
-            TicketKind::Query(sql, snaps, as_of, ub64) => {
+            TicketKind::Query(sql, locs, as_of, ub64, was_metered) => {
                 validate_sql(&sql)?;
                 let mut req = AccessRequestContext::new(p.principal, p.workspace_id, p.family_id);
                 req.as_of_cutoff_us = as_of;
@@ -348,30 +339,32 @@ impl AccessGateway {
                     .map(HoldoutUnlockToken::from_b64)
                     .transpose()?;
                 req.now_us = Some(now);
-                let ctx = self.guarded(&req, now, snaps, Arc::default());
+                let audit: AuditRef = Arc::default();
+                let ctx = self.guarded(&req, now, locs, Arc::clone(&audit));
                 let df = ctx.sql(&sql).await.map_err(AE::from_df)?;
                 let plan = df.create_physical_plan().await.map_err(AE::from_df)?;
+                if audit.lock().unwrap_or_else(PoisonError::into_inner).met && !was_metered {
+                    return Err(AE::PermissionDenied(
+                        "policy upgraded; re-plan required".into(),
+                    ));
+                }
                 Ok(self.1.execute_plan(&ctx, plan, None)?)
             }
             TicketKind::ScanTask(task, pit_col, out_proj) => {
                 let st = self.1.embedded_backend().execute_tasks(vec![task]).await?;
-                let (Some(c), Some(cn)) = (p.effective_cutoff_us, pit_col) else {
-                    return Ok(st);
-                };
-                let sc = st.schema();
-                let idx = pit_col_idx(&sc, "scan_task", &cn)?;
-                let pred = clip_phys_expr(&sc, (idx, &cn), c)?;
-                let out_sc = Arc::new(sc.project(&out_proj)?);
-                let mapped = st.map(move |rb| {
-                    let b = rb?;
-                    let arr = pred.evaluate(&b)?.into_array(b.num_rows())?;
-                    let m = arr
-                        .as_any()
-                        .downcast_ref::<BooleanArray>()
-                        .ok_or_else(|| DfErr::Internal("mask".into()))?;
-                    Ok(filter_record_batch(&b, m)?.project(&out_proj)?)
-                });
-                Ok(Box::pin(RecordBatchStreamAdapter::new(out_sc, mapped)))
+                let (sc, sess) = (st.schema(), self.1.new_session());
+                let ps: Arc<dyn PartitionStream> =
+                    Arc::new(OneShot(Arc::clone(&sc), Mutex::new(Some(st))));
+                let exec =
+                    StreamingTableExec::try_new(sc.clone(), vec![ps], None, vec![], false, None)?;
+                let mut plan: Plan = Arc::new(exec);
+                if let (Some(c), Some(cn)) = (p.effective_cutoff_us, pit_col) {
+                    let idx = pit_col_idx(&sc, "scan_task", &cn)?;
+                    let pred = clip_phys_expr(&sc, (idx, &cn), c)?;
+                    let b = FilterExecBuilder::new(pred, plan).apply_projection(Some(out_proj))?;
+                    plan = Arc::new(b.build()?);
+                }
+                Ok(self.1.execute_plan(&sess, plan, None)?)
             }
             TicketKind::Metadata(meta) => {
                 let b = self.build_meta_batch(&meta).await?;
@@ -411,12 +404,12 @@ impl AccessGateway {
             MetaKind::Tables(c, sp, tp, tt, inc) => {
                 let mut b =
                     GetTablesBuilder::new(c.clone(), sp.clone(), tp.clone(), tt.clone(), *inc);
-                let (empty, sel) = (Schema::empty(), SnapshotSelector::Main);
+                let empty = Schema::empty();
                 for (ns, n) in self.visible_tables().await? {
                     let s = if *inc {
-                        self.load_iceberg((cat, &ns, &n), &sel)
+                        self.load_iceberg((cat, &ns, &n), None)
                             .await?
-                            .map(|(p, _)| p.schema())
+                            .map(|(p, _, _)| p.schema())
                     } else {
                         None
                     };
@@ -498,17 +491,15 @@ impl AccessGateway {
         &self,
         req: &AccessRequestContext,
         now: i64,
-        pins: SnapMap,
+        pins: LocMap,
         audit: AuditRef,
     ) -> SessionContext {
         let ctx = self.1.new_session();
         {
             let sr = ctx.state_ref();
             let mut st = sr.write();
-            let o = st.config_mut().options_mut();
-            o.execution.batch_size = o.execution.batch_size.max(65_536);
-            (o.catalog.default_catalog, o.catalog.information_schema) =
-                (self.2.catalog_name.clone(), false);
+            let c = &mut st.config_mut().options_mut().catalog;
+            (c.default_catalog, c.information_schema) = (self.2.catalog_name.clone(), false);
         }
         let pc = PolicyCtx(self.clone(), req.clone(), now, pins, audit);
         ctx.register_catalog_list(Arc::new(GuardedCat(Arc::new(pc))));
@@ -542,27 +533,35 @@ impl AccessGateway {
     async fn load_iceberg(
         &self,
         (c, n, t): (&str, &str, &str),
-        sel: &SnapshotSelector,
-    ) -> Res<Option<(Arc<IcebergTableProvider>, TableOwner)>> {
-        let sql = "SELECT metadata_location FROM iceberg_tables WHERE catalog_name = $1 \
-            AND table_namespace = $2 AND table_name = $3 AND (iceberg_type IS NULL OR UPPER(iceberg_type) = 'TABLE')";
-        let loc: Option<(Option<String>,)> = with_backend!(&self.0, |p| {
-            sqlx::query_as(sql)
-                .bind(c)
-                .bind(n)
-                .bind(t)
-                .fetch_optional(p)
-                .await?
-        });
-        let Some((Some(loc),)) = loc.filter(|(l,)| !l.as_deref().unwrap_or("").trim().is_empty())
-        else {
-            return Ok(None);
+        pin: Option<&str>,
+    ) -> Res<Option<(Arc<IcebergTableProvider>, TableOwner, String)>> {
+        let loc = match pin {
+            Some(l) => l.to_owned(),
+            None => {
+                let sql = "SELECT metadata_location FROM iceberg_tables WHERE catalog_name = $1 \
+                    AND table_namespace = $2 AND table_name = $3 AND (iceberg_type IS NULL OR UPPER(iceberg_type) = 'TABLE')";
+                let r: Option<(Option<String>,)> = with_backend!(&self.0, |p| {
+                    sqlx::query_as(sql)
+                        .bind(c)
+                        .bind(n)
+                        .bind(t)
+                        .fetch_optional(p)
+                        .await?
+                });
+                match r.and_then(|(x,)| x).filter(|s| !s.trim().is_empty()) {
+                    Some(l) => l,
+                    None => return Ok(None),
+                }
+            }
         };
         let fqn = format!("{c}.{n}.{t}");
         let mo = self.resolve_owner((c, n, t)).await?;
         let own = mo.ok_or_else(|| AE::UnownedTable(fqn.clone()))?;
-        let prov = self.1.iceberg_table_provider(&fqn, &loc, sel).await?;
-        Ok(Some((prov, own)))
+        let prov = self
+            .1
+            .iceberg_table_provider(&fqn, &loc, &SnapshotSelector::Main)
+            .await?;
+        Ok(Some((prov, own, loc)))
     }
     async fn visible_tables(&self) -> Res<Vec<(String, String)>> {
         let cat = &self.2.catalog_name;
@@ -583,7 +582,26 @@ impl AccessGateway {
         Ok(out)
     }
 }
-
+struct OneShot(SchemaRef, Mutex<Option<BatchStream>>);
+impl std::fmt::Debug for OneShot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("QdpScanTaskStream")
+    }
+}
+impl PartitionStream for OneShot {
+    fn schema(&self) -> &SchemaRef {
+        &self.0
+    }
+    fn execute(&self, _: Arc<TaskContext>) -> BatchStream {
+        if let Some(st) = self.1.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            return st;
+        }
+        Box::pin(RecordBatchStreamAdapter::new(
+            self.0.clone(),
+            futures::stream::empty(),
+        ))
+    }
+}
 fn col_names(sc: &SchemaRef, proj: Option<&[usize]>) -> BTreeSet<String> {
     let fs = sc.fields();
     match proj {
@@ -594,9 +612,8 @@ fn col_names(sc: &SchemaRef, proj: Option<&[usize]>) -> BTreeSet<String> {
         None => fs.iter().map(|f| f.name().clone()).collect(),
     }
 }
-
 #[derive(Debug)]
-struct PolicyCtx(AccessGateway, AccessRequestContext, i64, SnapMap, AuditRef);
+struct PolicyCtx(AccessGateway, AccessRequestContext, i64, LocMap, AuditRef);
 #[derive(Debug)]
 struct GuardedCat(Arc<PolicyCtx>);
 impl CatalogProviderList for GuardedCat {
@@ -634,18 +651,11 @@ impl SchemaProvider for GuardedSchema {
         let (ctx, gw, ns) = (&self.1, &self.1.0, &self.0);
         let cat = gw.2.catalog_name.as_str();
         let (short, fqn) = (format!("{ns}.{name}"), format!("{cat}.{ns}.{name}"));
-        let pin = ctx.3.get(&fqn).copied();
-        let sel = pin
-            .flatten()
-            .map_or(SnapshotSelector::Main, SnapshotSelector::SnapshotId);
-        let loaded = gw.load_iceberg((cat, ns, name), &sel).await.map_err(ext)?;
-        let (iceberg, inner, own) = if let Some((p, own)) = loaded {
-            if pin == Some(None) {
-                (None, Arc::new(EmptyTable::new(p.schema())) as TProv, own)
-            } else {
-                let dp: TProv = p.clone();
-                (Some(p), dp, own)
-            }
+        let pin = ctx.3.get(&fqn).and_then(Option::as_deref);
+        let loaded = gw.load_iceberg((cat, ns, name), pin).await.map_err(ext)?;
+        let (iceberg, loc, inner, own) = if let Some((p, own, loc)) = loaded {
+            let dp: TProv = p.clone();
+            (Some(p), Some(loc), dp, own)
         } else {
             let extra = {
                 let g = gw.4.read().unwrap_or_else(PoisonError::into_inner);
@@ -654,19 +664,19 @@ impl SchemaProvider for GuardedSchema {
             let Some(p) = extra else { return Ok(None) };
             let mo = gw.resolve_owner((cat, ns, name)).await.map_err(ext)?;
             let own = mo.ok_or_else(|| ext(AE::UnownedTable(fqn.clone())))?;
-            (None, p, own)
+            (None, None, p, own)
         };
         let sc = inner.schema();
         let pol =
             gw.2.eval_policy(&ctx.1, &own, (&fqn, &short), &sc, ctx.2)
                 .map_err(ext)?;
-        let gt = GuardedTable((fqn, own), (iceberg, inner), pol, Arc::clone(&ctx.4));
+        let gt = GuardedTable((fqn, own, loc), (iceberg, inner), pol, Arc::clone(&ctx.4));
         Ok(Some(Arc::new(gt)))
     }
 }
 #[derive(Debug)]
 struct GuardedTable(
-    (String, TableOwner),
+    (String, TableOwner, Option<String>),
     (Option<Arc<IcebergTableProvider>>, TProv),
     (Option<i64>, bool),
     AuditRef,
@@ -690,7 +700,7 @@ impl TableProvider for GuardedTable {
         lim: Option<usize>,
     ) -> DfResult<Plan> {
         let ext = |e: AE| DfErr::External(Box::new(e));
-        let (fqn, own) = &self.0;
+        let (fqn, own, loc) = &self.0;
         let (sc, pit_col) = (self.1.1.schema(), own.pit_time_col.as_str());
         let mut eff = fs.to_vec();
         let clip = match self.2.0 {
@@ -722,6 +732,7 @@ impl TableProvider for GuardedTable {
         {
             let mut g = self.3.lock().unwrap_or_else(PoisonError::into_inner);
             g.snaps.entry(fqn.clone()).or_insert(snap);
+            g.locs.entry(fqn.clone()).or_insert_with(|| loc.clone());
             g.cols.entry(fqn.clone()).or_default().extend(cols);
             g.files.extend(files);
             g.unl |= self.2.1;
@@ -753,7 +764,6 @@ impl TableProvider for GuardedTable {
         Ok(Arc::new(b.build()?))
     }
 }
-
 fn pit_col_idx(sc: &SchemaRef, fqn: &str, col_name: &str) -> Res<usize> {
     let miss = || AE::MissingPitColumn {
         table_fqn: fqn.into(),

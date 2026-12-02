@@ -22,21 +22,18 @@ use tonic::{
     transport::Server,
 };
 use uuid::Uuid;
-
 pub const HEADER_WORKSPACE_ID: &str = "x-qdp-workspace-id";
 pub const HEADER_FAMILY_ID: &str = "x-qdp-family-id";
 pub const HEADER_AS_OF_CUTOFF_US: &str = "x-qdp-as-of-cutoff-us";
 pub const HEADER_UNLOCK_TOKEN: &str = "x-qdp-unlock-token";
 pub const HEADER_ALLOWED_LICENSES: &str = "x-qdp-allowed-licenses";
 pub const HEADER_READ_RECEIPT: &str = "x-qdp-read-receipt";
-
 const MAX_MSG: usize = 64 << 20;
 const MAX_DATA: usize = 3 << 20;
 const H2_WIN: u32 = 16 << 20;
 const INT_ERR: &str = "Access gateway internal error";
 type BoxSt<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 type SRes<T> = Result<Resp<T>, Status>;
-
 fn strip<'a>(s: &'a str, a: &str, b: &str) -> Option<&'a str> {
     s.strip_prefix(a)
         .or_else(|| s.strip_prefix(b))
@@ -81,7 +78,6 @@ fn mk_info(
     }
     Ok(resp)
 }
-
 #[derive(Debug, Clone)]
 pub struct QdpFlightService(AccessGateway);
 impl QdpFlightService {
@@ -142,7 +138,6 @@ impl QdpFlightService {
         mk_info(&p.schema, d, p.signed_ticket, wrap, Some(&rj))
     }
 }
-
 #[tonic::async_trait]
 impl FlightService for QdpFlightService {
     type HandshakeStream = BoxSt<HandshakeResponse>;
@@ -254,7 +249,6 @@ impl FlightService for QdpFlightService {
         Err(Status::unimplemented("no"))
     }
 }
-
 pub struct FlightServerHandle {
     pub addr: SocketAddr,
     tx: Option<oneshot::Sender<()>>,
@@ -274,7 +268,6 @@ impl FlightServerHandle {
         let _ = self.join.await;
     }
 }
-
 pub async fn spawn_flight_server(
     gw: AccessGateway,
     bind: SocketAddr,

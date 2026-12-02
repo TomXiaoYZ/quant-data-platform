@@ -1,20 +1,16 @@
 //! Data access gateway: PIT/holdout pruning, Ed25519 `ReadReceiptV2`, MAC `Ticket`/`ScanTask`,
 //! dual-DB SQL hash-chain ledger (`access_trial_ledger`), and Arrow Flight SQL gRPC server.
-
 pub mod crypto;
 pub mod flight;
 pub mod gateway;
 pub mod ledger;
-
 pub use crypto::*;
+use datafusion::error::DataFusionError as DfErr;
 pub use flight::*;
 pub use gateway::*;
 pub use ledger::*;
-
-use datafusion::error::DataFusionError as DfErr;
 use thiserror::Error;
 use tonic::Status;
-
 #[derive(Debug, Error)]
 pub enum AccessError {
     #[error("unauthenticated: {0}")]
@@ -59,7 +55,6 @@ pub enum AccessError {
     #[error("internal: {0}")]
     Internal(String),
 }
-
 impl AccessError {
     pub fn from_df(err: DfErr) -> Self {
         match err {
@@ -70,7 +65,6 @@ impl AccessError {
             o => Self::DataFusion(o),
         }
     }
-
     pub fn to_grpc_status(&self) -> Status {
         use qdp_query::QueryError as QE;
         let pd = Status::permission_denied;
@@ -95,13 +89,11 @@ impl AccessError {
         }
     }
 }
-
 impl From<AccessError> for Status {
     fn from(e: AccessError) -> Self {
         e.to_grpc_status()
     }
 }
-
 fn clean(m: &str) -> String {
     if m.contains('/') || m.contains('\\') || m.contains("os error") {
         return "Request rejected by access gateway policy".into();
