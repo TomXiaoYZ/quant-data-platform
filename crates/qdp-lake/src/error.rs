@@ -9,8 +9,12 @@ pub enum LakeError {
     TemporalViolation { row: usize },
     #[error("invalid batch: {0}")]
     InvalidBatch(String),
-    #[error("partition column `{0}` has a type outside int/long/date/string")]
+    #[error("partition transform not applicable to column `{0}`")]
     UnsupportedPartitionType(String),
+    #[error("invalid partition transform: {0}")]
+    InvalidTransform(String),
+    #[error("invalid decimal: {0}")]
+    InvalidDecimal(String),
     #[error("snapshot {0} does not exist")]
     SnapshotNotFound(i64),
     #[error("`{0}` is not a valid tag name (empty or reserved branch)")]
@@ -30,7 +34,7 @@ pub enum LakeError {
     #[error(transparent)]
     Arrow(#[from] arrow::error::ArrowError),
     #[error(transparent)]
-    Avro(#[from] Box<apache_avro::Error>),
+    Iceberg(#[from] iceberg::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
@@ -40,11 +44,5 @@ pub enum LakeError {
 impl From<object_store::Error> for LakeError {
     fn from(e: object_store::Error) -> Self {
         Self::ObjectStore(Box::new(e))
-    }
-}
-
-impl From<apache_avro::Error> for LakeError {
-    fn from(e: apache_avro::Error) -> Self {
-        Self::Avro(Box::new(e))
     }
 }
