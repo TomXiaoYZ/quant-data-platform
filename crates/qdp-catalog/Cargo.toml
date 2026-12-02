@@ -11,14 +11,26 @@ workspace = true
 test-utils = []
 [dependencies]
 arrow = { version = "58.4", default-features = false }
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio"] }
+bytes = "1"
 chrono.workspace = true
+futures = "0.3"
+iceberg = "=0.11.0"
+object_store = { version = "0.13", features = ["fs", "aws", "gcp"] }
 qdp-core.workspace = true
 rust_decimal.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
+typetag = "0.2"
+url = "2"
 uuid.workspace = true
 [dev-dependencies]
+parquet = { version = "58.4", default-features = false, features = ["arrow", "zstd"] }
 qdp-catalog = { path = ".", features = ["test-utils"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sha2.workspace = true
 tempfile = "3"
-tokio.workspace = true
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
