@@ -505,8 +505,10 @@ impl AccessGateway {
         {
             let sr = ctx.state_ref();
             let mut st = sr.write();
-            let c = &mut st.config_mut().options_mut().catalog;
-            (c.default_catalog, c.information_schema) = (self.2.catalog_name.clone(), false);
+            let o = st.config_mut().options_mut();
+            o.execution.batch_size = o.execution.batch_size.max(65_536);
+            (o.catalog.default_catalog, o.catalog.information_schema) =
+                (self.2.catalog_name.clone(), false);
         }
         let pc = PolicyCtx(self.clone(), req.clone(), now, pins, audit);
         ctx.register_catalog_list(Arc::new(GuardedCat(Arc::new(pc))));

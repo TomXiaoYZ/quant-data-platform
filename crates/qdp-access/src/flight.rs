@@ -31,7 +31,7 @@ pub const HEADER_ALLOWED_LICENSES: &str = "x-qdp-allowed-licenses";
 pub const HEADER_READ_RECEIPT: &str = "x-qdp-read-receipt";
 
 const MAX_MSG: usize = 64 << 20;
-const MAX_DATA: usize = 16 << 20;
+const MAX_DATA: usize = 3 << 20;
 const H2_WIN: u32 = 16 << 20;
 const INT_ERR: &str = "Access gateway internal error";
 type BoxSt<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
@@ -292,6 +292,7 @@ pub async fn spawn_flight_server(
             .http2_adaptive_window(Some(true))
             .initial_connection_window_size(Some(H2_WIN))
             .initial_stream_window_size(Some(H2_WIN))
+            .max_frame_size(Some(1 << 20))
             .add_service(svc)
             .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
                 let _ = rx.await;

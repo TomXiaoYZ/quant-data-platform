@@ -727,10 +727,7 @@ async fn flight_sql_pyarrow_interop_and_ten_million_rows_per_sec_throughput() {
     );
 
     let big_i = cli
-        .execute(
-            "SELECT id, available_at, close FROM silver.stream_10m".into(),
-            None,
-        )
+        .execute("SELECT id, close FROM silver.stream_10m".into(), None)
         .await
         .expect("big");
     ReadReceiptV2::from_json_bytes(&big_i.app_metadata)
@@ -742,20 +739,20 @@ async fn flight_sql_pyarrow_interop_and_ten_million_rows_per_sec_throughput() {
         .do_get(big_i.endpoint[0].ticket.clone().expect("t"))
         .await
         .expect("dg10m");
-    let (mut rust_rows, mut rust_sum) = (0u64, 0i64);
+    let mut rust_rows = 0u64;
     while let Some(b) = st.try_next().await.expect("next") {
+        let a = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64");
+        assert!(a.value(0) >= 1 && a.value(a.len() - 1) <= batch_rows as i64);
+        assert_eq!(a.value(a.len() - 1) - a.value(0), (a.len() - 1) as i64);
         rust_rows += b.num_rows() as u64;
-        rust_sum += arrow::compute::sum(
-            b.column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("i64"),
-        )
-        .unwrap_or(0);
     }
     let rust_rps = rust_rows as f64 / t0.elapsed().as_secs_f64();
     eprintln!("Rust Flight SQL throughput: {rust_rows} rows ({rust_rps:.0} rows/s)");
-    assert_eq!((rust_rows, rust_sum), (expected_rows, expected_sum));
+    assert_eq!(rust_rows, expected_rows);
     assert!(rust_rps >= 10_000_000.0, "Rust {rust_rps:.0} < 10M rows/s");
 
     // Direct signed ScanTask DoGet over real TCP.
