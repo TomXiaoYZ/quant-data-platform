@@ -17,6 +17,6 @@ pub use types::{
     AtomicClock, HealthTransition, IngestBatch, IngestClock, IngestError, IngestSink, IntervalCode,
     RawBarPayload, RevisionBatch, RevisionRecord, SealedBarRecord, StreamHealthState, StreamKey,
     StreamMetricsSnapshot, SystemClock, VenueCapabilities, WsStreamEvent,
-    compute_bar_content_sha256,
+    compute_bar_content_sha256, compute_batch_idempotency_key,
 };
 pub use watermark::{SealedWindowEntry, WatermarkRecord, WatermarkStore};

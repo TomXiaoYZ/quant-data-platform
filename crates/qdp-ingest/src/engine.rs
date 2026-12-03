@@ -13,8 +13,8 @@ use crate::{
     HealthTransition, IngestBatch, IngestClock, IngestError, IngestSink, RawBarPayload,
     RevisionBatch, RevisionRecord, SealedBarRecord, ShardAssignment, StreamHealthState as HS,
     StreamKey, StreamMetricsSnapshot, StreamVenueConnector, SystemClock, VenueCapabilities,
-    WatermarkStore, WsStreamEvent, compute_bar_content_sha256, revisions_to_record_batch,
-    sealed_bars_to_record_batch,
+    WatermarkStore, WsStreamEvent, compute_bar_content_sha256, compute_batch_idempotency_key,
+    revisions_to_record_batch, sealed_bars_to_record_batch,
 };
 
 type Res<T> = Result<T, IngestError>;
@@ -180,7 +180,19 @@ impl StreamWorker {
             return Ok(None);
         }
         let revs: Vec<_> = revs.into_values().collect();
+        let idempotency_key = compute_batch_idempotency_key(
+            "qdp.batch.rev.v1",
+            k,
+            revs.iter().map(|r| {
+                (
+                    r.new_bar.open_time.0,
+                    r.revision_seq,
+                    r.new_content_sha256.as_str(),
+                )
+            }),
+        );
         let batch = RevisionBatch {
+            idempotency_key,
             key: k.clone(),
             detected_at: now,
             record_batch: revisions_to_record_batch(&revs)?,
@@ -214,8 +226,15 @@ impl StreamWorker {
         };
         let upto = last.bar.close_time;
         let records = sealed_bars_to_record_batch(bars)?;
+        let idempotency_key = compute_batch_idempotency_key(
+            "qdp.batch.sealed.v1",
+            k,
+            bars.iter()
+                .map(|b| (b.bar.open_time.0, b.revision_seq, b.content_sha256.as_str())),
+        );
         self.sink
             .write_sealed_batch(IngestBatch {
+                idempotency_key,
                 key: k.clone(),
                 records,
                 sealed_upto: Some(upto),
@@ -599,6 +618,14 @@ impl<'a> StreamRunner<'a> {
                 }
             }
             Ok(None) => {}
+            Err(IngestError::WatermarkRegression { current_us, .. }) => {
+                self.upto = Some(self.upto.map_or(Ts(current_us), |u| u.max(Ts(current_us))));
+                if let Some(u) = self.upto {
+                    self.buf.retain(|_, p| p.close_time_us > u.0);
+                }
+                let _ = self.degrade("watermark moved ahead", 0).await;
+                return Ok(None);
+            }
             Err(e) => {
                 let _ = self.degrade(format!("commit: {e}"), 0).await;
                 return Ok(None);

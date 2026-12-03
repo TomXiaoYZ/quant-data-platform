@@ -258,12 +258,14 @@ pub struct RevisionRecord {
 }
 #[derive(Debug, Clone)]
 pub struct IngestBatch {
+    pub idempotency_key: String,
     pub key: StreamKey,
     pub records: RecordBatch,
     pub sealed_upto: Option<TimestampUs>,
 }
 #[derive(Debug, Clone)]
 pub struct RevisionBatch {
+    pub idempotency_key: String,
     pub key: StreamKey,
     pub detected_at: TimestampUs,
     pub revisions: Vec<RevisionRecord>,
@@ -294,10 +296,43 @@ impl IngestClock for AtomicClock {
         TimestampUs(self.0.load(Ordering::SeqCst))
     }
 }
+/// Sink contract for sealed bars and bitemporal revision replays.
+///
+/// Delivery is at-least-once across crash or watermark-commit boundaries: implementations
+/// must deduplicate by `idempotency_key` and natural row identity
+/// `(key, event_time_us, revision_seq)` so re-published bars never duplicate rows.
 #[async_trait]
 pub trait IngestSink: Send + Sync {
     async fn write_sealed_batch(&self, batch: IngestBatch) -> Result<(), IngestError>;
     async fn write_revision_batch(&self, batch: RevisionBatch) -> Result<(), IngestError>;
+}
+
+/// Deterministic SHA-256 hex key over stream identity and ordered `(open_time, revision_seq, sha256)` entries.
+pub fn compute_batch_idempotency_key<'a>(
+    domain: &str,
+    k: &StreamKey,
+    entries: impl IntoIterator<Item = (i64, u64, &'a str)>,
+) -> String {
+    let mut h = Sha256::new();
+    for s in [
+        domain,
+        ":",
+        &k.source,
+        "\0",
+        &k.venue,
+        "\0",
+        &k.symbol,
+        "\0",
+        k.interval.as_str(),
+    ] {
+        h.update(s.as_bytes());
+    }
+    for (open_us, rseq, sha) in entries {
+        h.update(open_us.to_le_bytes());
+        h.update(rseq.to_le_bytes());
+        h.update(sha.as_bytes());
+    }
+    h.finalize().iter().map(|x| format!("{x:02x}")).collect()
 }
 /// Canonical SHA-256 hex digest over bar event window & OHLCV values (independent of `available_at`).
 pub fn compute_bar_content_sha256(b: &ClosedBar) -> String {

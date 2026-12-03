@@ -70,6 +70,9 @@ async fn on_every_backend(test: &str, check: impl AsyncFn(&CatalogStore)) {
 #[derive(Default)]
 struct RecordingSink {
     sealed: Mutex<Vec<IngestBatch>>,
+    sealed_dedup: Mutex<Vec<Row>>,
+    seen_batches: Mutex<BTreeSet<String>>,
+    seen_rows: Mutex<BTreeSet<(StreamKey, i64, u64)>>,
     revisions: Mutex<Vec<RevisionBatch>>,
 }
 
@@ -122,8 +125,10 @@ impl RecordingSink {
             .collect()
     }
     fn sealed_rows(&self) -> Vec<Row> {
-        let g = self.sealed.lock().unwrap_or_else(PoisonError::into_inner);
-        g.iter().flat_map(|b| Self::rows_of(&b.records)).collect()
+        self.sealed_dedup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
     fn uptos(&self) -> Vec<i64> {
         let g = self.sealed.lock().unwrap_or_else(PoisonError::into_inner);
@@ -142,6 +147,28 @@ impl RecordingSink {
 #[async_trait]
 impl IngestSink for RecordingSink {
     async fn write_sealed_batch(&self, b: IngestBatch) -> Result<(), IngestError> {
+        assert!(!b.idempotency_key.is_empty());
+        if !self
+            .seen_batches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(b.idempotency_key.clone())
+        {
+            return Ok(());
+        }
+        let mut seen = self
+            .seen_rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut out = self
+            .sealed_dedup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for row in Self::rows_of(&b.records) {
+            if seen.insert((b.key.clone(), row.ev, row.rseq)) {
+                out.push(row);
+            }
+        }
         self.sealed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -149,6 +176,15 @@ impl IngestSink for RecordingSink {
         Ok(())
     }
     async fn write_revision_batch(&self, b: RevisionBatch) -> Result<(), IngestError> {
+        assert!(!b.idempotency_key.is_empty());
+        if !self
+            .seen_batches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(b.idempotency_key.clone())
+        {
+            return Ok(());
+        }
         self.revisions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
