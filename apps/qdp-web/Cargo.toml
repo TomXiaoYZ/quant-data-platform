@@ -1,0 +1,38 @@
+[package]
+name = "qdp-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio"] }
+chrono.workspace = true
+qdp-access = { path = "../../crates/qdp-access", version = "0.1.0" }
+qdp-api = { path = "../../crates/qdp-api", version = "0.1.0" }
+qdp-catalog.workspace = true
+qdp-core.workspace = true
+qdp-query.workspace = true
+qdp-scheduler = { path = "../../crates/qdp-scheduler", version = "0.1.0" }
+rust-embed = "8"
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tracing = "0.1"
+uuid.workspace = true
+
+[dev-dependencies]
+arrow = { version = "58.4", default-features = false }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std"] }
+qdp-catalog = { path = "../../crates/qdp-catalog", features = ["test-utils"] }
+qdp-ingest = { path = "../../crates/qdp-ingest" }
+qdp-lake = { path = "../../crates/qdp-lake" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+tokio-util = "0.7"
