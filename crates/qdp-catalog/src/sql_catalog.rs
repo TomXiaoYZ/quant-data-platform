@@ -20,6 +20,7 @@ use iceberg::{
 };
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt, ObjectStoreScheme};
+use qdp_core::LicenseClass;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -141,7 +142,7 @@ fn has_parent_traversal(uri: &str) -> bool {
     contains_dotdot(&decoded)
 }
 
-fn percent_decode_lossy(input: &str) -> String {
+pub(crate) fn percent_decode_lossy(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -277,6 +278,7 @@ pub enum CatalogAccessMode {
 pub(crate) struct CatalogTableEntry {
     pub metadata_location: Option<String>,
     pub access_class: Option<AccessClass>,
+    pub export_allowed: bool,
 }
 
 /// 基于 `iceberg_tables` / `iceberg_namespace_properties` / `catalog_table_owners` 的只读目录。
@@ -454,11 +456,23 @@ impl IcebergSqlCatalog {
     ) -> Result<Option<CatalogTableEntry>, CatalogError> {
         let ns_key = table.namespace().as_ref().join(".");
         let sql = format!(
-            "SELECT t.metadata_location, COALESCE(o_full.access_class, o_short.access_class) \
+            "SELECT t.metadata_location, \
+                    COALESCE(o_full.access_class, o_short.access_class), \
+                    COALESCE(o_full.license_class, o_short.license_class), \
+                    CASE WHEN EXISTS ( \
+                        SELECT 1 FROM lineage_edges le \
+                        JOIN connector_registry cr ON cr.connector_id = le.src_id \
+                        WHERE le.src_kind = 'connector' \
+                          AND le.dst_kind = 'table' \
+                          AND (le.dst_id = COALESCE(o_full.table_fqn, o_short.table_fqn) \
+                               OR le.dst_id = t.catalog_name || '.' || t.table_namespace || '.' || t.table_name) \
+                          AND cr.export_allowed = FALSE \
+                    ) THEN 1 ELSE 0 END \
              {OWNER_JOIN} WHERE t.catalog_name = $1 AND t.table_namespace = $2 \
              AND t.table_name = $3 AND (t.iceberg_type IS NULL OR UPPER(t.iceberg_type) = 'TABLE')"
         );
-        let row: Option<(Option<String>, Option<String>)> = with_backend!(&self.store, |pool| {
+        type LookupRow = (Option<String>, Option<String>, Option<String>, i32);
+        let row: Option<LookupRow> = with_backend!(&self.store, |pool| {
             sqlx::query_as(&sql)
                 .bind(&self.catalog_name)
                 .bind(&ns_key)
@@ -466,13 +480,22 @@ impl IcebergSqlCatalog {
                 .fetch_optional(pool)
                 .await?
         });
-        let Some((metadata_location, cls)) = row else {
+        let Some((metadata_location, cls, lic, connector_blocked)) = row else {
             return Ok(None);
         };
         let metadata_location = metadata_location.filter(|loc| !loc.trim().is_empty());
+        let access_class = cls.as_deref().map(AccessClass::from_str).transpose()?;
+        let license_class = lic
+            .as_deref()
+            .map(LicenseClass::from_str)
+            .transpose()
+            .map_err(|e| CatalogError::Decode(e.to_string()))?;
+        let export_allowed =
+            license_class.is_some_and(|l| l.export_allowed()) && connector_blocked == 0;
         Ok(Some(CatalogTableEntry {
             metadata_location,
-            access_class: cls.as_deref().map(AccessClass::from_str).transpose()?,
+            access_class,
+            export_allowed,
         }))
     }
 
