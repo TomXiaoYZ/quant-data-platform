@@ -198,7 +198,7 @@ impl Ctx<'_> {
     }
 }
 
-/// `filed` date fallback: the filing is known at 23:59:59 New York time on that date.
+/// P1a-5m: without an indexed acceptance time the filing is known at 23:59:59 New York time.
 fn end_of_day_ny(d: NaiveDate) -> Result<TimestampUs, EtlError> {
     d.and_hms_opt(23, 59, 59)
         .and_then(|t| New_York.from_local_datetime(&t).single())
