@@ -10,7 +10,7 @@ use crate::{IngestError, RevisionRecord, SealedBarRecord, StreamHealthState as H
 
 const CREATE_WIN_SQL: &str = "CREATE TABLE IF NOT EXISTS stream_sealed_window (venue TEXT NOT NULL, symbol TEXT NOT NULL, interval_code TEXT NOT NULL, event_time_us BIGINT NOT NULL, content_sha256 CHAR(64) NOT NULL, ohlcv_json TEXT NOT NULL, revision_seq BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (venue, symbol, interval_code, event_time_us))";
 const UPSERT_HEALTH_SQL: &str = "INSERT INTO stream_watermarks (venue, symbol, interval_code, health_state, open_gap_count, reconnect_count_24h, last_error_redacted, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (venue, symbol, interval_code) DO UPDATE SET health_state = excluded.health_state, open_gap_count = excluded.open_gap_count, reconnect_count_24h = stream_watermarks.reconnect_count_24h + excluded.reconnect_count_24h, last_error_redacted = excluded.last_error_redacted, updated_at = excluded.updated_at";
-const UPSERT_SEAL_SQL: &str = "INSERT INTO stream_watermarks (venue, symbol, interval_code, sealed_upto, last_ws_msg_at, last_rest_check_at, health_state, open_gap_count, ws_mismatch_count_24h, last_error_redacted, updated_at) VALUES ($1,$2,$3,$4,$5,$5,$6,$7,$8,NULL,$5) ON CONFLICT (venue, symbol, interval_code) DO UPDATE SET sealed_upto = excluded.sealed_upto, last_ws_msg_at = excluded.last_ws_msg_at, last_rest_check_at = excluded.last_rest_check_at, health_state = excluded.health_state, open_gap_count = excluded.open_gap_count, ws_mismatch_count_24h = stream_watermarks.ws_mismatch_count_24h + excluded.ws_mismatch_count_24h, last_error_redacted = NULL, updated_at = excluded.updated_at";
+const UPSERT_SEAL_SQL: &str = "INSERT INTO stream_watermarks (venue, symbol, interval_code, sealed_upto, last_ws_msg_at, last_rest_check_at, health_state, open_gap_count, ws_mismatch_count_24h, last_error_redacted, updated_at) VALUES ($1,$2,$3,$4,$5,$5,$6,$7,$8,NULL,$5) ON CONFLICT (venue, symbol, interval_code) DO UPDATE SET sealed_upto = excluded.sealed_upto, last_ws_msg_at = excluded.last_ws_msg_at, last_rest_check_at = excluded.last_rest_check_at, health_state = excluded.health_state, open_gap_count = excluded.open_gap_count, ws_mismatch_count_24h = stream_watermarks.ws_mismatch_count_24h + excluded.ws_mismatch_count_24h, last_error_redacted = NULL, updated_at = excluded.updated_at WHERE stream_watermarks.sealed_upto IS NULL OR excluded.sealed_upto >= stream_watermarks.sealed_upto";
 const INS_WIN_SQL: &str = "INSERT INTO stream_sealed_window (venue, symbol, interval_code, event_time_us, content_sha256, ohlcv_json, revision_seq) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (venue, symbol, interval_code, event_time_us) DO NOTHING";
 const INS_REV_SQL: &str = "INSERT INTO bar_revisions (venue, symbol, interval_code, open_time, old_content_sha256, new_content_sha256, old_ohlcv_json, new_ohlcv_json, detected_at, replay_status, replayed_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'REPLAYED',$9)";
 const UPD_WIN_SQL: &str = "UPDATE stream_sealed_window SET content_sha256=$1, ohlcv_json=$2, revision_seq=$3 WHERE venue=$4 AND symbol=$5 AND interval_code=$6 AND event_time_us=$7";
@@ -106,21 +106,27 @@ impl WatermarkStore {
     ) -> Res<()> {
         with_backend!(&self.0, |pool, c| {
             let mut tx = pool.begin_with(c::BEGIN_WRITE).await?;
-            let sel = format!(
-                "SELECT sealed_upto FROM stream_watermarks WHERE venue=$1 AND symbol=$2 AND interval_code=$3{}",
-                c::FOR_UPDATE
-            );
-            let prev: Option<(Option<c::Ts>,)> = bind_key!(sqlx::query_as(&sel), k)
-                .fetch_optional(&mut *tx)
+            let res = bind_key!(sqlx::query(UPSERT_SEAL_SQL), k)
+                .bind(c::ts(upto)?)
+                .bind(c::ts(now)?)
+                .bind(st.as_db_str())
+                .bind(gaps)
+                .bind(mis)
+                .execute(&mut *tx)
                 .await?;
-            if let Some((Some(raw),)) = prev {
-                let p = c::from_ts(raw)?;
-                if upto < p {
-                    return Err(IngestError::WatermarkRegression {
-                        current_us: p.0,
-                        proposed_us: upto.0,
-                    });
-                }
+            if res.rows_affected() == 0 {
+                let sel = "SELECT sealed_upto FROM stream_watermarks WHERE venue=$1 AND symbol=$2 AND interval_code=$3";
+                let cur: Option<(Option<c::Ts>,)> = bind_key!(sqlx::query_as(sel), k)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                let current_us = match cur {
+                    Some((Some(raw),)) => c::from_ts(raw)?.0,
+                    _ => upto.0,
+                };
+                return Err(IngestError::WatermarkRegression {
+                    current_us,
+                    proposed_us: upto.0,
+                });
             }
             for r in bars {
                 bind_key!(sqlx::query(INS_WIN_SQL), k)
@@ -138,14 +144,6 @@ impl WatermarkStore {
                     .execute(&mut *tx)
                     .await?;
             }
-            bind_key!(sqlx::query(UPSERT_SEAL_SQL), k)
-                .bind(c::ts(upto)?)
-                .bind(c::ts(now)?)
-                .bind(st.as_db_str())
-                .bind(gaps)
-                .bind(mis)
-                .execute(&mut *tx)
-                .await?;
             tx.commit().await?;
         });
         Ok(())

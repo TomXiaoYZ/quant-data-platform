@@ -105,6 +105,7 @@ impl StreamWorker {
         for r in raw.into_iter().filter(|b| {
             b.is_closed
                 && b.open_time_us >= eff.0
+                && b.open_time_us <= end.0
                 && b.close_time_us.saturating_add(fin_us) <= now.0
         }) {
             let rec = r.validate_into_sealed(k, caps.price_domain, now)?;
@@ -423,6 +424,15 @@ impl<'a> StreamRunner<'a> {
             WsStreamEvent::Bar(p) => {
                 self.w.bump(&self.k, |m| m.ws_messages_received += 1);
                 if !p.is_closed {
+                    if p.symbol.trim() != self.k.symbol
+                        || p.close_time_us.checked_sub(p.open_time_us)
+                            != Some(self.k.interval.duration_us())
+                    {
+                        self.w.bump(&self.k, |m| m.ws_bad_packets += 1);
+                        self.degrade("invalid ws bar", 0).await?;
+                    } else if self.advance_seq(p.seq) {
+                        self.degrade("ws seq gap", 0).await?;
+                    }
                     return Ok(false);
                 }
                 if p.validate_into_sealed(&self.k, self.caps.price_domain, self.w.clock.now_us())
@@ -432,15 +442,15 @@ impl<'a> StreamRunner<'a> {
                     self.degrade("invalid ws bar", 0).await?;
                     return Ok(false);
                 }
+                let seq_gap = self.advance_seq(p.seq);
                 if self.upto.is_some_and(|u| p.close_time_us <= u.0) {
+                    if seq_gap {
+                        self.degrade("ws seq gap", 0).await?;
+                    }
                     return Ok(false);
                 }
-                let seq_gap = p.seq.is_some_and(|s| {
-                    let prev = self.last_seq.replace(self.last_seq.map_or(s, |x| x.max(s)));
-                    prev.is_some_and(|x| s > x + 1)
-                });
-                let time_gap = self.upto.is_some_and(|u| p.open_time_us != u.0);
                 self.buf.insert(Ts(p.open_time_us), p);
+                let time_gap = self.has_gap();
                 while self.buf.len() > self.w.cfg.reorder_buffer_capacity.max(1) {
                     self.buf.pop_last();
                 }
@@ -641,9 +651,29 @@ impl<'a> StreamRunner<'a> {
         Ok(())
     }
 
+    fn advance_seq(&mut self, seq: Option<u64>) -> bool {
+        seq.is_some_and(|s| {
+            let prev = self.last_seq.replace(self.last_seq.map_or(s, |x| x.max(s)));
+            prev.is_some_and(|x| s > x + 1)
+        })
+    }
+
+    /// Walks buffered closed bars from `self.upto` (or earliest buffered bar on cold start)
+    /// and reports whether any contiguous gap exists.
     fn has_gap(&self) -> bool {
-        self.upto
-            .is_some_and(|u| self.buf.keys().any(|&open| open > u))
+        let mut cur = self.upto;
+        for (&open_ts, p) in &self.buf {
+            if let Some(u) = cur {
+                if p.close_time_us <= u.0 {
+                    continue;
+                }
+                if open_ts != u {
+                    return true;
+                }
+            }
+            cur = Some(Ts(p.close_time_us));
+        }
+        false
     }
     fn is_stale(&self, now: Ts) -> bool {
         let lag = self.k.interval.duration_us() * 2 + dur_us(self.caps.finality_lag);

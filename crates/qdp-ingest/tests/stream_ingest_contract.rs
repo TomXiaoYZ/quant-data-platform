@@ -167,6 +167,7 @@ type StoreKey = (String, String, String);
 struct MockState {
     bars: RwLock<BTreeMap<StoreKey, BTreeMap<i64, RawBarPayload>>>,
     rest_ok: AtomicBool,
+    rest_overshoot: AtomicBool,
     ws_ok: AtomicBool,
     rest_reqs: AtomicUsize,
     scripts: Mutex<VecDeque<Vec<WsStep>>>,
@@ -201,9 +202,16 @@ async fn rest_bars(
     let all: Vec<_> = g
         .get(&key)
         .map(|m| {
-            m.range(q.start_us..=q.end_us)
+            let mut v: Vec<_> = m
+                .range(q.start_us..=q.end_us)
                 .map(|(_, b)| b.clone())
-                .collect()
+                .collect();
+            if st.rest_overshoot.load(Ordering::SeqCst)
+                && let Some((_, extra)) = m.range((q.end_us + 1)..).next()
+            {
+                v.push(extra.clone());
+            }
+            v
         })
         .unwrap_or_default();
     let lim = q.limit.max(1);
@@ -221,6 +229,7 @@ impl MockExchange {
         let st = Arc::new(MockState {
             bars: RwLock::new(BTreeMap::new()),
             rest_ok: AtomicBool::new(true),
+            rest_overshoot: AtomicBool::new(false),
             ws_ok: AtomicBool::new(true),
             rest_reqs: AtomicUsize::new(0),
             scripts: Mutex::new(VecDeque::new()),
@@ -528,131 +537,401 @@ async fn seventeen_min_outage_and_crash_restart_recover_zero_loss_zero_out_of_or
             (HS::Healthy, 0, Some(Ts(T0 + 26 * MIN_US)))
         );
         assert!(fin.ws_mismatch_count_24h >= 2);
+
+        // Regression A [M1+L1]: finality_lag (90s) >= interval (1m) keeps Healthy with unclosed seq.
+        let fast_cfg = StreamWorkerConfig {
+            rest_reconcile_interval: Duration::from_secs(3600),
+            reconnect_base_delay: Duration::from_millis(25),
+            reconnect_max_delay: Duration::from_millis(100),
+            ..StreamWorkerConfig::default()
+        };
+        let k_lag = StreamKey::new("mock", "BYBIT", "LAG90USDT", IntervalCode::M1);
+        let bl = |i: i64, seq, cl| {
+            bar(
+                "LAG90USDT",
+                T0 + i * MIN_US,
+                MIN_US,
+                500.0 + i as f64,
+                20.0,
+                seq,
+                cl,
+            )
+        };
+        for i in 0..8 {
+            ex.seed(&k_lag, bl(i, None, true));
+        }
+        let lag_caps = VenueCapabilities {
+            finality_lag: Duration::from_secs(90),
+            heartbeat_timeout: Duration::from_secs(5),
+            ..VenueCapabilities::default()
+        };
+        let (lag_clk, lag_sink) = (
+            Arc::new(AtomicClock::new(Ts(T0 + 7 * MIN_US))),
+            Arc::new(RecordingSink::default()),
+        );
+        let w_lag = StreamWorker::new(
+            fast_cfg.clone(),
+            ex.conn(lag_caps),
+            wm.clone(),
+            lag_sink.clone(),
+        )
+        .with_clock(lag_clk.clone());
+        assert_eq!(
+            w_lag
+                .backfill_range(&k_lag, Ts(T0), Ts(T0 + 4 * MIN_US))
+                .await
+                .expect("bf lag")
+                .bars_sealed,
+            5
+        );
+        let (n6, n7) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        ex.push_ws(vec![
+            WsStep::Bar(bl(5, Some(1), true)),
+            WsStep::Wait(Arc::clone(&n6)),
+            WsStep::Bar(bl(6, Some(2), false)),
+            WsStep::Bar(bl(6, Some(3), true)),
+            WsStep::Wait(Arc::clone(&n7)),
+            WsStep::Bar(bl(7, Some(4), true)),
+        ]);
+        lag_clk.set(Ts(T0 + 6 * MIN_US + 1_000_000));
+        let c_lag = CancellationToken::new();
+        let h_lag = tokio::spawn({
+            let (w, k, c) = (w_lag.clone(), k_lag.clone(), c_lag.clone());
+            async move { w.run_stream(k, c).await }
+        });
+        wait_for(
+            || {
+                w_lag
+                    .metrics_snapshot(&k_lag)
+                    .is_some_and(|m| m.ws_messages_received >= 1)
+            },
+            "lag bar 5",
+        )
+        .await;
+        lag_clk.set(Ts(T0 + 7 * MIN_US + 1_000_000));
+        n6.notify_one();
+        wait_for(
+            || {
+                w_lag
+                    .metrics_snapshot(&k_lag)
+                    .is_some_and(|m| m.ws_messages_received >= 3)
+            },
+            "lag bar 6",
+        )
+        .await;
+        assert!(
+            w_lag.transition_history().is_empty(),
+            "must stay Healthy when finality_lag >= interval"
+        );
+        lag_clk.set(Ts(T0 + 8 * MIN_US + 1_000_000));
+        n7.notify_one();
+        wait_for(
+            || {
+                w_lag
+                    .metrics_snapshot(&k_lag)
+                    .is_some_and(|m| m.sealed_upto == Some(Ts(T0 + 6 * MIN_US)))
+            },
+            "lag 5 sealed",
+        )
+        .await;
+        lag_clk.set(Ts(T0 + 9 * MIN_US + 35_000_000));
+        wait_for(
+            || {
+                w_lag
+                    .metrics_snapshot(&k_lag)
+                    .is_some_and(|m| m.sealed_upto == Some(Ts(T0 + 8 * MIN_US)))
+            },
+            "lag 6..7 sealed",
+        )
+        .await;
+        c_lag.cancel();
+        h_lag.await.expect("join lag").expect("clean lag");
+        assert!(w_lag.transition_history().is_empty() && lag_sink.sealed_rows().len() == 8);
+
+        // Regression B [M1]: cold-start upto == None gap bar(10) -> bar(20) degrades and recovers.
+        let k_cold = StreamKey::new("mock", "BYBIT", "COLDGAPUSDT", IntervalCode::M1);
+        let bc = |i: i64, seq| {
+            bar(
+                "COLDGAPUSDT",
+                T0 + i * MIN_US,
+                MIN_US,
+                700.0 + i as f64,
+                30.0,
+                seq,
+                true,
+            )
+        };
+        for i in 10..=20 {
+            ex.seed(&k_cold, bc(i, None));
+        }
+        ex.push_ws(vec![
+            WsStep::Bar(bc(10, Some(1))),
+            WsStep::Bar(bc(20, Some(2))),
+        ]);
+        let (cold_clk, cold_sink) = (
+            Arc::new(AtomicClock::new(Ts(T0 + 21 * MIN_US + 10_000_000))),
+            Arc::new(RecordingSink::default()),
+        );
+        let w_cold = StreamWorker::new(
+            fast_cfg,
+            ex.conn(VenueCapabilities {
+                finality_lag: Duration::from_secs(15 * 60),
+                heartbeat_timeout: Duration::from_secs(5),
+                ..VenueCapabilities::default()
+            }),
+            wm.clone(),
+            cold_sink.clone(),
+        )
+        .with_clock(cold_clk.clone());
+        let c_cold = CancellationToken::new();
+        let h_cold = tokio::spawn({
+            let (w, k, c) = (w_cold.clone(), k_cold.clone(), c_cold.clone());
+            async move { w.run_stream(k, c).await }
+        });
+        wait_for(
+            || {
+                w_cold
+                    .transition_history()
+                    .iter()
+                    .any(|t| t.to == HS::DataDegraded && t.reason == "ws time gap")
+            },
+            "cold gap degrades",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        assert_eq!(
+            w_cold.metrics_snapshot(&k_cold).expect("snap").state,
+            HS::DataDegraded
+        );
+        cold_clk.set(Ts(T0 + 36 * MIN_US + 30_000_000));
+        wait_for(
+            || {
+                w_cold.metrics_snapshot(&k_cold).is_some_and(|m| {
+                    m.state == HS::Healthy && m.sealed_upto == Some(Ts(T0 + 21 * MIN_US))
+                })
+            },
+            "cold gap filled",
+        )
+        .await;
+        c_cold.cancel();
+        h_cold.await.expect("join cold").expect("clean cold");
+        let cold_rows = cold_sink.sealed_rows();
+        assert_eq!(cold_rows.len(), 11);
+        assert!(
+            cold_rows
+                .iter()
+                .enumerate()
+                .all(|(i, r)| r.ev == T0 + (10 + i as i64) * MIN_US)
+        );
+
+        // Regression C [M2]: atomic DB UPSERT WHERE guard rejects regression on cold/concurrent keys.
+        let now_wm = Ts(T0 + 70 * MIN_US);
+        let mk_rec = |k: &StreamKey, idx: i64| {
+            bar(&k.symbol, T0 + idx * MIN_US, MIN_US, 100.0, 1.0, None, true)
+                .validate_into_sealed(k, PriceDomain::PositiveOnly, now_wm)
+                .expect("rec")
+        };
+        let k_wm = StreamKey::new("mock", "BYBIT", "MONOWM", IntervalCode::M1);
+        let (hi, lo) = ([mk_rec(&k_wm, 59)], [mk_rec(&k_wm, 9)]);
+        wm.commit_sealed_bars(
+            &k_wm,
+            &hi,
+            Ts(T0 + 60 * MIN_US),
+            HS::Healthy,
+            now_wm,
+            None,
+            0,
+            0,
+        )
+        .await
+        .expect("hi");
+        let reg = wm
+            .commit_sealed_bars(
+                &k_wm,
+                &lo,
+                Ts(T0 + 10 * MIN_US),
+                HS::Healthy,
+                now_wm,
+                None,
+                0,
+                0,
+            )
+            .await;
+        assert!(matches!(
+            reg,
+            Err(IngestError::WatermarkRegression { current_us, proposed_us })
+                if current_us == T0 + 60 * MIN_US && proposed_us == T0 + 10 * MIN_US
+        ));
+        assert_eq!(
+            wm.load_watermark(&k_wm)
+                .await
+                .expect("ld")
+                .expect("r")
+                .sealed_upto,
+            Some(Ts(T0 + 60 * MIN_US))
+        );
+        for idx in 0..3 {
+            let kr = StreamKey::new("mock", "BYBIT", format!("RACEWM{idx}"), IntervalCode::M1);
+            let (r_hi, r_lo) = ([mk_rec(&kr, 59)], [mk_rec(&kr, 9)]);
+            let (a, b) = tokio::join!(
+                wm.commit_sealed_bars(
+                    &kr,
+                    &r_hi,
+                    Ts(T0 + 60 * MIN_US),
+                    HS::Healthy,
+                    now_wm,
+                    None,
+                    0,
+                    0
+                ),
+                wm.commit_sealed_bars(
+                    &kr,
+                    &r_lo,
+                    Ts(T0 + 10 * MIN_US),
+                    HS::Healthy,
+                    now_wm,
+                    None,
+                    0,
+                    0
+                ),
+            );
+            assert!(a.is_ok(), "high watermark commit failed: {a:?}");
+            assert!(
+                b.is_ok() || matches!(b, Err(IngestError::WatermarkRegression { .. })),
+                "low result: {b:?}"
+            );
+            assert_eq!(
+                wm.load_watermark(&kr)
+                    .await
+                    .expect("rl")
+                    .expect("r")
+                    .sealed_upto,
+                Some(Ts(T0 + 60 * MIN_US))
+            );
+        }
     })
     .await;
 }
 
 #[tokio::test]
 async fn dynamic_capability_backfill_exceeds_legacy_thirty_day_ceiling() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cat = CatalogStore::connect(&format!("sqlite://{}", dir.path().join("bf.db").display()))
-        .await
-        .expect("sq");
-    cat.run_migrations().await.expect("mig");
-    let ex = MockExchange::start().await;
-    let k_unb = StreamKey::new("mock", "BYBIT", "ETHUSDT", IntervalCode::D1);
-    let k_95d = StreamKey::new("mock", "CME", "WTI_SPREAD", IntervalCode::D1);
-    for d in 0..120 {
-        let open = T0 + d * DAY_US;
-        ex.seed(
-            &k_unb,
-            bar(
-                "ETHUSDT",
-                open,
-                DAY_US,
-                2_500.0 + d as f64,
-                500.0,
-                None,
-                true,
-            ),
+    on_every_backend("dynamic_backfill", async |cat| {
+        let ex = MockExchange::start().await;
+        let k_unb = StreamKey::new("mock", "BYBIT", "ETHUSDT", IntervalCode::D1);
+        let k_95d = StreamKey::new("mock", "CME", "WTI_SPREAD", IntervalCode::D1);
+        for d in 0..121 {
+            let open = T0 + d * DAY_US;
+            ex.seed(
+                &k_unb,
+                bar(
+                    "ETHUSDT",
+                    open,
+                    DAY_US,
+                    2_500.0 + d as f64,
+                    500.0,
+                    None,
+                    true,
+                ),
+            );
+            ex.seed(
+                &k_95d,
+                bar(
+                    "WTI_SPREAD",
+                    open,
+                    DAY_US,
+                    -5.0 + (d as f64) * 0.1,
+                    100.0,
+                    None,
+                    true,
+                ),
+            );
+        }
+        ex.st.rest_overshoot.store(true, Ordering::SeqCst);
+        let ingest_start = T0 + 130 * DAY_US;
+        let clock = Arc::new(AtomicClock::new(Ts(ingest_start)));
+        let (sink, wm) = (
+            Arc::new(RecordingSink::default()),
+            WatermarkStore::new(cat.clone()),
         );
-        ex.seed(
-            &k_95d,
-            bar(
-                "WTI_SPREAD",
-                open,
-                DAY_US,
-                -5.0 + (d as f64) * 0.1,
-                100.0,
-                None,
-                true,
-            ),
-        );
-    }
-    let ingest_start = T0 + 130 * DAY_US;
-    let clock = Arc::new(AtomicClock::new(Ts(ingest_start)));
-    let (sink, wm) = (
-        Arc::new(RecordingSink::default()),
-        WatermarkStore::new(cat.clone()),
-    );
 
-    let c1 = VenueCapabilities {
-        max_bars_per_rest_page: 25,
-        max_backfill_span: None,
-        finality_lag: Duration::ZERO,
-        ..VenueCapabilities::default()
-    };
-    let w1 = StreamWorker::new(
-        StreamWorkerConfig::default(),
-        ex.conn(c1),
-        wm.clone(),
-        sink.clone(),
-    )
-    .with_clock(clock.clone());
-    let rep = w1
-        .backfill_range(&k_unb, Ts(T0), Ts(T0 + 119 * DAY_US))
-        .await
-        .expect("120d");
-    assert_eq!(
-        (rep.bars_sealed, rep.pages_fetched, rep.sealed_upto),
-        (120, 5, Some(Ts(T0 + 120 * DAY_US)))
-    );
-    for (i, r) in sink.sealed_rows().iter().enumerate() {
-        assert_eq!(r.ev, T0 + (i as i64) * DAY_US);
-        assert!(r.av >= ingest_start && r.av > r.cl);
-    }
-
-    let sink2 = Arc::new(RecordingSink::default());
-    let c2 = VenueCapabilities {
-        max_bars_per_rest_page: 30,
-        max_backfill_span: Some(Duration::from_secs(95 * 86_400)),
-        finality_lag: Duration::ZERO,
-        price_domain: PriceDomain::Signed,
-        ..VenueCapabilities::default()
-    };
-    let w2 = StreamWorker::new(
-        StreamWorkerConfig::default(),
-        ex.conn(c2),
-        wm,
-        sink2.clone(),
-    )
-    .with_clock(clock);
-    let rep2 = w2
-        .backfill_range(&k_95d, Ts(T0), Ts(T0 + 119 * DAY_US))
-        .await
-        .expect("95d signed");
-    assert_eq!(
-        (rep2.bars_sealed, rep2.effective_start_us),
-        (96, Ts(T0 + 24 * DAY_US))
-    );
-    assert!(sink2.sealed_rows().iter().any(|r| r.close < 0.0));
-    let k_gap = StreamKey::new("mock", "BYBIT", "GAPUSDT", IntervalCode::D1);
-    ex.seed(
-        &k_gap,
-        bar("GAPUSDT", T0 + DAY_US, DAY_US, 10.0, 5.0, None, true),
-    );
-    assert!(matches!(
-        w1.backfill_range(&k_gap, Ts(T0), Ts(T0 + DAY_US)).await,
-        Err(IngestError::WatermarkGap { .. })
-    ));
-    let k_lag = StreamKey::new("mock", "BYBIT", "LAGUSDT", IntervalCode::M1);
-    ex.seed(&k_lag, bar("LAGUSDT", T0, MIN_US, 50.0, 10.0, None, true));
-    let w_lag = StreamWorker::new(
-        StreamWorkerConfig::default(),
-        ex.conn(VenueCapabilities::default()),
-        WatermarkStore::new(cat.clone()),
-        Arc::new(RecordingSink::default()),
-    )
-    .with_clock(Arc::new(AtomicClock::new(Ts(T0 + MIN_US + 1_000_000))));
-    assert_eq!(
-        w_lag
-            .backfill_range(&k_lag, Ts(T0), Ts(T0))
+        let c1 = VenueCapabilities {
+            max_bars_per_rest_page: 25,
+            max_backfill_span: None,
+            finality_lag: Duration::ZERO,
+            ..VenueCapabilities::default()
+        };
+        let w1 = StreamWorker::new(
+            StreamWorkerConfig::default(),
+            ex.conn(c1),
+            wm.clone(),
+            sink.clone(),
+        )
+        .with_clock(clock.clone());
+        let rep = w1
+            .backfill_range(&k_unb, Ts(T0), Ts(T0 + 119 * DAY_US))
             .await
-            .expect("lag")
-            .bars_sealed,
-        0
-    );
-    cat.close().await;
+            .expect("120d");
+        assert_eq!(
+            (rep.bars_sealed, rep.pages_fetched, rep.sealed_upto),
+            (120, 5, Some(Ts(T0 + 120 * DAY_US)))
+        );
+        for (i, r) in sink.sealed_rows().iter().enumerate() {
+            assert_eq!(r.ev, T0 + (i as i64) * DAY_US);
+            assert!(r.av >= ingest_start && r.av > r.cl);
+        }
+
+        let sink2 = Arc::new(RecordingSink::default());
+        let c2 = VenueCapabilities {
+            max_bars_per_rest_page: 30,
+            max_backfill_span: Some(Duration::from_secs(95 * 86_400)),
+            finality_lag: Duration::ZERO,
+            price_domain: PriceDomain::Signed,
+            ..VenueCapabilities::default()
+        };
+        let w2 = StreamWorker::new(
+            StreamWorkerConfig::default(),
+            ex.conn(c2),
+            wm,
+            sink2.clone(),
+        )
+        .with_clock(clock);
+        let rep2 = w2
+            .backfill_range(&k_95d, Ts(T0), Ts(T0 + 119 * DAY_US))
+            .await
+            .expect("95d signed");
+        assert_eq!(
+            (rep2.bars_sealed, rep2.effective_start_us),
+            (96, Ts(T0 + 24 * DAY_US))
+        );
+        assert!(sink2.sealed_rows().iter().any(|r| r.close < 0.0));
+        let k_gap = StreamKey::new("mock", "BYBIT", "GAPUSDT", IntervalCode::D1);
+        ex.seed(
+            &k_gap,
+            bar("GAPUSDT", T0 + DAY_US, DAY_US, 10.0, 5.0, None, true),
+        );
+        assert!(matches!(
+            w1.backfill_range(&k_gap, Ts(T0), Ts(T0 + DAY_US)).await,
+            Err(IngestError::WatermarkGap { .. })
+        ));
+        let k_lag = StreamKey::new("mock", "BYBIT", "LAGUSDT", IntervalCode::M1);
+        ex.seed(&k_lag, bar("LAGUSDT", T0, MIN_US, 50.0, 10.0, None, true));
+        let w_lag = StreamWorker::new(
+            StreamWorkerConfig::default(),
+            ex.conn(VenueCapabilities::default()),
+            WatermarkStore::new(cat.clone()),
+            Arc::new(RecordingSink::default()),
+        )
+        .with_clock(Arc::new(AtomicClock::new(Ts(T0 + MIN_US + 1_000_000))));
+        assert_eq!(
+            w_lag
+                .backfill_range(&k_lag, Ts(T0), Ts(T0))
+                .await
+                .expect("lag")
+                .bars_sealed,
+            0
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
