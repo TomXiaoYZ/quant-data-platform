@@ -1,10 +1,13 @@
 //! Stateless horizontally sharded 7x24 WS+REST stream ingestion kernel with monotonic
 //! authoritative seal watermarks, `DATA_DEGRADED` recovery FSM, dynamic capability-driven
-//! backfill pagination, and bitemporal historical revision replay.
+//! backfill pagination, and bitemporal historical revision replay; plus deterministic batch
+//! REST connectors for equity daily bars and SEC EDGAR.
 
 pub mod batch;
 pub mod connector;
 pub mod engine;
+pub mod equity_batch;
+pub mod sec;
 pub mod shard;
 pub mod types;
 pub mod wal;
@@ -13,6 +16,11 @@ pub mod watermark;
 pub use batch::{revisions_to_record_batch, sealed_bar_arrow_schema, sealed_bars_to_record_batch};
 pub use connector::{HttpWsVenueConnector, RestBarsPage, StreamVenueConnector, WsWireFrame};
 pub use engine::{BackfillReport, StreamWorker, StreamWorkerConfig};
+pub use equity_batch::{EquityBatchClient, EquityBatchOutcome, RawDailyBar};
+pub use sec::{
+    CikSync, CompanyfactsOutcome, MAX_SEC_BODY_BYTES, RawSecResponse, SecClient, SecRateLimiter,
+    SubmissionsMeta, normalize_ciks, submissions_meta, write_checkpoint,
+};
 pub use shard::{SHARD_HASH_DOMAIN, ShardAssignment, shard_for};
 pub use types::{
     AtomicClock, HealthTransition, IngestBatch, IngestClock, IngestError, IngestSink, IntervalCode,

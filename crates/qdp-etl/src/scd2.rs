@@ -1,0 +1,181 @@
+//! Streaming per-partition SCD2 builder for `silver.instrument`: deterministic
+//! `instrument_id = be(sha256(provider_id)[..8]) & i64::MAX`, alias continuity through
+//! rename / symbol-change / split-with-`new_symbol` actions, carry-forward of open stock/ETF
+//! versions, and closing of superseded versions at `new_effective_from - 1 day`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use chrono::{Duration, NaiveDate};
+use qdp_core::InstrumentId;
+use uuid::Uuid;
+
+use crate::EtlError;
+use crate::actions::{ActionClass, CorporateAction};
+use crate::normalize_cik;
+
+/// Synthetic fixture identity `uuid5(NAMESPACE_URL, "quant.synthetic/" + symbol)`; such
+/// instruments never reach gold (real vendor IDs such as SIX's are kept).
+pub fn synthetic_instrument_id(symbol: &str) -> InstrumentId {
+    let u = Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("quant.synthetic/{symbol}").as_bytes(),
+    );
+    InstrumentId::from_canonical_key(&u.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetSnapshot {
+    pub provider_id: String,
+    pub symbol: String,
+    pub name: String,
+    /// `us_equity` or `us_option`.
+    pub asset_class: String,
+    pub asset_type: Option<String>,
+    pub status: String,
+    pub cik: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InstrumentKind {
+    Stock,
+    Etf,
+    Option,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstrumentVersion {
+    pub instrument_id: InstrumentId,
+    pub provider_id: String,
+    pub symbol: String,
+    pub name: String,
+    pub kind: InstrumentKind,
+    pub cik: Option<String>,
+    pub active: bool,
+    pub effective_from: NaiveDate,
+    pub effective_to: Option<NaiveDate>,
+}
+
+impl InstrumentVersion {
+    fn same_attrs(&self, o: &Self) -> bool {
+        (&self.symbol, &self.name, self.kind, &self.cik, self.active)
+            == (&o.symbol, &o.name, o.kind, &o.cik, o.active)
+    }
+}
+
+/// `SYMBOL_CONTINUITY_ACTIONS` edge `old_symbol -> new_symbol`, effective from `effective`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolContinuity {
+    pub old_symbol: String,
+    pub new_symbol: String,
+    pub effective: NaiveDate,
+}
+
+impl SymbolContinuity {
+    pub fn from_actions(actions: &[CorporateAction]) -> Vec<Self> {
+        actions
+            .iter()
+            .filter(|a| matches!(a.class(), ActionClass::SymbolChange | ActionClass::Split))
+            .filter_map(|a| {
+                Some(Self {
+                    old_symbol: a.symbol.clone(),
+                    new_symbol: a.new_symbol.clone().filter(|n| *n != a.symbol)?,
+                    effective: a.action_date,
+                })
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Scd2Builder {
+    open: BTreeMap<InstrumentId, InstrumentVersion>,
+    provider_ids: HashMap<String, InstrumentId>,
+}
+
+impl Scd2Builder {
+    /// Applies one daily asset snapshot (partitions must arrive in ascending `day` order) and
+    /// returns the versions closed by it. `ingested_on` drives the snapshot rename guard: a
+    /// snapshot taken 0–5 days after `day` may take over a symbol held by another instrument.
+    pub fn push_day(
+        &mut self,
+        day: NaiveDate,
+        ingested_on: NaiveDate,
+        snapshot: &[AssetSnapshot],
+        continuity: &[SymbolContinuity],
+    ) -> Result<Vec<InstrumentVersion>, EtlError> {
+        let near_day = (day..=day + Duration::days(5)).contains(&ingested_on);
+        let present: HashSet<&str> = snapshot.iter().map(|a| a.provider_id.as_str()).collect();
+        let owner: HashMap<String, InstrumentId> = self
+            .open
+            .values()
+            .map(|v| (v.symbol.clone(), v.instrument_id))
+            .collect();
+        let mut touched = HashSet::new();
+        let mut closed = Vec::new();
+        for a in snapshot {
+            let id = match self.provider_ids.get(&a.provider_id) {
+                Some(id) => *id,
+                None => continuity
+                    .iter()
+                    .filter(|c| c.new_symbol == a.symbol && c.effective <= day)
+                    .find_map(|c| {
+                        let old = self.open.get(owner.get(&c.old_symbol)?)?;
+                        (!present.contains(old.provider_id.as_str())).then_some(old.instrument_id)
+                    })
+                    .unwrap_or_else(|| InstrumentId::from_canonical_key(&a.provider_id)),
+            };
+            if !near_day && owner.get(&a.symbol).is_some_and(|o| *o != id) {
+                continue;
+            }
+            self.provider_ids.insert(a.provider_id.clone(), id);
+            touched.insert(id);
+            let has_etf = |s: &str| s.contains("ETF");
+            let kind = if a.asset_class.contains("option") {
+                InstrumentKind::Option
+            } else if a.asset_type.as_deref().is_some_and(has_etf) || has_etf(&a.name) {
+                InstrumentKind::Etf
+            } else {
+                InstrumentKind::Stock
+            };
+            let next = InstrumentVersion {
+                instrument_id: id,
+                provider_id: a.provider_id.clone(),
+                symbol: a.symbol.clone(),
+                name: a.name.clone(),
+                kind,
+                cik: a.cik.as_deref().map(normalize_cik).transpose()?,
+                active: a.status == "active",
+                effective_from: day,
+                effective_to: None,
+            };
+            match self.open.get_mut(&id) {
+                Some(cur) if cur.same_attrs(&next) => {}
+                Some(cur) => {
+                    let mut old = std::mem::replace(cur, next);
+                    old.effective_to = Some(day - Duration::days(1));
+                    closed.push(old);
+                }
+                None => {
+                    self.open.insert(id, next);
+                }
+            }
+        }
+        let gone: Vec<InstrumentId> = self
+            .open
+            .values()
+            .filter(|v| !touched.contains(&v.instrument_id) && v.kind == InstrumentKind::Option)
+            .map(|v| v.instrument_id)
+            .collect();
+        for id in gone {
+            if let Some(mut v) = self.open.remove(&id) {
+                v.effective_to = Some(day - Duration::days(1));
+                closed.push(v);
+            }
+        }
+        Ok(closed)
+    }
+
+    pub fn open_versions(&self) -> impl Iterator<Item = &InstrumentVersion> {
+        self.open.values()
+    }
+}
