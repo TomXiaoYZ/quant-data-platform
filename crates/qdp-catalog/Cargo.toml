@@ -10,7 +10,7 @@ workspace = true
 # 放开裸 SQL 辅助方法（`execute_sql` / `query_i64`），仅供集成测试与下游测试夹具使用。
 test-utils = []
 [dependencies]
-arrow = { version = "58.4", default-features = false }
+arrow = { version = "58.4", default-features = false, features = ["ipc"] }
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio"] }
 bytes = "1"

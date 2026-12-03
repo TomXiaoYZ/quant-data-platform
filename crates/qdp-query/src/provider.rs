@@ -431,6 +431,12 @@ impl IcebergTableProvider {
     pub fn snapshot_id(&self) -> Option<i64> {
         self.3.as_ref().map(|s| s.snapshot_id())
     }
+    pub fn snapshot(&self) -> Option<&SnapshotRef> {
+        self.3.as_ref()
+    }
+    pub fn metadata(&self) -> &Arc<TableMetadata> {
+        &self.2
+    }
     /// Level 1 (Manifest-List `field 507`) & Level 2 (Manifest Entry + `DataFile` bounds) pruning.
     pub async fn prune_data_files(&self, filters: &[Expr]) -> Res<Vec<DataFile>> {
         let Some(snap) = &self.3 else {
@@ -567,6 +573,15 @@ impl TableProvider for IcebergTableProvider {
             .iter()
             .map(|d| (d.file_path(), d.file_size_in_bytes()))
             .collect();
+        // DataFusion resolves every non-local scan URL through the runtime registry before the
+        // reader factory runs; pin the resolver's client for each `s3://` / `gs://` authority.
+        for (u, _) in fs.iter().filter(|(u, _)| !u.starts_with("file://")) {
+            let p = Url::parse(u).map_err(|e| QueryError::Storage(e.to_string()))?;
+            let base = Url::parse(&format!("{}://{}", p.scheme(), p.authority()))
+                .map_err(|e| QueryError::Storage(e.to_string()))?;
+            let store = self.6.resolve(u).map_err(QueryError::from)?.0;
+            st.runtime_env().register_object_store(&base, store);
+        }
         let opt = (proj.cloned(), pred, limit);
         build_scan(&fs, Arc::clone(&self.5), opt, (&self.6, &self.7)).map_err(Into::into)
     }
@@ -963,3 +978,228 @@ fn cmp_sv(a: &SV, b: &SV) -> Option<Ordering> {
         _ => None,
     }
 }
+/// Stateless [`StreamTailProvider`]: exactly-once union of a pinned Iceberg snapshot and the WAL
+/// segments not yet folded into it, with cross-boundary bitemporal revision dedup.
+///
+/// Visibility: for the pinned snapshot `S` with watermark `H(S)` (snapshot summary `qdp.wal-hw`),
+/// the provider reads exactly the segments `H(S) < seq <= upto` from `stream_wal_segments`. The
+/// metadata location must be read before the segment index, so a fold committing `S'` concurrently
+/// either is invisible (segments still read hot) or visible together with its watermark (segments
+/// skipped) — never both, never neither. Object access is point `GET` only, never `LIST`.
+mod stream_tail {
+    use crate::{IcebergTableProvider, QueryEngine, QueryError, SnapshotSelector};
+    use arrow::datatypes::SchemaRef;
+    use async_trait::async_trait;
+    use datafusion::catalog::{Session, TableProvider};
+    use datafusion::common::{Column, Result as DfResult, ScalarValue as SV};
+    use datafusion::datasource::{MemTable, TableType};
+    use datafusion::execution::session_state::SessionState;
+    use datafusion::functions_window::expr_fn::row_number;
+    use datafusion::logical_expr::utils::split_conjunction_owned;
+    use datafusion::logical_expr::{
+        BinaryExpr, Expr, ExprFunctionExt, Operator as Op, TableProviderFilterPushDown, and,
+    };
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::prelude::{SessionContext, ident, lit};
+    use qdp_catalog::{
+        CatalogStore, StreamTableSpec, WalSegment, check_contiguous, read_wal_segment,
+        wal_high_watermark,
+    };
+    use std::sync::Arc;
+    type Res<T> = Result<T, QueryError>;
+    const RN: &str = "__qdp_stream_rn";
+
+    /// Cold snapshot plus hot WAL tail of one stream table, pinned at construction.
+    #[derive(Debug, Clone)]
+    pub struct StreamTailProvider {
+        cold: Arc<IcebergTableProvider>,
+        spec: StreamTableSpec,
+        hw: i64,
+        segs: Vec<WalSegment>,
+        res: qdp_catalog::ObjectStoreResolver,
+    }
+
+    impl StreamTailProvider {
+        /// Pins `(snapshot of metadata_location, WAL segments H < seq <= upto)`; `upto = None` takes every
+        /// registered segment. `wal_fqn` is the lake table name used by `stream_wal_segments`. Fails
+        /// closed on a non-stream table, a gap in the segment sequence, or segments missing below `upto`.
+        pub async fn open(
+            eng: &QueryEngine,
+            store: &CatalogStore,
+            wal_fqn: &str,
+            metadata_location: &str,
+            upto: Option<i64>,
+        ) -> Res<Self> {
+            let sel = SnapshotSelector::Main;
+            let cold = eng
+                .iceberg_table_provider(wal_fqn, metadata_location, &sel)
+                .await?;
+            let spec = StreamTableSpec::from_properties(cold.metadata().properties()).ok_or_else(
+                || QueryError::SnapshotNotFound(format!("{wal_fqn} is not a stream table")),
+            )?;
+            let hw = wal_high_watermark(cold.snapshot().map(AsRef::as_ref));
+            let segs = store.wal_segments_after(wal_fqn, hw, upto).await?;
+            check_contiguous(hw, &segs)?;
+            let top = segs.last().map_or(hw, |s| s.seq);
+            if upto.is_some_and(|u| u > hw && u != top) {
+                let msg = format!("{wal_fqn}: pinned WAL upto {upto:?} but only {top} is readable");
+                return Err(QueryError::Storage(msg));
+            }
+            let res = eng.2.clone();
+            Ok(Self {
+                cold,
+                spec,
+                hw,
+                segs,
+                res,
+            })
+        }
+        pub fn snapshot_id(&self) -> Option<i64> {
+            self.cold.snapshot_id()
+        }
+        /// Watermark of the pinned snapshot.
+        pub fn snapshot_wal_hw(&self) -> i64 {
+            self.hw
+        }
+        /// Highest WAL `seq` this view reads (the snapshot watermark when the tail is empty).
+        pub fn wal_upto(&self) -> i64 {
+            self.segs.last().map_or(self.hw, |s| s.seq)
+        }
+        pub fn wal_segments(&self) -> &[WalSegment] {
+            &self.segs
+        }
+        /// Exactly the cold Parquet files and hot WAL segments a `scan` with `filters` reads, as
+        /// `(uri, bytes)` in that order.
+        pub async fn scan_files(&self, filters: &[Expr]) -> Res<Vec<(String, u64)>> {
+            let safe = self.safe_filters(filters);
+            let cold = self.cold.prune_data_files(&safe).await?;
+            let mut out: Vec<_> = (cold.iter())
+                .map(|d| (d.file_path().to_owned(), d.file_size_in_bytes()))
+                .collect();
+            out.extend(self.hot(&safe).map(|s| (s.uri.clone(), s.byte_size as u64)));
+            Ok(out)
+        }
+        /// Conjuncts that may run before dedup without changing its result: predicates over primary-key
+        /// columns only, and upper bounds (`<`, `<=`, `IS NOT NULL`) on the availability column (as-of).
+        fn safe_filters(&self, filters: &[Expr]) -> Vec<Expr> {
+            let (pk, av) = (&self.spec.primary_key, &self.spec.available_at_col);
+            let parts = filters.iter().cloned().flat_map(split_conjunction_owned);
+            parts
+                .filter(|e| {
+                    let refs = e.column_refs();
+                    if refs.iter().all(|c| pk.contains(&c.name)) {
+                        return true;
+                    }
+                    let only_av = refs.len() == 1 && refs.iter().all(|c| &c.name == av);
+                    only_av
+                        && match e {
+                            Expr::IsNotNull(_) => true,
+                            Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+                                matches!(op, Op::Lt | Op::LtEq)
+                                    && matches!(**left, Expr::Column(_))
+                                    && matches!(**right, Expr::Literal(..))
+                            }
+                            _ => false,
+                        }
+                })
+                .collect()
+        }
+        /// Segments whose recorded event-time / availability bounds may satisfy `safe`.
+        fn hot<'a>(&'a self, safe: &'a [Expr]) -> impl Iterator<Item = &'a WalSegment> + 'a {
+            self.segs
+                .iter()
+                .filter(move |s| safe.iter().all(|e| self.seg_may_match(s, e)))
+        }
+        fn seg_may_match(&self, s: &WalSegment, e: &Expr) -> bool {
+            let Expr::BinaryExpr(BinaryExpr { left, op, right }) = e else {
+                return true;
+            };
+            let (Expr::Column(c), Expr::Literal(v, _)) = (&**left, &**right) else {
+                return true;
+            };
+            let x = match v {
+                SV::TimestampMicrosecond(Some(x), _) | SV::Int64(Some(x)) => *x,
+                _ => return true,
+            };
+            let (lo, hi) = if c.name == self.spec.event_time_col {
+                s.event_time_us
+            } else if c.name == self.spec.available_at_col {
+                s.available_at_us
+            } else {
+                return true;
+            };
+            match op {
+                Op::Eq => lo <= x && x <= hi,
+                Op::Lt => lo < x,
+                Op::LtEq => lo <= x,
+                Op::Gt => hi > x,
+                Op::GtEq => hi >= x,
+                _ => true,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl TableProvider for StreamTailProvider {
+        fn schema(&self) -> SchemaRef {
+            self.cold.schema()
+        }
+        fn table_type(&self) -> TableType {
+            TableType::Base
+        }
+        fn supports_filters_pushdown(
+            &self,
+            f: &[&Expr],
+        ) -> DfResult<Vec<TableProviderFilterPushDown>> {
+            Ok(vec![TableProviderFilterPushDown::Inexact; f.len()])
+        }
+        /// Cold ∪ hot → safe (as-of) filters → keep the newest `(revision, available_at)` row per primary
+        /// key → projection; every other predicate is re-applied by DataFusion above this plan.
+        async fn scan(
+            &self,
+            st: &dyn Session,
+            proj: Option<&Vec<usize>>,
+            filters: &[Expr],
+            limit: Option<usize>,
+        ) -> DfResult<Arc<dyn ExecutionPlan>> {
+            let safe = self.safe_filters(filters);
+            let state = (st.as_any().downcast_ref::<SessionState>()).ok_or_else(|| {
+                QueryError::InvalidScanTask("stream scan needs a SessionState".into())
+            })?;
+            let ctx = SessionContext::new_with_state(state.clone());
+            let schema = self.schema();
+            let mut hot = Vec::new();
+            for s in self.hot(&safe) {
+                let (os, path) = self.res.resolve(&s.uri).map_err(QueryError::from)?;
+                let b = read_wal_segment(os.as_ref(), &path, s, &schema).await;
+                hot.extend(b.map_err(QueryError::from)?);
+            }
+            let mut df = ctx.read_table(Arc::clone(&self.cold) as _)?;
+            if !hot.is_empty() {
+                let mem = MemTable::try_new(Arc::clone(&schema), vec![hot])?;
+                df = df.union(ctx.read_table(Arc::new(mem))?)?;
+            }
+            if let Some(f) = safe.into_iter().reduce(and) {
+                df = df.filter(f)?;
+            }
+            let sp = &self.spec;
+            let order =
+                [&sp.revision_col, &sp.available_at_col].map(|c| ident(c).sort(false, false));
+            let rn = row_number()
+                .partition_by(sp.primary_key.iter().map(ident).collect())
+                .order_by(order.to_vec())
+                .build()?
+                .alias(RN);
+            df = df.window(vec![rn])?.filter(ident(RN).eq(lit(1_u64)))?;
+            let all: Vec<usize> = (0..schema.fields().len()).collect();
+            let cols = (proj.unwrap_or(&all).iter())
+                .map(|&i| Expr::Column(Column::from_name(schema.field(i).name())));
+            df = df.select(cols.collect::<Vec<_>>())?;
+            if limit.is_some() {
+                df = df.limit(0, limit)?;
+            }
+            df.create_physical_plan().await
+        }
+    }
+}
+pub use stream_tail::StreamTailProvider;

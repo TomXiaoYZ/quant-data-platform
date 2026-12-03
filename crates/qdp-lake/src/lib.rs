@@ -7,6 +7,7 @@ mod committer;
 mod error;
 pub mod maintenance;
 mod storage;
+mod stream;
 mod writer;
 
 pub use committer::{
@@ -23,6 +24,10 @@ pub use maintenance::{
     RewriteManifestsReport,
 };
 pub use storage::ObjectStoreRegistry;
+pub use stream::{
+    DEFAULT_STREAM_COMMIT_INTERVAL, StreamCompaction, StreamMaintenancePolicy,
+    StreamMaintenanceReport, StreamTableMaintainer, StreamWalCompactor, create_stream_table,
+};
 pub use writer::{ParquetWriteOptions, RollingPartitionedWriter, arrow_schema, write_data_file};
 
 use std::sync::Arc;

@@ -22,9 +22,12 @@ use datafusion::physical_plan::{
 };
 use datafusion::prelude::SessionContext;
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use qdp_catalog::{AccessClass, CatalogStore, TableOwner, with_backend};
+use qdp_catalog::{AccessClass, CatalogStore, StreamTableSpec, TableOwner, with_backend};
 use qdp_core::{LicenseClass, TimestampUs};
-use qdp_query::{ExecutionBackend, IcebergTableProvider, QueryEngine, SnapshotSelector};
+use qdp_query::{
+    ExecutionBackend, IcebergTableProvider, QueryEngine, SnapshotSelector,
+    provider::StreamTailProvider,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -42,6 +45,8 @@ static EXTRA_GEN: AtomicU64 = AtomicU64::new(1);
 type AuditRef = Arc<Mutex<AuditLog>>;
 type PinMap = BTreeMap<String, (Option<String>, Option<i64>)>;
 type Req = AccessRequestContext;
+/// Pin suffix binding a stream table's replay to the exact WAL tail (`seq <= N`) it was planned on.
+const WAL_PIN: &str = "#qdp-wal-upto=";
 #[derive(Clone)]
 pub struct GatewayConfig {
     pub catalog_name: String,
@@ -695,6 +700,13 @@ impl SchemaProvider for GuardedSchema {
         let cat = gw.2.catalog_name.as_str();
         let (short, fqn) = (format!("{ns}.{name}"), format!("{cat}.{ns}.{name}"));
         let pin_raw = ctx.3.get(&fqn).and_then(|(l, _)| l.as_deref());
+        let (pin_raw, wal_pin) = match pin_raw.and_then(|l| l.split_once(WAL_PIN)) {
+            Some((l, n)) => {
+                let bad = || ext(AE::InvalidTicket("bad WAL pin".into()));
+                (Some(l), Some(n.parse::<i64>().map_err(|_| bad())?))
+            }
+            None => (pin_raw, None),
+        };
         let loaded = if pin_raw.is_some_and(|l| l.starts_with("registered://")) {
             None
         } else {
@@ -703,8 +715,15 @@ impl SchemaProvider for GuardedSchema {
                 .map_err(ext)?
         };
         let (iceberg, loc, inner, own) = if let Some((p, own, loc)) = loaded {
-            let dp: TProv = p.clone();
-            (Some(p), Some(loc), dp, own)
+            if StreamTableSpec::from_properties(p.metadata().properties()).is_some() {
+                let o = StreamTailProvider::open(&gw.1, &gw.0, &own.table_fqn, &loc, wal_pin);
+                let stp = o.await.map_err(|e| ext(e.into()))?;
+                let loc = format!("{loc}{WAL_PIN}{}", stp.wal_upto());
+                (None, Some(loc), Arc::new(stp) as TProv, own)
+            } else {
+                let dp: TProv = p.clone();
+                (Some(p), Some(loc), dp, own)
+            }
         } else {
             let extra = {
                 let g = gw.4.read().unwrap_or_else(PoisonError::into_inner);
@@ -777,10 +796,22 @@ impl TableProvider for GuardedTable {
                     .collect();
                 (ice.snapshot_id(), Some(keys), fs)
             }
-            None => {
-                let tag = loc.as_deref().unwrap_or("registered://unknown");
-                (None, None, vec![format!("{fqn}|{tag}|0")])
-            }
+            // Stream tables: the receipt binds exactly the cold Parquet and hot WAL segments that
+            // the inner scan below reads with the same filters.
+            None => match (&*self.1.1 as &dyn std::any::Any).downcast_ref::<StreamTailProvider>() {
+                Some(stp) => {
+                    let used = clip
+                        .as_ref()
+                        .map_or(eff.clone(), |(_, _, e)| vec![e.clone()]);
+                    let fs = stp.scan_files(&used).await.map_err(|e| ext(e.into()))?;
+                    let fs = fs.into_iter().map(|(u, n)| format!("{fqn}|{u}|{n}"));
+                    (stp.snapshot_id(), None, fs.collect())
+                }
+                None => {
+                    let tag = loc.as_deref().unwrap_or("registered://unknown");
+                    (None, None, vec![format!("{fqn}|{tag}|0")])
+                }
+            },
         };
         if files.is_empty() {
             files.push(format!("{fqn}|empty"));

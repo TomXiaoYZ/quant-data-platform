@@ -112,6 +112,14 @@ pub enum CommitOp {
         added_files: Vec<DataFile>,
         properties_patch: BTreeMap<String, String>,
     },
+    /// Stream-table append on `main` folding WAL segments `(prev_wal_hw, wal_hw]`: the snapshot summary
+    /// records `wal_hw` under `qdp.wal-hw`, so the WAL binding swaps atomically with the CAS pointer.
+    /// `SemanticConflict` unless the head still records `prev_wal_hw` (no double-fold on races).
+    StreamAppend {
+        added_files: Vec<DataFile>,
+        prev_wal_hw: i64,
+        wal_hw: i64,
+    },
     /// Copy-on-write: matched live files become DELETED(2) entries, replacements ADDED(1); zero delete files.
     OverwritePartitions {
         branch: String,
@@ -153,6 +161,7 @@ impl CommitOp {
             Self::FastAppend { branch, .. }
             | Self::OverwritePartitions { branch, .. }
             | Self::ReplaceFiles { branch, .. } => Some(branch),
+            Self::StreamAppend { .. } => Some(MAIN_BRANCH),
             _ => None,
         }
     }
@@ -167,6 +176,14 @@ impl CommitOp {
             | Self::FastForwardBranch { target: branch, .. } => branch,
             _ => MAIN_BRANCH,
         }
+    }
+}
+
+/// Snapshot operation, `(deleted files, deleted records)` and an optional summary key override.
+pub(crate) struct SummarySpec(Operation, (u64, u64), Option<(&'static str, String)>);
+impl From<(Operation, (u64, u64))> for SummarySpec {
+    fn from((op, deleted): (Operation, (u64, u64))) -> Self {
+        Self(op, deleted, None)
     }
 }
 
@@ -483,7 +500,34 @@ impl SqlLakeCommitter {
                     )
                     .await?;
                 let ev = commit_event(&snap, "append", added_files);
-                (branch, Some(properties_patch), snap, ev)
+                (branch.as_str(), Some(properties_patch), snap, ev)
+            }
+            CommitOp::StreamAppend {
+                added_files,
+                prev_wal_hw,
+                wal_hw,
+            } => {
+                let head = head_of(MAIN_BRANCH);
+                let cur = qdp_catalog::wal_high_watermark(head.as_deref());
+                if cur != *prev_wal_hw || wal_hw <= prev_wal_hw {
+                    return Err(LakeError::SemanticConflict(format!(
+                        "WAL high watermark is {cur}, expected {prev_wal_hw} below {wal_hw}"
+                    )));
+                }
+                let kept = current_manifests(&self.file_io, head.as_deref()).await?;
+                let hw = Some((qdp_catalog::WAL_HW_SUMMARY_KEY, wal_hw.to_string()));
+                let snap = self
+                    .snapshot(
+                        &base,
+                        head.as_deref(),
+                        snapshot_id,
+                        kept,
+                        added_files,
+                        SummarySpec(Operation::Append, (0, 0), hw),
+                    )
+                    .await?;
+                let ev = commit_event(&snap, "append", added_files);
+                (MAIN_BRANCH, None, snap, ev)
             }
             CommitOp::OverwritePartitions {
                 branch,
@@ -514,7 +558,7 @@ impl SqlLakeCommitter {
                     )
                     .await?;
                 let ev = commit_event(&snap, "overwrite", replacement_files);
-                (branch, Some(properties_patch), snap, ev)
+                (branch.as_str(), Some(properties_patch), snap, ev)
             }
             CommitOp::ReplaceFiles {
                 branch,
@@ -558,7 +602,7 @@ impl SqlLakeCommitter {
                     )
                     .await?;
                 let ev = commit_event(&snap, "replace", files_to_add);
-                (branch, None, snap, ev)
+                (branch.as_str(), None, snap, ev)
             }
             CommitOp::SetSnapshotTag {
                 tag_name,
@@ -769,6 +813,7 @@ impl SqlLakeCommitter {
     }
 
     /// Writes the ADDED manifest (default spec) plus the manifest list; returns the child of `head`.
+    /// `qdp.*` summary keys (the WAL high watermark) carry over from `head` unless `patch` sets them.
     pub(crate) async fn snapshot(
         &self,
         meta: &TableMetadata,
@@ -776,8 +821,9 @@ impl SqlLakeCommitter {
         snapshot_id: i64,
         mut manifests: Vec<ManifestFile>,
         added: &[DataFile],
-        (operation, (deleted_files, deleted_records)): (Operation, (u64, u64)),
+        summary: impl Into<SummarySpec>,
     ) -> Result<Snapshot, LakeError> {
+        let SummarySpec(operation, (deleted_files, deleted_records), patch) = summary.into();
         let seq = meta.next_sequence_number();
         if !added.is_empty() {
             let spec_id = meta.default_partition_spec_id();
@@ -809,7 +855,7 @@ impl SqlLakeCommitter {
             (prev_total("total-data-files") + added_files).saturating_sub(deleted_files);
         let total_records =
             (prev_total("total-records") + added_records).saturating_sub(deleted_records);
-        let additional_properties: HashMap<String, String> = [
+        let mut additional_properties: HashMap<String, String> = [
             ("added-data-files", added_files),
             ("added-records", added_records),
             ("deleted-data-files", deleted_files),
@@ -823,6 +869,11 @@ impl SqlLakeCommitter {
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_string()))
         .collect();
+        let inherited = head.iter().flat_map(|s| &s.summary().additional_properties);
+        for (k, v) in inherited.filter(|(k, _)| k.starts_with("qdp.")) {
+            additional_properties.insert(k.clone(), v.clone());
+        }
+        additional_properties.extend(patch.map(|(k, v)| (k.to_owned(), v)));
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);

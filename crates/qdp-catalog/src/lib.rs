@@ -12,6 +12,7 @@ mod instruments;
 mod model;
 mod rest;
 mod sql_catalog;
+mod stream_wal;
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -38,6 +39,10 @@ pub use rest::{
     ACCESS_DELEGATION_HEADER, FLIGHT_SQL_ENDPOINT_HEADER, RestCatalogConfig, rest_catalog_router,
 };
 pub use sql_catalog::{CatalogAccessMode, IcebergSqlCatalog, ObjectStoreResolver};
+pub use stream_wal::{
+    EncodedWal, StreamTableSpec, WAL_HW_SUMMARY_KEY, WalSegment, check_contiguous,
+    encode_wal_segment, read_wal_segment, wal_high_watermark,
+};
 
 /// SQLite 写锁等待上限：同进程多个连接池并发写同一库文件时排队而非立即 `SQLITE_BUSY`。
 pub const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);

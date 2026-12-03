@@ -102,7 +102,7 @@ fn aapl(id: i64, from: i64, available: i64, tick: &str) -> InstrumentVersion {
 async fn migrations_apply_cleanly_on_sqlite_and_postgres() {
     on_every_backend("migrations", async |s| {
         s.run_migrations().await.expect("re-running migrations is a no-op");
-        assert_eq!(count(s, "_qdp_platform_migrations").await, 1);
+        assert_eq!(count(s, "_qdp_platform_migrations").await, 2);
         assert_eq!(count(s, "_qdp_quant_apps_migrations").await, 1);
         let (h, h2) = ("a".repeat(64), "b".repeat(64));
         let rows = [
