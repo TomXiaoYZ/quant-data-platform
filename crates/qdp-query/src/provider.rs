@@ -1117,16 +1117,17 @@ mod stream_tail {
             let av = &self.spec.available_at_col;
             let column = Expr::Column(Column::from_name(av));
             if let Expr::IsNotNull(x) = e
-                && matches!(unwrap_monotone(x), Expr::Column(c) if &c.name == av)
+                && matches!(unwrap_col(x), Some((c, _)) if &c.name == av)
             {
                 return Some(column.is_not_null());
             }
             let (op, x) = match e {
-                Expr::Between(b)
-                    if !b.negated
-                        && matches!(unwrap_monotone(&b.expr), Expr::Column(c) if &c.name == av) =>
-                {
-                    (Op::LtEq, us_of(super::lit_of(&b.high)?)?)
+                Expr::Between(b) if !b.negated => {
+                    let (c, scale) = unwrap_col(&b.expr)?;
+                    if &c.name != av {
+                        return None;
+                    }
+                    norm_cmp(scale, Op::LtEq, super::lit_of(&b.high)?)?
                 }
                 _ => match col_cmp(e)? {
                     (c, op @ (Op::LtEq | Op::Lt), x) if c == av => (op, x),
@@ -1189,25 +1190,50 @@ mod stream_tail {
             _ => false,
         }
     }
-    /// Strips order-preserving casts between microsecond timestamps and `BIGINT`.
-    fn unwrap_monotone(e: &Expr) -> &Expr {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Scale {
+        Us,
+        Ns,
+    }
+    /// Strips order-preserving casts on a microsecond column (`BIGINT`, `Timestamp(us|ns)`),
+    /// rejecting lossy narrowing (`ns -> us` or `Int32`).
+    fn unwrap_col(e: &Expr) -> Option<(&Column, Scale)> {
         match e {
-            Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field })
-                if matches!(
-                    field.data_type(),
-                    DT::Int64 | DT::Timestamp(TimeUnit::Microsecond, _)
-                ) =>
-            {
-                unwrap_monotone(expr)
+            Expr::Column(c) => Some((c, Scale::Us)),
+            Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => {
+                let (c, s) = unwrap_col(expr)?;
+                match field.data_type() {
+                    DT::Int64 => Some((c, s)),
+                    DT::Timestamp(TimeUnit::Microsecond, _) if s == Scale::Us => {
+                        Some((c, Scale::Us))
+                    }
+                    DT::Timestamp(TimeUnit::Nanosecond, _) => Some((c, Scale::Ns)),
+                    _ => None,
+                }
             }
-            _ => e,
+            _ => None,
         }
     }
-    fn us_of(v: SV) -> Option<i64> {
-        match v {
-            SV::TimestampMicrosecond(Some(x), _) | SV::Int64(Some(x)) => Some(x),
-            SV::TimestampMillisecond(Some(x), _) => x.checked_mul(1_000),
-            SV::TimestampSecond(Some(x), _) => x.checked_mul(1_000_000),
+    /// Converts `c * 1_000 <op> ns` (where `c` is in microseconds) into an exact microsecond test.
+    fn ns_cmp(op: Op, ns: i64) -> Option<(Op, i64)> {
+        match op {
+            Op::LtEq => Some((Op::LtEq, ns.div_euclid(1_000))),
+            Op::Lt => Some((Op::LtEq, ns.checked_sub(1)?.div_euclid(1_000))),
+            Op::Gt => Some((Op::Gt, ns.div_euclid(1_000))),
+            Op::GtEq => Some((Op::Gt, ns.checked_sub(1)?.div_euclid(1_000))),
+            Op::Eq if ns.rem_euclid(1_000) == 0 => Some((Op::Eq, ns.div_euclid(1_000))),
+            _ => None,
+        }
+    }
+    fn norm_cmp(scale: Scale, op: Op, v: SV) -> Option<(Op, i64)> {
+        match (scale, v) {
+            (Scale::Ns, SV::TimestampNanosecond(Some(ns), _) | SV::Int64(Some(ns))) => {
+                ns_cmp(op, ns)
+            }
+            (Scale::Us, SV::TimestampNanosecond(Some(ns), _)) => ns_cmp(op, ns),
+            (Scale::Us, SV::TimestampMicrosecond(Some(x), _) | SV::Int64(Some(x))) => Some((op, x)),
+            (Scale::Us, SV::TimestampMillisecond(Some(x), _)) => Some((op, x.checked_mul(1_000)?)),
+            (Scale::Us, SV::TimestampSecond(Some(x), _)) => Some((op, x.checked_mul(1_000_000)?)),
             _ => None,
         }
     }
@@ -1216,16 +1242,16 @@ mod stream_tail {
         let Expr::BinaryExpr(BinaryExpr { left, op, right }) = e else {
             return None;
         };
-        let (c, v, op) = if let (Expr::Column(c), Some(v)) =
-            (unwrap_monotone(left), super::lit_of(right))
-        {
-            (c, v, *op)
-        } else if let (Some(v), Expr::Column(c)) = (super::lit_of(left), unwrap_monotone(right)) {
-            (c, v, op.swap()?)
-        } else {
-            return None;
-        };
-        Some((c.name.as_str(), op, us_of(v)?))
+        let ((c, scale), v, op) =
+            if let (Some(col), Some(v)) = (unwrap_col(left), super::lit_of(right)) {
+                (col, v, *op)
+            } else if let (Some(v), Some(col)) = (super::lit_of(left), unwrap_col(right)) {
+                (col, v, op.swap()?)
+            } else {
+                return None;
+            };
+        let (op, x) = norm_cmp(scale, op, v)?;
+        Some((c.name.as_str(), op, x))
     }
 
     #[async_trait]

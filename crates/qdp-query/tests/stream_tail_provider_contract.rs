@@ -202,7 +202,7 @@ async fn run(cat: CatalogStore, tmp: &tempfile::TempDir) {
             for seq in 9..=N {
                 put_segment(&cat, &base, seq).await;
                 registered.store(seq, SeqCst);
-                tokio::time::sleep(std::time::Duration::from_millis(4)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
     };
@@ -222,7 +222,7 @@ async fn run(cat: CatalogStore, tmp: &tempfile::TempDir) {
                     }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(
-                    15 + registered.load(SeqCst) as u64 % 7,
+                    35 + registered.load(SeqCst) as u64 % 7,
                 ))
                 .await;
             }
@@ -298,6 +298,20 @@ async fn run(cat: CatalogStore, tmp: &tempfile::TempDir) {
             "try_cast >=",
             format!("WHERE {pit} >= TRY_CAST(available_at_us AS BIGINT)"),
         ),
+        (
+            "ns cast <=",
+            "WHERE CAST(available_at_us AS TIMESTAMP) <= TIMESTAMP '2024-01-01 01:00:00'".into(),
+        ),
+        (
+            "ns mirrored >",
+            "WHERE TIMESTAMP '2024-01-01 01:00:00.000001' > CAST(available_at_us AS TIMESTAMP)"
+                .into(),
+        ),
+        (
+            "ns try_cast <=",
+            "WHERE TRY_CAST(available_at_us AS TIMESTAMP) <= TIMESTAMP '2024-01-01 01:00:00'"
+                .into(),
+        ),
     ] {
         let (_, _, rows) = read(&cat, &lake, &eng, &f).await;
         check(&rows, &pit_want, tag);
@@ -314,6 +328,38 @@ async fn run(cat: CatalogStore, tmp: &tempfile::TempDir) {
         &rows,
         &expected(N + 6, safe_cutoff),
         "impure PK not pushed below PIT",
+    );
+    // Direct pit_filters check on un-simplified nanosecond casts (sub-microsecond precision).
+    let (loc, _) = lake.load_table(TABLE).await.expect("pointer");
+    let prov = StreamTailProvider::open(&eng, &cat, TABLE, &loc, None)
+        .await
+        .expect("tail");
+    let ns_col = datafusion::logical_expr::cast(
+        datafusion::prelude::col("available_at_us"),
+        DT::Timestamp(TimeUnit::Nanosecond, None),
+    );
+    let ns = |x| {
+        datafusion::prelude::lit(datafusion::common::ScalarValue::TimestampNanosecond(
+            Some(x),
+            None,
+        ))
+    };
+    let us = |x| {
+        datafusion::prelude::col("available_at_us").lt_eq(datafusion::prelude::lit(
+            datafusion::common::ScalarValue::TimestampMicrosecond(Some(x), Some("UTC".into())),
+        ))
+    };
+    assert_eq!(
+        prov.pit_filters(&[ns_col.clone().lt(ns(pit * 1_000 + 500))]),
+        vec![us(pit)]
+    );
+    assert_eq!(
+        prov.pit_filters(&[ns_col.clone().lt(ns(pit * 1_000))]),
+        vec![us(pit - 1)]
+    );
+    assert_eq!(
+        prov.pit_filters(&[ns(pit * 1_000 + 500).gt_eq(ns_col)]),
+        vec![us(pit)]
     );
     cat.close().await;
 }

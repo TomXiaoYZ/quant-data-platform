@@ -22,13 +22,15 @@ use qdp_catalog::{
 };
 
 use crate::{
-    CommitOp, ExpireSnapshotsOptions, LakeCommitter, LakeError, ParquetWriteOptions,
-    RewriteDataFilesOptions, RewriteManifestsOptions, RollingPartitionedWriter, SqlLakeCommitter,
-    WriterRole, arrow_schema,
+    CommitOp, ExpireSnapshotsOptions, LakeError, ParquetWriteOptions, RewriteDataFilesOptions,
+    RewriteManifestsOptions, RollingPartitionedWriter, SqlLakeCommitter, WriterRole, arrow_schema,
 };
 
 /// Default compaction cadence (ADR-0002 D4: ~96 snapshots per table per day).
 pub const DEFAULT_STREAM_COMMIT_INTERVAL: Duration = Duration::from_secs(15 * 60);
+/// Default per-fold bounds so backlog recovery advances without materializing an unbounded tail.
+pub const DEFAULT_MAX_SEGMENTS_PER_FOLD: usize = 64;
+pub const DEFAULT_MAX_BYTES_PER_FOLD: u64 = 128 << 20;
 
 /// Creates a stream table: `day(event_time)` partitions, primary-key sort order and `spec` properties.
 /// Arrow `UInt64` columns are stored as Iceberg `long`.
@@ -75,12 +77,14 @@ pub struct StreamCompaction {
     pub data_files: Vec<String>,
 }
 
-/// Folds every not-yet-folded WAL segment of a stream table into one `StreamAppend` snapshot.
+/// Folds a bounded contiguous prefix of pending WAL segments into one `StreamAppend` snapshot.
 #[derive(Clone)]
 pub struct StreamWalCompactor {
     committer: SqlLakeCommitter,
     role: WriterRole,
     write: ParquetWriteOptions,
+    max_segments_per_fold: usize,
+    max_bytes_per_fold: u64,
 }
 
 impl StreamWalCompactor {
@@ -89,21 +93,32 @@ impl StreamWalCompactor {
             committer,
             role,
             write: ParquetWriteOptions::default(),
+            max_segments_per_fold: DEFAULT_MAX_SEGMENTS_PER_FOLD,
+            max_bytes_per_fold: DEFAULT_MAX_BYTES_PER_FOLD,
         }
+    }
+
+    pub fn with_fold_limits(mut self, max_segments: usize, max_bytes: u64) -> Self {
+        self.max_segments_per_fold = max_segments.max(1);
+        self.max_bytes_per_fold = max_bytes.max(1);
+        self
     }
 
     fn store(&self) -> CatalogStore {
         CatalogStore::from_pool(self.committer.pool().clone())
     }
 
-    /// Point-reads segments `seq > H(head)` through the index (zero `LIST`), drops exact duplicate
-    /// `(primary key, revision)` rows, writes key-sorted Parquet with full column statistics and
-    /// commits `StreamAppend`; `None` when nothing is pending.
+    /// Point-reads a bounded prefix of segments `seq > H(head)` through the index (zero `LIST`),
+    /// drops exact duplicate `(primary key, revision)` rows, writes key-sorted Parquet with full
+    /// column statistics and commits `StreamAppend`; `None` when nothing is pending.
     pub async fn compact_once(
         &self,
         table_fqn: &str,
         now_us: i64,
     ) -> Result<Option<StreamCompaction>, LakeError> {
+        self.committer
+            .authorize(self.role, table_fqn, false)
+            .await?;
         let (store, (_, meta)) = (self.store(), self.committer.load_table(table_fqn).await?);
         let spec = StreamTableSpec::from_properties(meta.properties()).ok_or_else(|| {
             LakeError::InvalidBatch(format!("`{table_fqn}` is not a stream table"))
@@ -115,14 +130,28 @@ impl StreamWalCompactor {
                 .mark_wal_compacted(table_fqn, hw, h.snapshot_id(), now_us)
                 .await?;
         }
-        let segs = store.wal_segments_after(table_fqn, hw, None).await?;
-        check_contiguous(hw, &segs)?;
+        let all = store.wal_segments_after(table_fqn, hw, None).await?;
+        check_contiguous(hw, &all)?;
+        let mut take = 0usize;
+        let mut bytes = 0u64;
+        for s in &all {
+            let n = s.byte_size.max(0) as u64;
+            if take > 0
+                && (take >= self.max_segments_per_fold
+                    || bytes.saturating_add(n) > self.max_bytes_per_fold)
+            {
+                break;
+            }
+            take += 1;
+            bytes = bytes.saturating_add(n);
+        }
+        let segs = &all[..take];
         let Some(last) = segs.last().map(|s| s.seq) else {
             return Ok(None);
         };
         let target = arrow_schema(meta.current_schema())?;
         let mut batches = Vec::new();
-        for s in &segs {
+        for s in segs {
             let (os, path) = self.committer.registry().resolve(&s.uri)?;
             batches.extend(read_wal_segment(os.as_ref(), &path, s, &target).await?);
         }
@@ -139,7 +168,11 @@ impl StreamWalCompactor {
             prev_wal_hw: hw,
             wal_hw: last,
         };
-        let done = self.committer.commit(self.role, table_fqn, op).await?;
+        let spec_id = Some(meta.default_partition_spec_id());
+        let done = self
+            .committer
+            .commit_with_spec(self.role, table_fqn, op, spec_id)
+            .await?;
         let sid = done.snapshot_id.unwrap_or_default();
         store
             .mark_wal_compacted(table_fqn, last, sid, now_us)

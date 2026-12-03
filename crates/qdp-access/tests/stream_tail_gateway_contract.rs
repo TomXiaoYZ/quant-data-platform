@@ -204,11 +204,30 @@ async fn run(cat: CatalogStore, tmp: &tempfile::TempDir) {
         ),
         format!("{sql} WHERE CAST(available_at_us AS BIGINT) <= {t10}"),
         format!("{sql} WHERE {t10} >= TRY_CAST(available_at_us AS BIGINT)"),
+        format!(
+            "{sql} WHERE CAST(available_at_us AS TIMESTAMP) <= TIMESTAMP '2024-01-01 00:10:00'"
+        ),
+        format!(
+            "{sql} WHERE TIMESTAMP '2024-01-01 00:10:00.000001' > CAST(available_at_us AS TIMESTAMP)"
+        ),
+        format!(
+            "{sql} WHERE TRY_CAST(available_at_us AS TIMESTAMP) <= TIMESTAMP '2024-01-01 00:10:00'"
+        ),
     ];
     for q in &pit_variants {
         let (_, got) = rows(&gw, &req, q).await;
         assert_eq!(got, [0, 1, 2, 3, 6, 7].map(|m| (m, 0)).to_vec(), "PIT {q}");
     }
+
+    // Unauthorized role fails closed before any WAL index mutation or Parquet write.
+    let unauth = StreamWalCompactor::new(lake.clone(), WriterRole::Control)
+        .compact_once(TABLE, NOW)
+        .await
+        .expect_err("control role must be rejected");
+    assert!(
+        matches!(unauth, qdp_lake::LakeError::UnauthorizedWriter { .. }),
+        "unexpected error: {unauth:?}"
+    );
 
     // plan_scan_tasks fails closed on stream tables instead of silently skipping the WAL tail.
     let err = gw
@@ -232,9 +251,17 @@ async fn run(cat: CatalogStore, tmp: &tempfile::TempDir) {
         "zero leakage to the probe"
     );
 
-    // Replay stays pinned to the planned snapshot and WAL tail across a concurrent fold.
+    // Replay stays pinned to the planned snapshot and WAL tail across bounded concurrent folds.
     let planned = gw.plan_query(&req, &sql).await.expect("plan");
     put(&cat, &wal, 5, &[early(9)]).await;
+    let one = comp
+        .clone()
+        .with_fold_limits(1, u64::MAX)
+        .compact_once(TABLE, NOW)
+        .await
+        .expect("bounded fold")
+        .expect("one");
+    assert_eq!(one.segments, 1, "fold limit caps materialized WAL prefix");
     comp.compact_once(TABLE, NOW)
         .await
         .expect("fold")
