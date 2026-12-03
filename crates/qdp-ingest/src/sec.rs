@@ -123,14 +123,15 @@ pub fn submissions_meta(raw: &[u8]) -> Result<SubmissionsMeta, IngestError> {
         is_xbrl: Vec<u8>,
     }
     #[derive(Deserialize)]
+    struct Filings {
+        recent: Recent,
+    }
+    #[derive(Deserialize)]
     struct Doc {
-        filings: BTreeMap<String, Recent>,
+        filings: Filings,
     }
     let doc: Doc = serde_json::from_slice(raw)?;
-    let recent = doc
-        .filings
-        .get("recent")
-        .ok_or_else(|| bad("filings.recent", "missing"))?;
+    let recent = &doc.filings.recent;
     let all_xbrl = recent.is_xbrl.len() != recent.acceptance_date_time.len();
     let mut meta = SubmissionsMeta::default();
     for (i, ts) in recent.acceptance_date_time.iter().enumerate() {

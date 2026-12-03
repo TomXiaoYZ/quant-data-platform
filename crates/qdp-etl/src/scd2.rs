@@ -86,6 +86,27 @@ impl SymbolContinuity {
     }
 }
 
+/// Dated identity for actions: the instrument whose version carried `symbol` on the day before
+/// `action_date` (else on it), so adjustments survive renames and are never inherited by a later
+/// reuse of the ticker. Actions without a covering version are not attributed.
+pub fn resolve_action_instruments(
+    actions: &[CorporateAction],
+    versions: &[InstrumentVersion],
+) -> Vec<(InstrumentId, CorporateAction)> {
+    let covers = |v: &&InstrumentVersion, d: NaiveDate| {
+        v.effective_from <= d && v.effective_to.is_none_or(|t| d <= t)
+    };
+    let resolve = |a: &CorporateAction| {
+        let mine = || versions.iter().filter(|v| v.symbol == a.symbol);
+        let prior = a.action_date - Duration::days(1);
+        let v = mine()
+            .find(|v| covers(v, prior))
+            .or_else(|| mine().find(|v| covers(v, a.action_date)));
+        Some((v?.instrument_id, a.clone()))
+    };
+    actions.iter().filter_map(resolve).collect()
+}
+
 #[derive(Debug, Default)]
 pub struct Scd2Builder {
     open: BTreeMap<InstrumentId, InstrumentVersion>,
@@ -124,7 +145,8 @@ impl Scd2Builder {
                     })
                     .unwrap_or_else(|| InstrumentId::from_canonical_key(&a.provider_id)),
             };
-            if !near_day && owner.get(&a.symbol).is_some_and(|o| *o != id) {
+            let displaced = owner.get(&a.symbol).copied().filter(|o| *o != id);
+            if displaced.is_some() && !near_day {
                 continue;
             }
             self.provider_ids.insert(a.provider_id.clone(), id);
@@ -148,16 +170,15 @@ impl Scd2Builder {
                 effective_from: day,
                 effective_to: None,
             };
-            match self.open.get_mut(&id) {
-                Some(cur) if cur.same_attrs(&next) => {}
-                Some(cur) => {
-                    let mut old = std::mem::replace(cur, next);
-                    old.effective_to = Some(day - Duration::days(1));
-                    closed.push(old);
-                }
-                None => {
-                    self.open.insert(id, next);
-                }
+            // A timely snapshot hands the symbol over: the previous holder's version closes.
+            let still_held =
+                |o: &InstrumentId| self.open.get(o).is_some_and(|v| v.symbol == a.symbol);
+            if let Some(o) = displaced.filter(still_held) {
+                closed.extend(self.close(o, day));
+            }
+            if !self.open.get(&id).is_some_and(|cur| cur.same_attrs(&next)) {
+                closed.extend(self.close(id, day));
+                self.open.insert(id, next);
             }
         }
         let gone: Vec<InstrumentId> = self
@@ -167,12 +188,15 @@ impl Scd2Builder {
             .map(|v| v.instrument_id)
             .collect();
         for id in gone {
-            if let Some(mut v) = self.open.remove(&id) {
-                v.effective_to = Some(day - Duration::days(1));
-                closed.push(v);
-            }
+            closed.extend(self.close(id, day));
         }
         Ok(closed)
+    }
+
+    fn close(&mut self, id: InstrumentId, day: NaiveDate) -> Option<InstrumentVersion> {
+        let mut v = self.open.remove(&id)?;
+        v.effective_to = Some(day - Duration::days(1));
+        Some(v)
     }
 
     pub fn open_versions(&self) -> impl Iterator<Item = &InstrumentVersion> {

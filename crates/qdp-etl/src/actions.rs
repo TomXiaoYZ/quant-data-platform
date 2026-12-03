@@ -70,13 +70,6 @@ pub enum ActionClass {
     Consideration,
 }
 
-impl ActionClass {
-    /// `adjustment_multiplier` is written only for split, dividend and delisting rows.
-    pub const fn writes_multiplier(self) -> bool {
-        matches!(self, Self::Split | Self::Dividend | Self::Delisting)
-    }
-}
-
 /// One provider row as collected from every page of a batch.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -126,16 +119,11 @@ impl CorporateAction {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExcludedAction {
-    pub action_id: String,
-    pub reason: &'static str,
-}
-
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NormalizedActions {
     pub actions: Vec<CorporateAction>,
-    pub excluded: Vec<ExcludedAction>,
+    /// `(action_id, reason)`: `invalid_dates`, `invalid_ratio`, cash-guard reasons.
+    pub excluded: Vec<(String, &'static str)>,
 }
 
 /// Announcement time: a bare date is known at 23:59:59 New York time; a full timestamp must
@@ -318,11 +306,6 @@ pub fn normalize_actions(
         .map(|(_, a)| a)
         .filter(|a| !excluded.contains_key(&a.action_id));
     let actions = actions.collect();
-    let excluded = excluded
-        .into_iter()
-        .map(|(action_id, reason)| ExcludedAction { action_id, reason });
-    Ok(NormalizedActions {
-        actions,
-        excluded: excluded.collect(),
-    })
+    let excluded = excluded.into_iter().collect();
+    Ok(NormalizedActions { actions, excluded })
 }

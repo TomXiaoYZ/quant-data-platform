@@ -81,12 +81,13 @@ pub fn adjustment_factor(
     Ok((ln_sum.exp(), split_today, cash_today))
 }
 
-/// Builds the gold partition for `day` from bars covering at least `[first_of_twenty, day]`.
+/// Builds the gold partition for `day` from bars covering at least `[first_of_twenty, day]` and
+/// actions attributed to instruments by dated identity (`scd2::resolve_action_instruments`).
 /// A missing calendar session is an error, never a silent factor of 1.
 pub fn build_equity_daily_adj(
     day: NaiveDate,
     bars: &[DailyBar],
-    actions: &[CorporateAction],
+    actions: &[(InstrumentId, CorporateAction)],
     cal: &XnysCalendar,
 ) -> Result<Vec<GoldRow>, EtlError> {
     let (_, close, _) = cal
@@ -109,7 +110,8 @@ pub fn build_equity_daily_adj(
         }
         let mine: Vec<&CorporateAction> = actions
             .iter()
-            .filter(|a| a.symbol == today.symbol)
+            .filter(|(i, _)| *i == id)
+            .map(|(_, a)| a)
             .collect();
         let (factor, split_today, cash_today) = adjustment_factor(&mine, day, close)?;
         let prev = hist.iter().rev().nth(1);

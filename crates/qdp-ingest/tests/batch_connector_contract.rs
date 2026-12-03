@@ -71,9 +71,12 @@ fn submissions_body(cik: &str, new_filing: bool) -> String {
         true => (r#", "2026-11-30T21:00:00.000Z""#, "[1, 0, 1]"),
         false => ("", "[1, 0]"),
     };
+    // `filings.files` (continuation pages) must be ignored, not parsed as `recent`.
+    let files =
+        format!(r#""files": [{{"name": "CIK{cik:0>10}-submissions-001.json", "filingCount": 3}}]"#);
     let times = format!(r#"["2026-11-20T16:05:00.000Z",  "2026-11-25T09:00:00.000Z"{extra}]"#);
     format!(
-        "{{ \"filings\" : {{\"recent\": {{\"isXBRL\": {flags},\n  \"acceptanceDateTime\": {times}}}}}, \"cik\": \"{cik}\" }}"
+        "{{ \"filings\" : {{\"recent\": {{\"isXBRL\": {flags},\n  \"acceptanceDateTime\": {times}}}, {files}}}, \"cik\": \"{cik}\" }}"
     )
 }
 

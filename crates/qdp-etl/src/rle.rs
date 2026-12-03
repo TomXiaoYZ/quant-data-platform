@@ -159,8 +159,15 @@ pub fn verify_invariants(
 /// every distinct content per group) must match or nothing is returned for commit.
 pub fn rle_compress(rows: &[SecRow]) -> Result<RleOutcome, EtlError> {
     let mut keep: HashSet<&SecRow> = HashSet::new();
-    for items in groups(rows).values() {
-        keep.extend(rle_pair(items).into_iter().flatten());
+    for ((_, ep, mode), items) in groups(rows) {
+        // Same-day content conflicts must stay visible to readers: refuse to compact them.
+        let mut per_day: BTreeMap<NaiveDate, &str> = BTreeMap::new();
+        for r in items.iter().filter(|_| mode == "*") {
+            if *per_day.entry(r.d).or_insert(&r.sha) != r.sha {
+                return Err(EtlError::SameDayConflict(ep, r.d));
+            }
+        }
+        keep.extend(rle_pair(&items).into_iter().flatten());
     }
     let retained: Vec<SecRow> = rows.iter().filter(|r| keep.contains(r)).cloned().collect();
     let invariants = verify_invariants(rows, &retained)?;

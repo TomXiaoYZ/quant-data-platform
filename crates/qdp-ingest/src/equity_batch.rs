@@ -61,8 +61,7 @@ impl EquityBatchClient {
         }
     }
 
-    /// Fetches `day` for `symbols`, then re-queries symbols that were requested but neither
-    /// returned nor confirmed invalid, at most `ceil(n / 100) / 2` extra batches.
+    /// Fetches `day` for `symbols` in `batch_size` batches; output follows request order.
     pub async fn fetch_daily(
         &self,
         symbols: &[String],
@@ -70,17 +69,6 @@ impl EquityBatchClient {
     ) -> Result<EquityBatchOutcome, IngestError> {
         let mut out = EquityBatchOutcome::default();
         for chunk in symbols.chunks(self.batch_size) {
-            self.fetch_bisect(chunk, day, &mut out).await?;
-        }
-        let missing: Vec<String> = symbols
-            .iter()
-            .filter(|s| !out.bars.contains_key(*s) && !out.invalid_symbols.contains(s))
-            .cloned()
-            .collect();
-        for chunk in missing
-            .chunks(self.batch_size)
-            .take(symbols.len().div_ceil(100) / 2)
-        {
             self.fetch_bisect(chunk, day, &mut out).await?;
         }
         out.bars = symbols

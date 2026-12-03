@@ -15,8 +15,7 @@ use serde_json::ser::Formatter;
 use sha2::{Digest, Sha256};
 
 pub use actions::{
-    ActionClass, ActionType, CorporateAction, ExcludedAction, NormalizedActions, RawAction,
-    normalize_actions,
+    ActionClass, ActionType, CorporateAction, NormalizedActions, RawAction, normalize_actions,
 };
 pub use decimal::{format_decimal, trino_double_to_decimal};
 pub use gold::{
@@ -27,7 +26,7 @@ pub use rle::{
 };
 pub use scd2::{
     AssetSnapshot, InstrumentKind, InstrumentVersion, Scd2Builder, SymbolContinuity,
-    synthetic_instrument_id,
+    resolve_action_instruments, synthetic_instrument_id,
 };
 pub use xbrl::{AcceptedIndex, XbrlStats, XbrlStreamConfig, stream_companyfacts_partition};
 

@@ -16,8 +16,9 @@ use qdp_etl::{
     GoldRow, InstrumentKind, InstrumentVersion, RawAction, Scd2Builder, SecRow, SecVersionTable,
     SymbolContinuity, XbrlStreamConfig, adjustment_factor, build_equity_daily_adj, format_decimal,
     gold_rows_to_record_batch, invariant_hashes, normalize_actions, parse_strict_date,
-    py_json_dumps, sha256_hex, stream_companyfacts_partition, synthetic_instrument_id,
-    trino_double_to_decimal, utc_key, verify_invariants,
+    py_json_dumps, resolve_action_instruments, rle_compress, sha256_hex,
+    stream_companyfacts_partition, synthetic_instrument_id, trino_double_to_decimal, utc_key,
+    verify_invariants,
 };
 
 #[global_allocator]
@@ -25,7 +26,7 @@ static PEAK: PeakAlloc = PeakAlloc;
 
 const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
 const MIB: usize = 1024 * 1024;
-const FACTS_PER_CONCEPT: u64 = 8;
+const FACTS_PER_CONCEPT: u64 = 64;
 const TARGETS: [&str; 6] = [
     "EntityCommonStockSharesOutstanding",
     "Revenues",
@@ -82,7 +83,7 @@ impl XbrlFirehose {
         let concept = |k: usize| {
             let (name, unit) = (TARGETS[k], if k == 0 { "shares" } else { "USD" });
             let mut facts: Vec<String> = (0..FACTS_PER_CONCEPT)
-                .map(|j| format!(r#"{{"start":"2023-01-01","end":"2024-{:02}-28","val":{},"accn":"0000{cik:06}-24-{j:06}","fy":2024,"fp":"Q{}","form":"10-Q","filed":"2024-05-01"}}"#, j + 1, cik * 1000 + k as u64 * 10 + j, j % 4 + 1))
+                .map(|j| format!(r#"{{"start":"2023-01-01","end":"{}-12-31","val":{},"accn":"0000{cik:06}-24-{j:06}","fy":2024,"fp":"Q{}","form":"10-Q","filed":"2024-05-01"}}"#, 1960 + j, cik * 1000 + k as u64 * 100 + j, j % 4 + 1))
                 .collect();
             facts.push(facts[0].clone());
             format!(
@@ -205,8 +206,10 @@ fn streaming_xbrl_parser_processes_2gb_partition_under_512_mib_rss() {
     assert_eq!(stats.duplicates, companies * 6);
     assert_eq!(stats.facts_seen, companies * 6 * (FACTS_PER_CONCEPT + 1));
     assert!(max_batch <= 4096);
-    let per_company =
-        |n: u64| (0..6 * FACTS_PER_CONCEPT).map(move |x| (1000 + n) * 1000 + x / 8 * 10 + x % 8);
+    let per_company = |n: u64| {
+        (0..6 * FACTS_PER_CONCEPT)
+            .map(move |x| (1000 + n) * 1000 + x / FACTS_PER_CONCEPT * 100 + x % FACTS_PER_CONCEPT)
+    };
     let expected_sum: u64 = (0..companies).flat_map(per_company).sum();
     assert_eq!(value_sum, expected_sum as f64);
     assert_eq!(
@@ -287,21 +290,7 @@ fn scenario_bars(cal: &XnysCalendar) -> Vec<DailyBar> {
     let (mut out, mut day, mut i) = (Vec::new(), d("2026-09-01"), 0.0);
     while day <= d("2026-12-04") {
         if cal.is_session(day) {
-            let mut add = |symbol: &str, instrument_id, close: f64, volume: f64| {
-                let (open, high, low) = (close - 0.25, close + 0.5, close - 0.75);
-                let volume = volume as i64;
-                let symbol = symbol.into();
-                out.push(DailyBar {
-                    instrument_id,
-                    symbol,
-                    trade_date: day,
-                    open,
-                    high,
-                    low,
-                    close,
-                    volume,
-                });
-            };
+            let mut add = |sym, id, close, vol| out.push(bar(sym, id, day, close, vol));
             let p = InstrumentId::from_canonical_key;
             let after = |from: &str, c: f64, k: f64| if day >= d(from) { c * k } else { c };
             add(
@@ -429,10 +418,6 @@ fn corporate_actions_18_types_and_scd2_match_golden_oracle_within_5e_13() {
     }
     assert_eq!(ActionType::SpinOffs.class(), ActionClass::Consideration);
     assert_eq!(ActionType::StockDividends.class(), ActionClass::Split);
-    assert!(
-        ActionClass::Delisting.writes_multiplier()
-            && !ActionClass::Consideration.writes_multiplier()
-    );
     let unknown =
         parse_actions(r#"{"action_type":"stock_splits","symbol":"A","ex_date":"2030-01-02"}"#);
     let err = normalize_actions(&unknown, part, &cal, &|_, _| Some(1.0));
@@ -483,7 +468,7 @@ fn corporate_actions_18_types_and_scd2_match_golden_oracle_within_5e_13() {
     let mut excluded: Vec<String> = norm
         .excluded
         .iter()
-        .map(|e| format!("{}:{}", e.action_id, e.reason))
+        .map(|e| format!("{}:{}", e.0, e.1))
         .collect();
     excluded.sort();
     assert_eq!(
@@ -498,11 +483,7 @@ fn corporate_actions_18_types_and_scd2_match_golden_oracle_within_5e_13() {
             "x-yokey:invalid_dates",
         ]
     );
-    assert_eq!(
-        norm.actions.len(),
-        20,
-        "zero capital gain skipped: 20 of 28 rows kept"
-    );
+    assert_eq!(norm.actions.len(), 20, "a4-zero skipped, 7 excluded");
     let kinds: HashSet<ActionType> = norm.actions.iter().map(|a| a.kind).collect();
     assert_eq!(kinds.len(), 18, "every provider type normalized");
     let bbb = norm
@@ -511,10 +492,7 @@ fn corporate_actions_18_types_and_scd2_match_golden_oracle_within_5e_13() {
         .find(|a| a.action_id == "b1")
         .expect("b1");
     let prior_close = cal.session_bounds(d("2026-11-23")).expect("session").1;
-    assert_eq!(
-        bbb.announced_at, prior_close,
-        "missing announced_at = prior session close"
-    );
+    assert_eq!(bbb.announced_at, prior_close, "default: prior close");
 
     // REAX: a same-symbol stock movement must match a same-day split ratio.
     let reax_bad = parse_actions(
@@ -525,27 +503,32 @@ fn corporate_actions_18_types_and_scd2_match_golden_oracle_within_5e_13() {
     let err = normalize_actions(&reax_bad, part, &cal, &prev_close);
     assert!(matches!(err, Err(EtlError::ReorgRatioMismatch { action_id, .. }) if action_id == "m"));
 
+    // Actions are attributed by dated SCD2 identity, not by today's ticker.
+    let mut listing = Scd2Builder::default();
+    let listed = ["AAA", "BBB", "CCC", "REAX", "DDD"].map(|s| snap(&format!("prov-{s}"), s, None));
+    listing
+        .push_day(d("2026-09-01"), d("2026-09-01"), &listed, &[])
+        .expect("listing");
+    let versions: Vec<InstrumentVersion> = listing.open_versions().cloned().collect();
+    let acts = resolve_action_instruments(&norm.actions, &versions);
+
     // Half-day 13:00 ET close gates the 13:30 announcement until the next session.
     let ccc: Vec<&CorporateAction> = norm.actions.iter().filter(|a| a.symbol == "CCC").collect();
     let early_close = cal.session_bounds(d("2026-11-27")).expect("early close").1;
     let factor = adjustment_factor(&ccc, d("2026-11-27"), early_close).expect("factor");
     assert_eq!(factor, (1.05, 1.05, 0.0));
-    let holiday = build_equity_daily_adj(d("2026-11-26"), &bars, &norm.actions, &cal);
+    let holiday = build_equity_daily_adj(d("2026-11-26"), &bars, &acts, &cal);
     assert!(matches!(holiday, Err(EtlError::MissingSession(_))));
 
     // Golden snapshot: row-level SHA-256 diff plus independent factor recomputation.
     let (mut produced, mut max_rel) = (Vec::new(), 0.0f64);
-    let days =
-        "2026-11-16 2026-11-17 2026-11-19 2026-11-20 2026-11-24 2026-11-27 2026-11-30 2026-12-04";
-    for day in days.split(' ').map(d) {
-        let rows = build_equity_daily_adj(day, &bars, &norm.actions, &cal).expect("gold");
-        assert!(
-            rows.iter().all(|r| r.symbol != "SYN"),
-            "synthetic UUID5 ids never reach gold"
-        );
+    let days = "2026-11-16 2026-11-17 2026-11-19 2026-11-20 2026-11-24 2026-11-27 2026-11-30";
+    for day in days.split(' ').chain(["2026-12-04"]).map(d) {
+        let rows = build_equity_daily_adj(day, &bars, &acts, &cal).expect("gold");
+        assert!(rows.iter().all(|r| r.symbol != "SYN"), "no synthetic ids");
         assert!(
             rows.iter().any(|r| r.instrument_id.0 == SIX_REAL_ID),
-            "real SIX id is kept"
+            "SIX kept"
         );
         let close = cal.session_bounds(day).expect("session").1;
         for r in &rows {
@@ -564,10 +547,8 @@ fn corporate_actions_18_types_and_scd2_match_golden_oracle_within_5e_13() {
                     .data_type()
                     .clone()
             };
-            assert_eq!(
-                (ty("adj_factor"), ty("close_adj")),
-                (DataType::Decimal128(24, 12), DataType::Decimal128(18, 6))
-            );
+            let decimals = (DataType::Decimal128(24, 12), DataType::Decimal128(18, 6));
+            assert_eq!((ty("adj_factor"), ty("close_adj")), decimals);
         }
         produced.extend(rows.iter().map(canonical));
     }
@@ -585,94 +566,113 @@ fn corporate_actions_18_types_and_scd2_match_golden_oracle_within_5e_13() {
     assert!(max_rel <= 5e-13, "max relative factor error {max_rel:e}");
 
     // SCD2: rename continuity, carry-forward, option close, VYNT no-borrow, late-snapshot guard.
-    let snap = |provider_id: &str, symbol: &str, name: &str, cik: Option<&str>| AssetSnapshot {
-        provider_id: provider_id.into(),
-        symbol: symbol.into(),
-        name: name.into(),
-        asset_class: if symbol.len() > 10 {
-            "us_option"
-        } else {
-            "us_equity"
-        }
-        .into(),
-        asset_type: None,
-        status: "active".into(),
-        cik: cik.map(Into::into),
-    };
     let mut b = Scd2Builder::default();
     let day1 = [
-        snap("p-old", "OLD1", "Old Co", Some("320193")),
-        snap("p-etf", "SPYX", "Index ETF Trust", None),
-        snap(
-            "p-opt",
-            "AAA261218C00050000",
-            "AAA Dec 18 2026 50 Call",
-            None,
-        ),
-        snap("p-vynt", "VYNT", "Vynt Inc", None),
+        snap("p-old", "OLD1", Some("320193")),
+        snap("p-etf", "SPYX ETF", None),
+        snap("p-opt", "AAA261218C00050000", None),
+        snap("p-vynt", "VYNT", None),
     ];
-    assert!(
-        b.push_day(d("2026-11-02"), d("2026-11-02"), &day1, &[])
-            .expect("day1")
-            .is_empty()
-    );
+    assert!(push(&mut b, "2026-11-02", 0, &day1, &[]).is_empty());
     let changes = parse_actions(
         r#"
 {"action_id":"nc","action_type":"symbol_changes","symbol":"OLD1","new_symbol":"NEW1","ex_date":"2026-11-03"}
-{"action_id":"vy","action_type":"symbol_changes","symbol":"VYNT","new_symbol":"VYNTN","ex_date":"2026-11-03"}"#,
+{"action_id":"vy","action_type":"symbol_changes","symbol":"VYNT","new_symbol":"VYNTN","ex_date":"2026-11-03"}
+{"action_id":"os","action_type":"forward_splits","symbol":"OLD1","ex_date":"2026-11-02","new_rate":2,"old_rate":1}"#,
     );
     let changes = normalize_actions(&changes, part, &cal, &prev_close).expect("changes");
     let continuity = SymbolContinuity::from_actions(&changes.actions);
     let day2 = [
-        snap("p-new", "NEW1", "New Co", Some("320193")),
-        snap("p-vynt", "VYNT", "Vynt Inc", None),
-        snap("p-vyntn", "VYNTN", "Vynt New", None),
+        snap("p-new", "NEW1", Some("320193")),
+        snap("p-vynt", "VYNT", None),
+        snap("p-vyntn", "VYNTN", None),
     ];
-    let mut closed = b
-        .push_day(d("2026-11-03"), d("2026-11-03"), &day2, &continuity)
-        .expect("day2");
+    let mut closed = push(&mut b, "2026-11-03", 0, &day2, &continuity);
     closed.sort_by(|x, y| x.symbol.cmp(&y.symbol));
-    let closed: Vec<String> = closed
-        .iter()
-        .map(|v| format!("{}<={:?}", v.symbol, v.effective_to))
-        .collect();
-    assert_eq!(
-        closed,
-        [
-            "AAA261218C00050000<=Some(2026-11-02)",
-            "OLD1<=Some(2026-11-02)"
-        ]
-    );
+    let end = |v: &InstrumentVersion| format!("{}<={:?}", v.symbol, v.effective_to);
+    let want = "AAA261218C00050000<=Some(2026-11-02) OLD1<=Some(2026-11-02)";
+    assert_eq!(closed.iter().map(end).collect::<Vec<_>>().join(" "), want);
     let open: Vec<&InstrumentVersion> = b.open_versions().collect();
     let by_sym = |s: &str| *open.iter().find(|v| v.symbol == s).expect("open version");
-    let new1 = by_sym("NEW1");
-    let alias = InstrumentId::from_canonical_key("p-old");
-    assert_eq!(
-        (new1.instrument_id, new1.effective_from),
-        (alias, d("2026-11-03"))
-    );
+    let (new1, alias) = (by_sym("NEW1"), InstrumentId::from_canonical_key("p-old"));
+    let since = d("2026-11-03");
+    assert_eq!((new1.instrument_id, new1.effective_from), (alias, since));
     assert_eq!(new1.cik.as_deref(), Some("0000320193"));
-    assert_eq!(
-        by_sym("SPYX").kind,
-        InstrumentKind::Etf,
-        "absent open ETF carries forward"
-    );
+    assert_eq!(by_sym("SPYX ETF").kind, InstrumentKind::Etf);
     let vyntn = InstrumentId::from_canonical_key("p-vyntn");
-    assert_eq!(
-        by_sym("VYNTN").instrument_id,
-        vyntn,
-        "old provider still listed: no borrow"
-    );
-    let late = [snap("p-squat", "NEW1", "Squatter", None)];
-    b.push_day(d("2026-11-04"), d("2026-11-20"), &late, &[])
-        .expect("day3");
-    let holders: Vec<InstrumentId> = b
-        .open_versions()
-        .filter(|v| v.symbol == "NEW1")
-        .map(|v| v.instrument_id)
+    assert_eq!(by_sym("VYNTN").instrument_id, vyntn, "no borrow");
+
+    // The OLD1 split stays with the renamed instrument (factor 2 on NEW1 bars).
+    let history: Vec<_> = closed
+        .into_iter()
+        .chain(open.into_iter().cloned())
         .collect();
-    assert_eq!(holders, [alias], "a late snapshot cannot take NEW1");
+    let renamed = resolve_action_instruments(&changes.actions, &history);
+    let nov4 = d("2026-11-04");
+    let new_bars = [
+        bar("NEW1", alias, since, 9.0, 1.0),
+        bar("NEW1", alias, nov4, 9.0, 1.0),
+    ];
+    let gold = build_equity_daily_adj(nov4, &new_bars, &renamed, &cal).expect("renamed");
+    assert_eq!(gold[0].adj_factor, 2_000_000_000_000);
+
+    // A late snapshot cannot take NEW1; a timely one hands it over and closes the old holder.
+    let squat = [snap("p-squat", "NEW1", None)];
+    let holders = |b: &Scd2Builder| -> Vec<InstrumentId> {
+        let new1 = b.open_versions().filter(|v| v.symbol == "NEW1");
+        new1.map(|v| v.instrument_id).collect()
+    };
+    push(&mut b, "2026-11-04", 16, &squat, &[]);
+    assert_eq!(holders(&b), [alias]);
+    push(&mut b, "2026-11-05", 0, &squat, &[]);
+    assert_eq!(holders(&b), [InstrumentId::from_canonical_key("p-squat")]);
     assert_ne!(synthetic_instrument_id("SIX").0, SIX_REAL_ID);
+}
+
+fn push(
+    b: &mut Scd2Builder,
+    day: &str,
+    lag: i64,
+    snaps: &[AssetSnapshot],
+    cont: &[SymbolContinuity],
+) -> Vec<InstrumentVersion> {
+    let day = d(day);
+    b.push_day(day, day + chrono::Duration::days(lag), snaps, cont)
+        .expect("push_day")
+}
+
+fn snap(provider_id: &str, symbol: &str, cik: Option<&str>) -> AssetSnapshot {
+    let class = ["us_equity", "us_option"][usize::from(symbol.len() > 10)];
+    AssetSnapshot {
+        provider_id: provider_id.into(),
+        symbol: symbol.into(),
+        name: format!("{symbol} Inc"),
+        asset_class: class.into(),
+        asset_type: None,
+        status: "active".into(),
+        cik: cik.map(Into::into),
+    }
+}
+
+fn bar(
+    symbol: &str,
+    instrument_id: InstrumentId,
+    trade_date: NaiveDate,
+    close: f64,
+    v: f64,
+) -> DailyBar {
+    let (open, high, low, volume) = (close - 0.25, close + 0.5, close - 0.75, v as i64);
+    let symbol = symbol.into();
+    DailyBar {
+        instrument_id,
+        symbol,
+        trade_date,
+        open,
+        high,
+        low,
+        close,
+        volume,
+    }
 }
 
 fn sec(mode: &str, ep: &str, day: NaiveDate, ts: Option<String>, sha: &str) -> SecRow {
@@ -814,6 +814,14 @@ fn dual_order_lossless_rle_and_out_of_order_backfill_preserve_exact_pit_reads() 
     let turning = |r: &SecRow| r.mode == "live" && r.d == d("2026-10-09");
     tampered.remove(tampered.iter().position(turning).expect("turning point"));
     let verdict = verify_invariants(&full.rows, &tampered);
+    let conflict = [
+        sec("live", "e", d("2026-10-01"), key(0), "A"),
+        sec("live", "e", d("2026-10-01"), key(9), "B"),
+    ];
+    assert!(matches!(
+        rle_compress(&conflict),
+        Err(EtlError::SameDayConflict(..))
+    ));
     assert!(matches!(verdict, Err(EtlError::RleInvariantMismatch(_))));
 
     // D1 -> D3 -> D2 backfill: D3 skipped unchanged A (sparse), then D2 backfills B.
@@ -825,15 +833,6 @@ fn dual_order_lossless_rle_and_out_of_order_backfill_preserve_exact_pit_reads() 
             .expect("read")
             .map(|r| r.sha.clone())
     };
-    let naive = SecVersionTable {
-        rows: vec![row(ep, d1, 0, "A"), row(ep, d2, 99, "B")],
-        ..Default::default()
-    };
-    assert_eq!(
-        read(&naive, ep, d3).as_deref(),
-        Some("B"),
-        "without materialization D3 reads B"
-    );
     let p1 = vec![row(ep, d1, 0, "A"), row(ep2, d1, 1, "X")];
     let p2 = vec![row(ep, d2, 300, "B"), row(ep2, d2, 301, "X")];
     let mut out_of_order = SecVersionTable::default();

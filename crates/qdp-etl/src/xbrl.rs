@@ -8,7 +8,7 @@ use std::fmt;
 use std::io::{BufReader, Read};
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, Date32Array, Float64Array, Int64Array, StringArray};
+use arrow::array::{ArrayRef, Date32Array, Float64Array, StringArray};
 use arrow::array::{RecordBatch, TimestampMicrosecondArray};
 use arrow::datatypes::{DataType as DT, Field, Schema, TimeUnit};
 use chrono::{NaiveDate, TimeZone};
@@ -50,7 +50,6 @@ pub struct XbrlStats {
     pub facts_seen: u64,
     pub duplicates: u64,
     pub rows_emitted: u64,
-    pub batches: u64,
 }
 
 pub fn fundamentals_schema() -> Arc<Schema> {
@@ -63,9 +62,6 @@ pub fn fundamentals_schema() -> Arc<Schema> {
         Field::new("period_end", DT::Date32, false),
         Field::new("value", DT::Float64, false),
         Field::new("accession_number", DT::Utf8, false),
-        Field::new("fiscal_year", DT::Int64, true),
-        Field::new("fiscal_period", DT::Utf8, true),
-        Field::new("form", DT::Utf8, true),
         Field::new("filed_at_us", ts.clone(), false),
         Field::new("available_at_us", ts, false),
     ]))
@@ -77,9 +73,6 @@ struct Fact {
     end: String,
     val: f64,
     accn: String,
-    fy: Option<i64>,
-    fp: Option<String>,
-    form: Option<String>,
     filed: String,
 }
 
@@ -99,9 +92,6 @@ struct Columns {
     end: Vec<i32>,
     value: Vec<f64>,
     accn: Vec<String>,
-    fy: Vec<Option<i64>>,
-    fp: Vec<Option<String>>,
-    form: Vec<Option<String>>,
     filed_at: Vec<i64>,
 }
 
@@ -112,6 +102,7 @@ struct Ctx<'s> {
     accepted: &'s AcceptedIndex,
     sink: Sink<'s>,
     seen: HashSet<[u8; 32]>,
+    ciks: HashSet<String>,
     pending: Vec<Pending>,
     cols: Columns,
     stats: XbrlStats,
@@ -135,6 +126,14 @@ impl Ctx<'_> {
             self.stats.companies_without_cik += 1;
             return Ok(());
         };
+        // One document per CIK per partition keeps the first-wins dedup scope (and memory) to
+        // a single company; a repeated CIK fails closed instead of silently diverging.
+        if !self.ciks.insert(cik.clone()) {
+            return Err(EtlError::Xbrl(format!(
+                "CIK {cik} appears twice in one partition"
+            )));
+        }
+        self.seen.clear();
         self.stats.companies += 1;
         for p in pending {
             let f = p.fact;
@@ -157,9 +156,6 @@ impl Ctx<'_> {
             c.unit.push(p.unit);
             c.value.push(f.val);
             c.accn.push(f.accn);
-            c.fy.push(f.fy);
-            c.fp.push(f.fp);
-            c.form.push(f.form);
             c.filed_at.push(filed_at.0);
             if self.cols.end.len() >= self.cfg.batch_rows {
                 self.flush()?;
@@ -185,15 +181,11 @@ impl Ctx<'_> {
             Arc::new(Date32Array::from(c.end)),
             Arc::new(Float64Array::from(c.value)),
             Arc::new(StringArray::from(c.accn)),
-            Arc::new(Int64Array::from(c.fy)),
-            Arc::new(StringArray::from(c.fp)),
-            Arc::new(StringArray::from(c.form)),
             ts(c.filed_at),
             ts(vec![self.cfg.ingested_at.0; n]),
         ];
         let batch = RecordBatch::try_new(fundamentals_schema(), cols)?;
         self.stats.rows_emitted += n as u64;
-        self.stats.batches += 1;
         (self.sink)(batch)
     }
 }
@@ -220,6 +212,7 @@ pub fn stream_companyfacts_partition<R: Read>(
         accepted,
         sink,
         seen: HashSet::new(),
+        ciks: HashSet::new(),
         pending: Vec::new(),
         cols: Columns::default(),
         stats: XbrlStats::default(),
