@@ -10,7 +10,10 @@ use qdp_lake::{
     manifest_entries, manifest_files,
 };
 
-use crate::worker::now_timestamp_us;
+use tokio::time::Instant;
+use tracing::warn;
+
+use crate::error::LeaseLostInfo;
 use crate::{SchedulerError, SchedulerStore};
 
 #[derive(Debug, Clone)]
@@ -147,6 +150,11 @@ impl AutoMaintenanceTrigger {
         now_us: TimestampUs,
     ) -> Result<MaintenanceActionReport, SchedulerError> {
         policy.validate()?;
+        let started = Instant::now();
+        let clock = || {
+            let elapsed_us = started.elapsed().as_micros().min(i64::MAX as u128) as i64;
+            TimestampUs(now_us.0.saturating_add(elapsed_us))
+        };
         let Some(epoch) = self
             .store
             .try_acquire_maintenance_lease(table_fqn, &self.owner, policy.lease_ttl, now_us)
@@ -159,20 +167,43 @@ impl AutoMaintenanceTrigger {
             });
         };
         let hb_iv = (policy.lease_ttl / 3).max(Duration::from_millis(10));
+        let mut deadline = started + policy.lease_ttl;
         let res = tokio::select! {
             r = self.execute_under_lease(table_fqn, policy, epoch, last_orphan_gc_at, now_us) => r,
             _ = async {
                 loop {
-                    tokio::time::sleep(hb_iv).await;
-                    if matches!(self.store.renew_maintenance_lease(table_fqn, &self.owner, epoch, policy.lease_ttl, now_timestamp_us()).await, Ok(false)) {
+                    let wake_at = (Instant::now() + hb_iv).min(deadline);
+                    tokio::time::sleep_until(wake_at).await;
+                    if Instant::now() >= deadline {
                         break;
                     }
+                    let attempt_at = Instant::now();
+                    match tokio::time::timeout_at(
+                        deadline,
+                        self.store.renew_maintenance_lease(table_fqn, &self.owner, epoch, policy.lease_ttl, clock()),
+                    ).await {
+                        Ok(Ok(true)) => deadline = attempt_at + policy.lease_ttl,
+                        Ok(Ok(false)) | Err(_) => break,
+                        Ok(Err(err)) => {
+                            warn!(table = table_fqn, epoch, error = %err, "maintenance heartbeat error");
+                            if Instant::now() >= deadline {
+                                break;
+                            }
+                        }
+                    }
                 }
-            } => Err(SchedulerError::InvalidLeaseConfig(format!("maintenance lease lost on `{table_fqn}` epoch {epoch}")))
+            } => Err(SchedulerError::LeaseLost(Box::new(LeaseLostInfo {
+                dag_id: "__maintenance__".to_owned(),
+                run_id: "__maintenance__".to_owned(),
+                node_id: table_fqn.to_owned(),
+                partition_key: policy.branch.clone(),
+                owner: self.owner.clone(),
+                epoch,
+            })))
         };
         let _ = self
             .store
-            .release_maintenance_lease(table_fqn, &self.owner, epoch, now_timestamp_us())
+            .release_maintenance_lease(table_fqn, &self.owner, epoch, clock())
             .await;
         res
     }

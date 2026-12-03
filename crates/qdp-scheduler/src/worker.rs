@@ -1,10 +1,12 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use qdp_core::TimestampUs;
-use tracing::warn;
+use tokio::time::Instant;
+use tracing::{error, warn};
 
 use crate::{PartitionLease, PartitionOutcome, PartitionStatus, SchedulerError, SchedulerStore};
 
@@ -78,6 +80,7 @@ impl PartitionContext {
         }
         res
     }
+
     pub fn is_fenced(&self) -> bool {
         self.fenced.load(Ordering::Acquire)
     }
@@ -144,7 +147,19 @@ impl PartitionWorker {
         F: Fn(PartitionContext) -> Fut + Send + Sync + Clone + 'static,
         Fut: Future<Output = Result<PartitionOutcome, SchedulerError>> + Send + 'static,
     {
+        let reap_period = (self.config.lease_ttl / 2).max(Duration::from_millis(20));
+        let mut last_reap = Instant::now();
         loop {
+            if last_reap.elapsed() >= reap_period {
+                if let Err(err) = self
+                    .store
+                    .reap_exhausted_leases(dag_id, run_id, now_timestamp_us())
+                    .await
+                {
+                    warn!(dag_id, run_id, error = %err, "periodic reap failed");
+                }
+                last_reap = Instant::now();
+            }
             let leases = self
                 .store
                 .claim_partitions(
@@ -160,6 +175,7 @@ impl PartitionWorker {
                 self.store
                     .reap_exhausted_leases(dag_id, run_id, now_timestamp_us())
                     .await?;
+                last_reap = Instant::now();
                 if self
                     .store
                     .run_status_counts(dag_id, run_id)
@@ -175,21 +191,40 @@ impl PartitionWorker {
                 .claimed
                 .fetch_add(leases.len(), Ordering::Relaxed);
             let mut set = tokio::task::JoinSet::new();
+            let mut in_flight: HashMap<tokio::task::Id, PartitionLease> =
+                HashMap::with_capacity(leases.len());
             for lease in leases {
                 let (worker, h) = (self.clone(), handler.clone());
-                set.spawn(async move { worker.execute_lease(lease, h).await });
+                let lease_copy = lease.clone();
+                let ah = set.spawn(async move { worker.execute_lease(lease_copy, h).await });
+                in_flight.insert(ah.id(), lease);
             }
-            while let Some(joined) = set.join_next().await {
-                match joined.map_err(|e| {
-                    SchedulerError::InvalidLeaseConfig(format!("worker join error: {e}"))
-                })?? {
-                    LeaseResult::Succeeded => self.stats.succeeded.fetch_add(1, Ordering::Relaxed),
-                    LeaseResult::Retried => self.stats.retried.fetch_add(1, Ordering::Relaxed),
-                    LeaseResult::DeadLettered => {
-                        self.stats.dead_lettered.fetch_add(1, Ordering::Relaxed)
+            while let Some(joined) = set.join_next_with_id().await {
+                match joined {
+                    Ok((id, Ok(()))) => {
+                        in_flight.remove(&id);
                     }
-                    LeaseResult::Fenced => self.stats.fenced_aborts.fetch_add(1, Ordering::Relaxed),
-                };
+                    Ok((id, Err(err))) => {
+                        let part = in_flight.remove(&id);
+                        error!(
+                            partition = part.as_ref().map_or("", |l| l.partition_key.as_str()),
+                            error = %err,
+                            "partition commit error; isolating failure from worker loop"
+                        );
+                    }
+                    Err(join_err) => {
+                        if let Some(lease) = in_flight.remove(&join_err.id()) {
+                            error!(
+                                partition = %lease.partition_key,
+                                epoch = lease.lease_epoch,
+                                error = %join_err,
+                                "partition task panicked; marking failed and isolating"
+                            );
+                            self.record_failure(&lease, &format!("task panic: {join_err}"))
+                                .await;
+                        }
+                    }
+                }
             }
         }
         Ok(self.stats.snapshot())
@@ -199,12 +234,13 @@ impl PartitionWorker {
         &self,
         lease: PartitionLease,
         handler: F,
-    ) -> Result<LeaseResult, SchedulerError>
+    ) -> Result<(), SchedulerError>
     where
         F: Fn(PartitionContext) -> Fut,
         Fut: Future<Output = Result<PartitionOutcome, SchedulerError>>,
     {
         let fenced = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + self.config.lease_ttl;
         let ctx = PartitionContext {
             dag_id: lease.dag_id.clone(),
             run_id: lease.run_id.clone(),
@@ -225,11 +261,13 @@ impl PartitionWorker {
                 &lease,
                 self.config.heartbeat_interval,
                 self.config.lease_ttl,
+                deadline,
                 &fenced,
             ) => Err(lease.lost_err()),
         };
         if fenced.load(Ordering::Acquire) {
-            return Ok(LeaseResult::Fenced);
+            self.stats.fenced_aborts.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
         }
         match result {
             Ok(outcome) => match self
@@ -237,35 +275,58 @@ impl PartitionWorker {
                 .mark_succeeded(&lease, &outcome, now_timestamp_us())
                 .await
             {
-                Ok(()) => Ok(LeaseResult::Succeeded),
-                Err(SchedulerError::LeaseLost(_)) => Ok(LeaseResult::Fenced),
+                Ok(()) => {
+                    // Synchronous update right after DB commit leaves zero await-point race window.
+                    self.stats.succeeded.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
+                Err(SchedulerError::LeaseLost(_)) => {
+                    self.stats.fenced_aborts.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
                 Err(e) => Err(e),
             },
-            Err(SchedulerError::LeaseLost(_)) => Ok(LeaseResult::Fenced),
+            Err(SchedulerError::LeaseLost(_)) => {
+                self.stats.fenced_aborts.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
             Err(err) => {
-                let now = now_timestamp_us();
-                let factor = 1_u32
-                    .checked_shl(lease.attempt.saturating_sub(1).min(20))
-                    .unwrap_or(u32::MAX);
-                let delay = self
-                    .config
-                    .retry_base_delay
-                    .saturating_mul(factor)
-                    .min(self.config.retry_max_delay);
-                let next_retry = TimestampUs(
-                    now.0
-                        .saturating_add(delay.as_micros().min(i64::MAX as u128) as i64),
-                );
-                match self
-                    .store
-                    .mark_failed(&lease, &err.to_string(), Some(next_retry), now)
-                    .await
-                {
-                    Ok(PartitionStatus::DeadLetter) => Ok(LeaseResult::DeadLettered),
-                    Ok(_) => Ok(LeaseResult::Retried),
-                    Err(SchedulerError::LeaseLost(_)) => Ok(LeaseResult::Fenced),
-                    Err(e) => Err(e),
-                }
+                self.record_failure(&lease, &err.to_string()).await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn record_failure(&self, lease: &PartitionLease, msg: &str) {
+        let now = now_timestamp_us();
+        let factor = 1_u32
+            .checked_shl(lease.attempt.saturating_sub(1).min(20))
+            .unwrap_or(u32::MAX);
+        let delay = self
+            .config
+            .retry_base_delay
+            .saturating_mul(factor)
+            .min(self.config.retry_max_delay);
+        let next_retry = TimestampUs(
+            now.0
+                .saturating_add(delay.as_micros().min(i64::MAX as u128) as i64),
+        );
+        match self
+            .store
+            .mark_failed(lease, msg, Some(next_retry), now)
+            .await
+        {
+            Ok(PartitionStatus::DeadLetter) => {
+                self.stats.dead_lettered.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(_) => {
+                self.stats.retried.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(SchedulerError::LeaseLost(_)) => {
+                self.stats.fenced_aborts.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) => {
+                error!(partition = %lease.partition_key, error = %err, "mark_failed failed");
             }
         }
     }
@@ -276,28 +337,34 @@ async fn heartbeat_loop(
     lease: &PartitionLease,
     interval: Duration,
     ttl: Duration,
+    mut deadline: Instant,
     fenced: &AtomicBool,
 ) {
     loop {
-        tokio::time::sleep(interval).await;
-        match store.renew_lease(lease, ttl, now_timestamp_us()).await {
-            Ok(()) => {}
-            Err(SchedulerError::LeaseLost(_)) => {
+        let wake_at = (Instant::now() + interval).min(deadline);
+        tokio::time::sleep_until(wake_at).await;
+        if Instant::now() >= deadline {
+            fenced.store(true, Ordering::Release);
+            break;
+        }
+        let attempt_at = Instant::now();
+        match tokio::time::timeout_at(deadline, store.renew_lease(lease, ttl, now_timestamp_us()))
+            .await
+        {
+            Ok(Ok(())) => deadline = attempt_at + ttl,
+            Ok(Err(SchedulerError::LeaseLost(_))) | Err(_) => {
                 fenced.store(true, Ordering::Release);
                 break;
             }
-            Err(err) => {
-                warn!(partition = %lease.partition_key, epoch = lease.lease_epoch, error = %err, "heartbeat error")
+            Ok(Err(err)) => {
+                warn!(partition = %lease.partition_key, epoch = lease.lease_epoch, error = %err, "heartbeat error");
+                if Instant::now() >= deadline {
+                    fenced.store(true, Ordering::Release);
+                    break;
+                }
             }
         }
     }
-}
-
-enum LeaseResult {
-    Succeeded,
-    Retried,
-    DeadLettered,
-    Fenced,
 }
 
 pub(crate) fn now_timestamp_us() -> TimestampUs {

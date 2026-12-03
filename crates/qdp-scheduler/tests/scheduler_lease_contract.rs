@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arrow::array::{
@@ -362,6 +362,256 @@ async fn financial_calendar_and_dag_dependencies_gate_downstream_partitions() {
             .await
             .expect("empty run terminates");
         assert_eq!(empty_stats.succeeded, 0);
+
+        // Live RUNNING-state zombie lease_epoch test (both cross-owner and same-owner re-claim).
+        let fence_dag = AssetDag::new(
+            "fence-dag",
+            vec![
+                DagNodeSpec::new("up", nyse.clone()).with_max_attempts(4),
+                DagNodeSpec::new("down", nyse.clone())
+                    .with_max_attempts(2)
+                    .depends_on("up", DependencyRule::Aligned),
+            ],
+        )
+        .expect("fence dag");
+        let fence_plan = fence_dag
+            .plan_run("fence-run", d(2024, 7, 1), d(2024, 7, 1))
+            .expect("fence plan");
+        store
+            .register_run(&fence_plan, now)
+            .await
+            .expect("reg fence");
+
+        let e1 = store
+            .claim_partitions(
+                "fence-dag",
+                "fence-run",
+                "w1",
+                Duration::from_millis(50),
+                1,
+                now,
+            )
+            .await
+            .expect("w1 claim");
+        assert_eq!(e1[0].lease_epoch, 1);
+        store
+            .save_checkpoint(&e1[0], &json!({"owner": "w1"}), now)
+            .await
+            .expect("w1 cp");
+
+        // Lease expires; w2 claims at epoch = 2 while status stays RUNNING.
+        let t_exp = TimestampUs(now.0 + 100_000);
+        let e2 = store
+            .claim_partitions(
+                "fence-dag",
+                "fence-run",
+                "w2",
+                Duration::from_millis(50),
+                1,
+                t_exp,
+            )
+            .await
+            .expect("w2 claim");
+        assert_eq!(e2[0].lease_epoch, 2);
+        store
+            .save_checkpoint(&e2[0], &json!({"owner": "w2", "step": 2}), t_exp)
+            .await
+            .expect("w2 cp");
+
+        // While w2 is actively RUNNING at epoch = 2, stale epoch = 1 must be rejected on all 4 paths.
+        assert!(matches!(
+            store
+                .renew_lease(&e1[0], Duration::from_secs(10), t_exp)
+                .await,
+            Err(SchedulerError::LeaseLost(_))
+        ));
+        assert!(matches!(
+            store
+                .save_checkpoint(&e1[0], &json!({"rogue": 1}), t_exp)
+                .await,
+            Err(SchedulerError::LeaseLost(_))
+        ));
+        assert!(matches!(
+            store
+                .mark_succeeded(&e1[0], &PartitionOutcome::default(), t_exp)
+                .await,
+            Err(SchedulerError::LeaseLost(_))
+        ));
+        assert!(matches!(
+            store.mark_failed(&e1[0], "rogue", None, t_exp).await,
+            Err(SchedulerError::LeaseLost(_))
+        ));
+
+        // Same-owner re-claim after expiry bumps epoch = 3; stale epoch = 2 of same owner is also rejected.
+        let t_exp2 = TimestampUs(t_exp.0 + 100_000);
+        let e3 = store
+            .claim_partitions(
+                "fence-dag",
+                "fence-run",
+                "w2",
+                Duration::from_secs(10),
+                1,
+                t_exp2,
+            )
+            .await
+            .expect("w2 reclaim");
+        assert_eq!(e3[0].lease_epoch, 3);
+        assert_eq!(e3[0].latest_checkpoint, json!({"owner": "w2", "step": 2}));
+        assert!(matches!(
+            store
+                .save_checkpoint(&e2[0], &json!({"stale": 2}), t_exp2)
+                .await,
+            Err(SchedulerError::LeaseLost(_))
+        ));
+        assert!(matches!(
+            store
+                .mark_succeeded(&e2[0], &PartitionOutcome::default(), t_exp2)
+                .await,
+            Err(SchedulerError::LeaseLost(_))
+        ));
+        store
+            .mark_succeeded(&e3[0], &PartitionOutcome::default(), t_exp2)
+            .await
+            .expect("epoch 3 succeeds");
+
+        // Poison-pill consecutive crashes (without mark_failed) converge to DEAD_LETTER and block downstream.
+        let poison_plan = fence_dag
+            .plan_run("poison-run", d(2024, 7, 1), d(2024, 7, 1))
+            .expect("poison plan");
+        store
+            .register_run(&poison_plan, now)
+            .await
+            .expect("reg poison");
+        // Manually exhaust up@2024-07-01 via 4 crash claims (max_attempts = 4) without mark_failed.
+        for i in 0..4_i64 {
+            let t = TimestampUs(now.0 + i * 200_000);
+            let l = store
+                .claim_partitions(
+                    "fence-dag",
+                    "poison-run",
+                    "crash-w",
+                    Duration::from_millis(50),
+                    1,
+                    t,
+                )
+                .await
+                .expect("crash claim");
+            assert_eq!(l.len(), 1);
+            assert_eq!(l[0].node_id, "up");
+        }
+        let poison_worker = PartitionWorker::try_new(
+            store.clone(),
+            WorkerConfig {
+                poll_interval: Duration::from_millis(5),
+                lease_ttl: Duration::from_millis(50),
+                heartbeat_interval: Duration::from_millis(15),
+                ..WorkerConfig::new("reaper-w")
+            },
+        )
+        .expect("reaper worker");
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        let poison_stats = poison_worker
+            .run_until_complete("fence-dag", "poison-run", |_| async {
+                Ok(PartitionOutcome::default())
+            })
+            .await
+            .expect("poison run converges");
+        assert_eq!(poison_stats.succeeded, 0);
+        let poison_counts = store
+            .run_status_counts("fence-dag", "poison-run")
+            .await
+            .expect("poison counts");
+        assert_eq!(
+            poison_counts.dead_letter, 2,
+            "{backend}: up + down must both reach DEAD_LETTER"
+        );
+
+        // Single-partition panic isolation: panicking partition must not abort batch siblings or worker.
+        let iso_dag = AssetDag::new(
+            "iso-dag",
+            vec![DagNodeSpec::new("iso", nyse.clone()).with_max_attempts(2)],
+        )
+        .expect("iso dag");
+        let iso_plan = iso_dag
+            .plan_run("iso-run", d(2024, 7, 1), d(2024, 7, 3))
+            .expect("iso plan");
+        store.register_run(&iso_plan, now).await.expect("reg iso");
+        let iso_worker = PartitionWorker::try_new(
+            store.clone(),
+            WorkerConfig {
+                claim_batch_size: 3,
+                poll_interval: Duration::from_millis(5),
+                retry_base_delay: Duration::from_millis(5),
+                ..WorkerConfig::new("iso-w")
+            },
+        )
+        .expect("iso worker");
+        let iso_stats = iso_worker
+            .run_until_complete("iso-dag", "iso-run", |ctx| async move {
+                if ctx.partition_key == "2024-07-01" && ctx.attempt == 1 {
+                    panic!("simulated single-partition panic");
+                }
+                Ok(PartitionOutcome::default())
+            })
+            .await
+            .expect("iso worker survives panic");
+        assert_eq!(
+            iso_stats.succeeded, 3,
+            "{backend}: all 3 partitions must succeed after isolated panic retry"
+        );
+
+        // Local TTL expiry self-fencing: when DB pool closes mid-execution, worker cancels handler at deadline.
+        if backend == "sqlite" {
+            let tmp_f = TempDir::new().expect("tmp fence");
+            let f_url = format!(
+                "sqlite://{}?mode=rwc",
+                tmp_f.path().join("fence.db").display()
+            );
+            let f_store = SchedulerStore::connect(&f_url).await.expect("f store");
+            f_store.init_schema().await.expect("f schema");
+            let f_plan = iso_dag
+                .plan_run("ttl-run", d(2024, 7, 1), d(2024, 7, 1))
+                .expect("ttl plan");
+            f_store.register_run(&f_plan, now).await.expect("reg ttl");
+            let f_worker = PartitionWorker::try_new(
+                f_store.clone(),
+                WorkerConfig {
+                    lease_ttl: Duration::from_millis(120),
+                    heartbeat_interval: Duration::from_millis(30),
+                    poll_interval: Duration::from_millis(5),
+                    ..WorkerConfig::new("ttl-w")
+                },
+            )
+            .expect("ttl worker");
+            let side_effect_done = Arc::new(AtomicBool::new(false));
+            let se = Arc::clone(&side_effect_done);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
+            let h = tokio::spawn(async move {
+                let _ = f_worker
+                    .run_until_complete("iso-dag", "ttl-run", move |_| {
+                        let se = Arc::clone(&se);
+                        let tx = Arc::clone(&tx);
+                        async move {
+                            if let Some(s) = tx.lock().await.take() {
+                                let _ = s.send(());
+                            }
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            se.store(true, Ordering::Release);
+                            Ok(PartitionOutcome::default())
+                        }
+                    })
+                    .await;
+            });
+            let _ = rx.await;
+            f_store.close().await;
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            h.abort();
+            assert!(
+                !side_effect_done.load(Ordering::Acquire),
+                "local TTL fencing must cancel handler before side effect"
+            );
+        }
     })
     .await;
 }
@@ -451,7 +701,7 @@ async fn two_thousand_five_hundred_twenty_partitions_parallel_claim_crash_takeov
         // Let the crashed worker's 120ms lease expire without heartbeat.
         tokio::time::sleep(Duration::from_millis(160)).await;
 
-        let resumed_from_checkpoint = Arc::new(AtomicUsize::new(0));
+        let resumed_keys = Arc::new(Mutex::new(HashSet::new()));
         let zombie_keys: Arc<HashSet<String>> = Arc::new(
             zombie_leases
                 .iter()
@@ -471,7 +721,7 @@ async fn two_thousand_five_hundred_twenty_partitions_parallel_claim_crash_takeov
             cfg.retry_base_delay = Duration::from_millis(10);
             let worker = PartitionWorker::try_new(store.clone(), cfg).expect("worker");
             all_stats.push(Arc::clone(worker.stats()));
-            let resumed = Arc::clone(&resumed_from_checkpoint);
+            let resumed = Arc::clone(&resumed_keys);
             let zkeys = Arc::clone(&zombie_keys);
             handles.push(tokio::spawn(async move {
                 worker
@@ -487,7 +737,10 @@ async fn two_thousand_five_hundred_twenty_partitions_parallel_claim_crash_takeov
                                     if ctx.latest_checkpoint.get("phase").and_then(|v| v.as_str())
                                         == Some("partial")
                                     {
-                                        resumed.fetch_add(1, Ordering::Relaxed);
+                                        resumed
+                                            .lock()
+                                            .expect("lock")
+                                            .insert(ctx.partition_key.clone());
                                     }
                                 }
                                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -543,8 +796,8 @@ async fn two_thousand_five_hundred_twenty_partitions_parallel_claim_crash_takeov
         }
         assert_eq!(zombie_write_successes, 0, "{backend}: zombie epoch=1 must be rejected");
         assert_eq!(
-            resumed_from_checkpoint.load(Ordering::Relaxed),
-            8,
+            *resumed_keys.lock().expect("lock"),
+            *zombie_keys,
             "{backend}: all 8 crashed partitions must resume from saved checkpoint"
         );
 
@@ -599,153 +852,194 @@ fn bar_batch(day: i32, id: i64, close: f64) -> RecordBatch {
 
 #[tokio::test]
 async fn auto_maintenance_trigger_executes_lake_compaction_with_exclusive_lease() {
-    let tmp = TempDir::new().expect("tempdir");
-    let root = tmp.path().canonicalize().expect("canon");
-    let wh = format!("file://{}/wh", root.display());
-    let db_url = format!("sqlite://{}?mode=rwc", root.join("lake.db").display());
+    run_on_backends("maint", async |store, backend| {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canon");
+        let wh = format!("file://{}/wh", root.display());
 
-    let committer = SqlLakeCommitter::connect(&db_url, "qdp", &wh)
+        let committer = SqlLakeCommitter::from_pool(store.pool().clone(), "qdp", &wh);
+        let cat = CatalogStore::from_pool(store.pool().clone());
+        cat.run_migrations().await.expect("catalog migrations");
+
+        let table = "silver.equity_bar_1d";
+        cat.register_table_owner(&TableOwner {
+            table_fqn: table.into(),
+            table_owner: "qdp-worker".into(),
+            access_class: AccessClass::Metered,
+            pit_time_col: "available_at".into(),
+            license_class: LicenseClass::SyntheticPublic,
+        })
         .await
-        .expect("committer");
-    let cat = CatalogStore::from_pool(committer.pool().clone());
-    cat.run_migrations().await.expect("catalog migrations");
+        .expect("register owner");
 
-    let store = SchedulerStore::from_pool(committer.pool().clone());
-    store.init_schema().await.expect("scheduler schema");
-
-    let table = "silver.equity_bar_1d";
-    cat.register_table_owner(&TableOwner {
-        table_fqn: table.into(),
-        table_owner: "qdp-worker".into(),
-        access_class: AccessClass::Metered,
-        pit_time_col: "available_at".into(),
-        license_class: LicenseClass::SyntheticPublic,
-    })
-    .await
-    .expect("register owner");
-
-    committer
-        .create_table(
-            WriterRole::Worker,
-            table,
-            lake_schema(),
-            &[("partition_date", Transform::Identity)],
-            BTreeMap::new(),
-        )
-        .await
-        .expect("create table");
-
-    let (_, meta) = committer.load_table(table).await.expect("load");
-    let wopts = ParquetWriteOptions {
-        bitemporal: Some(("event_time".into(), "available_at".into())),
-        ..Default::default()
-    };
-    for (idx, day) in [
-        (1_i64, 20_000),
-        (2, 20_000),
-        (3, 20_000),
-        (4, 20_000),
-        (5, 20_001),
-        (6, 20_002),
-    ] {
-        let df = write_data_file(&meta, &bar_batch(day, idx, 180.0 + idx as f64), &wopts)
-            .await
-            .expect("write parquet");
         committer
-            .commit(
+            .create_table(
                 WriterRole::Worker,
                 table,
-                CommitOp::FastAppend {
-                    branch: MAIN_BRANCH.into(),
-                    added_files: vec![df],
-                    properties_patch: BTreeMap::new(),
-                },
+                lake_schema(),
+                &[("partition_date", Transform::Identity)],
+                BTreeMap::new(),
             )
             .await
-            .expect("commit bar");
-    }
+            .expect("create table");
 
-    let trigger_a = AutoMaintenanceTrigger::new(store.clone(), committer.clone(), "maint-a");
-    let trigger_b = AutoMaintenanceTrigger::new(store.clone(), committer.clone(), "maint-b");
-
-    let mut policy = MaintenancePolicy {
-        branch: MAIN_BRANCH.into(),
-        max_snapshots: 3,
-        max_small_files: 4,
-        min_small_file_ratio: 0.5,
-        max_manifests: 2,
-        orphan_gc_interval: Some(Duration::from_secs(60)),
-        lease_ttl: Duration::from_secs(60),
-        expire_options: ExpireSnapshotsOptions {
-            max_snapshot_age_ms: 0,
-            min_snapshots_to_keep: 2,
-            now_ms: Some(Utc::now().timestamp_millis() + 10_000),
+        let (_, meta) = committer.load_table(table).await.expect("load");
+        let wopts = ParquetWriteOptions {
+            bitemporal: Some(("event_time".into(), "available_at".into())),
             ..Default::default()
-        },
-        rewrite_data_options: RewriteDataFilesOptions::with_target_file_size(64 << 20),
-        rewrite_manifests_options: RewriteManifestsOptions {
+        };
+        for (idx, day) in [
+            (1_i64, 20_000),
+            (2, 20_000),
+            (3, 20_000),
+            (4, 20_000),
+            (5, 20_001),
+            (6, 20_002),
+        ] {
+            let df = write_data_file(&meta, &bar_batch(day, idx, 180.0 + idx as f64), &wopts)
+                .await
+                .expect("write parquet");
+            committer
+                .commit(
+                    WriterRole::Worker,
+                    table,
+                    CommitOp::FastAppend {
+                        branch: MAIN_BRANCH.into(),
+                        added_files: vec![df],
+                        properties_patch: BTreeMap::new(),
+                    },
+                )
+                .await
+                .expect("commit bar");
+        }
+
+        let trigger_a = AutoMaintenanceTrigger::new(store.clone(), committer.clone(), "maint-a");
+        let trigger_b = AutoMaintenanceTrigger::new(store.clone(), committer.clone(), "maint-b");
+
+        let mut policy = MaintenancePolicy {
             branch: MAIN_BRANCH.into(),
-            target_manifest_size_bytes: 8 << 20,
-            min_manifests_to_rewrite: 2,
-        },
-        orphan_options: RemoveOrphanFilesOptions {
-            older_than: Duration::from_secs(3600),
-            dry_run: true,
-            ..Default::default()
-        },
-    };
-    policy.rewrite_data_options.min_input_files = 2;
+            max_snapshots: 3,
+            max_small_files: 4,
+            min_small_file_ratio: 0.5,
+            max_manifests: 2,
+            orphan_gc_interval: Some(Duration::from_secs(60)),
+            lease_ttl: Duration::from_secs(60),
+            expire_options: ExpireSnapshotsOptions {
+                max_snapshot_age_ms: 0,
+                min_snapshots_to_keep: 2,
+                now_ms: Some(Utc::now().timestamp_millis() + 10_000),
+                ..Default::default()
+            },
+            rewrite_data_options: RewriteDataFilesOptions::with_target_file_size(64 << 20),
+            rewrite_manifests_options: RewriteManifestsOptions {
+                branch: MAIN_BRANCH.into(),
+                target_manifest_size_bytes: 8 << 20,
+                min_manifests_to_rewrite: 2,
+            },
+            orphan_options: RemoveOrphanFilesOptions {
+                older_than: Duration::from_secs(3600),
+                dry_run: true,
+                ..Default::default()
+            },
+        };
+        policy.rewrite_data_options.min_input_files = 2;
 
-    // Mutual-exclusion check: while maint-a holds the lease, maint-b must skip without compacting.
-    let now = TimestampUs::from_datetime_utc(Utc::now());
-    let held_epoch = store
-        .try_acquire_maintenance_lease(table, "maint-a", Duration::from_secs(60), now)
-        .await
-        .expect("acquire")
-        .expect("epoch");
-    let skipped = trigger_b
-        .evaluate_and_run(table, &policy, None, now)
-        .await
-        .expect("skipped");
-    assert!(skipped.skipped_lease_held);
-    assert!(skipped.rewrite_data_files.is_none());
-    assert!(
-        store
-            .release_maintenance_lease(table, "maint-a", held_epoch, now)
+        // Mutual-exclusion check: while maint-a holds the lease, maint-b must skip without compacting.
+        let now = TimestampUs::from_datetime_utc(Utc::now());
+        let held_epoch = store
+            .try_acquire_maintenance_lease(table, "maint-a", Duration::from_secs(60), now)
             .await
-            .expect("release")
-    );
+            .expect("acquire")
+            .expect("epoch");
+        let skipped = trigger_b
+            .evaluate_and_run(table, &policy, None, now)
+            .await
+            .expect("skipped");
+        assert!(
+            skipped.skipped_lease_held,
+            "{backend}: concurrent maintenance must skip"
+        );
+        assert!(skipped.rewrite_data_files.is_none());
+        assert!(
+            store
+                .release_maintenance_lease(table, "maint-a", held_epoch, now)
+                .await
+                .expect("release")
+        );
+        // Stale epoch of maint-a cannot renew once released / superseded.
+        let epoch_b = store
+            .try_acquire_maintenance_lease(table, "maint-b", Duration::from_secs(60), now)
+            .await
+            .expect("reacquire")
+            .expect("epoch b");
+        assert!(epoch_b > held_epoch);
+        assert!(
+            !store
+                .renew_maintenance_lease(table, "maint-a", held_epoch, Duration::from_secs(60), now)
+                .await
+                .expect("stale maint renew must return false")
+        );
+        assert!(
+            store
+                .release_maintenance_lease(table, "maint-b", epoch_b, now)
+                .await
+                .expect("release b")
+        );
 
-    // Once released, trigger_a acquires the lease and runs compaction, manifest rewrite, and expiry.
-    let report = trigger_a
-        .evaluate_and_run(table, &policy, None, TimestampUs(now.0 + 1_000))
-        .await
-        .expect("run maintenance");
-    assert!(!report.skipped_lease_held);
-    assert_eq!(report.acquired_lease_epoch, Some(held_epoch + 1));
+        // Clock-skew regression: past caller clock (1h behind wall clock) must not deadlock subsequent runs.
+        let past_now = TimestampUs(now.0 - 3_600_000_000);
+        let report = trigger_a
+            .evaluate_and_run(table, &policy, None, past_now)
+            .await
+            .expect("run maintenance with past clock");
+        assert!(!report.skipped_lease_held);
+        assert_eq!(report.acquired_lease_epoch, Some(epoch_b + 1));
 
-    let compact = report.rewrite_data_files.expect("rewrite_data_files ran");
-    assert_eq!(compact.rewritten_files_count, 4);
-    assert_eq!(compact.added_files_count, 1);
+        let compact = report.rewrite_data_files.expect("rewrite_data_files ran");
+        assert_eq!(compact.rewritten_files_count, 4);
+        assert_eq!(compact.added_files_count, 1);
 
-    let manifests = report.rewrite_manifests.expect("rewrite_manifests ran");
-    assert_eq!(manifests.rewritten_manifests_count, 3);
-    assert_eq!(manifests.added_manifests_count, 1);
+        let manifests = report.rewrite_manifests.expect("rewrite_manifests ran");
+        assert_eq!(manifests.rewritten_manifests_count, 3);
+        assert_eq!(manifests.added_manifests_count, 1);
 
-    let expired = report.expire_snapshots.expect("expire_snapshots ran");
-    assert!(!expired.expired_snapshot_ids.is_empty());
-    assert_eq!(expired.retained_snapshot_count, 2);
-    assert!(report.remove_orphan_files.is_some());
+        let expired = report.expire_snapshots.expect("expire_snapshots ran");
+        assert!(!expired.expired_snapshot_ids.is_empty());
+        assert_eq!(expired.retained_snapshot_count, 2);
+        assert!(report.remove_orphan_files.is_some());
 
-    let post = trigger_a
-        .inspect_table(
-            table,
-            MAIN_BRANCH,
-            policy.rewrite_data_options.min_file_size_bytes,
-        )
-        .await
-        .expect("inspect post");
-    assert_eq!(post.snapshot_count, 2);
-    assert_eq!(post.data_file_count, 3);
-    assert_eq!(post.manifest_count, 1);
+        // Subsequent call at past_now + 1s (and future_now + 1h) must succeed without lease lockup.
+        let follow_up = trigger_b
+            .evaluate_and_run(
+                table,
+                &policy,
+                Some(past_now),
+                TimestampUs(past_now.0 + 1_000_000),
+            )
+            .await
+            .expect("follow-up after past clock must not deadlock");
+        assert!(!follow_up.skipped_lease_held);
+        assert_eq!(follow_up.acquired_lease_epoch, Some(epoch_b + 2));
+
+        let future_now = TimestampUs(now.0 + 3_600_000_000);
+        let future_run = trigger_a
+            .evaluate_and_run(table, &policy, Some(future_now), future_now)
+            .await
+            .expect("run with future clock");
+        assert!(!future_run.skipped_lease_held);
+        assert_eq!(future_run.acquired_lease_epoch, Some(epoch_b + 3));
+
+        let post = trigger_a
+            .inspect_table(
+                table,
+                MAIN_BRANCH,
+                policy.rewrite_data_options.min_file_size_bytes,
+            )
+            .await
+            .expect("inspect post");
+        assert_eq!(post.snapshot_count, 2);
+        assert_eq!(post.data_file_count, 3);
+        assert_eq!(post.manifest_count, 1);
+    })
+    .await;
 }

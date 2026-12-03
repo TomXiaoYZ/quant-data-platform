@@ -523,12 +523,14 @@ impl SchedulerStore {
         table_fqn: &str,
         owner: &str,
         epoch: i64,
-        now_us: TimestampUs,
+        _now_us: TimestampUs,
     ) -> Result<bool, SchedulerError> {
-        let sql = "UPDATE qdp_scheduler_maintenance_leases SET lease_until_us = $1 WHERE table_fqn = $2 AND lease_owner = $3 AND lease_epoch = $4";
+        let sql = "UPDATE qdp_scheduler_maintenance_leases \
+                   SET lease_until_us = $1 \
+                   WHERE table_fqn = $2 AND lease_owner = $3 AND lease_epoch = $4";
         let rows = with_backend!(self, |pool| {
             sqlx::query(sql)
-                .bind(now_us.0.saturating_sub(1))
+                .bind(i64::MIN)
                 .bind(table_fqn)
                 .bind(owner)
                 .bind(epoch)

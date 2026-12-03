@@ -96,7 +96,8 @@ impl AssetDag {
         }
         let mut nodes = HashMap::with_capacity(specs.len());
         for s in specs {
-            if s.node_id.trim().is_empty() || s.max_attempts < 1 {
+            if s.node_id.trim().is_empty() || s.max_attempts < 1 || s.max_attempts > i32::MAX as u32
+            {
                 return Err(SchedulerError::InvalidLeaseConfig(format!(
                     "invalid node `{}`",
                     s.node_id
