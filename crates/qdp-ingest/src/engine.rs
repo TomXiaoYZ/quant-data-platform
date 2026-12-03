@@ -99,6 +99,20 @@ impl StreamWorker {
         let caps = self.conn.capabilities();
         let eff = eff_start(start, end, k.interval.duration_us(), &caps);
         let upto = self.wm.load_watermark(k).await?.and_then(|w| w.sealed_upto);
+        if upto.is_none()
+            && let Some(&t0) = self
+                .wm
+                .load_sealed_window(k, Ts(i64::MIN), Ts(i64::MAX))
+                .await?
+                .keys()
+                .next()
+            && t0 < eff
+        {
+            return Err(IngestError::WatermarkGap {
+                expected_open_us: t0.0,
+                actual_open_us: eff.0,
+            });
+        }
         let (pages, raw) = self.fetch_pages(k, eff, end, &caps).await?;
         let (now, fin_us) = (self.clock.now_us(), dur_us(caps.finality_lag));
         let mut dedup = BTreeMap::new();
@@ -154,35 +168,41 @@ impl StreamWorker {
         let (Some(&first), Some(&last)) = (stored.keys().next(), stored.keys().next_back()) else {
             return Ok(None);
         };
-        let caps = self.conn.capabilities();
-        let (_, raw) = self.fetch_pages(k, first, last, &caps).await?;
-        let now = self.clock.now_us();
-        let mut revs = BTreeMap::new();
-        for r in raw.into_iter().filter(|b| b.is_closed) {
-            if let Some(prev) = stored.get(&Ts(r.open_time_us)) {
-                let cand = r.validate_into_sealed(k, caps.price_domain, now)?;
-                if cand.content_sha256 != prev.content_sha256 {
-                    revs.insert(
-                        cand.bar.open_time,
-                        RevisionRecord {
-                            key: k.clone(),
-                            revision_seq: prev.revision_seq + 1,
-                            old_content_sha256: prev.content_sha256.clone(),
-                            new_content_sha256: cand.content_sha256,
-                            old_bar: prev.bar,
-                            new_bar: cand.bar,
-                            detected_at: now,
-                        },
-                    );
-                } else {
-                    revs.remove(&cand.bar.open_time);
+        let mut staged = self.wm.load_pending_revisions(k, &stored).await?;
+        if staged.is_empty() {
+            let caps = self.conn.capabilities();
+            let (_, raw) = self.fetch_pages(k, first, last, &caps).await?;
+            let now = self.clock.now_us();
+            let mut revs = BTreeMap::new();
+            for r in raw.into_iter().filter(|b| b.is_closed) {
+                if let Some(prev) = stored.get(&Ts(r.open_time_us)) {
+                    let cand = r.validate_into_sealed(k, caps.price_domain, now)?;
+                    if cand.content_sha256 != prev.content_sha256 {
+                        revs.insert(
+                            cand.bar.open_time,
+                            RevisionRecord {
+                                key: k.clone(),
+                                revision_seq: prev.revision_seq + 1,
+                                old_content_sha256: prev.content_sha256.clone(),
+                                new_content_sha256: cand.content_sha256,
+                                old_bar: prev.bar,
+                                new_bar: cand.bar,
+                                detected_at: now,
+                            },
+                        );
+                    } else {
+                        revs.remove(&cand.bar.open_time);
+                    }
                 }
             }
+            if revs.is_empty() {
+                return Ok(None);
+            }
+            let list: Vec<_> = revs.into_values().collect();
+            staged = self.wm.stage_revisions(k, &list).await?;
         }
-        if revs.is_empty() {
-            return Ok(None);
-        }
-        let revs: Vec<_> = revs.into_values().collect();
+        let revs: Vec<_> = staged.iter().map(|(_, r)| r.clone()).collect();
+        let detected_at = revs[0].detected_at;
         let idempotency_key = compute_batch_idempotency_key(
             "qdp.batch.rev.v1",
             k,
@@ -197,12 +217,14 @@ impl StreamWorker {
         let batch = RevisionBatch {
             idempotency_key,
             key: k.clone(),
-            detected_at: now,
+            detected_at,
             record_batch: revisions_to_record_batch(&revs)?,
             revisions: revs.clone(),
         };
         self.sink.write_revision_batch(batch.clone()).await?;
-        self.wm.record_revisions(k, &revs).await?;
+        self.wm
+            .mark_revisions_replayed(k, &staged, self.clock.now_us())
+            .await?;
         self.bump(k, |m| m.revisions_emitted += revs.len() as u64);
         Ok(Some(batch))
     }
@@ -327,7 +349,62 @@ impl<'a> StreamRunner<'a> {
             w.wm.load_watermark(&k).await?,
             w.clock.now_us(),
         );
-        let upto = p.as_ref().and_then(|x| x.sealed_upto);
+        let mut upto = p.as_ref().and_then(|x| x.sealed_upto);
+        let pending =
+            w.wm.load_sealed_window(&k, upto.unwrap_or(Ts(i64::MIN)), Ts(i64::MAX))
+                .await?;
+        let mut buf = BTreeMap::new();
+        let mut had_pending = false;
+        if !pending.is_empty() {
+            let staged_map: BTreeMap<Ts, SealedBarRecord> = pending
+                .iter()
+                .map(|(&ts, e)| {
+                    (
+                        ts,
+                        SealedBarRecord {
+                            key: k.clone(),
+                            bar: e.bar,
+                            revision_seq: e.revision_seq,
+                            content_sha256: e.content_sha256.clone(),
+                        },
+                    )
+                })
+                .collect();
+            let (bars, gap) = collect_contiguous(staged_map, upto);
+            if !bars.is_empty()
+                && let Ok(Some(u)) = w.commit(&k, &bars, HS::CatchingUp, now, 0, 0).await
+            {
+                upto = Some(u);
+                if gap.is_some() {
+                    had_pending = true;
+                }
+            } else {
+                had_pending = true;
+            }
+            for (ts, e) in pending {
+                if upto.is_none_or(|u| e.bar.close_time > u) {
+                    had_pending = true;
+                    buf.insert(
+                        ts,
+                        RawBarPayload {
+                            symbol: k.symbol.clone(),
+                            open_time_us: e.bar.open_time.0,
+                            close_time_us: e.bar.close_time.0,
+                            open: e.bar.open,
+                            high: e.bar.high,
+                            low: e.bar.low,
+                            close: e.bar.close,
+                            volume: e.bar.volume,
+                            turnover: e.bar.turnover,
+                            mark_close: e.bar.mark_close,
+                            funding_rate: e.bar.funding_rate,
+                            seq: None,
+                            is_closed: true,
+                        },
+                    );
+                }
+            }
+        }
         let mut s = Self {
             w,
             k,
@@ -337,16 +414,18 @@ impl<'a> StreamRunner<'a> {
             last_seq: None,
             gaps: 0,
             needs_catchup: false,
-            buf: BTreeMap::new(),
+            buf,
         };
         let stale = s.is_stale(now);
-        (s.state, s.needs_catchup, s.gaps) =
+        (s.state, s.needs_catchup, s.gaps) = if had_pending || stale {
+            (HS::DataDegraded, true, 1)
+        } else {
             match p.as_ref().map(|x| (x.health_state, x.open_gap_count)) {
                 Some((HS::DataDegraded, g)) => (HS::DataDegraded, true, g.max(1) as u32),
                 Some((HS::CatchingUp, g)) => (HS::CatchingUp, true, g.max(1) as u32),
-                Some((HS::Healthy, _)) if stale => (HS::DataDegraded, true, 1),
                 _ => (HS::Healthy, false, 0),
-            };
+            }
+        };
         w.bump(&s.k, |m| {
             (m.state, m.sealed_upto, m.open_gap_count) = (s.state, s.upto, s.gaps)
         });

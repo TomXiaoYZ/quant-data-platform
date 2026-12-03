@@ -12,10 +12,13 @@ const CREATE_WIN_SQL: &str = "CREATE TABLE IF NOT EXISTS stream_sealed_window (v
 const UPSERT_HEALTH_SQL: &str = "INSERT INTO stream_watermarks (venue, symbol, interval_code, health_state, open_gap_count, reconnect_count_24h, last_error_redacted, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (venue, symbol, interval_code) DO UPDATE SET health_state = excluded.health_state, open_gap_count = excluded.open_gap_count, reconnect_count_24h = stream_watermarks.reconnect_count_24h + excluded.reconnect_count_24h, last_error_redacted = excluded.last_error_redacted, updated_at = excluded.updated_at";
 const UPSERT_SEAL_SQL: &str = "INSERT INTO stream_watermarks (venue, symbol, interval_code, sealed_upto, last_ws_msg_at, last_rest_check_at, health_state, open_gap_count, ws_mismatch_count_24h, last_error_redacted, updated_at) VALUES ($1,$2,$3,$4,$5,$5,$6,$7,$8,NULL,$5) ON CONFLICT (venue, symbol, interval_code) DO UPDATE SET sealed_upto = excluded.sealed_upto, last_ws_msg_at = excluded.last_ws_msg_at, last_rest_check_at = excluded.last_rest_check_at, health_state = excluded.health_state, open_gap_count = excluded.open_gap_count, ws_mismatch_count_24h = stream_watermarks.ws_mismatch_count_24h + excluded.ws_mismatch_count_24h, last_error_redacted = NULL, updated_at = excluded.updated_at WHERE stream_watermarks.sealed_upto IS NULL OR excluded.sealed_upto >= stream_watermarks.sealed_upto";
 const INS_WIN_SQL: &str = "INSERT INTO stream_sealed_window (venue, symbol, interval_code, event_time_us, content_sha256, ohlcv_json, revision_seq) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (venue, symbol, interval_code, event_time_us) DO NOTHING";
-const INS_REV_SQL: &str = "INSERT INTO bar_revisions (venue, symbol, interval_code, open_time, old_content_sha256, new_content_sha256, old_ohlcv_json, new_ohlcv_json, detected_at, replay_status, replayed_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'REPLAYED',$9)";
+const INS_REV_SQL: &str = "INSERT INTO bar_revisions (venue, symbol, interval_code, open_time, old_content_sha256, new_content_sha256, old_ohlcv_json, new_ohlcv_json, detected_at, replay_status, replayed_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'PENDING',NULL) RETURNING revision_id";
+const MARK_REV_SQL: &str =
+    "UPDATE bar_revisions SET replay_status='REPLAYED', replayed_at=$1 WHERE revision_id=$2";
 const UPD_WIN_SQL: &str = "UPDATE stream_sealed_window SET content_sha256=$1, ohlcv_json=$2, revision_seq=$3 WHERE venue=$4 AND symbol=$5 AND interval_code=$6 AND event_time_us=$7";
 
 type WmRow<T> = (Option<T>, String, i32, i32);
+type RevRow<T> = (i64, String, String, Json<ClosedBar>, Json<ClosedBar>, T);
 type Res<T> = Result<T, IngestError>;
 macro_rules! bind_key {
     ($q:expr, $k:expr) => {
@@ -231,21 +234,76 @@ impl WatermarkStore {
         Ok(out)
     }
 
-    pub async fn record_revisions(&self, k: &StreamKey, revs: &[RevisionRecord]) -> Res<()> {
+    pub async fn load_pending_revisions(
+        &self,
+        k: &StreamKey,
+        stored: &BTreeMap<Ts, SealedWindowEntry>,
+    ) -> Res<Vec<(i64, RevisionRecord)>> {
+        let sql = "SELECT revision_id, old_content_sha256, new_content_sha256, old_ohlcv_json, new_ohlcv_json, detected_at FROM bar_revisions WHERE venue=$1 AND symbol=$2 AND interval_code=$3 AND replay_status='PENDING' ORDER BY revision_id ASC";
+        with_backend!(&self.0, |pool, c| {
+            let rows: Vec<RevRow<c::Ts>> =
+                bind_key!(sqlx::query_as(sql), k).fetch_all(pool).await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (id, old_sha, new_sha, Json(old_bar), Json(new_bar), det) in rows {
+                let revision_seq = stored.get(&new_bar.open_time).map_or(0, |e| e.revision_seq) + 1;
+                out.push((
+                    id,
+                    RevisionRecord {
+                        key: k.clone(),
+                        revision_seq,
+                        old_content_sha256: old_sha.trim().to_owned(),
+                        new_content_sha256: new_sha.trim().to_owned(),
+                        old_bar,
+                        new_bar,
+                        detected_at: c::from_ts(det)?,
+                    },
+                ));
+            }
+            Ok(out)
+        })
+    }
+
+    pub async fn stage_revisions(
+        &self,
+        k: &StreamKey,
+        revs: &[RevisionRecord],
+    ) -> Res<Vec<(i64, RevisionRecord)>> {
         with_backend!(&self.0, |pool, c| {
             let mut tx = pool.begin_with(c::BEGIN_WRITE).await?;
+            let mut out = Vec::with_capacity(revs.len());
             for r in revs {
                 let (ov, nv) = (
                     serde_json::to_value(r.old_bar)?,
                     serde_json::to_value(r.new_bar)?,
                 );
-                bind_key!(sqlx::query(INS_REV_SQL), k)
+                let (id,): (i64,) = bind_key!(sqlx::query_as(INS_REV_SQL), k)
                     .bind(c::ts(r.new_bar.open_time)?)
                     .bind(&r.old_content_sha256)
                     .bind(&r.new_content_sha256)
                     .bind(Json(&ov))
                     .bind(Json(&nv))
                     .bind(c::ts(r.detected_at)?)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                out.push((id, r.clone()));
+            }
+            tx.commit().await?;
+            Ok(out)
+        })
+    }
+
+    pub async fn mark_revisions_replayed(
+        &self,
+        k: &StreamKey,
+        staged: &[(i64, RevisionRecord)],
+        replayed_at: Ts,
+    ) -> Res<()> {
+        with_backend!(&self.0, |pool, c| {
+            let mut tx = pool.begin_with(c::BEGIN_WRITE).await?;
+            for (id, r) in staged {
+                sqlx::query(MARK_REV_SQL)
+                    .bind(c::ts(replayed_at)?)
+                    .bind(*id)
                     .execute(&mut *tx)
                     .await?;
                 bind_key!(
