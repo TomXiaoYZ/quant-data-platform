@@ -26,10 +26,8 @@ use qdp_catalog::{AccessClass, CatalogStore, TableOwner, with_backend};
 use qdp_core::{LicenseClass, TimestampUs};
 use qdp_query::{ExecutionBackend, IcebergTableProvider, QueryEngine, SnapshotSelector};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{
-    Arc, Mutex, PoisonError, RwLock,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tracing::instrument;
@@ -223,10 +221,13 @@ impl AccessGateway {
             .await
             .map_err(|_| AE::Query(qdp_query::QueryError::Timeout))?
     }
-    async fn plan_sql(&self, ctx: &SessionContext, sql: &str) -> Res<Plan> {
+    async fn plan_sql(&self, ctx: &SessionContext, sql: &str, q_now: i64) -> Res<Plan> {
         self.timed(async {
-            let df = ctx.sql(sql).await.map_err(AE::from_df)?;
-            df.create_physical_plan().await.map_err(AE::from_df)
+            let mut st = ctx.state();
+            st.execution_props_mut().query_execution_start_time =
+                TimestampUs::from_micros(q_now).to_datetime_utc();
+            let lp = st.create_logical_plan(sql).await.map_err(AE::from_df)?;
+            st.create_physical_plan(&lp).await.map_err(AE::from_df)
         })
         .await
     }
@@ -240,12 +241,14 @@ impl AccessGateway {
         };
         let audit = Arc::new(Mutex::new(log));
         let ctx = self.guarded(req, now, BTreeMap::new(), Arc::clone(&audit));
-        let schema = self.plan_sql(&ctx, sql).await?.schema();
+        let schema = self.plan_sql(&ctx, sql, now).await?.schema();
         log = audit.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let (pins, met) = (log.pins.clone(), log.met);
+        let (mut pins, met) = (log.pins.clone(), log.met);
         let receipt = self
             .record(req, log, normalize_predicate_sha256(sql), now)
             .await?;
+        let rdig = Some(receipt.claim.files_digest.clone());
+        pins.insert("$qdp_replay".into(), (rdig, Some(now)));
         let ub64 = req
             .unlock_token
             .as_ref()
@@ -342,8 +345,10 @@ impl AccessGateway {
         let now = now_in.unwrap_or_else(now_us);
         let p = self.3.verify(raw, who, now)?;
         match p.kind {
-            TicketKind::Query(sql, pins, as_of, ub64, was_metered) => {
+            TicketKind::Query(sql, mut pins, as_of, ub64, was_metered) => {
                 validate_sql(&sql)?;
+                let replay = pins.remove("$qdp_replay");
+                let q_now = replay.as_ref().and_then(|(_, t)| *t).unwrap_or(now);
                 let mut req = Req::new(p.principal, p.workspace_id, p.family_id);
                 req.as_of_cutoff_us = as_of;
                 req.unlock_token = ub64
@@ -357,9 +362,12 @@ impl AccessGateway {
                     ..AuditLog::default()
                 }));
                 let ctx = self.guarded(&req, now, pins.clone(), Arc::clone(&audit));
-                let plan = self.plan_sql(&ctx, &sql).await?;
+                let plan = self.plan_sql(&ctx, &sql, q_now).await?;
                 let log = audit.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                let fdig = files_digest(&log.files)?;
+                let exp_f = replay.as_ref().and_then(|(d, _)| d.as_deref());
                 if log.pins != pins
+                    || exp_f != Some(fdig.as_str())
                     || log.cut != p.effective_cutoff_us
                     || log.unl != p.holdout_unlocked
                     || (log.met && !was_metered)
@@ -464,20 +472,19 @@ impl AccessGateway {
         })
     }
     async fn record(&self, req: &Req, log: AuditLog, pred: String, now: i64) -> Res<ReadReceiptV2> {
-        let files: Vec<_> = log.files.into_iter().collect();
+        let fdig = files_digest(&log.files)?;
         let cols = log
             .cols
             .into_iter()
             .map(|(k, v)| (k, v.into_iter().collect()))
             .collect();
-        let files_json = canonical_json_string(&serde_json::to_value(&files)?)?;
         let claim = ReadReceiptClaim {
             principal: req.principal.clone(),
             workspace_id: req.workspace_id,
             family_id: req.family_id.clone(),
             table_fqns: log.snaps.keys().cloned().collect(),
             snapshot_ids: log.snaps,
-            files_digest: sha256_hex(files_json.as_bytes()),
+            files_digest: fdig,
             projected_columns: cols,
             normalized_predicate_sha256: pred,
             effective_cutoff_us: log.cut,
@@ -793,10 +800,7 @@ impl TableProvider for GuardedTable {
             }
         }
         let out_sc = || -> DfResult<SchemaRef> {
-            Ok(match proj {
-                Some(o) => Arc::new(sc.project(o)?),
-                None => sc.clone(),
-            })
+            proj.map_or_else(|| Ok(sc.clone()), |o| Ok(Arc::new(sc.project(o)?)))
         };
         if kept_keys.as_ref().is_some_and(BTreeSet::is_empty) {
             return Ok(Arc::new(EmptyExec::new(out_sc()?)));
@@ -837,30 +841,21 @@ impl TableProvider for GuardedTable {
 fn uri_key(u: &str) -> Option<(String, String)> {
     let (sc, rest) = u.split_once("://")?;
     let (auth, path) = rest.split_once('/')?;
-    let sl = sc.to_ascii_lowercase();
+    let (sl, al) = (sc.to_ascii_lowercase(), auth.to_ascii_lowercase());
     let base = if sl == "file" {
         "file:".into()
     } else {
-        format!("{sl}://{}", auth.to_ascii_lowercase())
+        format!("{sl}://{al}")
     };
+    let raw = path.split(['?', '#']).next()?;
     let mut segs = Vec::new();
-    for seg in path
-        .split(['?', '#'])
-        .next()?
-        .split('/')
-        .filter(|s| !s.is_empty())
-    {
+    for seg in raw.split('/').filter(|s| !s.is_empty()) {
         let (b, mut out, mut i) = (seg.as_bytes(), Vec::with_capacity(seg.len()), 0);
         while i < b.len() {
-            if b[i] == b'%'
-                && i + 2 < b.len()
-                && let Ok(v) = hex::decode(&b[i + 1..i + 3])
-            {
-                out.push(v[0]);
-                i += 3;
-            } else {
-                out.push(b[i]);
-                i += 1;
+            let dec = b.get(i + 1..i + 3).filter(|_| b[i] == b'%');
+            match dec.and_then(|h| hex::decode(h).ok()) {
+                Some(v) => (out.push(v[0]), i += 3).0,
+                None => (out.push(b[i]), i += 1).0,
             }
         }
         segs.push(String::from_utf8(out).ok()?);
@@ -878,40 +873,33 @@ fn prune_plan_files(plan: Plan, kept: &BTreeSet<(String, String)>) -> DfResult<P
         && let Some(cfg) = (&**ds.data_source() as &dyn std::any::Any).downcast_ref::<FSC>()
     {
         let base = cfg.object_store_url.as_str().trim_end_matches('/');
-        let groups: Vec<FG> = cfg
-            .file_groups
-            .iter()
-            .filter_map(|g| {
-                let fs: Vec<_> = g
-                    .files()
-                    .iter()
-                    .filter(|pf| {
-                        kept.iter()
-                            .any(|(b, p)| b == base && p == pf.object_meta.location.as_ref())
-                    })
-                    .cloned()
-                    .collect();
-                (!fs.is_empty()).then(|| FG::new(fs))
-            })
-            .collect();
-        if groups.is_empty() {
+        let hit = |p: &str| kept.iter().any(|(b, x)| b == base && x == p);
+        let mut gs = Vec::new();
+        for g in &cfg.file_groups {
+            let mut fs = g.files().to_vec();
+            fs.retain(|f| hit(f.object_meta.location.as_ref()));
+            if !fs.is_empty() {
+                gs.push(FG::new(fs));
+            }
+        }
+        if gs.is_empty() {
             return Ok(Arc::new(EmptyExec::new(sc)));
         }
-        let next = FSCB::from(cfg.clone()).with_file_groups(groups).build();
+        let next = FSCB::from(cfg.clone()).with_file_groups(gs).build();
         return Ok(DataSourceExec::from_data_source(next) as Plan);
     }
     if any.is::<UnionExec>() {
-        let mut kept_ch = Vec::new();
-        for ch in plan.children() {
-            let p = prune_plan_files(Arc::clone(ch), kept)?;
+        let mut chs = Vec::new();
+        for c in plan.children() {
+            let p = prune_plan_files(Arc::clone(c), kept)?;
             if !(&*p as &dyn std::any::Any).is::<EmptyExec>() {
-                kept_ch.push(p);
+                chs.push(p);
             }
         }
-        return match kept_ch.len() {
+        return match chs.len() {
             0 => Ok(Arc::new(EmptyExec::new(sc))),
-            1 => Ok(kept_ch.swap_remove(0)),
-            _ => UnionExec::try_new(kept_ch),
+            1 => Ok(chs.swap_remove(0)),
+            _ => UnionExec::try_new(chs),
         };
     }
     Ok(plan)
@@ -1007,12 +995,18 @@ fn validate_sql(sql: &str) -> Res<()> {
     }
     Ok(())
 }
+fn files_digest(files: &BTreeSet<String>) -> Res<String> {
+    Ok(sha256_hex(
+        canonical_json_string(&serde_json::to_value(files)?)?.as_bytes(),
+    ))
+}
 fn parse_table(cat: &str, fqn: &str) -> Res<(String, String)> {
-    match fqn.split('.').collect::<Vec<_>>().as_slice() {
-        [ns, n] if !ns.is_empty() && !n.is_empty() => Ok(((*ns).into(), (*n).into())),
-        [c, ns, n] if *c == cat && !ns.is_empty() && !n.is_empty() => {
-            Ok(((*ns).into(), (*n).into()))
-        }
-        _ => Err(AE::InvalidArgument(format!("bad table `{fqn}`"))),
+    let ps: Vec<&str> = fqn.split('.').collect();
+    let bad = || AE::InvalidArgument(format!("bad table `{fqn}`"));
+    if ps.len() < 2 || ps.iter().any(|s| s.is_empty()) {
+        return Err(bad());
     }
+    let b = &ps[usize::from(ps.len() >= 3 && ps[0] == cat)..];
+    let (n, ns) = b.split_last().ok_or_else(bad)?;
+    Ok((ns.join("."), (*n).into()))
 }

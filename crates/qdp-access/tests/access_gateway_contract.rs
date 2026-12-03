@@ -407,6 +407,20 @@ async fn protected_holdout_clipping_and_unowned_table_fail_closed() {
         let px = gw.plan_query(&req, "SELECT id FROM silver.extra_pin").await.expect("px");
         gw.register_extra_table("qdp.silver.extra_pin", em2);
         assert!(matches!(gw.execute_signed_ticket("alice", &px.signed_ticket, Some(NOW_US)).await, Err(AccessError::PermissionDenied(_))));
+
+        // Time-dependent now() replay stays pinned to plan_query timestamp; hierarchical ScanTask namespace works.
+        let mut r_now = req.clone();
+        r_now.now_us = Some(BASE_US + DAY_US);
+        let pn = gw.plan_query(&r_now, "SELECT id FROM silver.protected_bars WHERE available_at <= now() ORDER BY id").await.expect("pn");
+        let nbs: Vec<RecordBatch> = gw.execute_signed_ticket("alice", &pn.signed_ticket, Some(BASE_US + DAY_US + 60_000_000)).await.expect("exnow").try_collect().await.expect("cn");
+        assert_eq!(nbs.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        seed_table(store, &c, "reference.us.calendars", Some((AccessClass::Metered, LicenseClass::SyntheticPublic)), bar_schema(), &open_b).await;
+        store.register_table_owner(&TableOwner { table_fqn: "qdp.reference.us.calendars".into(), table_owner: "qdp-worker".into(), access_class: AccessClass::Metered, pit_time_col: "available_at".into(), license_class: LicenseClass::SyntheticPublic }).await.expect("own h");
+        for fqn in ["qdp.reference.us.calendars", "reference.us.calendars"] {
+            let sp = gw.plan_scan_tasks(&req, fqn, Some(&[0])).await.expect("hier");
+            let bs: Vec<RecordBatch> = gw.execute_signed_ticket("alice", &sp.signed_tickets[0], Some(NOW_US)).await.expect("exh").try_collect().await.expect("ch");
+            assert_eq!(bs.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+        }
     }).await;
 }
 
