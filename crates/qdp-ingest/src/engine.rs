@@ -157,19 +157,20 @@ impl StreamWorker {
     /// Compares rolling window digests against REST and emits bitemporal revision replays.
     pub async fn reconcile_revisions(&self, k: &StreamKey) -> Res<Option<RevisionBatch>> {
         self.wm.ensure_tables().await?;
-        let Some(upto) = self.wm.load_watermark(k).await?.and_then(|w| w.sealed_upto) else {
-            return Ok(None);
-        };
-        let win_start = self.window_cutoff(k, upto).unwrap_or(Ts(0));
-        let stored = self
-            .wm
-            .load_sealed_window(k, win_start, Ts(upto.0.saturating_sub(1)))
-            .await?;
-        let (Some(&first), Some(&last)) = (stored.keys().next(), stored.keys().next_back()) else {
-            return Ok(None);
-        };
-        let mut staged = self.wm.load_pending_revisions(k, &stored).await?;
+        let mut staged = self.wm.load_pending_revisions(k).await?;
         if staged.is_empty() {
+            let Some(upto) = self.wm.load_watermark(k).await?.and_then(|w| w.sealed_upto) else {
+                return Ok(None);
+            };
+            let win_start = self.window_cutoff(k, upto).unwrap_or(Ts(0));
+            let stored = self
+                .wm
+                .load_sealed_window(k, win_start, Ts(upto.0.saturating_sub(1)))
+                .await?;
+            let (Some(&first), Some(&last)) = (stored.keys().next(), stored.keys().next_back())
+            else {
+                return Ok(None);
+            };
             let caps = self.conn.capabilities();
             let (_, raw) = self.fetch_pages(k, first, last, &caps).await?;
             let now = self.clock.now_us();

@@ -18,7 +18,15 @@ const MARK_REV_SQL: &str =
 const UPD_WIN_SQL: &str = "UPDATE stream_sealed_window SET content_sha256=$1, ohlcv_json=$2, revision_seq=$3 WHERE venue=$4 AND symbol=$5 AND interval_code=$6 AND event_time_us=$7";
 
 type WmRow<T> = (Option<T>, String, i32, i32);
-type RevRow<T> = (i64, String, String, Json<ClosedBar>, Json<ClosedBar>, T);
+type RevRow<T> = (
+    i64,
+    String,
+    String,
+    Json<ClosedBar>,
+    Json<ClosedBar>,
+    T,
+    i64,
+);
 type Res<T> = Result<T, IngestError>;
 macro_rules! bind_key {
     ($q:expr, $k:expr) => {
@@ -234,23 +242,18 @@ impl WatermarkStore {
         Ok(out)
     }
 
-    pub async fn load_pending_revisions(
-        &self,
-        k: &StreamKey,
-        stored: &BTreeMap<Ts, SealedWindowEntry>,
-    ) -> Res<Vec<(i64, RevisionRecord)>> {
-        let sql = "SELECT revision_id, old_content_sha256, new_content_sha256, old_ohlcv_json, new_ohlcv_json, detected_at FROM bar_revisions WHERE venue=$1 AND symbol=$2 AND interval_code=$3 AND replay_status='PENDING' ORDER BY revision_id ASC";
+    pub async fn load_pending_revisions(&self, k: &StreamKey) -> Res<Vec<(i64, RevisionRecord)>> {
+        let sql = "SELECT r.revision_id, r.old_content_sha256, r.new_content_sha256, r.old_ohlcv_json, r.new_ohlcv_json, r.detected_at, (SELECT COUNT(*) FROM bar_revisions p WHERE p.venue = r.venue AND p.symbol = r.symbol AND p.interval_code = r.interval_code AND p.open_time = r.open_time AND p.revision_id <= r.revision_id) FROM bar_revisions r WHERE r.venue=$1 AND r.symbol=$2 AND r.interval_code=$3 AND r.replay_status='PENDING' ORDER BY r.revision_id ASC";
         with_backend!(&self.0, |pool, c| {
             let rows: Vec<RevRow<c::Ts>> =
                 bind_key!(sqlx::query_as(sql), k).fetch_all(pool).await?;
             let mut out = Vec::with_capacity(rows.len());
-            for (id, old_sha, new_sha, Json(old_bar), Json(new_bar), det) in rows {
-                let revision_seq = stored.get(&new_bar.open_time).map_or(0, |e| e.revision_seq) + 1;
+            for (id, old_sha, new_sha, Json(old_bar), Json(new_bar), det, rseq) in rows {
                 out.push((
                     id,
                     RevisionRecord {
                         key: k.clone(),
-                        revision_seq,
+                        revision_seq: u64::try_from(rseq).unwrap_or(1),
                         old_content_sha256: old_sha.trim().to_owned(),
                         new_content_sha256: new_sha.trim().to_owned(),
                         old_bar,
