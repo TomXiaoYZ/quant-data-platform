@@ -5,9 +5,12 @@
 //! fail-closed 返 `403 AccessViaGateway`；全部写端点统一返 `405`。
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -16,10 +19,17 @@ use iceberg::{NamespaceIdent, TableIdent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::credentials::{
+    CredentialRequest, CredentialVendor, DEFAULT_CREDENTIAL_TTL, ValidatedTableLocation,
+    VendedCredentials, validate_ttl,
+};
+use crate::sql_catalog::CatalogTableEntry;
 use crate::{AccessClass, CatalogError, IcebergSqlCatalog};
 
 /// 403 `AccessViaGateway` 响应携带的 Arrow Flight SQL 网关端点头名。
 pub const FLIGHT_SQL_ENDPOINT_HEADER: &str = "x-qdp-flight-sql-endpoint";
+/// Iceberg REST OpenAPI v1 访问委派协商请求头。
+pub const ACCESS_DELEGATION_HEADER: &str = "x-iceberg-access-delegation";
 const NS_SEP: char = '\u{001f}';
 const MAX_PAGE_SIZE: usize = 10_000;
 const READ_ONLY_ENDPOINTS: [&str; 6] = [
@@ -38,13 +48,34 @@ const READ_ONLY_ENDPOINTS_UNPREFIXED: [&str; 6] = [
     "GET /v1/namespaces/{namespace}/tables/{table}",
     "HEAD /v1/namespaces/{namespace}/tables/{table}",
 ];
+const CREDENTIALS_ENDPOINT: &str =
+    "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials";
+const CREDENTIALS_ENDPOINT_UNPREFIXED: &str =
+    "GET /v1/namespaces/{namespace}/tables/{table}/credentials";
 
-/// 只读 Iceberg REST Catalog 配置；仅含非敏感目录参数，绝不承载对象存储密钥。
-#[derive(Debug, Clone)]
+/// 只读 Iceberg REST Catalog 配置；仅按需挂载可插拔 [`CredentialVendor`] 为 `open` 且允许导出的表签发短期凭据。
+#[derive(Clone)]
 pub struct RestCatalogConfig {
     pub prefix: String,
     pub warehouse: String,
     pub flight_sql_endpoint: String,
+    credential_vendor: Option<Arc<dyn CredentialVendor>>,
+    credential_ttl: Duration,
+}
+
+impl fmt::Debug for RestCatalogConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RestCatalogConfig")
+            .field("prefix", &self.prefix)
+            .field("warehouse", &self.warehouse)
+            .field("flight_sql_endpoint", &self.flight_sql_endpoint)
+            .field(
+                "credential_vendor_enabled",
+                &self.credential_vendor.is_some(),
+            )
+            .field("credential_ttl", &self.credential_ttl)
+            .finish()
+    }
 }
 
 impl RestCatalogConfig {
@@ -57,7 +88,19 @@ impl RestCatalogConfig {
             prefix: prefix.into().trim().trim_matches('/').to_owned(),
             warehouse: warehouse.into(),
             flight_sql_endpoint: flight_sql_endpoint.into(),
+            credential_vendor: None,
+            credential_ttl: DEFAULT_CREDENTIAL_TTL,
         }
+    }
+
+    pub fn with_credential_vendor(mut self, vendor: Arc<dyn CredentialVendor>) -> Self {
+        self.credential_vendor = Some(vendor);
+        self
+    }
+
+    pub fn with_credential_ttl(mut self, ttl: Duration) -> Self {
+        self.credential_ttl = ttl;
+        self
     }
 }
 
@@ -85,6 +128,9 @@ impl RestError {
     }
     fn bad_request(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "BadRequestException", msg)
+    }
+    fn forbidden(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "ForbiddenException", msg)
     }
     fn no_ns(ns: &NamespaceIdent) -> Self {
         Self::new(
@@ -150,11 +196,25 @@ struct ListTablesResponse {
 }
 
 #[derive(Serialize)]
+struct StorageCredentialDto {
+    prefix: String,
+    config: BTreeMap<String, String>,
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
 struct LoadTableResponse {
     metadata_location: String,
     metadata: TableMetadata,
     config: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    storage_credentials: Vec<StorageCredentialDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct LoadCredentialsResponse {
+    storage_credentials: Vec<StorageCredentialDto>,
 }
 
 /// 构建可无状态嵌入挂载的只读 Apache Iceberg REST Catalog `axum::Router`。
@@ -178,7 +238,7 @@ pub fn rest_catalog_router(catalog: IcebergSqlCatalog, config: RestCatalogConfig
         )
         .route(
             "/namespaces/{namespace}/tables/{table}/credentials",
-            get(reject_mutation),
+            get(load_credentials),
         )
         .route(
             "/namespaces/{namespace}/views/{view}",
@@ -221,11 +281,18 @@ async fn get_config(State(state): State<RestState>) -> Json<Value> {
         defaults.insert("prefix", state.config.prefix.as_str());
         overrides.insert("prefix", state.config.prefix.as_str());
     }
-    let endpoints = if state.config.prefix.is_empty() {
-        READ_ONLY_ENDPOINTS_UNPREFIXED
+    let mut endpoints: Vec<&str> = if state.config.prefix.is_empty() {
+        READ_ONLY_ENDPOINTS_UNPREFIXED.to_vec()
     } else {
-        READ_ONLY_ENDPOINTS
+        READ_ONLY_ENDPOINTS.to_vec()
     };
+    if state.config.credential_vendor.is_some() {
+        endpoints.push(if state.config.prefix.is_empty() {
+            CREDENTIALS_ENDPOINT_UNPREFIXED
+        } else {
+            CREDENTIALS_ENDPOINT
+        });
+    }
     Json(json!({ "defaults": defaults, "overrides": overrides, "endpoints": endpoints }))
 }
 
@@ -300,15 +367,16 @@ async fn list_tables(
     }))
 }
 
-async fn load_table(
-    State(state): State<RestState>,
-    Path((raw_ns, raw_table)): Path<(String, String)>,
-) -> Result<Json<LoadTableResponse>, RestError> {
-    let ns = parse_namespace(&raw_ns)?;
+async fn resolve_open_table(
+    state: &RestState,
+    raw_ns: &str,
+    raw_table: &str,
+) -> Result<(TableIdent, CatalogTableEntry), RestError> {
+    let ns = parse_namespace(raw_ns)?;
     if raw_table.trim().is_empty() || raw_table.chars().any(char::is_control) {
         return Err(RestError::bad_request("invalid table name"));
     }
-    let ident = TableIdent::new(ns, raw_table);
+    let ident = TableIdent::new(ns, raw_table.to_owned());
     let entry = state
         .catalog
         .sql_lookup_table(&ident)
@@ -332,6 +400,73 @@ async fn load_table(
             endpoint: Some(ep.clone()),
         });
     }
+    Ok((ident, entry))
+}
+
+fn parse_access_delegation(headers: &HeaderMap) -> Result<bool, RestError> {
+    let mut saw_header = false;
+    let mut supports_vended = false;
+    for val in headers.get_all(ACCESS_DELEGATION_HEADER) {
+        saw_header = true;
+        let raw = val
+            .to_str()
+            .map_err(|_| RestError::bad_request("invalid X-Iceberg-Access-Delegation header"))?;
+        if raw.chars().any(char::is_control) {
+            return Err(RestError::bad_request(
+                "invalid X-Iceberg-Access-Delegation header",
+            ));
+        }
+        for mode in raw.split(',').map(str::trim) {
+            if mode == "vended-credentials" {
+                supports_vended = true;
+            }
+        }
+    }
+    if saw_header && !supports_vended {
+        return Err(RestError::bad_request(
+            "unsupported X-Iceberg-Access-Delegation mode; only vended-credentials is supported",
+        ));
+    }
+    Ok(supports_vended)
+}
+
+async fn vend_for_table(
+    state: &RestState,
+    ident: &TableIdent,
+    metadata_location: &str,
+    metadata: &TableMetadata,
+) -> Result<Option<VendedCredentials>, RestError> {
+    let Some(vendor) = &state.config.credential_vendor else {
+        return Ok(None);
+    };
+    validate_ttl(state.config.credential_ttl).map_err(RestError::from_catalog)?;
+    let location = ValidatedTableLocation::parse_and_verify(metadata.location(), metadata_location)
+        .map_err(RestError::from_catalog)?;
+    let req = CredentialRequest {
+        table_ident: ident.to_string(),
+        location,
+        ttl: state.config.credential_ttl,
+    };
+    vendor
+        .vend(&req)
+        .await
+        .map(Some)
+        .map_err(RestError::from_catalog)
+}
+
+async fn load_table(
+    State(state): State<RestState>,
+    method: Method,
+    headers: HeaderMap,
+    Path((raw_ns, raw_table)): Path<(String, String)>,
+) -> Result<Json<LoadTableResponse>, RestError> {
+    let (ident, entry) = resolve_open_table(&state, &raw_ns, &raw_table).await?;
+    let wants_vended = parse_access_delegation(&headers)?;
+    if wants_vended && !entry.export_allowed {
+        return Err(RestError::forbidden(format!(
+            "Vended credentials export is disabled for `{ident}`."
+        )));
+    }
     let Some(metadata_location) = entry.metadata_location else {
         return Err(RestError::internal());
     };
@@ -340,10 +475,60 @@ async fn load_table(
         .read_table_metadata(&metadata_location)
         .await
         .map_err(RestError::from_catalog)?;
+    let (mut config, mut storage_credentials) = (BTreeMap::new(), Vec::new());
+    if wants_vended
+        && method != Method::HEAD
+        && let Some(vended) = vend_for_table(&state, &ident, &metadata_location, &metadata).await?
+        && !vended.config.is_empty()
+    {
+        config = vended.config.clone();
+        storage_credentials.push(StorageCredentialDto {
+            prefix: vended.prefix,
+            config: vended.config,
+        });
+    }
     Ok(Json(LoadTableResponse {
         metadata_location,
         metadata,
-        config: BTreeMap::new(),
+        config,
+        storage_credentials,
+    }))
+}
+
+async fn load_credentials(
+    State(state): State<RestState>,
+    method: Method,
+    Path((raw_ns, raw_table)): Path<(String, String)>,
+) -> Result<Json<LoadCredentialsResponse>, RestError> {
+    if state.config.credential_vendor.is_none() {
+        return Err(reject_mutation().await);
+    }
+    let (ident, entry) = resolve_open_table(&state, &raw_ns, &raw_table).await?;
+    if !entry.export_allowed {
+        return Err(RestError::forbidden(format!(
+            "Vended credentials export is disabled for `{ident}`."
+        )));
+    }
+    let Some(metadata_location) = entry.metadata_location else {
+        return Err(RestError::internal());
+    };
+    let metadata = state
+        .catalog
+        .read_table_metadata(&metadata_location)
+        .await
+        .map_err(RestError::from_catalog)?;
+    let mut storage_credentials = Vec::new();
+    if method != Method::HEAD
+        && let Some(vended) = vend_for_table(&state, &ident, &metadata_location, &metadata).await?
+        && !vended.config.is_empty()
+    {
+        storage_credentials.push(StorageCredentialDto {
+            prefix: vended.prefix,
+            config: vended.config,
+        });
+    }
+    Ok(Json(LoadCredentialsResponse {
+        storage_credentials,
     }))
 }
 
