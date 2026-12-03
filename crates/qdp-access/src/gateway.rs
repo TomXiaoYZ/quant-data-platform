@@ -15,15 +15,17 @@ use datafusion::logical_expr::{Expr, Operator as Op, TableProviderFilterPushDown
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, IsNotNullExpr, Literal};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties,
+    empty::EmptyExec,
     filter::FilterExecBuilder,
     stream::RecordBatchStreamAdapter,
     streaming::{PartitionStream, StreamingTableExec},
 };
 use datafusion::prelude::SessionContext;
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use futures::TryStreamExt;
 use qdp_catalog::{AccessClass, CatalogStore, TableOwner, with_backend};
 use qdp_core::{LicenseClass, TimestampUs};
-use qdp_query::{ExecutionBackend, IcebergTableProvider, QueryEngine, SnapshotSelector};
+use qdp_query::{ExecutionBackend, IcebergTableProvider, QueryEngine, ScanTask, SnapshotSelector};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
@@ -189,6 +191,9 @@ impl AccessGateway {
     }
     pub fn ledger(&self) -> TrialLedger {
         TrialLedger::new(self.0.clone())
+    }
+    pub fn query_engine(&self) -> &QueryEngine {
+        &self.1
     }
     pub fn register_extra_table(&self, fqn: impl Into<String>, p: TProv) {
         self.4
@@ -697,11 +702,12 @@ impl SchemaProvider for GuardedSchema {
         let pol =
             gw.2.eval_policy(&ctx.1, &own, &fqn, &sc, ctx.2)
                 .map_err(ext)?;
-        let gt = GuardedTable((fqn, own, loc), (iceberg, inner), pol, Arc::clone(&ctx.4));
+        let meta = (fqn, own, loc, gw.1.clone());
+        let gt = GuardedTable(meta, (iceberg, inner), pol, Arc::clone(&ctx.4));
         Ok(Some(Arc::new(gt)))
     }
 }
-type TMeta = (String, TableOwner, Option<String>);
+type TMeta = (String, TableOwner, Option<String>, QueryEngine);
 type TInner = (Option<Arc<IcebergTableProvider>>, TProv);
 #[derive(Debug)]
 struct GuardedTable(TMeta, TInner, (Option<i64>, bool), AuditRef);
@@ -727,7 +733,7 @@ impl TableProvider for GuardedTable {
         lim: Option<usize>,
     ) -> DfResult<Plan> {
         let ext = |e: AE| DfErr::External(Box::new(e));
-        let (fqn, own, loc) = &self.0;
+        let (fqn, own, loc, eng) = &self.0;
         let (sc, pit_col) = (self.1.1.schema(), own.pit_time_col.as_str());
         let mut eff = fs.to_vec();
         let clip = match self.2.0 {
@@ -739,19 +745,21 @@ impl TableProvider for GuardedTable {
             None => None,
         };
         let cols = col_names(&sc, proj.map(Vec::as_slice));
-        let (snap, mut files) = match &self.1.0 {
+        let (snap, kept_paths, mut files) = match &self.1.0 {
             Some(ice) => {
                 let kept = ice
                     .prune_data_files(&eff)
                     .await
                     .map_err(|e| ext(e.into()))?;
+                let paths: BTreeSet<String> =
+                    kept.iter().map(|d| d.file_path().to_owned()).collect();
                 let fs = kept
                     .into_iter()
                     .map(|d| format!("{fqn}|{}|{}", d.file_path(), d.file_size_in_bytes()))
                     .collect();
-                (ice.snapshot_id(), fs)
+                (ice.snapshot_id(), Some(paths), fs)
             }
-            None => (None, vec![format!("{fqn}|registered://{fqn}|0")]),
+            None => (None, None, vec![format!("{fqn}|registered://{fqn}|0")]),
         };
         if files.is_empty() {
             files.push(format!("{fqn}|empty"));
@@ -770,6 +778,15 @@ impl TableProvider for GuardedTable {
                 g.cut = Some(g.cut.map_or(c, |x| x.min(c)));
             }
         }
+        let out_sc = || -> DfResult<SchemaRef> {
+            Ok(match proj {
+                Some(o) => Arc::new(sc.project(o)?),
+                None => sc.clone(),
+            })
+        };
+        if kept_paths.as_ref().is_some_and(BTreeSet::is_empty) {
+            return Ok(Arc::new(EmptyExec::new(out_sc()?)));
+        }
         let Some((pit_idx, cutoff, clip_expr)) = clip else {
             return self.1.1.scan(st, proj, &eff, lim).await;
         };
@@ -784,17 +801,65 @@ impl TableProvider for GuardedTable {
                 ),
             },
         };
-        let plan = self
-            .1
-            .1
-            .scan(st, scan_p.as_ref(), std::slice::from_ref(&clip_expr), None)
-            .await?;
+        let plan: Plan = match (&self.1.0, kept_paths) {
+            (Some(ice), Some(ks)) => {
+                let raw = ice
+                    .plan_scan_tasks(scan_p.as_deref(), &[])
+                    .await
+                    .map_err(|e| ext(e.into()))?;
+                let tasks: Vec<ScanTask> = raw
+                    .into_iter()
+                    .filter(|t| ks.contains(&t.file_path))
+                    .collect();
+                if tasks.is_empty() {
+                    return Ok(Arc::new(EmptyExec::new(out_sc()?)));
+                }
+                let scan_sc = match &scan_p {
+                    Some(p) => Arc::new(sc.project(p)?),
+                    None => sc.clone(),
+                };
+                let ps: Arc<dyn PartitionStream> =
+                    Arc::new(LazyTasks(scan_sc.clone(), eng.clone(), tasks));
+                Arc::new(StreamingTableExec::try_new(
+                    scan_sc,
+                    vec![ps],
+                    None,
+                    vec![],
+                    false,
+                    None,
+                )?)
+            }
+            _ => {
+                self.1
+                    .1
+                    .scan(st, scan_p.as_ref(), std::slice::from_ref(&clip_expr), None)
+                    .await?
+            }
+        };
         let pred = clip_phys_expr(&plan.schema(), (pit_pos, pit_col), cutoff)?;
         let mut b = FilterExecBuilder::new(pred, plan).with_fetch(lim);
         if let Some(p) = post_p {
             b = b.apply_projection(Some(p))?;
         }
         Ok(Arc::new(ClipBarrierExec(Arc::new(b.build()?))))
+    }
+}
+#[derive(Debug)]
+struct LazyTasks(SchemaRef, QueryEngine, Vec<ScanTask>);
+impl PartitionStream for LazyTasks {
+    fn schema(&self) -> &SchemaRef {
+        &self.0
+    }
+    fn execute(&self, _: Arc<TaskContext>) -> BatchStream {
+        let (sc, eng, tasks) = (self.0.clone(), self.1.clone(), self.2.clone());
+        let st = futures::stream::once(async move {
+            eng.embedded_backend()
+                .execute_tasks(tasks)
+                .await
+                .map_err(DfErr::from)
+        })
+        .try_flatten();
+        Box::pin(RecordBatchStreamAdapter::new(sc, st))
     }
 }
 #[derive(Debug)]

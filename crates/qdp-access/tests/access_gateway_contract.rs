@@ -20,7 +20,7 @@ use iceberg::spec::{NestedField, PrimitiveType, Schema as IceSchema, SortOrder, 
 use qdp_access::{
     AccessError, AccessGateway, AccessRequestContext, GatewayConfig, HEADER_ALLOWED_LICENSES,
     HEADER_FAMILY_ID, HEADER_WORKSPACE_ID, HoldoutUnlockToken, ReadReceiptV2, SignedTicket,
-    normalize_predicate_sha256, spawn_flight_server,
+    canonical_json_string, normalize_predicate_sha256, sha256_hex, spawn_flight_server,
 };
 use qdp_catalog::{AccessClass, CatalogDbConfig, CatalogStore, ObjectStoreResolver, TableOwner};
 use qdp_core::LicenseClass;
@@ -361,6 +361,40 @@ async fn protected_holdout_clipping_and_unowned_table_fail_closed() {
         let last = chain.last().expect("last");
         assert_eq!(last.entry_sha256, ru.ledger_entry_sha256.expect("sha"));
         assert_eq!(last.payload["holdout_unlocked"], serde_json::json!(true));
+
+        // Multi-file protected table: 1:1 alignment between ReadReceiptV2.files_digest and physical files read.
+        store.register_table_owner(&TableOwner { table_fqn: "silver.protected_multi".into(), table_owner: "qdp-worker".into(), access_class: AccessClass::Protected, pit_time_col: "available_at".into(), license_class: LicenseClass::InternalResearchOnly }).await.expect("own m");
+        c.create_table_with_sort_order(WriterRole::Worker, "silver.protected_multi", bar_schema(), &[], SortOrder::unsorted_order(), BTreeMap::new()).await.expect("cm");
+        let aapl_b = bar_batch(&[(1, "AAPL", Some(BASE_US + DAY_US), 10.0), (2, "AAPL", Some(HOLDOUT_US), 20.0), (3, "AAPL", Some(HOLDOUT_US + 1), 30.0), (4, "AAPL", None, 40.0)]);
+        let msft_rows: Vec<_> = (0..4_000i64).map(|i| (100 + i, "MSFT", Some(BASE_US + DAY_US + i), 100.0 + (i as f64) * 0.13)).collect();
+        let msft_b = bar_batch(&msft_rows);
+        let (_, mm1) = c.load_table("silver.protected_multi").await.expect("lm1");
+        let aapl_df = write_data_file(&mm1, &aapl_b, &ParquetWriteOptions::default()).await.expect("adf");
+        c.commit(WriterRole::Worker, "silver.protected_multi", CommitOp::FastAppend { branch: "main".into(), added_files: vec![aapl_df.clone()], properties_patch: BTreeMap::new() }).await.expect("ca");
+        let (_, mm2) = c.load_table("silver.protected_multi").await.expect("lm2");
+        let msft_df = write_data_file(&mm2, &msft_b, &ParquetWriteOptions::default()).await.expect("mdf");
+        assert!(msft_df.file_size_in_bytes() > aapl_df.file_size_in_bytes() * 4);
+        c.commit(WriterRole::Worker, "silver.protected_multi", CommitOp::FastAppend { branch: "main".into(), added_files: vec![msft_df.clone()], properties_patch: BTreeMap::new() }).await.expect("cms");
+        let q_sel = "SELECT symbol, 1 / (CASE WHEN close > 25.0 THEN 0 ELSE 1 END) AS ok FROM silver.protected_multi WHERE symbol = 'AAPL'";
+        let pm = gw.plan_query(&req, q_sel).await.expect("pm");
+        let exp_files = serde_json::json!([format!("qdp.silver.protected_multi|{}|{}", aapl_df.file_path(), aapl_df.file_size_in_bytes())]);
+        assert_eq!(pm.receipt.claim.files_digest, sha256_hex(canonical_json_string(&exp_files).expect("cj").as_bytes()));
+        let m0 = gw.query_engine().metrics_snapshot();
+        let pbs: Vec<RecordBatch> = gw.execute_signed_ticket("alice", &pm.signed_ticket, Some(NOW_US)).await.expect("exm").try_collect().await.expect("cm");
+        let d_aapl = gw.query_engine().metrics_snapshot().delta_since(&m0);
+        assert_eq!(pbs.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+        assert!(d_aapl.object_store_reads > 0 && d_aapl.object_store_bytes_read < msft_df.file_size_in_bytes());
+        // Physical proof: removing pruned MSFT file never breaks AAPL query, COUNT(*), or empty NVDA prune.
+        std::fs::remove_file(msft_df.file_path().strip_prefix("file://").expect("uri")).expect("rm msft");
+        let (_, st2) = gw.query_stream(&req, q_sel).await.expect("q2");
+        let bs2: Vec<RecordBatch> = st2.try_collect().await.expect("c2");
+        assert_eq!(bs2.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+        assert_eq!(ids(&gw, &req, "SELECT COUNT(*) FROM silver.protected_multi WHERE symbol = 'AAPL'").await.1, vec![2]);
+        let p_nvda = gw.plan_query(&req, "SELECT id FROM silver.protected_multi WHERE symbol = 'NVDA'").await.expect("nvda");
+        let m1 = gw.query_engine().metrics_snapshot();
+        let nbs: Vec<RecordBatch> = gw.execute_signed_ticket("alice", &p_nvda.signed_ticket, Some(NOW_US)).await.expect("exn").try_collect().await.expect("cn");
+        let d_nvda = gw.query_engine().metrics_snapshot().delta_since(&m1);
+        assert_eq!((nbs.iter().map(RecordBatch::num_rows).sum::<usize>(), d_nvda.object_store_reads, d_nvda.object_store_bytes_read), (0, 0, 0));
     }).await;
 }
 
