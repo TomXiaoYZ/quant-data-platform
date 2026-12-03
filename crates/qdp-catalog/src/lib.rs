@@ -6,6 +6,7 @@
 
 #[doc(hidden)]
 pub mod codec;
+mod credentials;
 mod governance;
 mod instruments;
 mod model;
@@ -21,13 +22,21 @@ use sqlx::migrate::{MigrateError, Migrator};
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
+pub use credentials::{
+    CredentialRequest, CredentialVendor, DEFAULT_CREDENTIAL_TTL, GcsDownscopedConfig,
+    GcsDownscopedVendor, LocalFsPassthroughVendor, MAX_CREDENTIAL_TTL_SECS, S3StsConfig,
+    S3StsCredentialVendor, SchemeRouterVendor, StorageScheme, ValidatedTableLocation,
+    VendedCredentials, build_gcs_cab_options, build_s3_session_policy, validate_ttl,
+};
 pub use governance::MAX_LINEAGE_NODES;
 pub use instruments::{INSTRUMENT_BATCH_CHUNK, instruments_to_record_batch};
 pub use model::{
     AccessClass, ConnectorRegistration, InstrumentVersion, LineageDirection, LineageEdge,
     LineageHop, LineageNode, LineageTrace, TableOwner,
 };
-pub use rest::{FLIGHT_SQL_ENDPOINT_HEADER, RestCatalogConfig, rest_catalog_router};
+pub use rest::{
+    ACCESS_DELEGATION_HEADER, FLIGHT_SQL_ENDPOINT_HEADER, RestCatalogConfig, rest_catalog_router,
+};
 pub use sql_catalog::{CatalogAccessMode, IcebergSqlCatalog, ObjectStoreResolver};
 
 /// SQLite 写锁等待上限：同进程多个连接池并发写同一库文件时排队而非立即 `SQLITE_BUSY`。
