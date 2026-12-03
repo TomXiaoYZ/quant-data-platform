@@ -31,19 +31,18 @@ pub trait RouteExtension: Send + Sync {
     }
 }
 
-/// External boundary ③: validates and normalizes an extension mount prefix.
+/// External boundary ③: validates and normalizes a static extension mount prefix
+/// (allows only `[A-Za-z0-9._~-]` path segments to prevent `axum`/`matchit` route panics).
 pub fn validate_prefix(raw: &str) -> Result<String, ApiError> {
     let norm = raw.trim_end_matches('/');
-    let seg_bad = norm
-        .split('/')
-        .skip(1)
-        .any(|s| s.is_empty() || s == "." || s == "..");
-    let bad = !raw.starts_with('/')
-        || raw.contains(['?', '#', '\\'])
-        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
-        || norm.is_empty()
-        || seg_bad;
-    if bad {
+    let seg_ok = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
+    };
+    if !raw.starts_with('/') || norm.is_empty() || !norm.split('/').skip(1).all(seg_ok) {
         return Err(ApiError::InvalidExtension(format!(
             "invalid prefix `{raw}`"
         )));
@@ -52,8 +51,9 @@ pub fn validate_prefix(raw: &str) -> Result<String, ApiError> {
 }
 
 pub fn prefixes_overlap(a: &str, b: &str) -> bool {
+    let (al, bl) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
     let sub = |p: &str, c: &str| c.strip_prefix(p).is_some_and(|r| r.starts_with('/'));
-    a == b || sub(a, b) || sub(b, a)
+    al == bl || sub(&al, &bl) || sub(&bl, &al)
 }
 
 pub(crate) fn validate_extensions(

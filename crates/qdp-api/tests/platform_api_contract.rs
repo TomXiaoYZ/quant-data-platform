@@ -256,18 +256,21 @@ async fn control_plane_exposes_catalog_lineage_stream_lag_and_hides_protected_ta
             .expect("compact");
         put_wal(store, tmp.path(), "silver.public_bars", "pub-2", 2).await;
 
-        // 2. Seed metered, protected (+ active WAL), and unowned tables
+        // 2. Seed metered, protected (+ active WAL), unowned, open_after_secret, and open_leaf tables
         let sample = [(1, "BTC", T0 + DAY, 10.0)];
         seed_table(store, &comm, "silver.metered_bars", Some(AccessClass::Metered), &sample).await;
         seed_table(store, &comm, "secret.alpha_signals", Some(AccessClass::Protected), &sample).await;
         put_wal(store, tmp.path(), "secret.alpha_signals", "sec-1", 3).await;
         seed_table(store, &comm, "silver.unowned_bars", None, &sample).await;
+        seed_table(store, &comm, "silver.open_after_secret", Some(AccessClass::Open), &sample).await;
+        seed_table(store, &comm, "silver.open_leaf", Some(AccessClass::Open), &sample).await;
 
-        // 3. Lineage: feed -> public_bars -> metered_bars -> alpha_signals
+        // 3. Lineage: feed -> public_bars -> metered_bars -> alpha_signals (protected) -> open_after_secret (open)
         for (s_k, s_id, d_k, d_id) in [
             ("connector", "feed_a", "table", "qdp.silver.public_bars"),
             ("table", "qdp.silver.public_bars", "table", "qdp.silver.metered_bars"),
             ("table", "qdp.silver.metered_bars", "table", "qdp.secret.alpha_signals"),
+            ("table", "qdp.secret.alpha_signals", "table", "qdp.silver.open_after_secret"),
         ] {
             store
                 .record_lineage_edge(&LineageEdge {
@@ -333,7 +336,15 @@ async fn control_plane_exposes_catalog_lineage_stream_lag_and_hides_protected_ta
 
         let tbls: Value = http.get(format!("{base}/api/v1/catalog/tables")).send().await.expect("t").json().await.expect("j");
         let names: Vec<&str> = tbls["tables"].as_array().expect("a").iter().filter_map(|v| v["table_fqn"].as_str()).collect();
-        assert_eq!(names, vec!["qdp.silver.metered_bars", "qdp.silver.public_bars"]);
+        assert_eq!(
+            names,
+            vec![
+                "qdp.silver.metered_bars",
+                "qdp.silver.open_after_secret",
+                "qdp.silver.open_leaf",
+                "qdp.silver.public_bars",
+            ]
+        );
 
         let srch: Value = http.get(format!("{base}/api/v1/catalog/search?q=alpha")).send().await.expect("s").json().await.expect("j");
         assert_eq!(srch["total"], 0);
@@ -347,10 +358,16 @@ async fn control_plane_exposes_catalog_lineage_stream_lag_and_hides_protected_ta
         let snaps: Value = http.get(format!("{base}/api/v1/catalog/tables/silver.public_bars/snapshots")).send().await.expect("sn").json().await.expect("j");
         assert!(!snaps["snapshots"].as_array().expect("a").is_empty());
 
-        // Lineage hides protected table when unauthenticated
+        // Lineage hides protected table, blocks open_A -> protected_B -> open_C traversal,
+        // and matches round_trips/truncated with an edge-free open table (zero side-channel)
         let lin: Value = http.get(format!("{base}/api/v1/lineage?node_kind=table&node_id=qdp.silver.public_bars&direction=both")).send().await.expect("l").json().await.expect("j");
         let down: Vec<&str> = lin["downstream"]["hops"].as_array().expect("a").iter().filter_map(|h| h["id"].as_str()).collect();
         assert_eq!(down, vec!["qdp.silver.metered_bars"]);
+        let lin_before_sec: Value = http.get(format!("{base}/api/v1/lineage?node_kind=table&node_id=qdp.silver.metered_bars&direction=downstream&max_depth=5")).send().await.expect("ls").json().await.expect("j");
+        let lin_leaf: Value = http.get(format!("{base}/api/v1/lineage?node_kind=table&node_id=qdp.silver.open_leaf&direction=downstream&max_depth=5")).send().await.expect("ll").json().await.expect("j");
+        assert_eq!(lin_before_sec["downstream"]["hops"].as_array().expect("a").len(), 0);
+        assert_eq!(lin_before_sec["downstream"]["round_trips"], lin_leaf["downstream"]["round_trips"]);
+        assert_eq!(lin_before_sec["downstream"]["truncated"], lin_leaf["downstream"]["truncated"]);
         assert_eq!(http.get(format!("{base}/api/v1/lineage?node_kind=table&node_id=qdp.secret.alpha_signals")).send().await.expect("404").status(), StatusCode::NOT_FOUND);
 
         // Streams + WAL lag + commit events hide protected table
@@ -375,8 +392,9 @@ async fn control_plane_exposes_catalog_lineage_stream_lag_and_hides_protected_ta
             "qdp_stream_health_total{state=\"HEALTHY\"} 1",
             "qdp_stream_health_total{state=\"DATA_DEGRADED\"} 1",
             "qdp_stream_open_gaps_total 2",
+            "qdp_stream_wal_uncompacted_segments 1",
             "qdp_table_wal_uncompacted_segments{table=\"silver.public_bars\"} 1",
-            "qdp_catalog_tables_total{access_class=\"open\"} 1",
+            "qdp_catalog_tables_total{access_class=\"open\"} 3",
             "qdp_catalog_tables_total{access_class=\"metered\"} 1",
             "qdp_table_snapshots{table=\"qdp.silver.public_bars\"} 1",
             "qdp_query_l1_cache_hits_total 0",
@@ -384,14 +402,23 @@ async fn control_plane_exposes_catalog_lineage_stream_lag_and_hides_protected_ta
             assert!(metrics.contains(needle), "missing `{needle}` in:\n{metrics}");
         }
         assert!(!metrics.contains("alpha_signals"), "protected leaked in metrics");
+        let sum_metric = |pfx: &str| -> u64 {
+            metrics
+                .lines()
+                .filter_map(|l| l.strip_prefix(pfx).and_then(|r| r.split_whitespace().last()))
+                .filter_map(|v| v.parse::<u64>().ok())
+                .sum()
+        };
+        assert_eq!(sum_metric("qdp_lake_commit_events_total "), sum_metric("qdp_table_commit_events_total{"));
+        assert_eq!(sum_metric("qdp_stream_wal_uncompacted_bytes "), sum_metric("qdp_table_wal_uncompacted_bytes{"));
 
-        // Authenticated caller sees protected table & lineage; invalid token gets 401; bad params get 400
+        // Authenticated caller sees protected table & full lineage through protected node
         let auth_hdr = format!("Bearer {TOKEN}");
         let auth_tbls: Value = http.get(format!("{base}/api/v1/catalog/tables")).header("Authorization", &auth_hdr).send().await.expect("at").json().await.expect("j");
-        assert_eq!(auth_tbls["total"], 3);
+        assert_eq!(auth_tbls["total"], 5);
         let auth_lin: Value = http.get(format!("{base}/api/v1/lineage?node_kind=table&node_id=qdp.silver.public_bars&direction=downstream")).header("Authorization", &auth_hdr).send().await.expect("al").json().await.expect("j");
         let down_auth: Vec<&str> = auth_lin["downstream"]["hops"].as_array().expect("a").iter().filter_map(|h| h["id"].as_str()).collect();
-        assert!(down_auth.contains(&"qdp.secret.alpha_signals"));
+        assert!(down_auth.contains(&"qdp.secret.alpha_signals") && down_auth.contains(&"qdp.silver.open_after_secret"));
 
         assert_eq!(http.get(format!("{base}/api/v1/catalog/tables")).header("Authorization", "Bearer bad-tok").send().await.expect("401").status(), StatusCode::UNAUTHORIZED);
         assert_eq!(http.get(format!("{base}/api/v1/catalog/tables?limit=0")).send().await.expect("400").status(), StatusCode::BAD_REQUEST);
@@ -545,11 +572,15 @@ async fn route_extension_mounts_cleanly_and_rejects_reserved_prefix_collision() 
     for bad in [
         "/api/v1",
         "/api/v1/extra",
+        "/Api/v1",
         "/api",
         "/iceberg",
         "/iceberg/v1",
+        "/ICEBERG/v1",
         "/mcp",
+        "/MCP",
         "/healthz",
+        "/HealthZ",
         "/readyz",
         "/metrics",
     ] {
@@ -567,7 +598,19 @@ async fn route_extension_mounts_cleanly_and_rejects_reserved_prefix_collision() 
             "prefix `{bad}` -> {err}"
         );
     }
-    for invalid in ["", "/", "no-slash", "/ext/../bad", "/ext?x=1"] {
+    for invalid in [
+        "",
+        "/",
+        "no-slash",
+        "/ext/../bad",
+        "/ext?x=1",
+        "/{*catchall}",
+        "/ext/{a}",
+        "/ext/*",
+        "/ext/:id",
+        "/ext/a;b",
+        "/ext/a,b",
+    ] {
         let ext = Arc::new(MockExt {
             name: "inv".into(),
             prefix: invalid.into(),
@@ -589,14 +632,14 @@ async fn route_extension_mounts_cleanly_and_rejects_reserved_prefix_collision() 
     });
     let e2 = Arc::new(MockExt {
         name: "b".into(),
-        prefix: "/ext/a/sub".into(),
+        prefix: "/ext/A/sub".into(),
         healthy: Arc::new(AtomicBool::new(true)),
     });
     let overlap = PlatformApiBuilder::new(store.clone(), res.clone(), gw.clone(), cfg.clone())
         .with_extension(e1.clone())
         .with_extension(e2)
         .build()
-        .expect_err("must reject sibling overlap");
+        .expect_err("must reject case-insensitive sibling overlap");
     assert!(matches!(overlap, ApiError::ExtensionConflict(_)));
     let dup = PlatformApiBuilder::new(store.clone(), res.clone(), gw.clone(), cfg.clone())
         .with_extension(e1.clone())

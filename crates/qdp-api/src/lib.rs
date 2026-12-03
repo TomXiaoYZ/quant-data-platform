@@ -91,6 +91,8 @@ impl IntoResponse for ApiError {
 pub struct RoleHealth {
     pub active: bool,
     pub healthy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -98,8 +100,24 @@ pub struct RuntimeHealth(Arc<RwLock<BTreeMap<String, RoleHealth>>>);
 
 impl RuntimeHealth {
     pub fn set_role(&self, r: impl Into<String>, active: bool, healthy: bool) {
+        self.set_role_with_note(r, active, healthy, None);
+    }
+    pub fn set_role_with_note(
+        &self,
+        r: impl Into<String>,
+        active: bool,
+        healthy: bool,
+        note: Option<String>,
+    ) {
         let mut g = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        g.insert(r.into(), RoleHealth { active, healthy });
+        g.insert(
+            r.into(),
+            RoleHealth {
+                active,
+                healthy,
+                note,
+            },
+        );
     }
     pub fn snapshot(&self) -> BTreeMap<String, RoleHealth> {
         self.0
@@ -329,6 +347,16 @@ pub struct PlatformServerHandle {
 impl PlatformServerHandle {
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+    pub fn trigger_shutdown(&self) {
+        self.cancel.cancel();
+    }
+    pub async fn wait(&mut self) -> Result<(), String> {
+        match (&mut self.join).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(e) => Err(format!("http task failed: {e}")),
+        }
     }
     pub async fn shutdown(self) {
         self.cancel.cancel();

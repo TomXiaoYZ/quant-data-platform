@@ -11,13 +11,14 @@ use qdp_catalog::{CatalogDbConfig, CatalogStore, ObjectStoreResolver, with_backe
 use qdp_core::TimestampUs;
 use qdp_lake::{SqlLakeCommitter, StreamWalCompactor, WriterRole};
 use qdp_query::{QueryEngine, QueryEngineConfig};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::task::JoinHandle;
+use tokio::task::{Id as TaskId, JoinSet};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -83,6 +84,8 @@ impl FromStr for Role {
 pub enum RuntimeError {
     #[error("invalid CLI: {0}")]
     InvalidCli(String),
+    #[error("role `{role}` failed: {detail}")]
+    RoleFailed { role: String, detail: String },
     #[error("catalog: {0}")]
     Catalog(#[from] qdp_catalog::CatalogError),
     #[error("query: {0}")]
@@ -211,7 +214,10 @@ impl NodeConfig {
         let mut it = args.into_iter().map(|s| s.as_ref().to_owned()).skip(1);
         while let Some(arg) = it.next() {
             if matches!(arg.as_str(), "--version" | "-V" | "--help" | "-h") {
-                let msg = format!("qdp {} --roles <roles|all>", env!("CARGO_PKG_VERSION"));
+                let v = env!("CARGO_PKG_VERSION");
+                let msg = format!(
+                    "qdp {v} --roles <serve,query,ingest,etl,maintainer|all> (etl: standby batch listener)"
+                );
                 return Ok(CliAction::PrintAndExit(msg));
             }
             let (fl, val) = match arg.split_once('=') {
@@ -260,7 +266,8 @@ pub struct QdpRuntime {
     cancel: CancellationToken,
     http: Option<PlatformServerHandle>,
     flight: Option<FlightServerHandle>,
-    bg: Vec<JoinHandle<()>>,
+    bg: JoinSet<(String, Result<(), String>)>,
+    bg_roles: HashMap<TaskId, String>,
 }
 
 impl QdpRuntime {
@@ -285,12 +292,13 @@ impl QdpRuntime {
             None
         };
         std::fs::create_dir_all(&cfg.spill_dir)?;
-        let store =
-            CatalogStore::from_pool(CatalogDbConfig::new(&cfg.catalog_url).connect().await?);
+        let pool = CatalogDbConfig::new(&cfg.catalog_url).connect().await?;
+        let store = CatalogStore::from_pool(pool);
         store.run_migrations().await?;
         let (res, health) = (ObjectStoreResolver::new(), RuntimeHealth::default());
         for r in &cfg.roles {
-            health.set_role(r.as_str(), true, true);
+            let note = (*r == Role::Etl).then(|| "standby: awaiting batch job scheduler".into());
+            health.set_role_with_note(r.as_str(), true, true, note);
         }
         let gateway = if let Some((sk, mk)) = keys {
             let eng = QueryEngine::try_new(
@@ -337,7 +345,17 @@ impl QdpRuntime {
                 }
             }
         }
-        let mut bg = Vec::new();
+        let mut rt = Self {
+            roles: cfg.roles.clone(),
+            store,
+            gateway,
+            health,
+            cancel,
+            http,
+            flight,
+            bg: JoinSet::new(),
+            bg_roles: HashMap::new(),
+        };
         for (role, wr) in [
             (Role::Ingest, WriterRole::Ingest),
             (Role::Maintainer, WriterRole::Maintainer),
@@ -346,43 +364,53 @@ impl QdpRuntime {
                 continue;
             }
             let (st, cat, wh) = (
-                store.clone(),
+                rt.store.clone(),
                 cfg.catalog_name.clone(),
                 cfg.warehouse.clone(),
             );
-            let (iv, hl, cx) = (cfg.maintainer_interval, health.clone(), cancel.clone());
-            bg.push(tokio::spawn(async move {
-                let comp = StreamWalCompactor::new(SqlLakeCommitter::from_pool(st.pool().clone(), &cat, &wh), wr);
+            let (iv, hl, cx) = (
+                cfg.maintainer_interval,
+                rt.health.clone(),
+                rt.cancel.clone(),
+            );
+            rt.spawn_supervised_task(role.as_str(), async move {
+                let lake = SqlLakeCommitter::from_pool(st.pool().clone(), &cat, &wh);
+                let comp = StreamWalCompactor::new(lake, wr);
                 let mut tick = tokio::time::interval(iv);
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let _ = tick.tick().await;
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 let q = "SELECT DISTINCT s.table_fqn FROM stream_wal_segments s JOIN catalog_table_owners o ON (o.table_fqn = s.table_fqn OR o.table_fqn = $1 || '.' || s.table_fqn OR s.table_fqn = $1 || '.' || o.table_fqn) WHERE s.status='ACTIVE' AND o.table_owner=$2";
                 loop {
                     tokio::select! {
-                        () = cx.cancelled() => break,
+                        () = cx.cancelled() => return Ok(()),
                         _ = tick.tick() => {
-                            let rows: Result<Vec<(String,)>, sqlx::Error> = with_backend!(&st, |p| { sqlx::query_as(q).bind(&cat).bind(wr.as_str()).fetch_all(p).await });
+                            let rows: Result<Vec<(String,)>, sqlx::Error> = with_backend!(&st, |p| {
+                                sqlx::query_as(q).bind(&cat).bind(wr.as_str()).fetch_all(p).await
+                            });
                             let mut ok = rows.is_ok();
                             if let Ok(tbls) = rows {
                                 let now = TimestampUs::from_datetime_utc(Utc::now()).0;
-                                for (fqn,) in tbls { ok &= comp.compact_once(&fqn, now).await.is_ok(); }
+                                for (fqn,) in tbls {
+                                    ok &= comp.compact_once(&fqn, now).await.is_ok();
+                                }
                             }
                             hl.set_role(role.as_str(), true, ok);
                         }
                     }
                 }
-            }));
+            });
         }
-        Ok(Self {
-            roles: cfg.roles,
-            store,
-            gateway,
-            health,
-            cancel,
-            http,
-            flight,
-            bg,
-        })
+        Ok(rt)
+    }
+
+    /// Registers a role-scoped background task under unified runtime supervision.
+    pub fn spawn_supervised_task<F>(&mut self, role: impl Into<String>, fut: F)
+    where
+        F: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        let name = role.into();
+        let name_inner = name.clone();
+        let handle = self.bg.spawn(async move { (name_inner, fut.await) });
+        self.bg_roles.insert(handle.id(), name);
     }
 
     pub fn http_addr(&self) -> Option<SocketAddr> {
@@ -397,20 +425,95 @@ impl QdpRuntime {
     pub fn flight_grpc_uri(&self) -> Option<String> {
         self.flight.as_ref().map(FlightServerHandle::grpc_uri)
     }
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
 
-    pub async fn shutdown(self) {
+    /// Supervises HTTP, Flight SQL, and all background role tasks until `shutdown_sig`
+    /// completes cleanly or any active role exits unexpectedly/panics (degrading `/readyz`,
+    /// cancelling and draining all sibling tasks, and returning `Err(RuntimeError::RoleFailed)`).
+    pub async fn run_until_shutdown<F>(mut self, shutdown_sig: F) -> Result<(), RuntimeError>
+    where
+        F: Future<Output = ()>,
+    {
+        tokio::pin!(shutdown_sig);
+        let failure: Option<(String, String)> = tokio::select! {
+            () = &mut shutdown_sig => None,
+            res = async {
+                match self.http.as_mut() {
+                    Some(h) => h.wait().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                self.http = None;
+                match res {
+                    Ok(()) if self.cancel.is_cancelled() => None,
+                    Ok(()) => Some(("serve".into(), "exited unexpectedly".into())),
+                    Err(msg) => Some(("serve".into(), msg)),
+                }
+            }
+            res = async {
+                match self.flight.as_mut() {
+                    Some(f) => f.wait().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                self.flight = None;
+                match res {
+                    Ok(()) if self.cancel.is_cancelled() => None,
+                    Ok(()) => Some(("query".into(), "exited unexpectedly".into())),
+                    Err(msg) => Some(("query".into(), msg)),
+                }
+            }
+            Some(res) = self.bg.join_next() => {
+                match res {
+                    Ok((_, Ok(()))) if self.cancel.is_cancelled() => None,
+                    Ok((role, Ok(()))) => Some((role, "exited unexpectedly".into())),
+                    Ok((role, Err(detail))) => Some((role, detail)),
+                    Err(je) => {
+                        let role = self
+                            .bg_roles
+                            .remove(&je.id())
+                            .unwrap_or_else(|| "background".into());
+                        Some((role, format!("task panicked or aborted: {je}")))
+                    }
+                }
+            }
+        };
+        if let Some((ref role, _)) = failure {
+            self.health.set_role(role.clone(), true, false);
+        }
+        self.drain(failure.as_ref().map(|(r, _)| r.as_str())).await;
+        match failure {
+            Some((role, detail)) => Err(RuntimeError::RoleFailed { role, detail }),
+            None => Ok(()),
+        }
+    }
+
+    pub async fn shutdown(mut self) {
+        self.drain(None).await;
+    }
+
+    async fn drain(&mut self, failed_role: Option<&str>) {
         self.cancel.cancel();
-        if let Some(h) = self.http {
+        if let Some(f) = &mut self.flight {
+            f.trigger_shutdown();
+        }
+        if let Some(h) = self.http.take() {
             h.shutdown().await;
         }
-        if let Some(f) = self.flight {
+        if let Some(f) = self.flight.take() {
             f.shutdown().await;
         }
-        for h in self.bg {
-            let _ = h.await;
-        }
+        while self.bg.join_next().await.is_some() {}
         for r in &self.roles {
-            self.health.set_role(r.as_str(), false, true);
+            let healthy = failed_role != Some(r.as_str());
+            self.health.set_role(r.as_str(), false, healthy);
+        }
+        if let Some(fr) = failed_role
+            && !self.roles.iter().any(|r| r.as_str() == fr)
+        {
+            self.health.set_role(fr, false, false);
         }
         self.store.close().await;
     }

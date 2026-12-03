@@ -3,7 +3,7 @@
 use arrow::array::{Float64Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use arrow_flight::sql::client::FlightSqlServiceClient;
 use futures::TryStreamExt;
-use qdp::{CliAction, NodeConfig, QdpRuntime, Role};
+use qdp::{CliAction, NodeConfig, QdpRuntime, Role, RuntimeError};
 use qdp_catalog::iceberg::spec::{
     NestedField, PrimitiveType, Schema as IceSchema, SortOrder, Type,
 };
@@ -361,4 +361,89 @@ async fn qdp_roles_compose_independent_and_combined_runtimes_with_zero_apps_deps
     run_role_suite(&pg_db_url, &pg_tmp).await;
     admin.execute_sql(&drop_sql).await.expect("drop db");
     admin.close().await;
+}
+
+#[tokio::test]
+async fn supervised_runtime_propagates_role_panic_degrades_health_and_drains_cleanly() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let tmp = TempDir::new().expect("tmp");
+    let url = format!("sqlite://{}?mode=rwc", tmp.path().join("sup.db").display());
+    let wh = format!("file://{}/wh", tmp.path().display());
+    let spill = tmp.path().join("spill");
+    let http = Client::new();
+
+    // 1. Role panic triggers health degradation, global cancellation, sibling drain, and Err
+    let mut cfg = NodeConfig::for_roles(
+        Role::parse_list("serve,query,etl,maintainer").expect("roles"),
+        &url,
+        &wh,
+        &spill,
+    );
+    cfg.http_bind = ([127, 0, 0, 1], 0).into();
+    cfg.flight_bind = ([127, 0, 0, 1], 0).into();
+    cfg.signing_key_bytes = Some([0x11; 32]);
+    cfg.ticket_mac_key = Some([0x42; 32]);
+    let mut rt = QdpRuntime::start(cfg.clone(), Vec::new(), CancellationToken::new())
+        .await
+        .expect("start");
+    let base = rt.http_base_url().expect("url");
+    let rz: Value = http
+        .get(format!("{base}/readyz"))
+        .send()
+        .await
+        .expect("rz")
+        .json()
+        .await
+        .expect("j");
+    assert_eq!(rz["status"], "ready");
+    assert_eq!(
+        rz["roles"]["etl"]["note"],
+        "standby: awaiting batch job scheduler"
+    );
+
+    // Live /readyz degrades immediately to 503 when a role is marked unhealthy
+    rt.health.set_role("maintainer", true, false);
+    assert_eq!(
+        http.get(format!("{base}/readyz"))
+            .send()
+            .await
+            .expect("rz503")
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    rt.health.set_role("maintainer", true, true);
+
+    let health = rt.health.clone();
+    let cancel = rt.cancel_token();
+    let drained = Arc::new(AtomicBool::new(false));
+    let (drained_c, cancel_c) = (drained.clone(), cancel.clone());
+    rt.spawn_supervised_task("ingest", async move {
+        cancel_c.cancelled().await;
+        drained_c.store(true, Ordering::SeqCst);
+        Ok(())
+    });
+    rt.spawn_supervised_task("maintainer", async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        panic!("injected maintainer crash");
+    });
+
+    let err = rt
+        .run_until_shutdown(std::future::pending())
+        .await
+        .expect_err("must return RoleFailed on task panic");
+    assert!(
+        matches!(err, RuntimeError::RoleFailed { ref role, .. } if role == "maintainer"),
+        "unexpected error: {err}"
+    );
+    assert!(cancel.is_cancelled(), "global cancel must be triggered");
+    assert!(drained.load(Ordering::SeqCst), "sibling task must drain");
+    assert!(!health.snapshot()["maintainer"].healthy);
+
+    // 2. Clean external shutdown signal returns Ok(())
+    let rt2 = QdpRuntime::start(cfg, Vec::new(), CancellationToken::new())
+        .await
+        .expect("start2");
+    rt2.run_until_shutdown(async { tokio::time::sleep(Duration::from_millis(20)).await })
+        .await
+        .expect("clean shutdown");
 }

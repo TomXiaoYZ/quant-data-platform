@@ -45,10 +45,9 @@ pub(crate) async fn metrics_handler(State(st): State<PlatformState>) -> Result<R
         }
         gaps += g;
     }
-    let wal_q = "SELECT COUNT(*), CAST(COALESCE(SUM(byte_size),0) AS BIGINT) FROM stream_wal_segments WHERE status='ACTIVE'";
-    let wal: Vec<(i64, i64)> = sql_all!(&st.store, wal_q);
-    let (wal_segs, wal_bytes) = wal.first().copied().unwrap_or((0, 0));
     let vis_wal = query_wal_backlog(&st, &owners, false, None).await?;
+    let wal_segs: i64 = vis_wal.iter().map(|w| w.active_segments).sum();
+    let wal_bytes: i64 = vis_wal.iter().map(|w| w.active_bytes).sum();
 
     let (mut open_c, mut met_c, mut snaps) = (0i64, 0i64, Vec::new());
     for (ns, name, loc) in load_table_rows(&st).await? {
@@ -69,12 +68,13 @@ pub(crate) async fn metrics_handler(State(st): State<PlatformState>) -> Result<R
     let cm: Vec<(String, i64, i64, i64)> = sql_all!(&st.store, cm_q);
     let (mut commits, mut att, mut conf, mut t_cm) = (0i64, 0i64, 0i64, Vec::new());
     for (fqn, c, a, x) in cm {
+        if !PlatformState::is_visible(st.owner_fqn(&owners, &fqn), false) {
+            continue;
+        }
         commits += c;
         att += a;
         conf += x;
-        if PlatformState::is_visible(st.owner_fqn(&owners, &fqn), false) {
-            t_cm.push((fqn, c));
-        }
+        t_cm.push((fqn, c));
     }
 
     let qm = st.gateway.query_engine().metrics_snapshot();

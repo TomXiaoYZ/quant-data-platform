@@ -13,7 +13,7 @@ use qdp_catalog::{
 use qdp_core::TimestampUs;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 use uuid::Uuid;
 
@@ -271,27 +271,82 @@ pub(crate) async fn query_lineage(st: &PlatformState, auth: bool, q: &Qp) -> R<V
             if dir != k && dir != "both" {
                 continue;
             }
-            let tr = st
-                .store
-                .trace_lineage(ws, &start, d, depth, max_n)
-                .await
-                .map_err(E::internal)?;
-            let mut hops = Vec::new();
-            for h in tr.hops {
-                if h.node.kind == "table"
-                    && !PlatformState::is_visible(st.owner_fqn(&owners, &h.node.id), auth)
-                {
-                    continue;
-                }
-                hops.push(json!({ "kind": h.node.kind, "id": h.node.id, "depth": h.depth }));
-            }
-            obj.insert(
-                k.into(),
-                json!({ "hops": hops, "truncated": tr.truncated, "round_trips": tr.round_trips }),
-            );
+            let v = trace_visible_lineage(st, ws, &start, d, depth, max_n, &owners, auth).await?;
+            obj.insert(k.into(), v);
         }
     }
     Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn trace_visible_lineage(
+    st: &PlatformState,
+    ws: Uuid,
+    start: &LineageNode,
+    dir: LineageDirection,
+    max_depth: i32,
+    max_nodes: usize,
+    owners: &HashMap<String, TableOwner>,
+    auth: bool,
+) -> R<Value> {
+    let (near, far) = match dir {
+        LineageDirection::Upstream => ("dst", "src"),
+        LineageDirection::Downstream => ("src", "dst"),
+    };
+    let mut visited = HashSet::from([(start.kind.clone(), start.id.clone())]);
+    let mut frontier = vec![(start.kind.clone(), start.id.clone())];
+    let (mut hops, mut truncated, mut round_trips) = (Vec::new(), false, 0usize);
+    for depth in 1..=max_depth {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut raw_rows: Vec<(String, String)> = Vec::new();
+        for chunk in frontier.chunks(400) {
+            let pairs: Vec<String> = (0..chunk.len())
+                .map(|i| format!("(${}, ${})", 2 * i + 2, 2 * i + 3))
+                .collect();
+            let sql = format!(
+                "SELECT {far}_kind, {far}_id FROM lineage_edges WHERE workspace_id = $1 AND ({near}_kind, {near}_id) IN ({})",
+                pairs.join(", ")
+            );
+            let mut batch: Vec<(String, String)> = with_backend!(&st.store, |pool, c| {
+                let mut q = sqlx::query_as(&sql).bind(c::uid(ws));
+                for (nk, nid) in chunk {
+                    q = q.bind(nk).bind(nid);
+                }
+                q.fetch_all(pool).await.map_err(E::internal)?
+            });
+            raw_rows.append(&mut batch);
+        }
+        round_trips += 1;
+        let room = max_nodes - hops.len();
+        let mut layer = Vec::new();
+        for (nk, nid) in raw_rows {
+            if nk == "table" && !PlatformState::is_visible(st.owner_fqn(owners, &nid), auth) {
+                continue;
+            }
+            if visited.insert((nk.clone(), nid.clone())) {
+                layer.push((nk, nid));
+            }
+        }
+        if room == 0 {
+            truncated = !layer.is_empty();
+            break;
+        }
+        layer.sort();
+        if layer.len() > room {
+            truncated = true;
+            layer.truncate(room);
+        }
+        for (nk, nid) in &layer {
+            hops.push(json!({ "kind": nk, "id": nid, "depth": depth }));
+        }
+        if truncated {
+            break;
+        }
+        frontier = layer;
+    }
+    Ok(json!({ "hops": hops, "truncated": truncated, "round_trips": round_trips }))
 }
 
 pub(crate) async fn query_streams(st: &PlatformState, auth: bool, q: &Qp) -> R<Value> {
