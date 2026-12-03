@@ -44,7 +44,7 @@ fn schema() -> Arc<Schema> {
 /// made available 30 minutes after the original bar.
 fn plan() -> Vec<Row> {
     let mut out = Vec::new();
-    for seq in 1..=N + 2 {
+    for seq in 1..=N + 6 {
         let m = seq - 1;
         for (sym, px) in [("AAA", 100.0), ("BBB", 500.0)] {
             out.push((
@@ -261,8 +261,8 @@ async fn run(cat: CatalogStore, tmp: &tempfile::TempDir) {
         assert_eq!(upto, N);
         check(&rows, &expected(N, as_of), &format!("as-of {as_of}"));
     }
-    for seq in [N + 1, N + 2] {
-        put_segment(&cat, &base, seq).await; // hot tail on top of a fully folded snapshot
+    for seq in N + 1..=N + 6 {
+        put_segment(&cat, &base, seq).await; // hot tail (seq=54 revises cold minute 47 at +78m)
     }
     let (_, hw, rows) = read(
         &cat,
@@ -274,8 +274,46 @@ async fn run(cat: CatalogStore, tmp: &tempfile::TempDir) {
     assert_eq!(hw, N);
     check(
         &rows,
-        &expected(N + 2, i64::MAX),
+        &expected(N + 6, i64::MAX),
         "hot tail on a fully folded snapshot",
+    );
+    // Symmetric (> / >=) and monotone Cast / TryCast PIT forms across the cold/hot revision boundary
+    // (cold minute 47 rev=0 at +48m vs hot seq=54 rev=1 at +78m) must all return rev=0.
+    let pit = T0 + 60 * MIN;
+    let pit_want = expected(N + 6, pit);
+    for (tag, f) in [
+        (
+            "mirrored >=",
+            format!("WHERE to_timestamp_micros({pit}) >= available_at_us"),
+        ),
+        (
+            "mirrored >",
+            format!("WHERE to_timestamp_micros({}) > available_at_us", pit + 1),
+        ),
+        (
+            "cast <=",
+            format!("WHERE CAST(available_at_us AS BIGINT) <= {pit}"),
+        ),
+        (
+            "try_cast >=",
+            format!("WHERE {pit} >= TRY_CAST(available_at_us AS BIGINT)"),
+        ),
+    ] {
+        let (_, _, rows) = read(&cat, &lake, &eng, &f).await;
+        check(&rows, &pit_want, tag);
+    }
+    // Impure PK expression (divide-by-zero on rows past as-of) must not be pushed before PIT filter.
+    let safe_cutoff = T0 + 20 * MIN;
+    let probe = format!(
+        "WHERE to_timestamp_micros({safe_cutoff}) >= available_at_us AND \
+         CAST(1 AS BIGINT) / CASE WHEN event_time_us > to_timestamp_micros({safe_cutoff}) \
+         THEN CAST(0 AS BIGINT) ELSE CAST(1 AS BIGINT) END = 1"
+    );
+    let (_, _, rows) = read(&cat, &lake, &eng, &probe).await;
+    check(
+        &rows,
+        &expected(N + 6, safe_cutoff),
+        "impure PK not pushed below PIT",
     );
     cat.close().await;
 }

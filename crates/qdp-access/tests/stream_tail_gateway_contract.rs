@@ -192,16 +192,32 @@ async fn run(cat: CatalogStore, tmp: &tempfile::TempDir) {
         Some(&meta.current_snapshot_id())
     );
 
-    // An earlier SQL availability bound also applies before the revision dedup under the clip.
-    let early_sql = format!(
-        "{sql} WHERE available_at_us <= to_timestamp_micros({})",
-        T0 + 10 * MIN
-    );
-    let (_, got) = rows(&gw, &req, &early_sql).await;
-    assert_eq!(
-        got,
-        [0, 1, 2, 3, 6, 7].map(|m| (m, 0)).to_vec(),
-        "as-of minute 10"
+    // Earlier SQL availability bounds (canonical, mirrored > / >=, and monotone Cast / TryCast)
+    // all apply before revision dedup under the clip so cold minute 2 does not vanish.
+    let t10 = T0 + 10 * MIN;
+    let pit_variants = [
+        format!("{sql} WHERE available_at_us <= to_timestamp_micros({t10})"),
+        format!("{sql} WHERE to_timestamp_micros({t10}) >= available_at_us"),
+        format!(
+            "{sql} WHERE to_timestamp_micros({}) > available_at_us",
+            t10 + 1
+        ),
+        format!("{sql} WHERE CAST(available_at_us AS BIGINT) <= {t10}"),
+        format!("{sql} WHERE {t10} >= TRY_CAST(available_at_us AS BIGINT)"),
+    ];
+    for q in &pit_variants {
+        let (_, got) = rows(&gw, &req, q).await;
+        assert_eq!(got, [0, 1, 2, 3, 6, 7].map(|m| (m, 0)).to_vec(), "PIT {q}");
+    }
+
+    // plan_scan_tasks fails closed on stream tables instead of silently skipping the WAL tail.
+    let err = gw
+        .plan_scan_tasks(&req, FQN, None)
+        .await
+        .expect_err("stream table must reject plan_scan_tasks");
+    assert!(
+        matches!(err, qdp_access::AccessError::InvalidArgument(ref m) if m.contains("stream table")),
+        "unexpected error: {err:?}"
     );
 
     // Divide-by-zero probe: any row past the cutoff reaching the projection would raise an error.
@@ -246,6 +262,34 @@ async fn run(cat: CatalogStore, tmp: &tempfile::TempDir) {
         "holdout rows intercepted"
     );
     assert_eq!(rcpt.claim.effective_cutoff_us, Some(HOLDOUT));
+
+    // A single hot WAL segment straddling HOLDOUT (early(4) visible, early(10) in holdout) must
+    // still block a PK divide-by-zero side-channel probe via ClipBarrierExec.
+    let straddle = put(&cat, &wal, 6, &[early(4), early(10)]).await;
+    let pk_probe = format!(
+        "{sql} WHERE CAST(1 AS BIGINT) / CASE WHEN event_time_us > to_timestamp_micros({HOLDOUT}) \
+         THEN CAST(0 AS BIGINT) ELSE CAST(1 AS BIGINT) END = 1"
+    );
+    let (rcpt, got) = rows(&gw, &req, &pk_probe).await;
+    assert_eq!(
+        got,
+        [0, 1, 2, 3, 4].map(|m| (m, 0)).to_vec(),
+        "PK divide-by-zero probe must not see holdout row in straddling WAL segment"
+    );
+    let files: BTreeSet<String> = cold_a
+        .iter()
+        .map(|p| entry(p))
+        .chain([entry(&straddle.uri)])
+        .collect();
+    let straddle_digest = sha256_hex(
+        canonical_json_string(&serde_json::to_value(&files).expect("v"))
+            .expect("c")
+            .as_bytes(),
+    );
+    assert_eq!(
+        rcpt.claim.files_digest, straddle_digest,
+        "receipt binds straddling WAL segment 1:1 with scanned files"
+    );
     cat.close().await;
 }
 

@@ -989,6 +989,7 @@ fn cmp_sv(a: &SV, b: &SV) -> Option<Ordering> {
 mod stream_tail {
     use crate::{IcebergTableProvider, QueryEngine, QueryError, SnapshotSelector};
     use arrow::datatypes::SchemaRef;
+    use arrow::datatypes::{DataType as DT, TimeUnit};
     use async_trait::async_trait;
     use datafusion::catalog::streaming::StreamingTable;
     use datafusion::catalog::{Session, TableProvider};
@@ -1000,7 +1001,8 @@ mod stream_tail {
     use datafusion::functions_window::expr_fn::row_number;
     use datafusion::logical_expr::utils::split_conjunction_owned;
     use datafusion::logical_expr::{
-        BinaryExpr, Expr, ExprFunctionExt, Operator as Op, TableProviderFilterPushDown, and,
+        BinaryExpr, Cast, Expr, ExprFunctionExt, Operator as Op, TableProviderFilterPushDown,
+        TryCast, and,
     };
     use datafusion::physical_plan::ExecutionPlan;
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -1085,30 +1087,63 @@ mod stream_tail {
             out.extend(self.hot(&safe).map(|s| (s.uri.clone(), s.byte_size as u64)));
             Ok(out)
         }
-        /// Conjuncts that may run before dedup without changing its result: predicates over primary-key
-        /// columns only, and upper bounds (`<`, `<=`, `IS NOT NULL`) on the availability column (as-of).
+        /// Conjuncts that may run before dedup without changing its result: as-of upper bounds on
+        /// the availability column (rewritten canonically, see [`Self::pit_filters`]) and primary-key
+        /// predicates built only from columns, literals, comparisons, `IN`, `BETWEEN`, `IS [NOT]
+        /// NULL`, `AND` and `OR` (no arithmetic, casts or function calls that could fail per row).
         fn safe_filters(&self, filters: &[Expr]) -> Vec<Expr> {
-            let (pk, av) = (&self.spec.primary_key, &self.spec.available_at_col);
+            let pk = &self.spec.primary_key;
             let parts = filters.iter().cloned().flat_map(split_conjunction_owned);
             parts
-                .filter(|e| {
+                .filter_map(|e| {
                     let refs = e.column_refs();
-                    if refs.iter().all(|c| pk.contains(&c.name)) {
-                        return true;
-                    }
-                    let only_av = refs.len() == 1 && refs.iter().all(|c| &c.name == av);
-                    only_av
-                        && match e {
-                            Expr::IsNotNull(_) => true,
-                            Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
-                                matches!(op, Op::Lt | Op::LtEq)
-                                    && matches!(**left, Expr::Column(_))
-                                    && matches!(**right, Expr::Literal(..))
-                            }
-                            _ => false,
-                        }
+                    let pure_pk =
+                        !refs.is_empty() && refs.iter().all(|c| pk.contains(&c.name)) && pure(&e);
+                    self.pit_bound(&e).or(pure_pk.then_some(e))
                 })
                 .collect()
+        }
+        /// The availability upper bounds among `filters`, rewritten as `available_at <= literal`:
+        /// `col < | <= lit`, the mirrored `lit > | >= col`, monotone `CAST` / `TRY_CAST` between
+        /// timestamps and `BIGINT` on either side, plus `col IS NOT NULL`. Nothing else is returned,
+        /// so a gateway can run exactly these below its clip barrier.
+        pub fn pit_filters(&self, filters: &[Expr]) -> Vec<Expr> {
+            let parts = filters
+                .iter()
+                .flat_map(|f| split_conjunction_owned(f.clone()));
+            parts.filter_map(|e| self.pit_bound(&e)).collect()
+        }
+        fn pit_bound(&self, e: &Expr) -> Option<Expr> {
+            let av = &self.spec.available_at_col;
+            let column = Expr::Column(Column::from_name(av));
+            if let Expr::IsNotNull(x) = e
+                && matches!(unwrap_monotone(x), Expr::Column(c) if &c.name == av)
+            {
+                return Some(column.is_not_null());
+            }
+            let (op, x) = match e {
+                Expr::Between(b)
+                    if !b.negated
+                        && matches!(unwrap_monotone(&b.expr), Expr::Column(c) if &c.name == av) =>
+                {
+                    (Op::LtEq, us_of(super::lit_of(&b.high)?)?)
+                }
+                _ => match col_cmp(e)? {
+                    (c, op @ (Op::LtEq | Op::Lt), x) if c == av => (op, x),
+                    _ => return None,
+                },
+            };
+            let ty = self.schema().field_with_name(av).ok()?.data_type().clone();
+            let v = match ty {
+                DT::Timestamp(TimeUnit::Microsecond, tz) => SV::TimestampMicrosecond(Some(x), tz),
+                DT::Int64 => SV::Int64(Some(x)),
+                _ => return None,
+            };
+            Some(if op == Op::Lt {
+                column.lt(lit(v))
+            } else {
+                column.lt_eq(lit(v))
+            })
         }
         /// Segments whose recorded event-time / availability bounds may satisfy `safe`.
         fn hot<'a>(&'a self, safe: &'a [Expr]) -> impl Iterator<Item = &'a WalSegment> + 'a {
@@ -1117,19 +1152,12 @@ mod stream_tail {
                 .filter(move |s| safe.iter().all(|e| self.seg_may_match(s, e)))
         }
         fn seg_may_match(&self, s: &WalSegment, e: &Expr) -> bool {
-            let Expr::BinaryExpr(BinaryExpr { left, op, right }) = e else {
+            let Some((c, op, x)) = col_cmp(e) else {
                 return true;
             };
-            let (Expr::Column(c), Expr::Literal(v, _)) = (&**left, &**right) else {
-                return true;
-            };
-            let x = match v {
-                SV::TimestampMicrosecond(Some(x), _) | SV::Int64(Some(x)) => *x,
-                _ => return true,
-            };
-            let (lo, hi) = if c.name == self.spec.event_time_col {
+            let (lo, hi) = if c == self.spec.event_time_col {
                 s.event_time_us
-            } else if c.name == self.spec.available_at_col {
+            } else if c == self.spec.available_at_col {
                 s.available_at_us
             } else {
                 return true;
@@ -1143,6 +1171,61 @@ mod stream_tail {
                 _ => true,
             }
         }
+    }
+
+    /// Comparison trees over columns and literals only: they cannot raise per-row errors.
+    fn pure(e: &Expr) -> bool {
+        match e {
+            Expr::Column(_) | Expr::Literal(..) => true,
+            Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+                use Op::*;
+                matches!(op, Eq | NotEq | Lt | LtEq | Gt | GtEq | And | Or)
+                    && pure(left)
+                    && pure(right)
+            }
+            Expr::InList(i) => pure(&i.expr) && i.list.iter().all(pure),
+            Expr::Between(b) => pure(&b.expr) && pure(&b.low) && pure(&b.high),
+            Expr::IsNull(x) | Expr::IsNotNull(x) => pure(x),
+            _ => false,
+        }
+    }
+    /// Strips order-preserving casts between microsecond timestamps and `BIGINT`.
+    fn unwrap_monotone(e: &Expr) -> &Expr {
+        match e {
+            Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field })
+                if matches!(
+                    field.data_type(),
+                    DT::Int64 | DT::Timestamp(TimeUnit::Microsecond, _)
+                ) =>
+            {
+                unwrap_monotone(expr)
+            }
+            _ => e,
+        }
+    }
+    fn us_of(v: SV) -> Option<i64> {
+        match v {
+            SV::TimestampMicrosecond(Some(x), _) | SV::Int64(Some(x)) => Some(x),
+            SV::TimestampMillisecond(Some(x), _) => x.checked_mul(1_000),
+            SV::TimestampSecond(Some(x), _) => x.checked_mul(1_000_000),
+            _ => None,
+        }
+    }
+    /// `column op x` with `x` in microseconds; `literal op column` is mirrored.
+    fn col_cmp(e: &Expr) -> Option<(&str, Op, i64)> {
+        let Expr::BinaryExpr(BinaryExpr { left, op, right }) = e else {
+            return None;
+        };
+        let (c, v, op) = if let (Expr::Column(c), Some(v)) =
+            (unwrap_monotone(left), super::lit_of(right))
+        {
+            (c, v, *op)
+        } else if let (Some(v), Expr::Column(c)) = (super::lit_of(left), unwrap_monotone(right)) {
+            (c, v, op.swap()?)
+        } else {
+            return None;
+        };
+        Some((c.name.as_str(), op, us_of(v)?))
     }
 
     #[async_trait]
