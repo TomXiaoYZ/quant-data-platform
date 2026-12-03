@@ -94,18 +94,17 @@ impl StreamVenueConnector for HttpWsVenueConnector {
         let url = with_stream_query(self.ws_base.clone(), k);
         let timeout = self.caps.heartbeat_timeout.max(Duration::from_secs(1));
         let connect = tokio::time::timeout(timeout, tokio_tungstenite::connect_async(url.as_str()));
-        let (ws, _) = tokio::select! {
+        let (mut ws, _) = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(ce("ws connect cancelled")),
             res = connect => res.map_err(|_| ce("ws handshake timeout"))?.map_err(ce)?,
         };
-        let (_, mut read) = ws.split();
         let (tx, rx) = mpsc::channel(1024);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     () = cancel.cancelled() => break,
-                    frame = read.next() => if let Some(ev) = frame_to_ev(frame) {
+                    frame = ws.next() => if let Some(ev) = frame_to_ev(frame) {
                         let done = matches!(ev, WsStreamEvent::Disconnected { .. });
                         if tx.send(ev).await.is_err() || done { break; }
                     }
@@ -155,7 +154,10 @@ fn frame_to_ev(frame: Option<Result<Message, WsErr>>) -> Option<WsStreamEvent> {
     match frame {
         Some(Ok(Message::Text(t))) => Some(parse(t.as_bytes())),
         Some(Ok(Message::Binary(b))) => Some(parse(&b)),
-        Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => None,
+        Some(Ok(Message::Ping(_) | Message::Pong(_))) => Some(WsStreamEvent::Heartbeat {
+            at_us: TimestampUs::from_datetime_utc(chrono::Utc::now()).0,
+        }),
+        Some(Ok(Message::Frame(_))) => None,
         Some(Ok(Message::Close(f))) => disc(
             f.map(|x| x.reason.to_string())
                 .filter(|s| !s.is_empty())

@@ -99,12 +99,14 @@ impl StreamWorker {
         let eff = eff_start(start, end, &caps);
         let upto = self.wm.load_watermark(k).await?.and_then(|w| w.sealed_upto);
         let (pages, raw) = self.fetch_pages(k, eff, end, &caps).await?;
+        let (now, fin_us) = (self.clock.now_us(), dur_us(caps.finality_lag));
         let mut dedup = BTreeMap::new();
-        for r in raw
-            .into_iter()
-            .filter(|b| b.is_closed && b.open_time_us >= eff.0)
-        {
-            let rec = r.validate_into_sealed(k, caps.price_domain, self.clock.now_us())?;
+        for r in raw.into_iter().filter(|b| {
+            b.is_closed
+                && b.open_time_us >= eff.0
+                && b.close_time_us.saturating_add(fin_us) <= now.0
+        }) {
+            let rec = r.validate_into_sealed(k, caps.price_domain, now)?;
             dedup.insert(rec.bar.open_time, rec);
         }
         let iv = k.interval.duration_us();
@@ -125,7 +127,7 @@ impl StreamWorker {
             });
         }
         let sealed_upto = self
-            .commit(k, &bars, HS::Healthy, self.clock.now_us(), 0, 0)
+            .commit(k, &bars, HS::Healthy, now, 0, 0)
             .await?
             .or(upto);
         let bars_sealed = bars.len() as u64;
@@ -405,7 +407,17 @@ impl<'a> StreamRunner<'a> {
             }
             WsStreamEvent::Bar(p) => {
                 self.w.bump(&self.k, |m| m.ws_messages_received += 1);
-                if !p.is_closed || self.upto.is_some_and(|u| p.close_time_us <= u.0) {
+                if !p.is_closed {
+                    return Ok(false);
+                }
+                if p.validate_into_sealed(&self.k, self.caps.price_domain, self.w.clock.now_us())
+                    .is_err()
+                {
+                    self.w.bump(&self.k, |m| m.ws_bad_packets += 1);
+                    self.degrade("invalid ws bar", 0).await?;
+                    return Ok(false);
+                }
+                if self.upto.is_some_and(|u| p.close_time_us <= u.0) {
                     return Ok(false);
                 }
                 let seq_gap = match (self.last_seq, p.seq) {

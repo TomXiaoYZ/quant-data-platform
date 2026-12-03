@@ -635,6 +635,23 @@ async fn dynamic_capability_backfill_exceeds_legacy_thirty_day_ceiling() {
         w1.backfill_range(&k_gap, Ts(T0), Ts(T0 + DAY_US)).await,
         Err(IngestError::WatermarkGap { .. })
     ));
+    let k_lag = StreamKey::new("mock", "BYBIT", "LAGUSDT", IntervalCode::M1);
+    ex.seed(&k_lag, bar("LAGUSDT", T0, MIN_US, 50.0, 10.0, None, true));
+    let w_lag = StreamWorker::new(
+        StreamWorkerConfig::default(),
+        ex.conn(VenueCapabilities::default()),
+        WatermarkStore::new(cat.clone()),
+        Arc::new(RecordingSink::default()),
+    )
+    .with_clock(Arc::new(AtomicClock::new(Ts(T0 + MIN_US + 1_000_000))));
+    assert_eq!(
+        w_lag
+            .backfill_range(&k_lag, Ts(T0), Ts(T0))
+            .await
+            .expect("lag")
+            .bars_sealed,
+        0
+    );
     cat.close().await;
 }
 
