@@ -116,6 +116,20 @@ async fn run_role_suite(catalog_url: &str, tmp: &TempDir) {
         "alice".into(),
         "tok-alice".into(),
     );
+    let (sk, mk) = (Some([0x11; 32]), Some([0x42; 32]));
+
+    // 0. Reject missing provisioned keys for serve/query
+    let bare = NodeConfig::for_roles(
+        Role::parse_list("serve").expect("r"),
+        catalog_url,
+        &wh,
+        &spill,
+    );
+    assert!(
+        QdpRuntime::start(bare, Vec::new(), CancellationToken::new())
+            .await
+            .is_err()
+    );
 
     // 1. Independent `serve` role
     let mut cfg1 = NodeConfig::for_roles(
@@ -125,6 +139,7 @@ async fn run_role_suite(catalog_url: &str, tmp: &TempDir) {
         &spill,
     );
     cfg1.http_bind = ([127, 0, 0, 1], 0).into();
+    (cfg1.signing_key_bytes, cfg1.ticket_mac_key) = (sk, mk);
     cfg1.basic_credentials.push(cred.clone());
     let rt1 = QdpRuntime::start(cfg1, Vec::new(), CancellationToken::new())
         .await
@@ -160,6 +175,7 @@ async fn run_role_suite(catalog_url: &str, tmp: &TempDir) {
         &spill,
     );
     cfg2.flight_bind = ([127, 0, 0, 1], 0).into();
+    (cfg2.signing_key_bytes, cfg2.ticket_mac_key) = (sk, mk);
     cfg2.basic_credentials.push(cred.clone());
     let rt2 = QdpRuntime::start(cfg2, Vec::new(), CancellationToken::new())
         .await
@@ -182,6 +198,7 @@ async fn run_role_suite(catalog_url: &str, tmp: &TempDir) {
     );
     cfg3.http_bind = ([127, 0, 0, 1], 0).into();
     cfg3.flight_bind = ([127, 0, 0, 1], 0).into();
+    (cfg3.signing_key_bytes, cfg3.ticket_mac_key) = (sk, mk);
     cfg3.basic_credentials.push(cred);
     let rt3 = QdpRuntime::start(cfg3, Vec::new(), CancellationToken::new())
         .await
@@ -277,12 +294,21 @@ async fn qdp_roles_compose_independent_and_combined_runtimes_with_zero_apps_deps
     assert!(NodeConfig::from_args_and_env(["qdp"], |_| None).is_err());
     assert!(NodeConfig::from_args_and_env(["qdp", "--roles", ""], |_| None).is_err());
     assert!(NodeConfig::from_args_and_env(["qdp", "--roles", "serve,bogus"], |_| None).is_err());
-    let all = match NodeConfig::from_args_and_env(["qdp", "--roles", "all"], |_| None).expect("all")
+    let all = match NodeConfig::from_args_and_env(["qdp", "--roles", "all"], |k| match k {
+        "QDP_SIGNING_KEY_HEX" => Some("11".repeat(32)),
+        "QDP_TICKET_MAC_KEY_HEX" => Some("42".repeat(32)),
+        "QDP_BASIC_CREDENTIALS" => Some("alice:pw:alice:tok".into()),
+        _ => None,
+    })
+    .expect("all")
     {
         CliAction::Run(c) => *c,
         CliAction::PrintAndExit(_) => panic!("expected Run"),
     };
     assert_eq!(all.roles.len(), Role::ALL.len());
+    assert_eq!(all.signing_key_bytes, Some([0x11; 32]));
+    assert_eq!(all.ticket_mac_key, Some([0x42; 32]));
+    assert_eq!(all.basic_credentials.len(), 1);
     let bad_bin = Command::new(env!("CARGO_BIN_EXE_qdp"))
         .args(["--roles", "unknown_role"])
         .output()

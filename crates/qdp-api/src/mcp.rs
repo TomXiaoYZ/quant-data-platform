@@ -250,24 +250,18 @@ async fn run_preview(
         Ok(r) => r,
         Err(e) => return Ok(tool_err(e.to_grpc_status().message())),
     };
-    let cols: Vec<String> = stream
-        .schema()
-        .fields()
-        .iter()
-        .map(|f| f.name().clone())
-        .collect();
+    let sc = stream.schema();
+    let cols: Vec<String> = sc.fields().iter().map(|f| f.name().clone()).collect();
     let (mut rows, mut trunc, opts) = (Vec::new(), false, FormatOptions::default());
     while let Some(res) = stream.try_next().await.transpose() {
         let b = match res {
             Ok(b) => b,
             Err(e) => return Ok(tool_err(AccessError::from_df(e).to_grpc_status().message())),
         };
-        let fmts: Result<Vec<_>, _> = b
-            .columns()
-            .iter()
-            .map(|c| ArrayFormatter::try_new(c.as_ref(), &opts))
-            .collect();
-        let fmts = fmts.map_err(|_| McpErr::Internal)?;
+        let mut fmts = Vec::with_capacity(cols.len());
+        for c in b.columns() {
+            fmts.push(ArrayFormatter::try_new(c.as_ref(), &opts).map_err(|_| McpErr::Internal)?);
+        }
         for r in 0..b.num_rows() {
             if rows.len() >= lim {
                 trunc = true;
@@ -275,12 +269,9 @@ async fn run_preview(
             }
             let mut obj = Map::with_capacity(cols.len());
             for (c, name) in cols.iter().enumerate() {
-                let v = if b.column(c).is_null(r) {
-                    Value::Null
-                } else {
-                    Value::String(fmts[c].value(r).to_string())
-                };
-                obj.insert(name.clone(), v);
+                let v =
+                    (!b.column(c).is_null(r)).then(|| Value::String(fmts[c].value(r).to_string()));
+                obj.insert(name.clone(), v.unwrap_or(Value::Null));
             }
             rows.push(Value::Object(obj));
         }
@@ -289,7 +280,6 @@ async fn run_preview(
         }
     }
     let rcpt = json!({ "ledger_seq": receipt.seq, "ledger_entry_sha256": receipt.ledger_entry_sha256, "effective_cutoff_us": receipt.claim.effective_cutoff_us, "holdout_unlocked": receipt.claim.holdout_unlocked, "files_digest": receipt.claim.files_digest, "table_fqns": receipt.claim.table_fqns, "signature_hex": receipt.signature_hex });
-    Ok(tool_ok(
-        json!({ "columns": cols, "row_count": rows.len(), "rows": rows, "truncated": trunc, "receipt": rcpt }),
-    ))
+    let out = json!({ "columns": cols, "row_count": rows.len(), "rows": rows, "truncated": trunc, "receipt": rcpt });
+    Ok(tool_ok(out))
 }

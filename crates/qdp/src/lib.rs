@@ -113,13 +113,38 @@ pub struct NodeConfig {
     pub holdout_cutoff_us: Option<i64>,
     pub default_workspace_id: Uuid,
     pub maintainer_interval: Duration,
-    pub signing_key_bytes: [u8; 32],
-    pub ticket_mac_key: [u8; 32],
+    pub signing_key_bytes: Option<[u8; 32]>,
+    pub ticket_mac_key: Option<[u8; 32]>,
     pub basic_credentials: Vec<(String, String, String, String)>,
 }
 
 fn bad(m: impl Into<String>) -> RuntimeError {
     RuntimeError::InvalidCli(m.into())
+}
+
+fn parse_key32(raw: &str, name: &str) -> Result<[u8; 32], RuntimeError> {
+    let s = raw.trim();
+    if s.len() != 64 || !s.is_ascii() {
+        return Err(bad(format!("{name} must be 64 hex chars")));
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b =
+            u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|_| bad(format!("bad {name}")))?;
+    }
+    Ok(out)
+}
+
+fn parse_creds(raw: &str) -> Result<Vec<(String, String, String, String)>, RuntimeError> {
+    let mut out = Vec::new();
+    for e in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let p: Vec<&str> = e.split(':').map(str::trim).collect();
+        if p.len() != 4 || p.iter().any(|s| s.is_empty()) {
+            return Err(bad("QDP_BASIC_CREDENTIALS: user:pass:principal:token"));
+        }
+        out.push((p[0].into(), p[1].into(), p[2].into(), p[3].into()));
+    }
+    Ok(out)
 }
 
 impl NodeConfig {
@@ -140,8 +165,8 @@ impl NodeConfig {
             holdout_cutoff_us: None,
             default_workspace_id: Uuid::nil(),
             maintainer_interval: Duration::from_secs(900),
-            signing_key_bytes: [0x11; 32],
-            ticket_mac_key: [0x42; 32],
+            signing_key_bytes: None,
+            ticket_mac_key: None,
             basic_credentials: Vec::new(),
         }
     }
@@ -163,34 +188,38 @@ impl NodeConfig {
             tmp.join("qdp-spill"),
         );
         let mut roles_raw = env("QDP_ROLES");
-        for ek in [
-            "CATALOG_URL",
-            "CATALOG_NAME",
-            "WAREHOUSE",
-            "HTTP_BIND",
-            "FLIGHT_BIND",
-            "SPILL_DIR",
-            "HOLDOUT_CUTOFF_US",
-        ] {
+        for ek in
+            "CATALOG_URL CATALOG_NAME WAREHOUSE HTTP_BIND FLIGHT_BIND SPILL_DIR HOLDOUT_CUTOFF_US"
+                .split(' ')
+        {
             if let Some(v) = env(&format!("QDP_{ek}")) {
                 let fl = format!("--{}", ek.to_ascii_lowercase().replace('_', "-"));
                 c.apply(&fl, v, &mut roles_raw)?;
             }
         }
+        for (ek, dst) in [
+            ("QDP_SIGNING_KEY_HEX", &mut c.signing_key_bytes),
+            ("QDP_TICKET_MAC_KEY_HEX", &mut c.ticket_mac_key),
+        ] {
+            if let Some(v) = env(ek) {
+                *dst = Some(parse_key32(&v, ek)?);
+            }
+        }
+        if let Some(v) = env("QDP_BASIC_CREDENTIALS") {
+            c.basic_credentials.extend(parse_creds(&v)?);
+        }
         let mut it = args.into_iter().map(|s| s.as_ref().to_owned()).skip(1);
         while let Some(arg) = it.next() {
             if matches!(arg.as_str(), "--version" | "-V" | "--help" | "-h") {
-                return Ok(CliAction::PrintAndExit(format!(
-                    "qdp {} --roles <serve,query,ingest,etl,maintainer|all>",
-                    env!("CARGO_PKG_VERSION")
-                )));
+                let msg = format!("qdp {} --roles <roles|all>", env!("CARGO_PKG_VERSION"));
+                return Ok(CliAction::PrintAndExit(msg));
             }
             let (fl, val) = match arg.split_once('=') {
                 Some((k, v)) => (k.to_owned(), v.to_owned()),
-                None => (
-                    arg.clone(),
-                    it.next().ok_or_else(|| bad(format!("missing {arg}")))?,
-                ),
+                None => {
+                    let v = it.next().ok_or_else(|| bad(format!("missing {arg}")))?;
+                    (arg, v)
+                }
             };
             c.apply(&fl, val, &mut roles_raw)?;
         }
@@ -226,7 +255,7 @@ impl NodeConfig {
 pub struct QdpRuntime {
     pub roles: BTreeSet<Role>,
     pub store: CatalogStore,
-    pub gateway: AccessGateway,
+    pub gateway: Option<AccessGateway>,
     pub health: RuntimeHealth,
     cancel: CancellationToken,
     http: Option<PlatformServerHandle>,
@@ -243,47 +272,60 @@ impl QdpRuntime {
         if cfg.roles.is_empty() {
             return Err(bad("at least one role is required"));
         }
+        let needs_gw = cfg.roles.contains(&Role::Serve) || cfg.roles.contains(&Role::Query);
+        let keys = if needs_gw {
+            let sk = cfg
+                .signing_key_bytes
+                .ok_or_else(|| bad("QDP_SIGNING_KEY_HEX is required"))?;
+            let mk = cfg
+                .ticket_mac_key
+                .ok_or_else(|| bad("QDP_TICKET_MAC_KEY_HEX is required"))?;
+            Some((sk, mk))
+        } else {
+            None
+        };
         std::fs::create_dir_all(&cfg.spill_dir)?;
-        let pool = CatalogDbConfig::new(&cfg.catalog_url).connect().await?;
-        let store = CatalogStore::from_pool(pool);
+        let store =
+            CatalogStore::from_pool(CatalogDbConfig::new(&cfg.catalog_url).connect().await?);
         store.run_migrations().await?;
-        let res = ObjectStoreResolver::new();
-        let qcfg = QueryEngineConfig::with_spill_dir(&cfg.spill_dir);
-        let eng = QueryEngine::try_new(qcfg, res.clone())?;
-        let sk = SigningKey::from_bytes(&cfg.signing_key_bytes);
-        let mut gcfg = GatewayConfig::new(&cfg.catalog_name, sk, cfg.ticket_mac_key);
-        gcfg.holdout_cutoff_us = cfg.holdout_cutoff_us;
-        for (u, p, w, t) in &cfg.basic_credentials {
-            gcfg = gcfg.with_basic_credential(u, p, w, t);
-        }
-        let gateway = AccessGateway::new(store.clone(), eng, gcfg);
-        let health = RuntimeHealth::default();
+        let (res, health) = (ObjectStoreResolver::new(), RuntimeHealth::default());
         for r in &cfg.roles {
             health.set_role(r.as_str(), true, true);
         }
-        let flight = if cfg.roles.contains(&Role::Query) {
-            Some(spawn_flight_server(gateway.clone(), cfg.flight_bind).await?)
+        let gateway = if let Some((sk, mk)) = keys {
+            let eng = QueryEngine::try_new(
+                QueryEngineConfig::with_spill_dir(&cfg.spill_dir),
+                res.clone(),
+            )?;
+            let mut gcfg = GatewayConfig::new(&cfg.catalog_name, SigningKey::from_bytes(&sk), mk);
+            gcfg.holdout_cutoff_us = cfg.holdout_cutoff_us;
+            for (u, p, w, t) in &cfg.basic_credentials {
+                gcfg = gcfg.with_basic_credential(u, p, w, t);
+            }
+            Some(AccessGateway::new(store.clone(), eng, gcfg))
         } else {
             None
+        };
+        let flight = match (&gateway, cfg.roles.contains(&Role::Query)) {
+            (Some(gw), true) => Some(spawn_flight_server(gw.clone(), cfg.flight_bind).await?),
+            _ => None,
         };
         let f_ep = flight.as_ref().map_or_else(
             || format!("grpc://{}", cfg.flight_bind),
             FlightServerHandle::flight_uri,
         );
         let mut http = None;
-        if cfg.roles.contains(&Role::Serve) {
+        if let (Some(gw), true) = (&gateway, cfg.roles.contains(&Role::Serve)) {
             let mut acfg = PlatformApiConfig::new(&cfg.catalog_name, &cfg.warehouse, f_ep);
             acfg.default_workspace_id = cfg.default_workspace_id;
-            let mut b = PlatformApiBuilder::new(store.clone(), res, gateway.clone(), acfg)
+            let mut b = PlatformApiBuilder::new(store.clone(), res, gw.clone(), acfg)
                 .with_health(health.clone());
             for ext in exts {
                 b = b.with_extension(ext);
             }
-            let srv = async {
-                let router = b.build()?;
-                spawn_platform_server(router, cfg.http_bind, cancel.clone()).await
-            }
-            .await;
+            let srv =
+                async { spawn_platform_server(b.build()?, cfg.http_bind, cancel.clone()).await }
+                    .await;
             match srv {
                 Ok(h) => http = Some(h),
                 Err(e) => {
@@ -296,26 +338,36 @@ impl QdpRuntime {
             }
         }
         let mut bg = Vec::new();
-        if cfg.roles.contains(&Role::Maintainer) {
-            let (st, cat, wh) = (store.clone(), cfg.catalog_name, cfg.warehouse);
+        for (role, wr) in [
+            (Role::Ingest, WriterRole::Ingest),
+            (Role::Maintainer, WriterRole::Maintainer),
+        ] {
+            if !cfg.roles.contains(&role) {
+                continue;
+            }
+            let (st, cat, wh) = (
+                store.clone(),
+                cfg.catalog_name.clone(),
+                cfg.warehouse.clone(),
+            );
             let (iv, hl, cx) = (cfg.maintainer_interval, health.clone(), cancel.clone());
             bg.push(tokio::spawn(async move {
-                let lake = SqlLakeCommitter::from_pool(st.pool().clone(), &cat, &wh);
-                let comp = StreamWalCompactor::new(lake, WriterRole::Maintainer);
+                let comp = StreamWalCompactor::new(SqlLakeCommitter::from_pool(st.pool().clone(), &cat, &wh), wr);
                 let mut tick = tokio::time::interval(iv);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let _ = tick.tick().await;
+                let q = "SELECT DISTINCT s.table_fqn FROM stream_wal_segments s JOIN catalog_table_owners o ON (o.table_fqn = s.table_fqn OR o.table_fqn = $1 || '.' || s.table_fqn OR s.table_fqn = $1 || '.' || o.table_fqn) WHERE s.status='ACTIVE' AND o.table_owner=$2";
                 loop {
                     tokio::select! {
                         () = cx.cancelled() => break,
                         _ = tick.tick() => {
-                            let q = "SELECT DISTINCT table_fqn FROM stream_wal_segments WHERE status='ACTIVE'";
-                            let rows: Result<Vec<(String,)>, sqlx::Error> = with_backend!(&st, |p| { sqlx::query_as(q).fetch_all(p).await });
+                            let rows: Result<Vec<(String,)>, sqlx::Error> = with_backend!(&st, |p| { sqlx::query_as(q).bind(&cat).bind(wr.as_str()).fetch_all(p).await });
+                            let mut ok = rows.is_ok();
                             if let Ok(tbls) = rows {
                                 let now = TimestampUs::from_datetime_utc(Utc::now()).0;
-                                for (fqn,) in tbls { let _ = comp.compact_once(&fqn, now).await; }
-                                hl.set_role(Role::Maintainer.as_str(), true, true);
+                                for (fqn,) in tbls { ok &= comp.compact_once(&fqn, now).await.is_ok(); }
                             }
+                            hl.set_role(role.as_str(), true, ok);
                         }
                     }
                 }

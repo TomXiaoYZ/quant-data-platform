@@ -25,32 +25,10 @@ use crate::{
 type R<T> = Result<T, E>;
 type S = State<PlatformState>;
 type Jr = R<Json<Value>>;
-type WalRow = (String, String, i64, i64, i64, i64, Option<i64>);
-type WmRow<T> = (
-    String,
-    String,
-    String,
-    Option<T>,
-    String,
-    i32,
-    i32,
-    i32,
-    Option<String>,
-    T,
-);
-type EvRow<T> = (
-    i64,
-    String,
-    i64,
-    Option<i64>,
-    String,
-    String,
-    i64,
-    i64,
-    i64,
-    i32,
-    T,
-);
+type Str = String;
+type WalRow = (Str, Str, i64, i64, i64, Option<i64>);
+type WmRow<T> = (Str, Str, Str, Option<T>, Str, i32, i32, i32, Option<Str>, T);
+type EvRow<T> = (i64, Str, i64, Option<i64>, Str, Str, i64, i64, i64, i32, T);
 
 #[derive(Deserialize, Default)]
 pub(crate) struct Qp {
@@ -102,12 +80,13 @@ fn lim(v: Option<usize>) -> R<usize> {
 }
 
 pub(crate) async fn healthz(State(st): S) -> Json<Value> {
-    let mut roles = Vec::new();
-    for (k, h) in st.health.snapshot() {
-        if h.active {
-            roles.push(k);
-        }
-    }
+    let roles: Vec<_> = st
+        .health
+        .snapshot()
+        .into_iter()
+        .filter(|(_, h)| h.active)
+        .map(|(k, _)| k)
+        .collect();
     Json(json!({ "status": "ok", "roles": roles }))
 }
 
@@ -145,15 +124,15 @@ pub(crate) async fn list_namespaces(State(st): S, h: H, Q(q): Q<Qp>) -> Jr {
     let (owners, tbls) = (st.owner_map().await?, load_table_rows(&st).await?);
     let (mut has_tbl, mut has_vis) = (BTreeSet::new(), BTreeSet::new());
     for (ns, name, _) in tbls {
-        has_tbl.insert(ns.clone());
         if PlatformState::is_visible(st.owner_of(&owners, &ns, &name), auth) {
-            has_vis.insert(ns);
+            has_vis.insert(ns.clone());
         }
+        has_tbl.insert(ns);
     }
     let mut ns: Vec<_> = all_ns
         .into_iter()
         .map(|(x,)| x)
-        .filter(|ns| !has_tbl.contains(ns) || has_vis.contains(ns))
+        .filter(|x| !has_tbl.contains(x) || has_vis.contains(x))
         .collect();
     let total = ns.len();
     ns.truncate(n);
@@ -297,15 +276,15 @@ pub(crate) async fn query_lineage(st: &PlatformState, auth: bool, q: &Qp) -> R<V
                 .trace_lineage(ws, &start, d, depth, max_n)
                 .await
                 .map_err(E::internal)?;
-            let hops: Vec<_> = tr
-                .hops
-                .into_iter()
-                .filter(|h| {
-                    h.node.kind != "table"
-                        || PlatformState::is_visible(st.owner_fqn(&owners, &h.node.id), auth)
-                })
-                .map(|h| json!({ "kind": h.node.kind, "id": h.node.id, "depth": h.depth }))
-                .collect();
+            let mut hops = Vec::new();
+            for h in tr.hops {
+                if h.node.kind == "table"
+                    && !PlatformState::is_visible(st.owner_fqn(&owners, &h.node.id), auth)
+                {
+                    continue;
+                }
+                hops.push(json!({ "kind": h.node.kind, "id": h.node.id, "depth": h.depth }));
+            }
             obj.insert(
                 k.into(),
                 json!({ "hops": hops, "truncated": tr.truncated, "round_trips": tr.round_trips }),
@@ -360,32 +339,40 @@ pub(crate) async fn query_wal_backlog(
     auth: bool,
     tf: Option<&str>,
 ) -> R<Vec<WalBacklog>> {
-    let sql = "SELECT table_fqn, status, COUNT(*), CAST(COALESCE(SUM(row_count),0) AS BIGINT), CAST(COALESCE(SUM(byte_size),0) AS BIGINT), COALESCE(MAX(seq),0), MAX(committed_snapshot_id) FROM stream_wal_segments GROUP BY 1, 2 ORDER BY 1";
+    let sql = "SELECT table_fqn, status, row_count, byte_size, seq, committed_snapshot_id FROM stream_wal_segments ORDER BY table_fqn, seq ASC, shard ASC";
     let rows: Vec<WalRow> = sql_all!(&st.store, sql);
-    let mut by_tbl: BTreeMap<String, WalBacklog> = BTreeMap::new();
-    for (fqn, status, segs, rs, bs, max_seq, snap) in rows {
+    let mut by_tbl: BTreeMap<String, (WalBacklog, i64)> = BTreeMap::new();
+    for (fqn, status, rs, bs, seq, snap) in rows {
         let vis = PlatformState::is_visible(st.owner_fqn(owners, &fqn), auth);
         if !vis || tf.is_some_and(|f| !fqn_eq(&st.config.catalog_name, f, &fqn)) {
             continue;
         }
-        let e = by_tbl.entry(fqn.clone()).or_insert_with(|| WalBacklog {
-            table_fqn: fqn,
-            ..Default::default()
+        let ent = by_tbl.entry(fqn.clone());
+        let (e, last_seq) = ent.or_insert_with(|| {
+            (
+                WalBacklog {
+                    table_fqn: fqn,
+                    ..Default::default()
+                },
+                -1,
+            )
         });
-        e.max_seq = e.max_seq.max(max_seq);
+        e.max_seq = e.max_seq.max(seq);
         if status == "ACTIVE" {
-            e.active_segments += segs;
+            e.active_segments += 1;
             e.active_rows += rs;
             e.active_bytes += bs;
         } else {
-            e.compacted_segments += segs;
-            if let Some(s) = snap {
-                e.latest_committed_snapshot_id =
-                    Some(e.latest_committed_snapshot_id.unwrap_or(s).max(s));
+            e.compacted_segments += 1;
+            if let Some(s) = snap
+                && seq >= *last_seq
+            {
+                *last_seq = seq;
+                e.latest_committed_snapshot_id = Some(s);
             }
         }
     }
-    Ok(by_tbl.into_values().collect())
+    Ok(by_tbl.into_values().map(|(w, _)| w).collect())
 }
 
 pub(crate) async fn query_commits(st: &PlatformState, auth: bool, q: &Qp) -> R<Value> {

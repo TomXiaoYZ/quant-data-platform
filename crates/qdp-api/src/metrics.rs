@@ -10,20 +10,7 @@ use crate::routes::{load_table_rows, query_wal_backlog, read_meta};
 use crate::{ApiError as E, PlatformState, sql_all};
 
 const PROM_CT: &str = "text/plain; version=0.0.4; charset=utf-8";
-const STATES: [&str; 6] = [
-    "INIT",
-    "HEALTHY",
-    "BACKFILLING",
-    "DATA_DEGRADED",
-    "PAUSED",
-    "ERROR",
-];
-
-fn esc(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-}
+const STATES: &str = "INIT HEALTHY BACKFILLING DATA_DEGRADED PAUSED ERROR";
 
 fn emit<'a>(
     o: &mut String,
@@ -38,7 +25,11 @@ fn emit<'a>(
             let _ = writeln!(o, "# TYPE {n} {ty}");
             hdr = true;
         }
-        let _ = writeln!(o, "{n}{{{lk}=\"{}\"}} {v}", esc(k));
+        let esc = k
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n");
+        let _ = writeln!(o, "{n}{{{lk}=\"{esc}\"}} {v}");
     }
 }
 
@@ -46,7 +37,7 @@ pub(crate) async fn metrics_handler(State(st): State<PlatformState>) -> Result<R
     let owners = st.owner_map().await?;
     let wm_q = "SELECT health_state, COUNT(*), CAST(COALESCE(SUM(open_gap_count),0) AS BIGINT) FROM stream_watermarks GROUP BY 1";
     let wm: Vec<(String, i64, i64)> = sql_all!(&st.store, wm_q);
-    let mut sm: BTreeMap<&str, i64> = STATES.into_iter().map(|s| (s, 0)).collect();
+    let mut sm: BTreeMap<&str, i64> = STATES.split(' ').map(|s| (s, 0)).collect();
     let mut gaps = 0i64;
     for (s, c, g) in wm {
         if let Some(x) = sm.get_mut(s.as_str()) {

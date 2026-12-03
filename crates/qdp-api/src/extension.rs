@@ -66,19 +66,16 @@ pub(crate) fn validate_extensions(
         if name.is_empty() || name.chars().any(char::is_control) {
             return Err(ApiError::InvalidExtension("invalid extension name".into()));
         }
+        let err = |m: String| Err(ApiError::ExtensionConflict(m));
         if !names.insert(name.to_owned()) {
-            return Err(ApiError::ExtensionConflict(format!("duplicate `{name}`")));
+            return err(format!("duplicate `{name}`"));
         }
         let pfx = validate_prefix(ext.prefix())?;
         if let Some(r) = RESERVED_PREFIXES.iter().find(|r| prefixes_overlap(&pfx, r)) {
-            return Err(ApiError::ExtensionConflict(format!(
-                "`{name}` overlaps `{r}`"
-            )));
+            return err(format!("`{name}` overlaps `{r}`"));
         }
         if let Some((o, _)) = out.iter().find(|(_, op)| prefixes_overlap(&pfx, op)) {
-            return Err(ApiError::ExtensionConflict(format!(
-                "`{name}` overlaps `{o}`"
-            )));
+            return err(format!("`{name}` overlaps `{o}`"));
         }
         out.push((name.to_owned(), pfx));
     }

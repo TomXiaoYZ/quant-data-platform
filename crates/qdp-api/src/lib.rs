@@ -231,11 +231,9 @@ impl PlatformState {
 
 pub(crate) fn validate_text<'a>(field: &str, raw: &'a str) -> Result<&'a str, ApiError> {
     let t = raw.trim();
-    if t.is_empty() || t.chars().any(char::is_control) {
-        Err(ApiError::BadRequest(format!("invalid `{field}`")))
-    } else {
-        Ok(t)
-    }
+    (!t.is_empty() && !t.chars().any(char::is_control))
+        .then_some(t)
+        .ok_or_else(|| ApiError::BadRequest(format!("invalid `{field}`")))
 }
 
 pub(crate) fn validate_limit(
@@ -244,11 +242,10 @@ pub(crate) fn validate_limit(
     max: usize,
 ) -> Result<usize, ApiError> {
     let n = raw.unwrap_or(def);
-    if (1..=max).contains(&n) {
-        Ok(n)
-    } else {
-        Err(ApiError::BadRequest(format!("limit 1..={max}")))
-    }
+    (1..=max)
+        .contains(&n)
+        .then_some(n)
+        .ok_or_else(|| ApiError::BadRequest(format!("limit 1..={max}")))
 }
 
 pub struct PlatformApiBuilder {
@@ -290,6 +287,7 @@ impl PlatformApiBuilder {
     pub fn build(mut self) -> Result<Router, ApiError> {
         let prefixes = extension::validate_extensions(&self.exts)?;
         self.st.extensions = Arc::new(self.exts);
+        use routes as r;
         let c = &self.st.config;
         let ice = IcebergSqlCatalog::new(
             self.st.store.clone(),
@@ -298,24 +296,21 @@ impl PlatformApiBuilder {
         );
         let rcfg = RestCatalogConfig::new(&c.catalog_name, &c.warehouse, &c.flight_sql_endpoint);
         let mut app = Router::new()
-            .route("/healthz", get(routes::healthz))
-            .route("/readyz", get(routes::readyz))
+            .route("/healthz", get(r::healthz))
+            .route("/readyz", get(r::readyz))
             .route("/metrics", get(metrics::metrics_handler))
             .route("/mcp", post(mcp::mcp_handler))
-            .route("/api/v1/catalog/namespaces", get(routes::list_namespaces))
-            .route("/api/v1/catalog/tables", get(routes::list_tables))
-            .route("/api/v1/catalog/search", get(routes::search_tables))
-            .route("/api/v1/catalog/tables/{table_fqn}", get(routes::get_table))
+            .route("/api/v1/catalog/namespaces", get(r::list_namespaces))
+            .route("/api/v1/catalog/tables", get(r::list_tables))
+            .route("/api/v1/catalog/search", get(r::search_tables))
+            .route("/api/v1/catalog/tables/{table_fqn}", get(r::get_table))
             .route(
                 "/api/v1/catalog/tables/{table_fqn}/snapshots",
-                get(routes::get_table_snapshots),
+                get(r::get_table_snapshots),
             )
-            .route("/api/v1/lineage", get(routes::trace_lineage))
-            .route("/api/v1/streams", get(routes::list_streams))
-            .route(
-                "/api/v1/maintenance/commits",
-                get(routes::list_commit_events),
-            )
+            .route("/api/v1/lineage", get(r::trace_lineage))
+            .route("/api/v1/streams", get(r::list_streams))
+            .route("/api/v1/maintenance/commits", get(r::list_commit_events))
             .with_state(self.st.clone())
             .nest("/iceberg", rest_catalog_router(ice, rcfg));
         for (ext, pfx) in self.st.extensions.iter().zip(prefixes) {
