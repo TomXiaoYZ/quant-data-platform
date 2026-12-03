@@ -166,7 +166,7 @@ async fn seed_table(
 
 fn gateway(store: &CatalogStore, tmp: &TempDir) -> AccessGateway {
     let mut qcfg = QueryEngineConfig::with_spill_dir(tmp.path().join("spill"));
-    qcfg.batch_size = 65_536;
+    qcfg.batch_size = 131_072;
     let eng = QueryEngine::try_new(qcfg, ObjectStoreResolver::new()).expect("eng");
     let mut cfg = GatewayConfig::new("qdp", key(0x11), [0x42; 32])
         .with_basic_credential("analyst", "secret", "alice", "tok-alice")
@@ -395,6 +395,15 @@ async fn protected_holdout_clipping_and_unowned_table_fail_closed() {
         let nbs: Vec<RecordBatch> = gw.execute_signed_ticket("alice", &p_nvda.signed_ticket, Some(NOW_US)).await.expect("exn").try_collect().await.expect("cn");
         let d_nvda = gw.query_engine().metrics_snapshot().delta_since(&m1);
         assert_eq!((nbs.iter().map(RecordBatch::num_rows).sum::<usize>(), d_nvda.object_store_reads, d_nvda.object_store_bytes_read), (0, 0, 0));
+
+        // Replacing a registered extra provider between plan_query and replay fails closed.
+        store.register_table_owner(&TableOwner { table_fqn: "qdp.silver.extra_pin".into(), table_owner: "qdp-worker".into(), access_class: AccessClass::Metered, pit_time_col: "available_at".into(), license_class: LicenseClass::SyntheticPublic }).await.expect("own ex");
+        let em1 = Arc::new(MemTable::try_new(open_b.schema(), vec![vec![open_b.clone()]]).expect("m1"));
+        let em2 = Arc::new(MemTable::try_new(open_b.schema(), vec![vec![aapl_b.clone()]]).expect("m2"));
+        gw.register_extra_table("qdp.silver.extra_pin", em1);
+        let px = gw.plan_query(&req, "SELECT id FROM silver.extra_pin").await.expect("px");
+        gw.register_extra_table("qdp.silver.extra_pin", em2);
+        assert!(matches!(gw.execute_signed_ticket("alice", &px.signed_ticket, Some(NOW_US)).await, Err(AccessError::PermissionDenied(_))));
     }).await;
 }
 
@@ -749,7 +758,7 @@ async fn flight_sql_pyarrow_interop_and_ten_million_rows_per_sec_throughput() {
         })
         .await
         .expect("own");
-    let (batch_rows, num_batches) = (65_536usize, 160usize);
+    let (batch_rows, num_batches) = (131_072usize, 80usize);
     let expected_rows = (batch_rows * num_batches) as u64;
     let sc: SchemaRef = Arc::new(ArrowSchema::new(vec![
         Field::new("id", DataType::Int64, false),
