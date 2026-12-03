@@ -143,7 +143,6 @@ fn with_stream_query(mut url: Url, k: &StreamKey) -> Url {
 }
 
 fn frame_to_ev(frame: Option<Result<Message, WsErr>>) -> Option<WsStreamEvent> {
-    let disc = |reason| Some(WsStreamEvent::Disconnected { reason });
     let parse = |b: &[u8]| match serde_json::from_slice::<WsWireFrame>(b) {
         Ok(WsWireFrame::Bar(bar)) => WsStreamEvent::Bar(bar),
         Ok(WsWireFrame::Heartbeat { at_us }) => WsStreamEvent::Heartbeat { at_us },
@@ -151,6 +150,7 @@ fn frame_to_ev(frame: Option<Result<Message, WsErr>>) -> Option<WsStreamEvent> {
             detail: format!("invalid ws json: {e}"),
         },
     };
+    let disc = |r: String| Some(WsStreamEvent::Disconnected { reason: r });
     match frame {
         Some(Ok(Message::Text(t))) => Some(parse(t.as_bytes())),
         Some(Ok(Message::Binary(b))) => Some(parse(&b)),

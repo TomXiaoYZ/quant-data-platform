@@ -113,7 +113,6 @@ pub struct VenueCapabilities {
     pub heartbeat_timeout: Duration,
     pub price_domain: PriceDomain,
 }
-
 impl Default for VenueCapabilities {
     fn default() -> Self {
         Self {
@@ -125,7 +124,6 @@ impl Default for VenueCapabilities {
         }
     }
 }
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StreamHealthState {
     #[default]
@@ -133,7 +131,6 @@ pub enum StreamHealthState {
     CatchingUp,
     DataDegraded,
 }
-
 impl StreamHealthState {
     pub const fn as_db_str(self) -> &'static str {
         match self {
@@ -151,7 +148,6 @@ impl StreamHealthState {
         }
     }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthTransition {
     pub key: StreamKey,
@@ -162,7 +158,6 @@ pub struct HealthTransition {
     pub sealed_upto: Option<TimestampUs>,
     pub open_gap_count: u32,
 }
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamMetricsSnapshot {
     pub state: StreamHealthState,
@@ -174,7 +169,6 @@ pub struct StreamMetricsSnapshot {
     pub ws_mismatches: u64,
     pub open_gap_count: u32,
 }
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RawBarPayload {
     pub symbol: String,
@@ -252,7 +246,6 @@ pub struct SealedBarRecord {
     pub revision_seq: u64,
     pub content_sha256: String,
 }
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct RevisionRecord {
     pub key: StreamKey,
@@ -263,14 +256,12 @@ pub struct RevisionRecord {
     pub new_bar: ClosedBar,
     pub detected_at: TimestampUs,
 }
-
 #[derive(Debug, Clone)]
 pub struct IngestBatch {
     pub key: StreamKey,
     pub records: RecordBatch,
     pub sealed_upto: Option<TimestampUs>,
 }
-
 #[derive(Debug, Clone)]
 pub struct RevisionBatch {
     pub key: StreamKey,
@@ -278,11 +269,9 @@ pub struct RevisionBatch {
     pub revisions: Vec<RevisionRecord>,
     pub record_batch: RecordBatch,
 }
-
 pub trait IngestClock: Send + Sync {
     fn now_us(&self) -> TimestampUs;
 }
-
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;
 impl IngestClock for SystemClock {
@@ -290,7 +279,6 @@ impl IngestClock for SystemClock {
         TimestampUs::from_datetime_utc(Utc::now())
     }
 }
-
 #[derive(Debug)]
 pub struct AtomicClock(AtomicI64);
 impl AtomicClock {
@@ -306,29 +294,27 @@ impl IngestClock for AtomicClock {
         TimestampUs(self.0.load(Ordering::SeqCst))
     }
 }
-
 #[async_trait]
 pub trait IngestSink: Send + Sync {
     async fn write_sealed_batch(&self, batch: IngestBatch) -> Result<(), IngestError>;
     async fn write_revision_batch(&self, batch: RevisionBatch) -> Result<(), IngestError>;
 }
-
 /// Canonical SHA-256 hex digest over bar event window & OHLCV values (independent of `available_at`).
-pub fn compute_bar_content_sha256(bar: &ClosedBar) -> String {
-    let norm = |v: f64| (if v == 0.0 { 0.0 } else { v }).to_le_bytes();
+pub fn compute_bar_content_sha256(b: &ClosedBar) -> String {
+    let f = |v: f64| (if v == 0.0 { 0.0 } else { v }).to_le_bytes();
     let mut h = Sha256::new();
     h.update(b"qdp.bar.v1:");
-    for t in [bar.open_time.0, bar.close_time.0] {
+    for t in [b.open_time.0, b.close_time.0] {
         h.update(t.to_le_bytes());
     }
-    for v in [bar.open, bar.high, bar.low, bar.close, bar.volume] {
-        h.update(norm(v));
+    for v in [b.open, b.high, b.low, b.close, b.volume] {
+        h.update(f(v));
     }
-    for opt in [bar.turnover, bar.mark_close, bar.funding_rate] {
-        h.update([u8::from(opt.is_some())]);
-        if let Some(v) = opt {
-            h.update(norm(v));
+    for o in [b.turnover, b.mark_close, b.funding_rate] {
+        h.update([u8::from(o.is_some())]);
+        if let Some(v) = o {
+            h.update(f(v));
         }
     }
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    h.finalize().iter().map(|x| format!("{x:02x}")).collect()
 }

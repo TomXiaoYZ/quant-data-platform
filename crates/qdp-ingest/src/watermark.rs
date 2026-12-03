@@ -57,8 +57,7 @@ impl WatermarkStore {
     }
 
     pub async fn load_watermark(&self, k: &StreamKey) -> Res<Option<WatermarkRecord>> {
-        let sql = "SELECT sealed_upto, health_state, open_gap_count, ws_mismatch_count_24h \
-            FROM stream_watermarks WHERE venue=$1 AND symbol=$2 AND interval_code=$3";
+        let sql = "SELECT sealed_upto, health_state, open_gap_count, ws_mismatch_count_24h FROM stream_watermarks WHERE venue=$1 AND symbol=$2 AND interval_code=$3";
         with_backend!(&self.0, |pool, c| {
             let row: Option<WmRow<c::Ts>> = bind_key!(sqlx::query_as(sql), k)
                 .fetch_optional(pool)
@@ -164,9 +163,7 @@ impl WatermarkStore {
         start: Ts,
         end: Ts,
     ) -> Res<BTreeMap<Ts, SealedWindowEntry>> {
-        let sql = "SELECT event_time_us, content_sha256, ohlcv_json, revision_seq \
-            FROM stream_sealed_window WHERE venue=$1 AND symbol=$2 AND interval_code=$3 \
-            AND event_time_us >= $4 AND event_time_us <= $5 ORDER BY event_time_us ASC";
+        let sql = "SELECT event_time_us, content_sha256, ohlcv_json, revision_seq FROM stream_sealed_window WHERE venue=$1 AND symbol=$2 AND interval_code=$3 AND event_time_us >= $4 AND event_time_us <= $5 ORDER BY event_time_us ASC";
         let rows: Vec<(i64, String, String, i64)> = with_backend!(&self.0, |pool| {
             bind_key!(sqlx::query_as(sql), k)
                 .bind(start.0)

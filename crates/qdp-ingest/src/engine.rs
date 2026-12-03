@@ -1,6 +1,6 @@
 //! 7x24 streaming seal state machine, dynamic REST backfill paginator, and revision reconciler.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -18,6 +18,7 @@ use crate::{
 };
 
 type Res<T> = Result<T, IngestError>;
+const MAX_TRANSITIONS: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub struct StreamWorkerConfig {
@@ -57,7 +58,7 @@ pub struct StreamWorker {
     wm: WatermarkStore,
     sink: Arc<dyn IngestSink>,
     clock: Arc<dyn IngestClock>,
-    transitions: Arc<Mutex<Vec<HealthTransition>>>,
+    transitions: Arc<Mutex<VecDeque<HealthTransition>>>,
     metrics: Arc<Mutex<BTreeMap<StreamKey, StreamMetricsSnapshot>>>,
 }
 
@@ -74,7 +75,7 @@ impl StreamWorker {
             wm,
             sink,
             clock: Arc::new(SystemClock),
-            transitions: Arc::new(Mutex::new(Vec::new())),
+            transitions: Arc::new(Mutex::new(VecDeque::new())),
             metrics: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
@@ -86,7 +87,7 @@ impl StreamWorker {
         self.cfg.shard.filter_keys(u)
     }
     pub fn transition_history(&self) -> Vec<HealthTransition> {
-        lock(&self.transitions).clone()
+        lock(&self.transitions).iter().cloned().collect()
     }
     pub fn metrics_snapshot(&self, k: &StreamKey) -> Option<StreamMetricsSnapshot> {
         lock(&self.metrics).get(k).cloned()
@@ -96,7 +97,7 @@ impl StreamWorker {
     pub async fn backfill_range(&self, k: &StreamKey, start: Ts, end: Ts) -> Res<BackfillReport> {
         self.wm.ensure_tables().await?;
         let caps = self.conn.capabilities();
-        let eff = eff_start(start, end, &caps);
+        let eff = eff_start(start, end, k.interval.duration_us(), &caps);
         let upto = self.wm.load_watermark(k).await?.and_then(|w| w.sealed_upto);
         let (pages, raw) = self.fetch_pages(k, eff, end, &caps).await?;
         let (now, fin_us) = (self.clock.now_us(), dur_us(caps.finality_lag));
@@ -110,17 +111,16 @@ impl StreamWorker {
             dedup.insert(rec.bar.open_time, rec);
         }
         let iv = k.interval.duration_us();
-        if upto.is_none()
+        let gap = if upto.is_none()
             && let Some(&first) = dedup.keys().next()
             && first.0 >= eff.0.saturating_add(iv)
         {
-            return Err(IngestError::WatermarkGap {
-                expected_open_us: eff.0,
-                actual_open_us: first.0,
-            });
-        }
-        let (bars, gap) = collect_contiguous(dedup, upto);
-        if let Some((expected_open_us, actual_open_us)) = gap {
+            Some((eff.0, first.0))
+        } else {
+            None
+        };
+        let (bars, gap2) = collect_contiguous(dedup, upto);
+        if let Some((expected_open_us, actual_open_us)) = gap.or(gap2) {
             return Err(IngestError::WatermarkGap {
                 expected_open_us,
                 actual_open_us,
@@ -155,20 +155,19 @@ impl StreamWorker {
         let now = self.clock.now_us();
         let mut revs = Vec::new();
         for r in raw.into_iter().filter(|b| b.is_closed) {
-            let Some(prev) = stored.get(&Ts(r.open_time_us)) else {
-                continue;
-            };
-            let cand = r.validate_into_sealed(k, caps.price_domain, now)?;
-            if cand.content_sha256 != prev.content_sha256 {
-                revs.push(RevisionRecord {
-                    key: k.clone(),
-                    revision_seq: prev.revision_seq + 1,
-                    old_content_sha256: prev.content_sha256.clone(),
-                    new_content_sha256: cand.content_sha256,
-                    old_bar: prev.bar,
-                    new_bar: cand.bar,
-                    detected_at: now,
-                });
+            if let Some(prev) = stored.get(&Ts(r.open_time_us)) {
+                let cand = r.validate_into_sealed(k, caps.price_domain, now)?;
+                if cand.content_sha256 != prev.content_sha256 {
+                    revs.push(RevisionRecord {
+                        key: k.clone(),
+                        revision_seq: prev.revision_seq + 1,
+                        old_content_sha256: prev.content_sha256.clone(),
+                        new_content_sha256: cand.content_sha256,
+                        old_bar: prev.bar,
+                        new_bar: cand.bar,
+                        detected_at: now,
+                    });
+                }
             }
         }
         if revs.is_empty() {
@@ -216,18 +215,18 @@ impl StreamWorker {
                 sealed_upto: Some(upto),
             })
             .await?;
-        self.wm
-            .commit_sealed_bars(
-                k,
-                bars,
-                upto,
-                st,
-                now,
-                self.window_cutoff(k, upto),
-                gaps,
-                mis,
-            )
-            .await?;
+        let wm = &self.wm;
+        wm.commit_sealed_bars(
+            k,
+            bars,
+            upto,
+            st,
+            now,
+            self.window_cutoff(k, upto),
+            gaps,
+            mis,
+        )
+        .await?;
         self.bump(k, |m| {
             m.bars_sealed += bars.len() as u64;
             (m.sealed_upto, m.state) = (Some(upto), st);
@@ -253,11 +252,13 @@ impl StreamWorker {
             if !page.has_more {
                 break;
             }
-            let next = page
+            let Some(next) = page
                 .next_start_us
                 .map(Ts)
-                .or_else(|| last.map(|l| Ts(l.saturating_add(iv))));
-            let Some(next) = next else { break };
+                .or_else(|| last.map(|l| Ts(l.saturating_add(iv))))
+            else {
+                break;
+            };
             if next <= cur {
                 return Err(IngestError::Connector(format!("stuck cursor at {}", cur.0)));
             }
@@ -333,11 +334,13 @@ impl<'a> StreamRunner<'a> {
             self.w.cfg.reconnect_max_delay,
         );
         let (mut wait, mut next_ws, mut conn_at) = (base_w, Instant::now(), Instant::now());
-        let mut rec_tick = interval(self.w.cfg.rest_reconcile_interval);
-        let mut cu_tick = interval(base_w);
-        for t in [&mut rec_tick, &mut cu_tick] {
-            t.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        }
+        let (mut cu_wait, mut next_cu) = (base_w, Instant::now());
+        let (mut rec_tick, mut cu_tick) = (
+            interval(self.w.cfg.rest_reconcile_interval),
+            interval(base_w),
+        );
+        rec_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        cu_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let _ = rec_tick.tick().await;
         let mut hb = Instant::now() + self.caps.heartbeat_timeout;
 
@@ -376,8 +379,15 @@ impl<'a> StreamRunner<'a> {
                     self.degrade("ws heartbeat timeout", 1).await?;
                 }
                 _ = cu_tick.tick() => {
-                    if self.needs_catchup { self.catch_up(ws.is_some()).await?; }
-                    else if self.state == HS::Healthy {
+                    if self.needs_catchup {
+                        if Instant::now() >= next_cu {
+                            if self.catch_up(ws.is_some()).await? {
+                                (cu_wait, next_cu) = (base_w, Instant::now());
+                            } else {
+                                (next_cu, cu_wait) = (Instant::now() + cu_wait, (cu_wait * 2).min(max_w));
+                            }
+                        }
+                    } else if self.state == HS::Healthy {
                         self.flush_buf(HS::Healthy).await?;
                         if self.state == HS::Healthy && self.is_stale(self.w.clock.now_us()) {
                             self.degrade("watermark stale", 0).await?;
@@ -420,17 +430,10 @@ impl<'a> StreamRunner<'a> {
                 if self.upto.is_some_and(|u| p.close_time_us <= u.0) {
                     return Ok(false);
                 }
-                let seq_gap = match (self.last_seq, p.seq) {
-                    (Some(prev), Some(s)) => {
-                        self.last_seq = Some(prev.max(s));
-                        s > prev + 1
-                    }
-                    (None, Some(s)) => {
-                        self.last_seq = Some(s);
-                        false
-                    }
-                    _ => false,
-                };
+                let seq_gap = p.seq.is_some_and(|s| {
+                    let prev = self.last_seq.replace(self.last_seq.map_or(s, |x| x.max(s)));
+                    prev.is_some_and(|x| s > x + 1)
+                });
                 let time_gap = self.upto.is_some_and(|u| p.open_time_us != u.0);
                 self.buf.insert(Ts(p.open_time_us), p);
                 while self.buf.len() > self.w.cfg.reorder_buffer_capacity.max(1) {
@@ -447,24 +450,27 @@ impl<'a> StreamRunner<'a> {
         }
     }
 
-    async fn catch_up(&mut self, ws_up: bool) -> Res<()> {
+    async fn catch_up(&mut self, ws_up: bool) -> Res<bool> {
         let (fin_us, now, iv) = (
             dur_us(self.caps.finality_lag),
             self.w.clock.now_us(),
             self.k.interval.duration_us(),
         );
         let end = Ts(now.0.saturating_sub(fin_us).saturating_sub(iv));
+        let aligned = Ts(end.0 - end.0.rem_euclid(iv));
         let start = self
             .upto
-            .unwrap_or_else(|| self.buf.keys().next().copied().unwrap_or(end));
+            .or_else(|| self.buf.keys().next().copied())
+            .unwrap_or(aligned);
         if start > end {
-            let ok = self
-                .w
-                .conn
-                .fetch_rest_bars_page(&self.k, start, start, 1)
+            let c = &self.w.conn;
+            if c.fetch_rest_bars_page(&self.k, start, start, 1)
                 .await
-                .is_ok();
-            if ws_up && !self.has_gap() && ok {
+                .is_err()
+            {
+                return Ok(false);
+            }
+            if ws_up && !self.has_gap() {
                 if self.state == HS::DataDegraded {
                     self.set_state(HS::CatchingUp, "rest probe ok", 0, 0)
                         .await?;
@@ -473,24 +479,23 @@ impl<'a> StreamRunner<'a> {
                 self.set_state(HS::Healthy, "catchup complete", 0, 0)
                     .await?;
             }
-            return Ok(());
+            return Ok(true);
         }
-        let eff = eff_start(start, end, &self.caps);
+        let eff = eff_start(start, end, iv, &self.caps);
         let Ok((_, raw)) = self.w.fetch_pages(&self.k, eff, end, &self.caps).await else {
             let (wm, g) = (&self.w.wm, self.gaps.max(1) as i32);
-            return wm
-                .update_health_state(&self.k, self.state, now, g, 0, Some("rest unavailable"))
-                .await;
+            wm.update_health_state(&self.k, self.state, now, g, 0, Some("rest unavailable"))
+                .await?;
+            return Ok(false);
         };
         if self.state == HS::DataDegraded {
             self.set_state(HS::CatchingUp, "rest catchup started", self.gaps.max(1), 0)
                 .await?;
         }
-        let Some(mut unresolved) = self
-            .verify_and_commit(raw, self.upto, HS::CatchingUp)
-            .await?
+        let anchor = Some(self.upto.unwrap_or(eff));
+        let Some(mut unresolved) = self.verify_and_commit(raw, anchor, HS::CatchingUp).await?
         else {
-            return Ok(());
+            return Ok(false);
         };
         if !unresolved && self.flush_buf(HS::CatchingUp).await? {
             unresolved = true;
@@ -502,7 +507,7 @@ impl<'a> StreamRunner<'a> {
         } else if unresolved && self.state != HS::DataDegraded {
             self.degrade("unresolved gap", 0).await?;
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn flush_buf(&mut self, st: HS) -> Res<bool> {
@@ -590,15 +595,18 @@ impl<'a> StreamRunner<'a> {
         };
         self.state = to;
         let err = (to == HS::DataDegraded).then_some(reason.as_str());
-        self.w
-            .wm
-            .update_health_state(&self.k, to, now, self.gaps as i32, rec, err)
+        let wm = &self.w.wm;
+        wm.update_health_state(&self.k, to, now, self.gaps as i32, rec, err)
             .await?;
         self.w.bump(&self.k, |m| {
-            (m.state, m.open_gap_count, m.sealed_upto) = (to, self.gaps, self.upto);
+            (m.state, m.open_gap_count, m.sealed_upto) = (to, self.gaps, self.upto)
         });
         if from != to {
-            lock(&self.w.transitions).push(HealthTransition {
+            let mut hist = lock(&self.w.transitions);
+            if hist.len() >= MAX_TRANSITIONS {
+                hist.pop_front();
+            }
+            hist.push_back(HealthTransition {
                 key: self.k.clone(),
                 from,
                 to,
@@ -669,9 +677,19 @@ fn collect_contiguous(
     (out, None)
 }
 
-fn eff_start(start: Ts, end: Ts, caps: &VenueCapabilities) -> Ts {
-    caps.max_backfill_span
-        .map_or(start, |s| start.max(Ts(end.0.saturating_sub(dur_us(s)))))
+fn eff_start(start: Ts, end: Ts, iv: i64, caps: &VenueCapabilities) -> Ts {
+    let raw = caps
+        .max_backfill_span
+        .map_or(start, |s| start.max(Ts(end.0.saturating_sub(dur_us(s)))));
+    if raw <= start {
+        return raw;
+    }
+    let rem = (raw.0 - start.0).rem_euclid(iv);
+    if rem == 0 {
+        raw
+    } else {
+        Ts((raw.0 + iv - rem).min(end.0))
+    }
 }
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
