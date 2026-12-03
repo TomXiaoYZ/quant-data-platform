@@ -153,27 +153,32 @@ impl StreamWorker {
         let caps = self.conn.capabilities();
         let (_, raw) = self.fetch_pages(k, first, last, &caps).await?;
         let now = self.clock.now_us();
-        let mut revs = Vec::new();
+        let mut revs = BTreeMap::new();
         for r in raw.into_iter().filter(|b| b.is_closed) {
             if let Some(prev) = stored.get(&Ts(r.open_time_us)) {
                 let cand = r.validate_into_sealed(k, caps.price_domain, now)?;
                 if cand.content_sha256 != prev.content_sha256 {
-                    revs.push(RevisionRecord {
-                        key: k.clone(),
-                        revision_seq: prev.revision_seq + 1,
-                        old_content_sha256: prev.content_sha256.clone(),
-                        new_content_sha256: cand.content_sha256,
-                        old_bar: prev.bar,
-                        new_bar: cand.bar,
-                        detected_at: now,
-                    });
+                    revs.insert(
+                        cand.bar.open_time,
+                        RevisionRecord {
+                            key: k.clone(),
+                            revision_seq: prev.revision_seq + 1,
+                            old_content_sha256: prev.content_sha256.clone(),
+                            new_content_sha256: cand.content_sha256,
+                            old_bar: prev.bar,
+                            new_bar: cand.bar,
+                            detected_at: now,
+                        },
+                    );
+                } else {
+                    revs.remove(&cand.bar.open_time);
                 }
             }
         }
         if revs.is_empty() {
             return Ok(None);
         }
-        revs.sort_by_key(|r| r.new_bar.open_time);
+        let revs: Vec<_> = revs.into_values().collect();
         let batch = RevisionBatch {
             key: k.clone(),
             detected_at: now,
@@ -571,15 +576,22 @@ impl<'a> StreamRunner<'a> {
                 })
             })
             .count() as i32;
-        if let Some(u) = self
+        match self
             .w
             .commit(&self.k, &bars, st, now, self.gaps as i32, mis)
-            .await?
+            .await
         {
-            self.upto = Some(u);
-            self.buf.retain(|_, p| p.close_time_us > u.0);
-            if mis > 0 {
-                self.w.bump(&self.k, |m| m.ws_mismatches += mis as u64);
+            Ok(Some(u)) => {
+                self.upto = Some(u);
+                self.buf.retain(|_, p| p.close_time_us > u.0);
+                if mis > 0 {
+                    self.w.bump(&self.k, |m| m.ws_mismatches += mis as u64);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = self.degrade(format!("commit: {e}"), 0).await;
+                return Ok(None);
             }
         }
         Ok(Some(gap.is_some()))
@@ -604,13 +616,13 @@ impl<'a> StreamRunner<'a> {
             gaps
         };
         self.state = to;
+        self.w.bump(&self.k, |m| {
+            (m.state, m.open_gap_count, m.sealed_upto) = (to, self.gaps, self.upto)
+        });
         let err = (to == HS::DataDegraded).then_some(reason.as_str());
         let wm = &self.w.wm;
         wm.update_health_state(&self.k, to, now, self.gaps as i32, rec, err)
             .await?;
-        self.w.bump(&self.k, |m| {
-            (m.state, m.open_gap_count, m.sealed_upto) = (to, self.gaps, self.upto)
-        });
         if from != to {
             let mut hist = lock(&self.w.transitions);
             if hist.len() >= MAX_TRANSITIONS {

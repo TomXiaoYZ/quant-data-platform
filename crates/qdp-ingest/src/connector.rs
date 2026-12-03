@@ -14,21 +14,18 @@ use url::Url;
 use crate::{IngestError, RawBarPayload, StreamKey, VenueCapabilities, WsStreamEvent};
 
 type Res<T> = Result<T, IngestError>;
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RestBarsPage {
     pub bars: Vec<RawBarPayload>,
     pub has_more: bool,
     pub next_start_us: Option<i64>,
 }
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsWireFrame {
     Bar(RawBarPayload),
     Heartbeat { at_us: i64 },
 }
-
 #[async_trait]
 pub trait StreamVenueConnector: Send + Sync {
     fn source_id(&self) -> &str;
@@ -46,7 +43,6 @@ pub trait StreamVenueConnector: Send + Sync {
         lim: usize,
     ) -> Res<RestBarsPage>;
 }
-
 #[derive(Debug, Clone)]
 pub struct HttpWsVenueConnector {
     source_id: String,
@@ -55,11 +51,9 @@ pub struct HttpWsVenueConnector {
     caps: VenueCapabilities,
     http: reqwest::Client,
 }
-
 fn ce(e: impl std::fmt::Display) -> IngestError {
     IngestError::Connector(e.to_string())
 }
-
 impl HttpWsVenueConnector {
     pub fn new(src: impl Into<String>, ws: &str, rest: &str, caps: VenueCapabilities) -> Res<Self> {
         let http = reqwest::Client::builder()

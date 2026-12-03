@@ -17,7 +17,6 @@ const UPD_WIN_SQL: &str = "UPDATE stream_sealed_window SET content_sha256=$1, oh
 
 type WmRow<T> = (Option<T>, String, i32, i32);
 type Res<T> = Result<T, IngestError>;
-
 macro_rules! bind_key {
     ($q:expr, $k:expr) => {
         $q.bind(&$k.venue)
@@ -25,7 +24,6 @@ macro_rules! bind_key {
             .bind($k.interval.as_str())
     };
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatermarkRecord {
     pub sealed_upto: Option<Ts>,
@@ -33,22 +31,18 @@ pub struct WatermarkRecord {
     pub open_gap_count: i32,
     pub ws_mismatch_count_24h: i32,
 }
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct SealedWindowEntry {
     pub content_sha256: String,
     pub bar: ClosedBar,
     pub revision_seq: u64,
 }
-
 #[derive(Debug, Clone)]
 pub struct WatermarkStore(CatalogStore);
-
 impl WatermarkStore {
     pub fn new(store: CatalogStore) -> Self {
         Self(store)
     }
-
     pub async fn ensure_tables(&self) -> Res<()> {
         with_backend!(&self.0, |pool| {
             sqlx::raw_sql(CREATE_WIN_SQL).execute(pool).await?;
