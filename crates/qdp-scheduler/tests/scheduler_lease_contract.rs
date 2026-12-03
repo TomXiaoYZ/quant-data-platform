@@ -337,6 +337,31 @@ async fn financial_calendar_and_dag_dependencies_gate_downstream_partitions() {
             cascaded >= 2,
             "{backend}: blocked downstream must cascade to DEAD_LETTER"
         );
+
+        // Zero-partition weekend-only run must terminate immediately under PartitionWorker.
+        let empty_plan = bf_dag
+            .plan_run("weekend-empty", d(2024, 7, 6), d(2024, 7, 7))
+            .expect("empty weekend plan");
+        assert!(empty_plan.partitions.is_empty());
+        store
+            .register_run(&empty_plan, now)
+            .await
+            .expect("reg empty");
+        let empty_worker = PartitionWorker::try_new(
+            store.clone(),
+            WorkerConfig {
+                poll_interval: Duration::from_millis(5),
+                ..WorkerConfig::new("empty-w")
+            },
+        )
+        .expect("empty worker");
+        let empty_stats = empty_worker
+            .run_until_complete("bf-dag", "weekend-empty", |_| async {
+                Ok(PartitionOutcome::default())
+            })
+            .await
+            .expect("empty run terminates");
+        assert_eq!(empty_stats.succeeded, 0);
     })
     .await;
 }

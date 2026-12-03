@@ -82,7 +82,7 @@ pub struct RunStatusCounts {
 
 impl RunStatusCounts {
     pub fn is_terminal(&self) -> bool {
-        self.total > 0 && (self.succeeded + self.dead_letter) == self.total
+        (self.succeeded + self.dead_letter) == self.total
     }
 }
 
