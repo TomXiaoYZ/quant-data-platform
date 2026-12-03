@@ -251,10 +251,20 @@ impl FlightServerHandle {
     pub fn flight_uri(&self) -> String {
         format!("grpc://{}", self.addr)
     }
-    pub async fn shutdown(mut self) {
+    pub fn trigger_shutdown(&mut self) {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(());
         }
+    }
+    pub async fn wait(&mut self) -> Result<(), String> {
+        match (&mut self.join).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(e) => Err(format!("flight task failed: {e}")),
+        }
+    }
+    pub async fn shutdown(mut self) {
+        self.trigger_shutdown();
         let _ = self.join.await;
     }
 }
