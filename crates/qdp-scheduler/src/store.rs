@@ -2,7 +2,6 @@ use std::time::Duration;
 
 use qdp_catalog::{CatalogDbConfig, CatalogPool, with_backend};
 use qdp_core::TimestampUs;
-use serde::{Deserialize, Serialize};
 use sqlx::QueryBuilder;
 
 use crate::error::LeaseLostInfo;
@@ -28,8 +27,7 @@ macro_rules! lease_exec {
     };
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartitionStatus {
     Pending,
     Running,
@@ -194,8 +192,8 @@ impl SchedulerStore {
                      ready_at_us, status, attempt, max_attempts, lease_epoch, checkpoint_json, updated_at_us) ",
                 );
                 qb.push_values(chunk, |mut b, p| {
-                    b.push_bind(&p.dag_id)
-                        .push_bind(&p.run_id)
+                    b.push_bind(&plan.dag_id)
+                        .push_bind(&plan.run_id)
                         .push_bind(&p.node_id)
                         .push_bind(&p.partition_key)
                         .push_bind(p.ready_at.0)
@@ -214,8 +212,8 @@ impl SchedulerStore {
                     "INSERT INTO qdp_scheduler_partition_deps (dag_id, run_id, downstream_node, downstream_key, upstream_node, upstream_key) ",
                 );
                 qb.push_values(chunk, |mut b, d| {
-                    b.push_bind(&d.dag_id)
-                        .push_bind(&d.run_id)
+                    b.push_bind(&plan.dag_id)
+                        .push_bind(&plan.run_id)
                         .push_bind(&d.downstream_node)
                         .push_bind(&d.downstream_key)
                         .push_bind(&d.upstream_node)
@@ -247,11 +245,22 @@ impl SchedulerStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let until_us = now_us
-            .0
-            .saturating_add(ttl.as_micros().min(i64::MAX as u128) as i64);
+        let until_us = add_ttl(now_us, ttl);
         let lim = limit.min(i64::MAX as usize) as i64;
         type Row = (String, String, i64, i32, i32, String, i64);
+        macro_rules! claim_bind {
+            ($sql:expr, $exec:expr) => {
+                sqlx::query_as($sql)
+                    .bind(dag_id)
+                    .bind(run_id)
+                    .bind(now_us.0)
+                    .bind(lim)
+                    .bind(owner)
+                    .bind(until_us)
+                    .fetch_all($exec)
+                    .await?
+            };
+        }
         let rows: Vec<Row> = match &self.pool {
             CatalogPool::Postgres(pool) => {
                 let sql = format!(
@@ -262,15 +271,7 @@ impl SchedulerStore {
                      FROM c WHERE p.dag_id = c.dag_id AND p.run_id = c.run_id AND p.node_id = c.node_id AND p.partition_key = c.partition_key \
                      RETURNING p.node_id, p.partition_key, p.lease_epoch, p.attempt, p.max_attempts, p.checkpoint_json, p.ready_at_us"
                 );
-                sqlx::query_as(&sql)
-                    .bind(dag_id)
-                    .bind(run_id)
-                    .bind(now_us.0)
-                    .bind(lim)
-                    .bind(owner)
-                    .bind(until_us)
-                    .fetch_all(pool)
-                    .await?
+                claim_bind!(&sql, pool)
             }
             CatalogPool::Sqlite(pool) => {
                 let sql = format!(
@@ -283,15 +284,7 @@ impl SchedulerStore {
                 let mut tx = pool
                     .begin_with(qdp_catalog::codec::sqlite::BEGIN_WRITE)
                     .await?;
-                let out = sqlx::query_as(&sql)
-                    .bind(dag_id)
-                    .bind(run_id)
-                    .bind(now_us.0)
-                    .bind(lim)
-                    .bind(owner)
-                    .bind(until_us)
-                    .fetch_all(&mut *tx)
-                    .await?;
+                let out = claim_bind!(&sql, &mut *tx);
                 tx.commit().await?;
                 out
             }
@@ -408,18 +401,38 @@ impl SchedulerStore {
         run_id: &str,
         now_us: TimestampUs,
     ) -> Result<u64, SchedulerError> {
-        let sql = "UPDATE qdp_scheduler_partitions SET status = 'DEAD_LETTER', lease_until_us = NULL, \
-                   last_error = COALESCE(last_error, 'lease expired after max_attempts'), finished_at_us = $3, updated_at_us = $3 \
-                   WHERE dag_id = $1 AND run_id = $2 AND status = 'RUNNING' AND lease_until_us < $3 AND attempt >= max_attempts";
-        Ok(with_backend!(self, |pool| {
-            sqlx::query(sql)
-                .bind(dag_id)
-                .bind(run_id)
-                .bind(now_us.0)
-                .execute(pool)
-                .await?
-                .rows_affected()
-        }))
+        let reap_sql = "UPDATE qdp_scheduler_partitions SET status = 'DEAD_LETTER', lease_until_us = NULL, \
+                        last_error = COALESCE(last_error, 'lease expired after max_attempts'), finished_at_us = $3, updated_at_us = $3 \
+                        WHERE dag_id = $1 AND run_id = $2 AND status = 'RUNNING' AND lease_until_us < $3 AND attempt >= max_attempts";
+        let cascade_sql = "UPDATE qdp_scheduler_partitions SET status = 'DEAD_LETTER', \
+                           last_error = COALESCE(last_error, 'upstream dependency dead-lettered or missing'), \
+                           finished_at_us = $3, updated_at_us = $3 \
+                           WHERE dag_id = $1 AND run_id = $2 AND status = 'PENDING' AND EXISTS ( \
+                           SELECT 1 FROM qdp_scheduler_partition_deps d LEFT JOIN qdp_scheduler_partitions u \
+                           ON u.dag_id = d.dag_id AND u.run_id = d.run_id AND u.node_id = d.upstream_node AND u.partition_key = d.upstream_key \
+                           WHERE d.dag_id = qdp_scheduler_partitions.dag_id AND d.run_id = qdp_scheduler_partitions.run_id \
+                           AND d.downstream_node = qdp_scheduler_partitions.node_id AND d.downstream_key = qdp_scheduler_partitions.partition_key \
+                           AND (u.status IS NULL OR u.status = 'DEAD_LETTER'))";
+        macro_rules! exec3 {
+            ($sql:expr) => {
+                with_backend!(self, |pool| {
+                    sqlx::query($sql)
+                        .bind(dag_id)
+                        .bind(run_id)
+                        .bind(now_us.0)
+                        .execute(pool)
+                        .await?
+                        .rows_affected()
+                })
+            };
+        }
+        let mut total = exec3!(reap_sql);
+        while let n = exec3!(cascade_sql)
+            && n > 0
+        {
+            total += n;
+        }
+        Ok(total)
     }
 
     pub async fn run_status_counts(
@@ -481,6 +494,30 @@ impl SchedulerStore {
         }))
     }
 
+    pub async fn renew_maintenance_lease(
+        &self,
+        table_fqn: &str,
+        owner: &str,
+        epoch: i64,
+        ttl: Duration,
+        now_us: TimestampUs,
+    ) -> Result<bool, SchedulerError> {
+        let sql = "UPDATE qdp_scheduler_maintenance_leases SET lease_until_us = $1, heartbeat_at_us = $2 \
+                   WHERE table_fqn = $3 AND lease_owner = $4 AND lease_epoch = $5";
+        let rows = with_backend!(self, |pool| {
+            sqlx::query(sql)
+                .bind(add_ttl(now_us, ttl))
+                .bind(now_us.0)
+                .bind(table_fqn)
+                .bind(owner)
+                .bind(epoch)
+                .execute(pool)
+                .await?
+                .rows_affected()
+        });
+        Ok(rows == 1)
+    }
+
     pub async fn release_maintenance_lease(
         &self,
         table_fqn: &str,
@@ -501,4 +538,10 @@ impl SchedulerStore {
         });
         Ok(rows == 1)
     }
+}
+
+fn add_ttl(now_us: TimestampUs, ttl: Duration) -> i64 {
+    now_us
+        .0
+        .saturating_add(ttl.as_micros().min(i64::MAX as u128) as i64)
 }

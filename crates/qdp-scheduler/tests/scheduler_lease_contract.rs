@@ -123,6 +123,12 @@ async fn financial_calendar_and_dag_dependencies_gate_downstream_partitions() {
         assert_eq!(crypto_h.len(), 24);
         assert_eq!(crypto_h[0].partition_key, "2024-12-25T00");
         assert_eq!(crypto_h[23].partition_key, "2024-12-25T23");
+        assert_eq!(
+            MarketCalendar::crypto_hourly()
+                .lookback_keys("2024-12-25T02", 3, true)
+                .expect("hourly lookback"),
+            vec!["2024-12-25T00", "2024-12-25T01", "2024-12-25T02"]
+        );
 
         // Cyclic DAG and missing upstream must be rejected at build time.
         let cyclic = AssetDag::new(
@@ -321,6 +327,16 @@ async fn financial_calendar_and_dag_dependencies_gate_downstream_partitions() {
             .await
             .expect("fail 2");
         assert_eq!(st2, PartitionStatus::DeadLetter);
+
+        // Cascading dead-letter: blocked downstream adj_bars@07-08 and rolling_3d@07-08 terminate cleanly.
+        let cascaded = store
+            .reap_exhausted_leases("equity-pipeline", "run-july", TimestampUs(now.0 + 3_000))
+            .await
+            .expect("cascade dead letter");
+        assert!(
+            cascaded >= 2,
+            "{backend}: blocked downstream must cascade to DEAD_LETTER"
+        );
     })
     .await;
 }

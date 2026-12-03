@@ -158,9 +158,18 @@ impl AutoMaintenanceTrigger {
                 ..Default::default()
             });
         };
-        let res = self
-            .execute_under_lease(table_fqn, policy, epoch, last_orphan_gc_at, now_us)
-            .await;
+        let hb_iv = (policy.lease_ttl / 3).max(Duration::from_millis(10));
+        let res = tokio::select! {
+            r = self.execute_under_lease(table_fqn, policy, epoch, last_orphan_gc_at, now_us) => r,
+            _ = async {
+                loop {
+                    tokio::time::sleep(hb_iv).await;
+                    if matches!(self.store.renew_maintenance_lease(table_fqn, &self.owner, epoch, policy.lease_ttl, now_timestamp_us()).await, Ok(false)) {
+                        break;
+                    }
+                }
+            } => Err(SchedulerError::InvalidLeaseConfig(format!("maintenance lease lost on `{table_fqn}` epoch {epoch}")))
+        };
         let _ = self
             .store
             .release_maintenance_lease(table_fqn, &self.owner, epoch, now_timestamp_us())
@@ -194,12 +203,10 @@ impl AutoMaintenanceTrigger {
             || (initial.data_file_count >= policy.rewrite_data_options.min_input_files.max(2)
                 && initial.small_file_ratio >= policy.min_small_file_ratio);
         if need_data {
+            let mut data_opts = policy.rewrite_data_options.clone();
+            data_opts.branch = policy.branch.clone();
             let rep = maint
-                .rewrite_data_files(
-                    WriterRole::Maintainer,
-                    table_fqn,
-                    &policy.rewrite_data_options,
-                )
+                .rewrite_data_files(WriterRole::Maintainer, table_fqn, &data_opts)
                 .await?;
             if rep.snapshot_id.is_some() {
                 report.rewrite_data_files = Some(rep);
@@ -214,12 +221,10 @@ impl AutoMaintenanceTrigger {
             initial.manifest_count
         };
         if manifest_cnt >= policy.max_manifests {
+            let mut manifest_opts = policy.rewrite_manifests_options.clone();
+            manifest_opts.branch = policy.branch.clone();
             let rep = maint
-                .rewrite_manifests(
-                    WriterRole::Maintainer,
-                    table_fqn,
-                    &policy.rewrite_manifests_options,
-                )
+                .rewrite_manifests(WriterRole::Maintainer, table_fqn, &manifest_opts)
                 .await?;
             if rep.snapshot_id.is_some() {
                 report.rewrite_manifests = Some(rep);

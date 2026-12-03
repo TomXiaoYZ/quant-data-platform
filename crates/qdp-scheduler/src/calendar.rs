@@ -1,19 +1,15 @@
 use std::fmt;
 use std::sync::Arc;
 
-use chrono::{Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
-use qdp_core::{
-    Crypto24x7Calendar, SessionKind, TimestampUs, TradingCalendar, UsFedFilingCalendar,
-    XnysCalendar,
-};
-use serde::{Deserialize, Serialize};
+use chrono::{Duration, NaiveDate, TimeZone, Utc};
+use qdp_core::{Crypto24x7Calendar, SessionKind, TimestampUs, TradingCalendar, XnysCalendar};
 
 use crate::SchedulerError;
 
 pub const MAX_PARTITION_EXPANSION: usize = 100_000;
 pub const DEFAULT_NYSE_LAG_SECS: i64 = 20 * 60;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionWindow {
     pub partition_key: String,
     pub session_date: NaiveDate,
@@ -43,14 +39,7 @@ pub enum MarketCalendar {
     UsEquityNyse { lag_secs: i64 },
     Crypto24x7Daily { lag_secs: i64 },
     Crypto24x7Hourly { lag_secs: i64 },
-    UsFedFiling { lag_secs: i64 },
     Custom(Arc<dyn PartitionCalendar>),
-}
-
-impl Default for MarketCalendar {
-    fn default() -> Self {
-        Self::nyse_daily()
-    }
 }
 
 impl MarketCalendar {
@@ -65,16 +54,12 @@ impl MarketCalendar {
     pub fn crypto_hourly() -> Self {
         Self::Crypto24x7Hourly { lag_secs: 0 }
     }
-    pub fn us_fed_filing() -> Self {
-        Self::UsFedFiling { lag_secs: 0 }
-    }
 
     pub fn calendar_id(&self) -> &str {
         match self {
             Self::UsEquityNyse { .. } => "XNYS",
             Self::Crypto24x7Daily { .. } => "CRYPTO_24X7",
             Self::Crypto24x7Hourly { .. } => "CRYPTO_24X7_1H",
-            Self::UsFedFiling { .. } => "US_FED_FILING",
             Self::Custom(cal) => cal.calendar_id(),
         }
     }
@@ -91,9 +76,6 @@ impl MarketCalendar {
             Self::UsEquityNyse { lag_secs } => expand_daily(&XnysCalendar, start, end, *lag_secs),
             Self::Crypto24x7Daily { lag_secs } => {
                 expand_daily(&Crypto24x7Calendar, start, end, *lag_secs)
-            }
-            Self::UsFedFiling { lag_secs } => {
-                expand_daily(&UsFedFilingCalendar, start, end, *lag_secs)
             }
             Self::Crypto24x7Hourly { lag_secs } => expand_hourly(start, end, *lag_secs),
             Self::Custom(cal) => cal.expand_windows(start, end),
@@ -117,9 +99,6 @@ impl MarketCalendar {
             }
             Self::Crypto24x7Daily { .. } => {
                 daily_lookback(&Crypto24x7Calendar, target_key, count, include_current)
-            }
-            Self::UsFedFiling { .. } => {
-                daily_lookback(&UsFedFilingCalendar, target_key, count, include_current)
             }
             Self::Crypto24x7Hourly { .. } => hourly_lookback(target_key, count, include_current),
             Self::Custom(cal) => cal.lookback_keys(target_key, count, include_current),
@@ -249,12 +228,17 @@ fn hourly_lookback(
     count: usize,
     include_current: bool,
 ) -> Result<Vec<String>, SchedulerError> {
-    let base = NaiveDateTime::parse_from_str(target_key, "%Y-%m-%dT%H").map_err(|_| {
-        SchedulerError::InvalidPartitionKey {
+    let base = target_key
+        .split_once('T')
+        .and_then(|(d_str, h_str)| {
+            let date = NaiveDate::parse_from_str(d_str, "%Y-%m-%d").ok()?;
+            let hour: u32 = h_str.parse().ok()?;
+            date.and_hms_opt(hour, 0, 0)
+        })
+        .ok_or_else(|| SchedulerError::InvalidPartitionKey {
             calendar_id: "CRYPTO_24X7_1H".to_owned(),
             key: target_key.to_owned(),
-        }
-    })?;
+        })?;
     let offset = i64::from(!include_current);
     Ok((0..count)
         .rev()
