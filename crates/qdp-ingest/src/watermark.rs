@@ -1,0 +1,272 @@
+//! Dual-backend (PostgreSQL 16 + SQLite) monotonic watermark, rolling hash window, and revision store.
+
+use std::collections::BTreeMap;
+
+use qdp_catalog::{CatalogStore, with_backend};
+use qdp_core::{ClosedBar, TimestampUs as Ts};
+use sqlx::types::Json;
+
+use crate::{IngestError, RevisionRecord, SealedBarRecord, StreamHealthState as HS, StreamKey};
+
+const CREATE_WIN_SQL: &str = "CREATE TABLE IF NOT EXISTS stream_sealed_window (\
+    venue TEXT NOT NULL, symbol TEXT NOT NULL, interval_code TEXT NOT NULL, \
+    event_time_us BIGINT NOT NULL, content_sha256 CHAR(64) NOT NULL, \
+    ohlcv_json TEXT NOT NULL, revision_seq BIGINT NOT NULL DEFAULT 0, \
+    PRIMARY KEY (venue, symbol, interval_code, event_time_us))";
+
+const UPSERT_HEALTH_SQL: &str = "INSERT INTO stream_watermarks (venue, symbol, interval_code, \
+    health_state, open_gap_count, reconnect_count_24h, last_error_redacted, updated_at) \
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8) \
+    ON CONFLICT (venue, symbol, interval_code) DO UPDATE SET \
+    health_state = excluded.health_state, open_gap_count = excluded.open_gap_count, \
+    reconnect_count_24h = stream_watermarks.reconnect_count_24h + excluded.reconnect_count_24h, \
+    last_error_redacted = excluded.last_error_redacted, updated_at = excluded.updated_at";
+
+const UPSERT_SEAL_SQL: &str = "INSERT INTO stream_watermarks (venue, symbol, interval_code, \
+    sealed_upto, last_ws_msg_at, last_rest_check_at, health_state, open_gap_count, \
+    ws_mismatch_count_24h, last_error_redacted, updated_at) \
+    VALUES ($1,$2,$3,$4,$5,$5,$6,$7,$8,NULL,$5) \
+    ON CONFLICT (venue, symbol, interval_code) DO UPDATE SET \
+    sealed_upto = excluded.sealed_upto, last_ws_msg_at = excluded.last_ws_msg_at, \
+    last_rest_check_at = excluded.last_rest_check_at, health_state = excluded.health_state, \
+    open_gap_count = excluded.open_gap_count, \
+    ws_mismatch_count_24h = stream_watermarks.ws_mismatch_count_24h + excluded.ws_mismatch_count_24h, \
+    last_error_redacted = NULL, updated_at = excluded.updated_at";
+
+const INS_WIN_SQL: &str = "INSERT INTO stream_sealed_window (venue, symbol, interval_code, \
+    event_time_us, content_sha256, ohlcv_json, revision_seq) VALUES ($1,$2,$3,$4,$5,$6,$7) \
+    ON CONFLICT (venue, symbol, interval_code, event_time_us) DO NOTHING";
+
+const INS_REV_SQL: &str = "INSERT INTO bar_revisions (venue, symbol, interval_code, open_time, \
+    old_content_sha256, new_content_sha256, old_ohlcv_json, new_ohlcv_json, detected_at, \
+    replay_status, replayed_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'REPLAYED',$9)";
+
+const UPD_WIN_SQL: &str = "UPDATE stream_sealed_window SET content_sha256=$1, ohlcv_json=$2, \
+    revision_seq=$3 WHERE venue=$4 AND symbol=$5 AND interval_code=$6 AND event_time_us=$7";
+
+type WmRow<T> = (Option<T>, String, i32, i32);
+type Res<T> = Result<T, IngestError>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatermarkRecord {
+    pub sealed_upto: Option<Ts>,
+    pub health_state: HS,
+    pub open_gap_count: i32,
+    pub ws_mismatch_count_24h: i32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SealedWindowEntry {
+    pub content_sha256: String,
+    pub bar: ClosedBar,
+    pub revision_seq: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct WatermarkStore(CatalogStore);
+
+impl WatermarkStore {
+    pub fn new(store: CatalogStore) -> Self {
+        Self(store)
+    }
+
+    pub async fn ensure_tables(&self) -> Res<()> {
+        with_backend!(&self.0, |pool| {
+            sqlx::raw_sql(CREATE_WIN_SQL).execute(pool).await?;
+        });
+        Ok(())
+    }
+
+    pub async fn load_watermark(&self, k: &StreamKey) -> Res<Option<WatermarkRecord>> {
+        let sql = "SELECT sealed_upto, health_state, open_gap_count, ws_mismatch_count_24h \
+            FROM stream_watermarks WHERE venue=$1 AND symbol=$2 AND interval_code=$3";
+        with_backend!(&self.0, |pool, c| {
+            let row: Option<WmRow<c::Ts>> = sqlx::query_as(sql)
+                .bind(&k.venue)
+                .bind(&k.symbol)
+                .bind(k.interval.as_str())
+                .fetch_optional(pool)
+                .await?;
+            let Some((su, hs, open_gap_count, ws_mismatch_count_24h)) = row else {
+                return Ok(None);
+            };
+            Ok(Some(WatermarkRecord {
+                sealed_upto: c::from_opt_ts(su)?,
+                health_state: HS::from_db_str(&hs)?,
+                open_gap_count,
+                ws_mismatch_count_24h,
+            }))
+        })
+    }
+
+    pub async fn update_health_state(
+        &self,
+        k: &StreamKey,
+        st: HS,
+        now: Ts,
+        gaps: i32,
+        rec: i32,
+        err: Option<&str>,
+    ) -> Res<()> {
+        with_backend!(&self.0, |pool, c| {
+            let mut tx = pool.begin_with(c::BEGIN_WRITE).await?;
+            sqlx::query(UPSERT_HEALTH_SQL)
+                .bind(&k.venue)
+                .bind(&k.symbol)
+                .bind(k.interval.as_str())
+                .bind(st.as_db_str())
+                .bind(gaps)
+                .bind(rec)
+                .bind(err)
+                .bind(c::ts(now)?)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_sealed_bars(
+        &self,
+        k: &StreamKey,
+        bars: &[SealedBarRecord],
+        upto: Ts,
+        st: HS,
+        now: Ts,
+        retain: Option<Ts>,
+        gaps: i32,
+        mis: i32,
+    ) -> Res<()> {
+        let iv = k.interval.as_str();
+        with_backend!(&self.0, |pool, c| {
+            let mut tx = pool.begin_with(c::BEGIN_WRITE).await?;
+            let sel = format!(
+                "SELECT sealed_upto FROM stream_watermarks \
+                 WHERE venue=$1 AND symbol=$2 AND interval_code=$3{}",
+                c::FOR_UPDATE
+            );
+            let prev: Option<(Option<c::Ts>,)> = sqlx::query_as(&sel)
+                .bind(&k.venue)
+                .bind(&k.symbol)
+                .bind(iv)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if let Some((Some(raw),)) = prev {
+                let p = c::from_ts(raw)?;
+                if upto < p {
+                    return Err(IngestError::WatermarkRegression {
+                        current_us: p.0,
+                        proposed_us: upto.0,
+                    });
+                }
+            }
+            for r in bars {
+                let json = serde_json::to_string(&r.bar)?;
+                sqlx::query(INS_WIN_SQL)
+                    .bind(&k.venue)
+                    .bind(&k.symbol)
+                    .bind(iv)
+                    .bind(r.bar.open_time.0)
+                    .bind(&r.content_sha256)
+                    .bind(&json)
+                    .bind(r.revision_seq as i64)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            if let Some(cut) = retain {
+                let del = "DELETE FROM stream_sealed_window \
+                    WHERE venue=$1 AND symbol=$2 AND interval_code=$3 AND event_time_us < $4";
+                sqlx::query(del)
+                    .bind(&k.venue)
+                    .bind(&k.symbol)
+                    .bind(iv)
+                    .bind(cut.0)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            sqlx::query(UPSERT_SEAL_SQL)
+                .bind(&k.venue)
+                .bind(&k.symbol)
+                .bind(iv)
+                .bind(c::ts(upto)?)
+                .bind(c::ts(now)?)
+                .bind(st.as_db_str())
+                .bind(gaps)
+                .bind(mis)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        });
+        Ok(())
+    }
+
+    pub async fn load_sealed_window(
+        &self,
+        k: &StreamKey,
+        start: Ts,
+        end: Ts,
+    ) -> Res<BTreeMap<Ts, SealedWindowEntry>> {
+        let sql = "SELECT event_time_us, content_sha256, ohlcv_json, revision_seq \
+            FROM stream_sealed_window WHERE venue=$1 AND symbol=$2 AND interval_code=$3 \
+            AND event_time_us >= $4 AND event_time_us <= $5 ORDER BY event_time_us ASC";
+        let rows: Vec<(i64, String, String, i64)> = with_backend!(&self.0, |pool| {
+            sqlx::query_as(sql)
+                .bind(&k.venue)
+                .bind(&k.symbol)
+                .bind(k.interval.as_str())
+                .bind(start.0)
+                .bind(end.0)
+                .fetch_all(pool)
+                .await?
+        });
+        let mut out = BTreeMap::new();
+        for (ev, sha, json, rseq) in rows {
+            out.insert(
+                Ts(ev),
+                SealedWindowEntry {
+                    content_sha256: sha.trim().to_owned(),
+                    bar: serde_json::from_str(&json)?,
+                    revision_seq: u64::try_from(rseq).unwrap_or(0),
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    pub async fn record_revisions(&self, k: &StreamKey, revs: &[RevisionRecord]) -> Res<()> {
+        let iv = k.interval.as_str();
+        with_backend!(&self.0, |pool, c| {
+            let mut tx = pool.begin_with(c::BEGIN_WRITE).await?;
+            for r in revs {
+                let ov = serde_json::to_value(r.old_bar)?;
+                let nv = serde_json::to_value(r.new_bar)?;
+                let ns = serde_json::to_string(&r.new_bar)?;
+                sqlx::query(INS_REV_SQL)
+                    .bind(&k.venue)
+                    .bind(&k.symbol)
+                    .bind(iv)
+                    .bind(c::ts(r.new_bar.open_time)?)
+                    .bind(&r.old_content_sha256)
+                    .bind(&r.new_content_sha256)
+                    .bind(Json(&ov))
+                    .bind(Json(&nv))
+                    .bind(c::ts(r.detected_at)?)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(UPD_WIN_SQL)
+                    .bind(&r.new_content_sha256)
+                    .bind(&ns)
+                    .bind(r.revision_seq as i64)
+                    .bind(&k.venue)
+                    .bind(&k.symbol)
+                    .bind(iv)
+                    .bind(r.new_bar.open_time.0)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+        });
+        Ok(())
+    }
+}

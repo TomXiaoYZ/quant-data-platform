@@ -1,0 +1,642 @@
+//! 7x24 streaming seal state machine, dynamic REST backfill paginator, and revision reconciler.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use qdp_core::{TimestampUs as Ts, telemetry};
+use tokio::sync::mpsc;
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until};
+use tokio_util::sync::{CancellationToken, DropGuard};
+
+use crate::{
+    HealthTransition, IngestBatch, IngestClock, IngestError, IngestSink, RawBarPayload,
+    RevisionBatch, RevisionRecord, SealedBarRecord, ShardAssignment, StreamHealthState as HS,
+    StreamKey, StreamMetricsSnapshot, StreamVenueConnector, SystemClock, VenueCapabilities,
+    WatermarkStore, WsStreamEvent, compute_bar_content_sha256, revisions_to_record_batch,
+    sealed_bars_to_record_batch,
+};
+
+type Res<T> = Result<T, IngestError>;
+
+#[derive(Debug, Clone)]
+pub struct StreamWorkerConfig {
+    pub shard: ShardAssignment,
+    pub reorder_buffer_capacity: usize,
+    pub revision_window_bars: usize,
+    pub rest_reconcile_interval: Duration,
+    pub reconnect_base_delay: Duration,
+    pub reconnect_max_delay: Duration,
+}
+
+impl Default for StreamWorkerConfig {
+    fn default() -> Self {
+        Self {
+            shard: ShardAssignment::single_node(),
+            reorder_buffer_capacity: 4096,
+            revision_window_bars: 64,
+            rest_reconcile_interval: Duration::from_secs(60),
+            reconnect_base_delay: Duration::from_secs(2),
+            reconnect_max_delay: Duration::from_secs(60),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackfillReport {
+    pub pages_fetched: u64,
+    pub bars_sealed: u64,
+    pub effective_start_us: Ts,
+    pub sealed_upto: Option<Ts>,
+}
+
+#[derive(Clone)]
+pub struct StreamWorker {
+    cfg: StreamWorkerConfig,
+    conn: Arc<dyn StreamVenueConnector>,
+    wm: WatermarkStore,
+    sink: Arc<dyn IngestSink>,
+    clock: Arc<dyn IngestClock>,
+    transitions: Arc<Mutex<Vec<HealthTransition>>>,
+    metrics: Arc<Mutex<BTreeMap<StreamKey, StreamMetricsSnapshot>>>,
+}
+
+impl StreamWorker {
+    pub fn new(
+        cfg: StreamWorkerConfig,
+        conn: Arc<dyn StreamVenueConnector>,
+        wm: WatermarkStore,
+        sink: Arc<dyn IngestSink>,
+    ) -> Self {
+        Self {
+            cfg,
+            conn,
+            wm,
+            sink,
+            clock: Arc::new(SystemClock),
+            transitions: Arc::new(Mutex::new(Vec::new())),
+            metrics: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+    pub fn with_clock(mut self, clock: Arc<dyn IngestClock>) -> Self {
+        self.clock = clock;
+        self
+    }
+    pub fn assigned_streams(&self, u: &[StreamKey]) -> Vec<StreamKey> {
+        self.cfg.shard.filter_keys(u)
+    }
+    pub fn transition_history(&self) -> Vec<HealthTransition> {
+        lock(&self.transitions).clone()
+    }
+    pub fn metrics_snapshot(&self, k: &StreamKey) -> Option<StreamMetricsSnapshot> {
+        lock(&self.metrics).get(k).cloned()
+    }
+
+    /// Dynamically paginates REST history per `VenueCapabilities` (zero hardcoded 30-day cap).
+    pub async fn backfill_range(&self, k: &StreamKey, start: Ts, end: Ts) -> Res<BackfillReport> {
+        self.wm.ensure_tables().await?;
+        let caps = self.conn.capabilities();
+        let eff = eff_start(start, end, &caps);
+        let mut upto = self.wm.load_watermark(k).await?.and_then(|w| w.sealed_upto);
+        let (pages, raw) = self.fetch_pages(k, eff, end, &caps).await?;
+        let mut dedup = BTreeMap::new();
+        for r in raw.into_iter().filter(|b| b.is_closed) {
+            let rec = r.validate_into_sealed(k, caps.price_domain, self.clock.now_us())?;
+            dedup.insert(rec.bar.open_time, rec);
+        }
+        let (bars, gap) = collect_contiguous(dedup, upto);
+        if let Some((expected_open_us, actual_open_us)) = gap {
+            return Err(IngestError::WatermarkGap {
+                expected_open_us,
+                actual_open_us,
+            });
+        }
+        let bars_sealed = bars.len() as u64;
+        if let Some(u) = self
+            .commit(k, &bars, HS::Healthy, self.clock.now_us(), 0, 0)
+            .await?
+        {
+            upto = Some(u);
+        }
+        Ok(BackfillReport {
+            pages_fetched: pages,
+            bars_sealed,
+            effective_start_us: eff,
+            sealed_upto: upto,
+        })
+    }
+
+    /// Compares rolling window digests against REST and emits bitemporal revision replays.
+    pub async fn reconcile_revisions(&self, k: &StreamKey) -> Res<Option<RevisionBatch>> {
+        self.wm.ensure_tables().await?;
+        let Some(upto) = self.wm.load_watermark(k).await?.and_then(|w| w.sealed_upto) else {
+            return Ok(None);
+        };
+        let win_start = self.window_cutoff(k, upto).unwrap_or(Ts(0));
+        let stored = self.wm.load_sealed_window(k, win_start, upto).await?;
+        let (Some(&first), Some(&last)) = (stored.keys().next(), stored.keys().next_back()) else {
+            return Ok(None);
+        };
+        let caps = self.conn.capabilities();
+        let (_, raw) = self.fetch_pages(k, first, last, &caps).await?;
+        let now = self.clock.now_us();
+        let mut revs = Vec::new();
+        for r in raw.into_iter().filter(|b| b.is_closed) {
+            let Some(prev) = stored.get(&Ts(r.open_time_us)) else {
+                continue;
+            };
+            let cand = r.validate_into_sealed(k, caps.price_domain, now)?;
+            if cand.content_sha256 != prev.content_sha256 {
+                revs.push(RevisionRecord {
+                    key: k.clone(),
+                    revision_seq: prev.revision_seq + 1,
+                    old_content_sha256: prev.content_sha256.clone(),
+                    new_content_sha256: cand.content_sha256,
+                    old_bar: prev.bar,
+                    new_bar: cand.bar,
+                    detected_at: now,
+                });
+            }
+        }
+        if revs.is_empty() {
+            return Ok(None);
+        }
+        revs.sort_by_key(|r| r.new_bar.open_time);
+        let rb = revisions_to_record_batch(&revs)?;
+        let batch = RevisionBatch {
+            key: k.clone(),
+            detected_at: now,
+            revisions: revs.clone(),
+            record_batch: rb,
+        };
+        self.sink.write_revision_batch(batch.clone()).await?;
+        self.wm.record_revisions(k, &revs).await?;
+        self.bump(k, |m| m.revisions_emitted += revs.len() as u64);
+        Ok(Some(batch))
+    }
+
+    pub async fn run_stream(&self, k: StreamKey, cancel: CancellationToken) -> Res<()> {
+        if !self.cfg.shard.owns(&k.venue, &k.symbol) {
+            return Ok(());
+        }
+        self.wm.ensure_tables().await?;
+        StreamRunner::init(self, k).await?.run(cancel).await
+    }
+
+    async fn commit(
+        &self,
+        k: &StreamKey,
+        bars: &[SealedBarRecord],
+        st: HS,
+        now: Ts,
+        gaps: i32,
+        mis: i32,
+    ) -> Res<Option<Ts>> {
+        let Some(last) = bars.last() else {
+            return Ok(None);
+        };
+        let upto = last.bar.close_time;
+        let records = sealed_bars_to_record_batch(bars)?;
+        let b = IngestBatch {
+            key: k.clone(),
+            records,
+            sealed_upto: Some(upto),
+        };
+        self.sink.write_sealed_batch(b).await?;
+        let cut = self.window_cutoff(k, upto);
+        self.wm
+            .commit_sealed_bars(k, bars, upto, st, now, cut, gaps, mis)
+            .await?;
+        self.bump(k, |m| {
+            m.bars_sealed += bars.len() as u64;
+            (m.sealed_upto, m.state) = (Some(upto), st);
+        });
+        tracing::info!(target: telemetry::span::INGEST_BATCH, venue = %k.venue, symbol = %k.symbol, rows = bars.len(), sealed_upto_us = upto.0, "sealed");
+        Ok(Some(upto))
+    }
+
+    async fn fetch_pages(
+        &self,
+        k: &StreamKey,
+        start: Ts,
+        end: Ts,
+        caps: &VenueCapabilities,
+    ) -> Res<(u64, Vec<RawBarPayload>)> {
+        let (lim, iv) = (caps.max_bars_per_rest_page.max(1), k.interval.duration_us());
+        let (mut cur, mut pages, mut out) = (start, 0u64, Vec::new());
+        while cur <= end {
+            let page = self.conn.fetch_rest_bars_page(k, cur, end, lim).await?;
+            pages += 1;
+            let last = page.bars.iter().map(|b| b.open_time_us).max();
+            out.extend(page.bars);
+            if !page.has_more {
+                break;
+            }
+            let next = page
+                .next_start_us
+                .map(Ts)
+                .or_else(|| last.map(|l| Ts(l.saturating_add(iv))));
+            let Some(next) = next else { break };
+            if next <= cur {
+                return Err(IngestError::Connector(format!("stuck cursor at {}", cur.0)));
+            }
+            cur = next;
+        }
+        Ok((pages, out))
+    }
+
+    fn window_cutoff(&self, k: &StreamKey, upto: Ts) -> Option<Ts> {
+        let keep = i64::try_from(self.cfg.revision_window_bars).ok()?;
+        Some(Ts(upto.0.saturating_sub(
+            keep.saturating_mul(k.interval.duration_us()),
+        )))
+    }
+    fn bump(&self, k: &StreamKey, f: impl FnOnce(&mut StreamMetricsSnapshot)) {
+        f(lock(&self.metrics).entry(k.clone()).or_default());
+    }
+}
+
+struct StreamRunner<'a> {
+    w: &'a StreamWorker,
+    k: StreamKey,
+    caps: VenueCapabilities,
+    state: HS,
+    upto: Option<Ts>,
+    last_seq: Option<u64>,
+    gaps: u32,
+    needs_catchup: bool,
+    buf: BTreeMap<Ts, RawBarPayload>,
+}
+
+impl<'a> StreamRunner<'a> {
+    async fn init(w: &'a StreamWorker, k: StreamKey) -> Res<Self> {
+        let (caps, p, now) = (
+            w.conn.capabilities(),
+            w.wm.load_watermark(&k).await?,
+            w.clock.now_us(),
+        );
+        let lag = k.interval.duration_us() * 2 + dur_us(caps.finality_lag);
+        let upto = p.as_ref().and_then(|x| x.sealed_upto);
+        let behind = upto.is_some_and(|s| now.0 >= s.0.saturating_add(lag));
+        let (state, needs_catchup, gaps) =
+            match p.as_ref().map(|x| (x.health_state, x.open_gap_count)) {
+                Some((HS::DataDegraded, g)) => (HS::DataDegraded, true, g.max(1) as u32),
+                Some((HS::CatchingUp, g)) => (HS::CatchingUp, true, g.max(1) as u32),
+                Some((HS::Healthy, _)) if behind => (HS::DataDegraded, true, 1),
+                _ => (HS::Healthy, false, 0),
+            };
+        w.bump(&k, |m| {
+            (m.state, m.sealed_upto, m.open_gap_count) = (state, upto, gaps)
+        });
+        if p.is_none() || needs_catchup {
+            w.wm.update_health_state(&k, state, now, gaps as i32, 0, None)
+                .await?;
+        }
+        Ok(Self {
+            w,
+            k,
+            caps,
+            state,
+            upto,
+            last_seq: None,
+            gaps,
+            needs_catchup,
+            buf: BTreeMap::new(),
+        })
+    }
+
+    async fn run(&mut self, cancel: CancellationToken) -> Res<()> {
+        let mut ws: Option<(mpsc::Receiver<WsStreamEvent>, DropGuard)> = None;
+        let mut wait = self.w.cfg.reconnect_base_delay;
+        let mut rec_tick = interval(self.w.cfg.rest_reconcile_interval);
+        let mut cu_tick = interval(self.w.cfg.reconnect_base_delay);
+        for t in [&mut rec_tick, &mut cu_tick] {
+            t.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        }
+        let _ = rec_tick.tick().await;
+        let mut hb = Instant::now() + self.caps.heartbeat_timeout;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            if ws.is_none() {
+                let child = cancel.child_token();
+                match self.w.conn.subscribe_ws(&self.k, child.clone()).await {
+                    Ok(rx) => {
+                        (ws, self.last_seq, wait) = (
+                            Some((rx, child.drop_guard())),
+                            None,
+                            self.w.cfg.reconnect_base_delay,
+                        );
+                        hb = Instant::now() + self.caps.heartbeat_timeout;
+                    }
+                    Err(e) => {
+                        self.set_state(HS::DataDegraded, format!("ws: {e}"), 1, 1)
+                            .await?;
+                        tokio::select! { () = cancel.cancelled() => return Ok(()), () = sleep(wait) => {} }
+                        wait = (wait * 2).min(self.w.cfg.reconnect_max_delay);
+                        continue;
+                    }
+                }
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(()),
+                ev = recv_opt(&mut ws) => match ev {
+                    Some(e) => {
+                        hb = Instant::now() + self.caps.heartbeat_timeout;
+                        if self.on_ws(e).await? { ws = None; }
+                    }
+                    None if cancel.is_cancelled() => return Ok(()),
+                    None => { ws = None; self.set_state(HS::DataDegraded, "ws closed", 1, 1).await?; }
+                },
+                () = sleep_until(hb) => {
+                    hb = Instant::now() + self.caps.heartbeat_timeout;
+                    if self.state == HS::Healthy { self.set_state(HS::DataDegraded, "ws heartbeat timeout", 1, 0).await?; }
+                }
+                _ = cu_tick.tick() => {
+                    if self.needs_catchup { self.catch_up(ws.is_some()).await?; }
+                    else if self.state == HS::Healthy { self.flush_buf(HS::Healthy).await?; }
+                }
+                _ = rec_tick.tick() => {
+                    if self.state == HS::Healthy && let Err(e) = self.w.reconcile_revisions(&self.k).await {
+                        self.set_state(HS::DataDegraded, format!("reconcile: {e}"), 1, 0).await?;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn on_ws(&mut self, ev: WsStreamEvent) -> Res<bool> {
+        match ev {
+            WsStreamEvent::Heartbeat { .. } => Ok(false),
+            WsStreamEvent::Disconnected { reason } => {
+                self.set_state(HS::DataDegraded, reason, 1, 1).await?;
+                Ok(true)
+            }
+            WsStreamEvent::Malformed { detail } => {
+                self.w.bump(&self.k, |m| m.ws_bad_packets += 1);
+                self.set_state(HS::DataDegraded, detail, 1, 0).await?;
+                Ok(false)
+            }
+            WsStreamEvent::Bar(p) => {
+                self.w.bump(&self.k, |m| m.ws_messages_received += 1);
+                if !p.is_closed || self.upto.is_some_and(|u| p.close_time_us <= u.0) {
+                    return Ok(false);
+                }
+                let seq_gap = match (self.last_seq, p.seq) {
+                    (Some(prev), Some(s)) => {
+                        self.last_seq = Some(prev.max(s));
+                        s > prev + 1
+                    }
+                    (None, Some(s)) => {
+                        self.last_seq = Some(s);
+                        false
+                    }
+                    _ => false,
+                };
+                let time_gap = self.upto.is_some_and(|u| p.open_time_us != u.0);
+                self.buf.insert(Ts(p.open_time_us), p);
+                while self.buf.len() > self.w.cfg.reorder_buffer_capacity.max(1) {
+                    self.buf.pop_last();
+                }
+                if seq_gap || (self.state == HS::Healthy && time_gap) {
+                    let msg = if seq_gap { "ws seq gap" } else { "ws time gap" };
+                    self.set_state(HS::DataDegraded, msg, 1, 0).await?;
+                } else if self.state == HS::Healthy && !self.needs_catchup {
+                    self.flush_buf(HS::Healthy).await?;
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    async fn catch_up(&mut self, ws_up: bool) -> Res<()> {
+        let (fin_us, now) = (dur_us(self.caps.finality_lag), self.w.clock.now_us());
+        let end = Ts(now
+            .0
+            .saturating_sub(fin_us)
+            .saturating_sub(self.k.interval.duration_us()));
+        let start = self
+            .upto
+            .unwrap_or_else(|| self.buf.keys().next().copied().unwrap_or(end));
+        if start > end {
+            let probe = self
+                .w
+                .conn
+                .fetch_rest_bars_page(&self.k, start, start, 1)
+                .await;
+            if ws_up && !self.has_gap() && probe.is_ok() {
+                if self.state == HS::DataDegraded {
+                    self.set_state(HS::CatchingUp, "rest probe ok", 0, 0)
+                        .await?;
+                }
+                self.needs_catchup = false;
+                self.set_state(HS::Healthy, "catchup complete", 0, 0)
+                    .await?;
+            }
+            return Ok(());
+        }
+        let eff = eff_start(start, end, &self.caps);
+        let Ok((_, raw)) = self.w.fetch_pages(&self.k, eff, end, &self.caps).await else {
+            let g = self.gaps.max(1) as i32;
+            let e = Some("rest unavailable");
+            return self
+                .w
+                .wm
+                .update_health_state(&self.k, self.state, now, g, 0, e)
+                .await;
+        };
+        if self.state == HS::DataDegraded {
+            self.set_state(HS::CatchingUp, "rest catchup started", self.gaps.max(1), 0)
+                .await?;
+        }
+        let cu_now = self.w.clock.now_us();
+        let Ok((merged, mis)) =
+            merge_rest_and_buf(&self.k, raw, &mut self.buf, &self.caps, cu_now, fin_us)
+        else {
+            self.w.bump(&self.k, |m| m.ws_bad_packets += 1);
+            return self
+                .set_state(HS::DataDegraded, "invalid rest bar", 1, 0)
+                .await;
+        };
+        if mis > 0 {
+            self.w.bump(&self.k, |m| m.ws_mismatches += mis as u64);
+        }
+
+        let (bars, gap) = collect_contiguous(merged, self.upto);
+        let mut unresolved = gap.is_some();
+        if let Some(u) = self
+            .w
+            .commit(
+                &self.k,
+                &bars,
+                HS::CatchingUp,
+                cu_now,
+                self.gaps as i32,
+                mis,
+            )
+            .await?
+        {
+            self.upto = Some(u);
+        }
+        if !unresolved && self.flush_buf(HS::CatchingUp).await? {
+            unresolved = true;
+        }
+        if !unresolved && ws_up && !self.has_gap() && self.upto.is_some_and(|c| c.0 > end.0) {
+            self.needs_catchup = false;
+            self.set_state(HS::Healthy, "rest catchup complete", 0, 0)
+                .await?;
+        } else if unresolved && self.state != HS::DataDegraded {
+            self.set_state(HS::DataDegraded, "unresolved gap", 1, 0)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn flush_buf(&mut self, st: HS) -> Res<bool> {
+        let (fin_us, mut ready, mut cur) = (dur_us(self.caps.finality_lag), Vec::new(), self.upto);
+        while let Some((&open_ts, p)) = self.buf.first_key_value() {
+            if let Some(u) = cur {
+                if p.close_time_us <= u.0 {
+                    self.buf.pop_first();
+                    continue;
+                }
+                if open_ts != u {
+                    break;
+                }
+            }
+            let now = self.w.clock.now_us();
+            if now.0 < p.close_time_us.saturating_add(fin_us) {
+                break;
+            }
+            let Some((_, popped)) = self.buf.pop_first() else {
+                break;
+            };
+            let Ok(r) = popped.validate_into_sealed(&self.k, self.caps.price_domain, now) else {
+                self.w.bump(&self.k, |m| m.ws_bad_packets += 1);
+                self.set_state(HS::DataDegraded, "invalid buffered bar", 1, 0)
+                    .await?;
+                return Ok(true);
+            };
+            cur = Some(r.bar.close_time);
+            ready.push(r);
+        }
+        let now = self.w.clock.now_us();
+        if let Some(u) = self
+            .w
+            .commit(&self.k, &ready, st, now, self.gaps as i32, 0)
+            .await?
+        {
+            self.upto = Some(u);
+        }
+        Ok(false)
+    }
+
+    async fn set_state(
+        &mut self,
+        to: HS,
+        reason: impl Into<String>,
+        gaps: u32,
+        rec: i32,
+    ) -> Res<()> {
+        let (from, now, reason) = (self.state, self.w.clock.now_us(), reason.into());
+        self.gaps = if to == HS::DataDegraded {
+            self.needs_catchup = true;
+            self.gaps.max(gaps.max(1))
+        } else {
+            gaps
+        };
+        self.state = to;
+        let err = (to == HS::DataDegraded).then_some(reason.as_str());
+        self.w
+            .wm
+            .update_health_state(&self.k, to, now, self.gaps as i32, rec, err)
+            .await?;
+        self.w.bump(&self.k, |m| {
+            (m.state, m.open_gap_count, m.sealed_upto) = (to, self.gaps, self.upto);
+        });
+        if from != to {
+            lock(&self.w.transitions).push(HealthTransition {
+                key: self.k.clone(),
+                from,
+                to,
+                reason,
+                at: now,
+                sealed_upto: self.upto,
+                open_gap_count: self.gaps,
+            });
+        }
+        Ok(())
+    }
+
+    fn has_gap(&self) -> bool {
+        self.upto
+            .is_some_and(|u| self.buf.keys().any(|&open| open > u))
+    }
+}
+
+fn merge_rest_and_buf(
+    k: &StreamKey,
+    raw_rest: Vec<RawBarPayload>,
+    buf: &mut BTreeMap<Ts, RawBarPayload>,
+    caps: &VenueCapabilities,
+    now: Ts,
+    fin_us: i64,
+) -> Res<(BTreeMap<Ts, SealedBarRecord>, i32)> {
+    let (mut merged, mut mis) = (BTreeMap::new(), 0i32);
+    for raw in raw_rest {
+        if !raw.is_closed || raw.close_time_us.saturating_add(fin_us) > now.0 {
+            continue;
+        }
+        let rec = raw.validate_into_sealed(k, caps.price_domain, now)?;
+        if let Some(ws) = buf.remove(&rec.bar.open_time)
+            && let Ok(wr) = ws.validate_into_sealed(k, caps.price_domain, now)
+            && compute_bar_content_sha256(&wr.bar) != rec.content_sha256
+        {
+            mis += 1;
+        }
+        merged.insert(rec.bar.open_time, rec);
+    }
+    Ok((merged, mis))
+}
+
+fn collect_contiguous(
+    merged: BTreeMap<Ts, SealedBarRecord>,
+    upto: Option<Ts>,
+) -> (Vec<SealedBarRecord>, Option<(i64, i64)>) {
+    let (mut out, mut cur) = (Vec::new(), upto);
+    for rec in merged.into_values() {
+        if let Some(u) = cur {
+            if rec.bar.close_time <= u {
+                continue;
+            }
+            if rec.bar.open_time != u {
+                return (out, Some((u.0, rec.bar.open_time.0)));
+            }
+        }
+        cur = Some(rec.bar.close_time);
+        out.push(rec);
+    }
+    (out, None)
+}
+
+fn eff_start(start: Ts, end: Ts, caps: &VenueCapabilities) -> Ts {
+    caps.max_backfill_span
+        .map_or(start, |s| start.max(Ts(end.0.saturating_sub(dur_us(s)))))
+}
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+fn dur_us(d: Duration) -> i64 {
+    i64::try_from(d.as_micros()).unwrap_or(i64::MAX)
+}
+async fn recv_opt(
+    ws: &mut Option<(mpsc::Receiver<WsStreamEvent>, DropGuard)>,
+) -> Option<WsStreamEvent> {
+    match ws {
+        Some((ch, _)) => ch.recv().await,
+        None => std::future::pending().await,
+    }
+}
