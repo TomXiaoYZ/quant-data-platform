@@ -554,23 +554,33 @@ impl<'a> StreamRunner<'a> {
         st: HS,
     ) -> Res<Option<bool>> {
         let (now, fin_us) = (self.w.clock.now_us(), dur_us(self.caps.finality_lag));
-        let Ok((merged, mis)) =
-            merge_rest_and_buf(&self.k, raw, &mut self.buf, &self.caps, now, fin_us)
-        else {
+        let Ok(merged) = parse_rest_bars(&self.k, raw, &self.caps, now, fin_us) else {
             self.w.bump(&self.k, |m| m.ws_bad_packets += 1);
             self.degrade("invalid rest bar", 0).await?;
             return Ok(None);
         };
-        if mis > 0 {
-            self.w.bump(&self.k, |m| m.ws_mismatches += mis as u64);
-        }
         let (bars, gap) = collect_contiguous(merged, anchor);
+        let mis = bars
+            .iter()
+            .filter(|rec| {
+                self.buf.get(&rec.bar.open_time).is_some_and(|ws| {
+                    ws.validate_into_sealed(&self.k, self.caps.price_domain, now)
+                        .map_or(true, |wr| {
+                            compute_bar_content_sha256(&wr.bar) != rec.content_sha256
+                        })
+                })
+            })
+            .count() as i32;
         if let Some(u) = self
             .w
             .commit(&self.k, &bars, st, now, self.gaps as i32, mis)
             .await?
         {
             self.upto = Some(u);
+            self.buf.retain(|_, p| p.close_time_us > u.0);
+            if mis > 0 {
+                self.w.bump(&self.k, |m| m.ws_mismatches += mis as u64);
+            }
         }
         Ok(Some(gap.is_some()))
     }
@@ -629,32 +639,21 @@ impl<'a> StreamRunner<'a> {
     }
 }
 
-fn merge_rest_and_buf(
+fn parse_rest_bars(
     k: &StreamKey,
     raw_rest: Vec<RawBarPayload>,
-    buf: &mut BTreeMap<Ts, RawBarPayload>,
     caps: &VenueCapabilities,
     now: Ts,
     fin_us: i64,
-) -> Res<(BTreeMap<Ts, SealedBarRecord>, i32)> {
-    let (mut merged, mut mis) = (BTreeMap::new(), 0i32);
+) -> Res<BTreeMap<Ts, SealedBarRecord>> {
+    let mut merged = BTreeMap::new();
     for raw in raw_rest {
-        if !raw.is_closed || raw.close_time_us.saturating_add(fin_us) > now.0 {
-            continue;
+        if raw.is_closed && raw.close_time_us.saturating_add(fin_us) <= now.0 {
+            let rec = raw.validate_into_sealed(k, caps.price_domain, now)?;
+            merged.insert(rec.bar.open_time, rec);
         }
-        let rec = raw.validate_into_sealed(k, caps.price_domain, now)?;
-        if let Some(ws) = buf.remove(&rec.bar.open_time)
-            && ws
-                .validate_into_sealed(k, caps.price_domain, now)
-                .map_or(true, |wr| {
-                    compute_bar_content_sha256(&wr.bar) != rec.content_sha256
-                })
-        {
-            mis += 1;
-        }
-        merged.insert(rec.bar.open_time, rec);
     }
-    Ok((merged, mis))
+    Ok(merged)
 }
 
 fn collect_contiguous(
