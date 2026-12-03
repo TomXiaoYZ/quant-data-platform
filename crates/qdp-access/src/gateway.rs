@@ -835,30 +835,50 @@ impl TableProvider for GuardedTable {
     }
 }
 fn uri_key(u: &str) -> Option<(String, String)> {
-    let (scheme, rest) = u.split_once("://")?;
+    let (sc, rest) = u.split_once("://")?;
     let (auth, path) = rest.split_once('/')?;
-    let base = if scheme == "file" {
+    let sl = sc.to_ascii_lowercase();
+    let base = if sl == "file" {
         "file:".into()
     } else {
-        format!("{scheme}://{auth}")
+        format!("{sl}://{}", auth.to_ascii_lowercase())
     };
-    Some((base, path.trim_start_matches('/').into()))
+    let mut segs = Vec::new();
+    for seg in path
+        .split(['?', '#'])
+        .next()?
+        .split('/')
+        .filter(|s| !s.is_empty())
+    {
+        let (b, mut out, mut i) = (seg.as_bytes(), Vec::with_capacity(seg.len()), 0);
+        while i < b.len() {
+            if b[i] == b'%'
+                && i + 2 < b.len()
+                && let Ok(v) = hex::decode(&b[i + 1..i + 3])
+            {
+                out.push(v[0]);
+                i += 3;
+            } else {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+        segs.push(String::from_utf8(out).ok()?);
+    }
+    Some((base, segs.join("/")))
 }
 fn prune_plan_files(plan: Plan, kept: &BTreeSet<(String, String)>) -> DfResult<Plan> {
-    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
+    use datafusion::datasource::physical_plan::{
+        FileGroup as FG, FileScanConfig as FSC, FileScanConfigBuilder as FSCB,
+    };
     use datafusion::datasource::source::DataSourceExec;
     use datafusion::physical_plan::union::UnionExec;
     let (sc, any) = (plan.schema(), &*plan as &dyn std::any::Any);
     if let Some(ds) = any.downcast_ref::<DataSourceExec>()
-        && let Some(cfg) =
-            (&**ds.data_source() as &dyn std::any::Any).downcast_ref::<FileScanConfig>()
+        && let Some(cfg) = (&**ds.data_source() as &dyn std::any::Any).downcast_ref::<FSC>()
     {
-        let base = cfg
-            .object_store_url
-            .as_str()
-            .trim_end_matches('/')
-            .to_owned();
-        let groups: Vec<FileGroup> = cfg
+        let base = cfg.object_store_url.as_str().trim_end_matches('/');
+        let groups: Vec<FG> = cfg
             .file_groups
             .iter()
             .filter_map(|g| {
@@ -866,19 +886,18 @@ fn prune_plan_files(plan: Plan, kept: &BTreeSet<(String, String)>) -> DfResult<P
                     .files()
                     .iter()
                     .filter(|pf| {
-                        kept.contains(&(base.clone(), pf.object_meta.location.to_string()))
+                        kept.iter()
+                            .any(|(b, p)| b == base && p == pf.object_meta.location.as_ref())
                     })
                     .cloned()
                     .collect();
-                (!fs.is_empty()).then(|| FileGroup::new(fs))
+                (!fs.is_empty()).then(|| FG::new(fs))
             })
             .collect();
         if groups.is_empty() {
             return Ok(Arc::new(EmptyExec::new(sc)));
         }
-        let next = FileScanConfigBuilder::from(cfg.clone())
-            .with_file_groups(groups)
-            .build();
+        let next = FSCB::from(cfg.clone()).with_file_groups(groups).build();
         return Ok(DataSourceExec::from_data_source(next) as Plan);
     }
     if any.is::<UnionExec>() {
