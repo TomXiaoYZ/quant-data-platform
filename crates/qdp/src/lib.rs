@@ -393,7 +393,9 @@ impl QdpRuntime {
                                     ok &= comp.compact_once(&fqn, now).await.is_ok();
                                 }
                             }
-                            hl.set_role(role.as_str(), true, ok);
+                            if !cx.is_cancelled() {
+                                hl.set_role(role.as_str(), true, ok);
+                            }
                         }
                     }
                 }

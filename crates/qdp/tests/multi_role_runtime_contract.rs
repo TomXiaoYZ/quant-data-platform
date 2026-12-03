@@ -402,7 +402,7 @@ async fn supervised_runtime_propagates_role_panic_degrades_health_and_drains_cle
     );
 
     // Live /readyz degrades immediately to 503 when a role is marked unhealthy
-    rt.health.set_role("maintainer", true, false);
+    rt.health.set_role("query", true, false);
     assert_eq!(
         http.get(format!("{base}/readyz"))
             .send()
@@ -411,7 +411,7 @@ async fn supervised_runtime_propagates_role_panic_degrades_health_and_drains_cle
             .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    rt.health.set_role("maintainer", true, true);
+    rt.health.set_role("query", true, true);
 
     let health = rt.health.clone();
     let cancel = rt.cancel_token();
