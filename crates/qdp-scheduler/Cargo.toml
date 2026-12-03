@@ -4,5 +4,26 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+
 [lints]
 workspace = true
+
+[dependencies]
+async-trait = "0.1"
+chrono.workspace = true
+futures = "0.3"
+qdp-catalog.workspace = true
+qdp-core.workspace = true
+qdp-lake = { path = "../qdp-lake", version = "0.1.0" }
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+arrow = { version = "58.4", default-features = false }
+qdp-catalog = { path = "../qdp-catalog", features = ["test-utils"] }
+tempfile = "3"
+uuid.workspace = true
