@@ -990,17 +990,23 @@ mod stream_tail {
     use crate::{IcebergTableProvider, QueryEngine, QueryError, SnapshotSelector};
     use arrow::datatypes::SchemaRef;
     use async_trait::async_trait;
+    use datafusion::catalog::streaming::StreamingTable;
     use datafusion::catalog::{Session, TableProvider};
+    use datafusion::common::DataFusionError;
     use datafusion::common::{Column, Result as DfResult, ScalarValue as SV};
-    use datafusion::datasource::{MemTable, TableType};
+    use datafusion::datasource::TableType;
     use datafusion::execution::session_state::SessionState;
+    use datafusion::execution::{SendableRecordBatchStream, TaskContext};
     use datafusion::functions_window::expr_fn::row_number;
     use datafusion::logical_expr::utils::split_conjunction_owned;
     use datafusion::logical_expr::{
         BinaryExpr, Expr, ExprFunctionExt, Operator as Op, TableProviderFilterPushDown, and,
     };
     use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use datafusion::physical_plan::streaming::PartitionStream;
     use datafusion::prelude::{SessionContext, ident, lit};
+    use futures::{StreamExt, TryStreamExt};
     use qdp_catalog::{
         CatalogStore, StreamTableSpec, WalSegment, check_contiguous, read_wal_segment,
         wal_high_watermark,
@@ -1168,16 +1174,12 @@ mod stream_tail {
             })?;
             let ctx = SessionContext::new_with_state(state.clone());
             let schema = self.schema();
-            let mut hot = Vec::new();
-            for s in self.hot(&safe) {
-                let (os, path) = self.res.resolve(&s.uri).map_err(QueryError::from)?;
-                let b = read_wal_segment(os.as_ref(), &path, s, &schema).await;
-                hot.extend(b.map_err(QueryError::from)?);
-            }
+            let hot: Vec<WalSegment> = self.hot(&safe).cloned().collect();
             let mut df = ctx.read_table(Arc::clone(&self.cold) as _)?;
             if !hot.is_empty() {
-                let mem = MemTable::try_new(Arc::clone(&schema), vec![hot])?;
-                df = df.union(ctx.read_table(Arc::new(mem))?)?;
+                let tail = WalTail(Arc::clone(&schema), hot, self.res.clone());
+                let t = StreamingTable::try_new(Arc::clone(&schema), vec![Arc::new(tail)])?;
+                df = df.union(ctx.read_table(Arc::new(t))?)?;
             }
             if let Some(f) = safe.into_iter().reduce(and) {
                 df = df.filter(f)?;
@@ -1199,6 +1201,31 @@ mod stream_tail {
                 df = df.limit(0, limit)?;
             }
             df.create_physical_plan().await
+        }
+    }
+
+    /// Hot WAL segments decoded lazily one at a time during execution, so only one segment is
+    /// resident while the memory-accounted (spillable) dedup operators consume the tail.
+    #[derive(Debug)]
+    struct WalTail(SchemaRef, Vec<WalSegment>, qdp_catalog::ObjectStoreResolver);
+    impl PartitionStream for WalTail {
+        fn schema(&self) -> &SchemaRef {
+            &self.0
+        }
+        fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
+            let (schema, res) = (Arc::clone(&self.0), self.2.clone());
+            let st = futures::stream::iter(self.1.clone())
+                .then(move |seg| {
+                    let (schema, res) = (Arc::clone(&schema), res.clone());
+                    async move {
+                        let (os, path) = res.resolve(&seg.uri).map_err(QueryError::from)?;
+                        let b = read_wal_segment(os.as_ref(), &path, &seg, &schema).await;
+                        let b = b.map_err(QueryError::from)?;
+                        Ok::<_, DataFusionError>(futures::stream::iter(b.into_iter().map(Ok)))
+                    }
+                })
+                .try_flatten();
+            Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&self.0), st))
         }
     }
 }

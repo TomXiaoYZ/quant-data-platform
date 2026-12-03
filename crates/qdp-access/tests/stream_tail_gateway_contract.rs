@@ -152,7 +152,8 @@ async fn run(cat: CatalogStore, tmp: &tempfile::TempDir) {
         .await
         .expect("fold")
         .expect("b"); // cold file entirely after AS_OF
-    let hot_ok = put(&cat, &wal, 3, &[early(6), early(7)]).await;
+    let rev2 = (2, 1, 902.0, T0 + 20 * MIN); // revision of cold minute 2, visible before AS_OF
+    let hot_ok = put(&cat, &wal, 3, &[early(6), early(7), rev2]).await;
     put(&cat, &wal, 4, &[late(8, 0), late(1, 1)]).await; // future bar + future revision of cold minute 1
 
     let qc = QueryEngineConfig::with_spill_dir(tmp.path().join("spill"));
@@ -165,10 +166,10 @@ async fn run(cat: CatalogStore, tmp: &tempfile::TempDir) {
 
     let sql = format!("SELECT CAST(event_time_us AS BIGINT), revision_seq FROM {FQN}");
     let (rcpt, got) = rows(&gw, &req, &sql).await;
-    let want: Vec<(i64, i64)> = [0, 1, 2, 3, 6, 7].map(|m| (m, 0)).to_vec();
+    let want: Vec<(i64, i64)> = [(0, 0), (1, 0), (2, 1), (3, 0), (6, 0), (7, 0)].to_vec();
     assert_eq!(
         got, want,
-        "PIT clip covers hot WAL rows and keeps the pre-revision cold row"
+        "PIT clip covers hot WAL rows; revisions resolve as of the cutoff across cold/hot"
     );
     let files: BTreeSet<String> = cold_a
         .iter()
@@ -189,6 +190,18 @@ async fn run(cat: CatalogStore, tmp: &tempfile::TempDir) {
     assert_eq!(
         rcpt.claim.snapshot_ids.get(FQN),
         Some(&meta.current_snapshot_id())
+    );
+
+    // An earlier SQL availability bound also applies before the revision dedup under the clip.
+    let early_sql = format!(
+        "{sql} WHERE available_at_us <= to_timestamp_micros({})",
+        T0 + 10 * MIN
+    );
+    let (_, got) = rows(&gw, &req, &early_sql).await;
+    assert_eq!(
+        got,
+        [0, 1, 2, 3, 6, 7].map(|m| (m, 0)).to_vec(),
+        "as-of minute 10"
     );
 
     // Divide-by-zero probe: any row past the cutoff reaching the projection would raise an error.

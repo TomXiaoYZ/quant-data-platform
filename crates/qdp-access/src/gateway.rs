@@ -797,13 +797,10 @@ impl TableProvider for GuardedTable {
                 (ice.snapshot_id(), Some(keys), fs)
             }
             // Stream tables: the receipt binds exactly the cold Parquet and hot WAL segments that
-            // the inner scan below reads with the same filters.
+            // the inner scan below reads with the same filters (SQL predicates plus the clip).
             None => match (&*self.1.1 as &dyn std::any::Any).downcast_ref::<StreamTailProvider>() {
                 Some(stp) => {
-                    let used = clip
-                        .as_ref()
-                        .map_or(eff.clone(), |(_, _, e)| vec![e.clone()]);
-                    let fs = stp.scan_files(&used).await.map_err(|e| ext(e.into()))?;
+                    let fs = stp.scan_files(&eff).await.map_err(|e| ext(e.into()))?;
                     let fs = fs.into_iter().map(|(u, n)| format!("{fqn}|{u}|{n}"));
                     (stp.snapshot_id(), None, fs.collect())
                 }
@@ -850,11 +847,14 @@ impl TableProvider for GuardedTable {
                 ),
             },
         };
-        let mut plan = self
-            .1
-            .1
-            .scan(st, scan_p.as_ref(), std::slice::from_ref(&clip_expr), None)
-            .await?;
+        // A stream tail also needs the SQL availability bounds before its as-of revision dedup.
+        let is_stream = (&*self.1.1 as &dyn std::any::Any).is::<StreamTailProvider>();
+        let inner_fs = if is_stream {
+            &eff[..]
+        } else {
+            std::slice::from_ref(&clip_expr)
+        };
+        let mut plan = self.1.1.scan(st, scan_p.as_ref(), inner_fs, None).await?;
         if let Some(keys) = &kept_keys {
             plan = prune_plan_files(plan, keys)?;
             if (&*plan as &dyn std::any::Any).is::<EmptyExec>() {

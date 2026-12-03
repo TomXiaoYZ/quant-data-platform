@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use qdp_catalog::{CatalogError, CatalogStore, StreamTableSpec, WalSegment, encode_wal_segment};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::{IngestBatch, IngestClock, IngestError, IngestSink, RevisionBatch};
@@ -64,6 +64,7 @@ pub struct ObjectStoreWalSink {
     catalog: CatalogStore,
     clock: Arc<dyn IngestClock>,
     buf: Mutex<Pending>,
+    opened: Notify,
 }
 
 fn storage(e: impl std::fmt::Display) -> IngestError {
@@ -83,6 +84,7 @@ impl ObjectStoreWalSink {
             catalog,
             clock,
             buf: Mutex::new(Pending::default()),
+            opened: Notify::new(),
         }
     }
 
@@ -92,13 +94,19 @@ impl ObjectStoreWalSink {
         self.flush_locked(&mut p).await
     }
 
-    /// Flushes due windows every `flush_interval / 4` until cancelled, then flushes once more.
+    /// Flushes each window at its own deadline (`first append + flush_interval`) until cancelled,
+    /// then flushes once more; an append into an empty buffer wakes the flusher to re-arm.
     pub async fn run_periodic_flush(&self, cancel: CancellationToken) -> Result<(), IngestError> {
-        let tick = (self.cfg.flush_interval / 4).max(Duration::from_millis(10));
+        let win = self.cfg.flush_interval.as_micros() as i64;
         loop {
+            let opened = self.buf.lock().await.opened_us;
+            let left = opened
+                .map_or(win, |t| t + win - self.clock.now_us().0)
+                .max(0);
             tokio::select! {
                 () = cancel.cancelled() => return self.flush().await.map(drop),
-                () = tokio::time::sleep(tick) => {
+                () = self.opened.notified() => {}
+                () = tokio::time::sleep(Duration::from_micros(left as u64)) => {
                     let mut p = self.buf.lock().await;
                     if self.due(&p) {
                         self.flush_locked(&mut p).await?;
@@ -122,7 +130,10 @@ impl ObjectStoreWalSink {
         if batch.num_rows() == 0 || p.keys.contains(&key) {
             return Ok(());
         }
-        p.opened_us.get_or_insert(self.clock.now_us().0);
+        if p.opened_us.is_none() {
+            p.opened_us = Some(self.clock.now_us().0);
+            self.opened.notify_one();
+        }
         (p.rows, p.bytes) = (
             p.rows + batch.num_rows(),
             p.bytes + batch.get_array_memory_size(),
