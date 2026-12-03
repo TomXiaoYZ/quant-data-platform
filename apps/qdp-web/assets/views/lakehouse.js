@@ -72,18 +72,19 @@ export async function renderLakehouseView(root, isCurrent = () => true) {
   const streamsData = streamsRes.status === "fulfilled" ? streamsRes.value : null;
   const tablesData = tablesRes.status === "fulfilled" ? tablesRes.value : null;
   const commitsData = commitsRes.status === "fulfilled" ? commitsRes.value : null;
-  const sSum = streamsData?.summary || { total_streams: 0, state_counts: {}, open_gap_count: 0, total_active_wal_segments: 0, total_active_wal_bytes: 0 };
-  const tSum = tablesData?.summary || { visible_tables: 0, total_snapshots: 0, tables_needing_compaction: 0, inspection_errors: 0 };
-  const cSum = commitsData?.summary || { total_commits: 0, total_cas_attempts: 0, cas_conflicts: 0 };
-  const degradedCount = (sSum.state_counts?.DATA_DEGRADED || 0) + (sSum.state_counts?.ERROR || 0);
-  const casRate = cSum.total_cas_attempts > 0 ? cSum.cas_conflicts / cSum.total_cas_attempts : 0;
+  const sSum = streamsData?.summary || null;
+  const tSum = tablesData?.summary || null;
+  const cSum = commitsData?.summary || null;
+  const degradedCount = sSum ? (sSum.state_counts?.DATA_DEGRADED || 0) + (sSum.state_counts?.ERROR || 0) : 0;
+  const casRate = cSum && cSum.total_cas_attempts > 0 ? cSum.cas_conflicts / cSum.total_cas_attempts : 0;
 
   nodes.push(el("section", { class: "summary-band", "aria-label": "湖仓核心健康指标" },
-    el("div", { class: "summary-cell" }, el("span", { class: "summary-label", text: "实时流健康" }), el("span", { class: "summary-value tabular", text: `${fmtInt(sSum.state_counts?.HEALTHY || 0)} / ${fmtInt(sSum.total_streams)}` }), el("div", { class: "summary-detail tabular" }, degradedCount > 0 ? badge("danger", `${fmtInt(degradedCount)} 条降级`, "danger") : badge("ok", "零降级流", "ok"), el("span", { text: `缺口 ${fmtInt(sSum.open_gap_count)}` }))),
-    el("div", { class: "summary-cell" }, el("span", { class: "summary-label", text: "WAL 未压实积压" }), el("span", { class: "summary-value tabular", text: fmtBytes(sSum.total_active_wal_bytes) }), el("div", { class: "summary-detail tabular" }, el("span", { text: `活跃段 ${fmtInt(sSum.total_active_wal_segments)} 个` }))),
-    el("div", { class: "summary-cell" }, el("span", { class: "summary-label", text: "可见湖表与压实" }), el("span", { class: "summary-value tabular", text: `${fmtInt(tSum.visible_tables)} 表` }), el("div", { class: "summary-detail tabular" }, tSum.inspection_errors > 0 ? badge("danger", `${fmtInt(tSum.inspection_errors)} 表元数据异常`, "danger") : tSum.tables_needing_compaction > 0 ? badge("warn", `${fmtInt(tSum.tables_needing_compaction)} 表待压实`, "warn") : badge("ok", "文件健康", "ok"), el("span", { text: `快照 ${fmtInt(tSum.total_snapshots)}` }))),
-    el("div", { class: "summary-cell" }, el("span", { class: "summary-label", text: "提交与 CAS 冲突" }), el("span", { class: "summary-value tabular", text: fmtPct(casRate) }), el("div", { class: "summary-detail tabular" }, el("span", { text: `提交 ${fmtInt(cSum.total_commits)} 次，冲突 ${fmtInt(cSum.cas_conflicts)} 次` }))),
+    el("div", { class: "summary-cell" }, el("span", { class: "summary-label", text: "实时流健康" }), el("span", { class: "summary-value tabular", text: sSum ? `${fmtInt(sSum.state_counts?.HEALTHY || 0)} / ${fmtInt(sSum.total_streams)}` : "—" }), el("div", { class: "summary-detail tabular" }, sSum ? [degradedCount > 0 ? badge("danger", `${fmtInt(degradedCount)} 条降级`, "danger") : badge("ok", "零降级流", "ok"), el("span", { text: `缺口 ${fmtInt(sSum.open_gap_count)}` })] : badge("danger", "流遥测不可用", "danger"))),
+    el("div", { class: "summary-cell" }, el("span", { class: "summary-label", text: "WAL 未压实积压" }), el("span", { class: "summary-value tabular", text: sSum ? fmtBytes(sSum.total_active_wal_bytes) : "—" }), el("div", { class: "summary-detail tabular" }, sSum ? el("span", { text: `活跃段 ${fmtInt(sSum.total_active_wal_segments)} 个` }) : badge("danger", "WAL 遥测不可用", "danger"))),
+    el("div", { class: "summary-cell" }, el("span", { class: "summary-label", text: "可见湖表与压实" }), el("span", { class: "summary-value tabular", text: tSum ? `${fmtInt(tSum.visible_tables)} 表` : "—" }), el("div", { class: "summary-detail tabular" }, tSum ? [tSum.inspection_errors > 0 ? badge("danger", `${fmtInt(tSum.inspection_errors)} 表元数据异常`, "danger") : tSum.tables_needing_compaction > 0 ? badge("warn", `${fmtInt(tSum.tables_needing_compaction)} 表待压实`, "warn") : badge("ok", "文件健康", "ok"), el("span", { text: `快照 ${fmtInt(tSum.total_snapshots)}` })] : badge("danger", "目录遥测不可用", "danger"))),
+    el("div", { class: "summary-cell" }, el("span", { class: "summary-label", text: "提交与 CAS 冲突" }), el("span", { class: "summary-value tabular", text: cSum ? fmtPct(casRate) : "—" }), el("div", { class: "summary-detail tabular" }, cSum ? el("span", { text: `提交 ${fmtInt(cSum.total_commits)} 次，冲突 ${fmtInt(cSum.cas_conflicts)} 次` }) : badge("danger", "提交遥测不可用", "danger"))),
   ));
+  if (commitsRes.status === "rejected") nodes.push(errorBanner("提交与 CAS 遥测接口异常", commitsRes.reason.message, refreshCurrentView));
 
   const degradedRows = (streamsData?.watermarks || []).filter((w) => w.health_state === "DATA_DEGRADED" || w.health_state === "ERROR");
   if (degradedCount > 0) {
