@@ -317,8 +317,8 @@ pub(crate) async fn lakehouse_tables(
             );
         }
     });
-    let (mut tables, mut nss, mut snaps, mut smalls, mut files, mut compact) =
-        (Vec::new(), BTreeSet::new(), 0, 0, 0, 0);
+    let (mut tables, mut nss, mut snaps, mut smalls, mut files, mut compact, mut insp_errs) =
+        (Vec::new(), BTreeSet::new(), 0, 0, 0, 0, 0usize);
     for (ns, name, loc) in tbl_rows {
         let Some(o) = st
             .owner_of(&owners, &ns, &name)
@@ -338,29 +338,39 @@ pub(crate) async fn lakehouse_tables(
         {
             continue;
         }
-        let fh = inspect_files(&st.resolver, &loc, st.small_file_threshold_bytes)
-            .await
-            .unwrap_or_default();
-        let small_ratio = if fh.files == 0 {
-            0.0
-        } else {
-            fh.smalls as f64 / fh.files as f64
-        };
         let (ws, wr, wb) = wal_map.get(&fqn).copied().unwrap_or_default();
         let (cm, att, conf, last_cm) = cm_map.get(&fqn).copied().unwrap_or_default();
-        let need_cmp = fh.smalls >= 4 || (fh.files >= 2 && small_ratio >= 0.5);
-        (snaps, smalls, files, compact) = (
-            snaps + fh.snaps,
-            smalls + fh.smalls,
-            files + fh.files,
-            compact + usize::from(need_cmp),
-        );
-        tables.push(json!({ "table_fqn": fqn, "catalog_name": st.catalog_name, "namespace": ns, "table_name": name, "table_owner": o.table_owner, "access_class": o.access_class.as_str(), "license_class": o.license_class.as_str(), "pit_time_col": o.pit_time_col, "is_stream_table": fh.stream, "current_snapshot_id": fh.cur_snap, "snapshot_count": fh.snaps, "manifest_count": fh.mfs, "data_file_count": fh.files, "small_file_count": fh.smalls, "small_file_ratio": small_ratio, "compaction_lag_files": fh.smalls, "needs_compaction": need_cmp, "total_data_bytes": fh.bytes, "last_snapshot_ms": fh.last_ms, "wal_active_segments": ws, "wal_active_rows": wr, "wal_active_bytes": wb, "commit_count": cm, "cas_attempts": att, "cas_conflicts": conf, "cas_conflict_rate": if att == 0 { 0.0 } else { conf as f64 / att as f64 }, "last_committed_at_us": last_cm }));
+        let conf_rate = if att == 0 {
+            0.0
+        } else {
+            conf as f64 / att as f64
+        };
+        match inspect_files(&st.resolver, &loc, st.small_file_threshold_bytes).await {
+            Ok(fh) => {
+                let small_ratio = if fh.files == 0 {
+                    0.0
+                } else {
+                    fh.smalls as f64 / fh.files as f64
+                };
+                let need_cmp = fh.smalls >= 4 || (fh.files >= 2 && small_ratio >= 0.5);
+                (snaps, smalls, files, compact) = (
+                    snaps + fh.snaps,
+                    smalls + fh.smalls,
+                    files + fh.files,
+                    compact + usize::from(need_cmp),
+                );
+                tables.push(json!({ "table_fqn": fqn, "catalog_name": st.catalog_name, "namespace": ns, "table_name": name, "table_owner": o.table_owner, "access_class": o.access_class.as_str(), "license_class": o.license_class.as_str(), "pit_time_col": o.pit_time_col, "is_stream_table": fh.stream, "current_snapshot_id": fh.cur_snap, "snapshot_count": fh.snaps, "manifest_count": fh.mfs, "data_file_count": fh.files, "small_file_count": fh.smalls, "small_file_ratio": small_ratio, "compaction_lag_files": fh.smalls, "needs_compaction": need_cmp, "total_data_bytes": fh.bytes, "last_snapshot_ms": fh.last_ms, "wal_active_segments": ws, "wal_active_rows": wr, "wal_active_bytes": wb, "commit_count": cm, "cas_attempts": att, "cas_conflicts": conf, "cas_conflict_rate": conf_rate, "last_committed_at_us": last_cm, "inspection_error": Value::Null }));
+            }
+            Err(_) => {
+                insp_errs += 1;
+                tables.push(json!({ "table_fqn": fqn, "catalog_name": st.catalog_name, "namespace": ns, "table_name": name, "table_owner": o.table_owner, "access_class": o.access_class.as_str(), "license_class": o.license_class.as_str(), "pit_time_col": o.pit_time_col, "is_stream_table": Value::Null, "current_snapshot_id": Value::Null, "snapshot_count": Value::Null, "manifest_count": Value::Null, "data_file_count": Value::Null, "small_file_count": Value::Null, "small_file_ratio": Value::Null, "compaction_lag_files": Value::Null, "needs_compaction": false, "total_data_bytes": Value::Null, "last_snapshot_ms": Value::Null, "wal_active_segments": ws, "wal_active_rows": wr, "wal_active_bytes": wb, "commit_count": cm, "cas_attempts": att, "cas_conflicts": conf, "cas_conflict_rate": conf_rate, "last_committed_at_us": last_cm, "inspection_error": "metadata_unavailable" }));
+            }
+        }
     }
     let qm = st.gateway.query_engine().metrics_snapshot();
     let l1_tot = qm.l1_hits.saturating_add(qm.l1_misses);
     Ok(Json(
-        json!({ "catalog_name": st.catalog_name, "small_file_threshold_bytes": st.small_file_threshold_bytes, "namespaces": nss.into_iter().collect::<Vec<_>>(), "tables": tables, "summary": { "visible_tables": tables.len(), "total_snapshots": snaps, "total_data_files": files, "total_small_files": smalls, "tables_needing_compaction": compact }, "query_cache": { "l1_hits": qm.l1_hits, "l1_misses": qm.l1_misses, "l1_hit_ratio": (l1_tot > 0).then(|| qm.l1_hits as f64 / l1_tot as f64), "manifests_pruned": qm.manifests_pruned, "data_files_pruned": qm.data_files_pruned, "object_store_reads": qm.object_store_reads, "object_store_bytes_read": qm.object_store_bytes_read } }),
+        json!({ "catalog_name": st.catalog_name, "small_file_threshold_bytes": st.small_file_threshold_bytes, "namespaces": nss.into_iter().collect::<Vec<_>>(), "tables": tables, "summary": { "visible_tables": tables.len(), "total_snapshots": snaps, "total_data_files": files, "total_small_files": smalls, "tables_needing_compaction": compact, "inspection_errors": insp_errs }, "query_cache": { "l1_hits": qm.l1_hits, "l1_misses": qm.l1_misses, "l1_hit_ratio": (l1_tot > 0).then(|| qm.l1_hits as f64 / l1_tot as f64), "manifests_pruned": qm.manifests_pruned, "data_files_pruned": qm.data_files_pruned, "object_store_reads": qm.object_store_reads, "object_store_bytes_read": qm.object_store_bytes_read } }),
     ))
 }
 
@@ -471,7 +481,15 @@ pub(crate) async fn pipelines_overview(
             dag_id,
             run_id
         );
-        let bmap: HashMap<String, i64> = br.into_iter().collect();
+        let rr: Vec<(String, i64)> = sql_all!(
+            &st.store,
+            "SELECT p.node_id, COUNT(*) FROM qdp_scheduler_partitions p WHERE p.dag_id=$1 AND p.run_id=$2 AND p.status='PENDING' AND p.ready_at_us<=$3 AND NOT EXISTS (SELECT 1 FROM qdp_scheduler_partition_deps d LEFT JOIN qdp_scheduler_partitions u ON u.dag_id=d.dag_id AND u.run_id=d.run_id AND u.node_id=d.upstream_node AND u.partition_key=d.upstream_key WHERE d.dag_id=p.dag_id AND d.run_id=p.run_id AND d.downstream_node=p.node_id AND d.downstream_key=p.partition_key AND (u.status IS NULL OR u.status<>'SUCCEEDED')) GROUP BY p.node_id",
+            dag_id,
+            run_id,
+            now_us
+        );
+        let (bmap, rmap): (HashMap<String, i64>, HashMap<String, i64>) =
+            (br.into_iter().collect(), rr.into_iter().collect());
         let mut seen = BTreeSet::new();
         for (_, nid, cal, tf) in all_nodes.iter().filter(|(d, ..)| d == dag_id) {
             seen.insert(nid.clone());
@@ -479,15 +497,19 @@ pub(crate) async fn pipelines_overview(
                 let o = st.owner_fqn(&owners, f);
                 (o.is_none() || WebOpsState::is_visible(o, auth)).then(|| f.to_owned())
             });
-            let (c, blk) = (
+            let (c, blk, rdy) = (
                 ncnt.remove(nid).unwrap_or_default(),
                 bmap.get(nid).copied().unwrap_or(0),
+                rmap.get(nid).copied().unwrap_or(0),
             );
-            nodes.push(json!({ "node_id": nid, "calendar_id": cal, "table_fqn": vis_fqn, "upstreams": ups.get(nid).cloned().unwrap_or_default(), "blocked_partitions": blk, "ready_partitions": (c.pending - blk).max(0), "counts": c }));
+            nodes.push(json!({ "node_id": nid, "calendar_id": cal, "table_fqn": vis_fqn, "upstreams": ups.get(nid).cloned().unwrap_or_default(), "blocked_partitions": blk, "ready_partitions": rdy, "counts": c }));
         }
         for (nid, c) in ncnt.into_iter().filter(|(k, _)| !seen.contains(k)) {
-            let blk = bmap.get(&nid).copied().unwrap_or(0);
-            nodes.push(json!({ "node_id": nid, "calendar_id": "unknown", "table_fqn": Value::Null, "upstreams": ups.get(&nid).cloned().unwrap_or_default(), "blocked_partitions": blk, "ready_partitions": (c.pending - blk).max(0), "counts": c }));
+            let (blk, rdy) = (
+                bmap.get(&nid).copied().unwrap_or(0),
+                rmap.get(&nid).copied().unwrap_or(0),
+            );
+            nodes.push(json!({ "node_id": nid, "calendar_id": "unknown", "table_fqn": Value::Null, "upstreams": ups.get(&nid).cloned().unwrap_or_default(), "blocked_partitions": blk, "ready_partitions": rdy, "counts": c }));
         }
     }
     let mrows: Vec<(String, String, i64, i64, i64, i64)> = sql_all!(
@@ -536,7 +558,7 @@ pub(crate) async fn pipelines_partitions(
     hdrs: HeaderMap,
     Query(q): Query<PartitionsQuery>,
 ) -> Result<Json<Value>, OpsError> {
-    let _auth = st.auth_opt(&hdrs)?;
+    let auth = st.auth_opt(&hdrs)?.is_some();
     let (dag_id, run_id) = (vtext("dag_id", &q.dag_id)?, vtext("run_id", &q.run_id)?);
     let (node_f, status_f) = (otext("node_id", &q.node_id)?, otext("status", &q.status)?);
     if let Some(s) = status_f
@@ -552,6 +574,19 @@ pub(crate) async fn pipelines_partitions(
             json!({ "dag_id": dag_id, "run_id": run_id, "now_us": now_us, "total": 0, "limit": limit, "offset": offset, "partitions": [] }),
         ));
     }
+    let owners = st.owner_map().await?;
+    let node_tbls: Vec<(String, Option<String>)> = sql_all!(
+        &st.store,
+        "SELECT node_id, table_fqn FROM qdp_scheduler_nodes WHERE dag_id=$1",
+        dag_id
+    );
+    let hidden_nodes: BTreeSet<String> = node_tbls
+        .into_iter()
+        .filter_map(|(nid, tf)| {
+            let f = tf?;
+            (!WebOpsState::is_visible(st.owner_fqn(&owners, &f), auth)).then_some(nid)
+        })
+        .collect();
     let rows: Vec<PartRow> = sql_all!(
         &st.store,
         "SELECT node_id, partition_key, status, attempt, max_attempts, lease_owner, lease_epoch, lease_until_us, heartbeat_at_us, next_retry_at_us, checkpoint_json, output_snapshot_id, rows_written, last_error, updated_at_us FROM qdp_scheduler_partitions WHERE dag_id=$1 AND run_id=$2 ORDER BY CASE status WHEN 'DEAD_LETTER' THEN 0 WHEN 'RETRY_WAIT' THEN 1 WHEN 'RUNNING' THEN 2 WHEN 'PENDING' THEN 3 ELSE 4 END, updated_at_us DESC, node_id ASC, partition_key DESC",
@@ -561,7 +596,8 @@ pub(crate) async fn pipelines_partitions(
     let mut filtered: Vec<PartRow> = rows
         .into_iter()
         .filter(|r| {
-            node_f.is_none_or(|n| r.node_id == n)
+            !hidden_nodes.contains(&r.node_id)
+                && node_f.is_none_or(|n| r.node_id == n)
                 && status_f.is_none_or(|s| r.status == s)
                 && needle.as_ref().is_none_or(|s| {
                     format!(

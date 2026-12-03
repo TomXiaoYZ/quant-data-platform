@@ -19,7 +19,24 @@ function sortTables(rows, key) {
   return list;
 }
 
-export async function renderLakehouseView(root) {
+async function fetchStreams(streamFilter) {
+  if (!streamFilter) return apiJson("/api/v1/streams?limit=1000");
+  if (streamFilter === "degraded") {
+    const [sumRes, deg, err] = await Promise.all([
+      apiJson("/api/v1/streams?limit=1"),
+      apiJson("/api/v1/streams?limit=1000&state=DATA_DEGRADED"),
+      apiJson("/api/v1/streams?limit=1000&state=ERROR"),
+    ]);
+    return { ...sumRes, watermarks: [...(deg.watermarks || []), ...(err.watermarks || [])] };
+  }
+  const [sumRes, filtered] = await Promise.all([
+    apiJson("/api/v1/streams?limit=1"),
+    apiJson(`/api/v1/streams?limit=1000&state=${encodeURIComponent(streamFilter)}`),
+  ]);
+  return { ...sumRes, watermarks: filtered.watermarks || [] };
+}
+
+export async function renderLakehouseView(root, isCurrent = () => true) {
   const [ns, access, q, streamFilter, sortKey] = ["ns", "access", "q", "stream_state", "sort"].map((k) => getParam(k));
   const tblQs = new URLSearchParams();
   if (ns) tblQs.set("namespace", ns);
@@ -27,10 +44,11 @@ export async function renderLakehouseView(root) {
   if (q) tblQs.set("q", q);
 
   const [streamsRes, tablesRes, commitsRes] = await Promise.allSettled([
-    apiJson("/api/v1/streams?limit=200"),
+    fetchStreams(streamFilter),
     apiJson(`/ext/web-ops/lakehouse/tables${tblQs.toString() ? `?${tblQs}` : ""}`),
     apiJson("/api/v1/maintenance/commits?limit=200"),
   ]);
+  if (!isCurrent()) return;
 
   const cache = tablesRes.status === "fulfilled" ? tablesRes.value.query_cache : null;
   const nodes = [el("div", { class: "page-head" },
@@ -55,7 +73,7 @@ export async function renderLakehouseView(root) {
   const tablesData = tablesRes.status === "fulfilled" ? tablesRes.value : null;
   const commitsData = commitsRes.status === "fulfilled" ? commitsRes.value : null;
   const sSum = streamsData?.summary || { total_streams: 0, state_counts: {}, open_gap_count: 0, total_active_wal_segments: 0, total_active_wal_bytes: 0 };
-  const tSum = tablesData?.summary || { visible_tables: 0, total_snapshots: 0, tables_needing_compaction: 0 };
+  const tSum = tablesData?.summary || { visible_tables: 0, total_snapshots: 0, tables_needing_compaction: 0, inspection_errors: 0 };
   const cSum = commitsData?.summary || { total_commits: 0, total_cas_attempts: 0, cas_conflicts: 0 };
   const degradedCount = (sSum.state_counts?.DATA_DEGRADED || 0) + (sSum.state_counts?.ERROR || 0);
   const casRate = cSum.total_cas_attempts > 0 ? cSum.cas_conflicts / cSum.total_cas_attempts : 0;
@@ -63,17 +81,17 @@ export async function renderLakehouseView(root) {
   nodes.push(el("section", { class: "summary-band", "aria-label": "湖仓核心健康指标" },
     el("div", { class: "summary-cell" }, el("span", { class: "summary-label", text: "实时流健康" }), el("span", { class: "summary-value tabular", text: `${fmtInt(sSum.state_counts?.HEALTHY || 0)} / ${fmtInt(sSum.total_streams)}` }), el("div", { class: "summary-detail tabular" }, degradedCount > 0 ? badge("danger", `${fmtInt(degradedCount)} 条降级`, "danger") : badge("ok", "零降级流", "ok"), el("span", { text: `缺口 ${fmtInt(sSum.open_gap_count)}` }))),
     el("div", { class: "summary-cell" }, el("span", { class: "summary-label", text: "WAL 未压实积压" }), el("span", { class: "summary-value tabular", text: fmtBytes(sSum.total_active_wal_bytes) }), el("div", { class: "summary-detail tabular" }, el("span", { text: `活跃段 ${fmtInt(sSum.total_active_wal_segments)} 个` }))),
-    el("div", { class: "summary-cell" }, el("span", { class: "summary-label", text: "可见湖表与压实" }), el("span", { class: "summary-value tabular", text: `${fmtInt(tSum.visible_tables)} 表` }), el("div", { class: "summary-detail tabular" }, tSum.tables_needing_compaction > 0 ? badge("warn", `${fmtInt(tSum.tables_needing_compaction)} 表待压实`, "warn") : badge("ok", "文件健康", "ok"), el("span", { text: `快照 ${fmtInt(tSum.total_snapshots)}` }))),
+    el("div", { class: "summary-cell" }, el("span", { class: "summary-label", text: "可见湖表与压实" }), el("span", { class: "summary-value tabular", text: `${fmtInt(tSum.visible_tables)} 表` }), el("div", { class: "summary-detail tabular" }, tSum.inspection_errors > 0 ? badge("danger", `${fmtInt(tSum.inspection_errors)} 表元数据异常`, "danger") : tSum.tables_needing_compaction > 0 ? badge("warn", `${fmtInt(tSum.tables_needing_compaction)} 表待压实`, "warn") : badge("ok", "文件健康", "ok"), el("span", { text: `快照 ${fmtInt(tSum.total_snapshots)}` }))),
     el("div", { class: "summary-cell" }, el("span", { class: "summary-label", text: "提交与 CAS 冲突" }), el("span", { class: "summary-value tabular", text: fmtPct(casRate) }), el("div", { class: "summary-detail tabular" }, el("span", { text: `提交 ${fmtInt(cSum.total_commits)} 次，冲突 ${fmtInt(cSum.cas_conflicts)} 次` }))),
   ));
 
   const degradedRows = (streamsData?.watermarks || []).filter((w) => w.health_state === "DATA_DEGRADED" || w.health_state === "ERROR");
-  if (degradedRows.length > 0) {
+  if (degradedCount > 0) {
     const f = degradedRows[0];
     nodes.push(el("div", { class: "alert-banner", role: "alert" },
       el("div", { class: "alert-banner-content" }, svgIcon("danger", 16), el("div", {},
-        el("strong", { text: `检测到 ${fmtInt(degradedRows.length)} 条流处于降级或错误状态` }),
-        el("div", { class: "cell-sub mono", text: `${f.venue}:${f.symbol} (${f.interval_code}) 缺口 ${fmtInt(f.open_gap_count)}${f.last_error_redacted ? `：${f.last_error_redacted}` : ""}` }),
+        el("strong", { text: `检测到 ${fmtInt(degradedCount)} 条流处于降级或错误状态` }),
+        el("div", { class: "cell-sub mono", text: f ? `${f.venue}:${f.symbol} (${f.interval_code}) 缺口 ${fmtInt(f.open_gap_count)}${f.last_error_redacted ? `：${f.last_error_redacted}` : ""}` : "点击右侧筛选按钮查看全部异常流详情。" }),
       )),
       el("button", { type: "button", class: "btn", text: streamFilter === "degraded" ? "显示全部流" : "仅看异常流", onclick: () => updateParams({ stream_state: streamFilter === "degraded" ? null : "degraded" }) }),
     ));
@@ -88,9 +106,8 @@ export async function renderLakehouseView(root) {
   ));
   if (streamsRes.status === "rejected") streamPanel.append(errorBanner("流水位线接口异常", streamsRes.reason.message, refreshCurrentView));
   else {
-    const allWms = streamsData.watermarks || [];
-    const wms = allWms.filter((w) => streamFilter === "degraded" ? (w.health_state === "DATA_DEGRADED" || w.health_state === "ERROR") : (!streamFilter || w.health_state === streamFilter));
-    if (!wms.length) streamPanel.append(stateBox(allWms.length ? "当前筛选下无匹配流" : "暂无实时流摄取水位线", allWms.length ? "切换流状态筛选条件以查看所有活跃采集分片。" : "当 qdp-ingest 启动并写入 stream_watermarks 后，水位线与滞后会实时显示在此。", allWms.length ? "清除流筛选" : null, allWms.length ? () => updateParams({ stream_state: null }) : null));
+    const wms = streamsData.watermarks || [];
+    if (!wms.length) streamPanel.append(stateBox(sSum.total_streams ? "当前筛选下无匹配流" : "暂无实时流摄取水位线", sSum.total_streams ? "切换流状态筛选条件以查看所有活跃采集分片。" : "当 qdp-ingest 启动并写入 stream_watermarks 后，水位线与滞后会实时显示在此。", streamFilter ? "清除流筛选" : null, streamFilter ? () => updateParams({ stream_state: null }) : null));
     else {
       const tbody = el("tbody", {}, wms.map((w) => {
         const isDeg = w.health_state === "DATA_DEGRADED" || w.health_state === "ERROR";
@@ -138,7 +155,7 @@ export async function renderLakehouseView(root) {
         el("td", { class: "cell-fqn" }, el("span", { class: "cell-fqn-main truncate", title: t.table_fqn, translate: "no", text: t.table_fqn }), el("div", { class: "cell-sub", text: `${t.table_owner} / ${t.license_class}${t.is_stream_table ? " / 流表" : ""}` })),
         el("td", {}, accessBadge(t.access_class)),
         el("td", { class: "num-col", text: fmtInt(t.snapshot_count) }),
-        el("td", { class: "num-col" }, el("div", { text: `${fmtInt(t.small_file_count)} / ${fmtInt(t.data_file_count)} (${fmtPct(t.small_file_ratio)})` }), t.needs_compaction ? el("div", {}, badge("warn", "待压实", "warn")) : el("div", { class: "cell-sub", text: fmtBytes(t.total_data_bytes) })),
+        el("td", { class: "num-col" }, t.inspection_error ? badge("danger", "元数据异常", "danger") : [el("div", { text: `${fmtInt(t.small_file_count)} / ${fmtInt(t.data_file_count)} (${fmtPct(t.small_file_ratio)})` }), t.needs_compaction ? el("div", {}, badge("warn", "待压实", "warn")) : el("div", { class: "cell-sub", text: fmtBytes(t.total_data_bytes) })]),
         el("td", { class: "num-col", text: t.wal_active_segments > 0 ? `${fmtInt(t.wal_active_segments)} 段 (${fmtBytes(t.wal_active_bytes)})` : "0 段" }),
         el("td", { class: "num-col" }, el("div", { text: fmtPct(t.cas_conflict_rate) }), el("div", { class: "cell-sub", text: `${fmtInt(t.cas_conflicts)} / ${fmtInt(t.cas_attempts)} 次` })),
         el("td", { class: "num-col" }, el("button", { type: "button", class: "btn btn-link", text: "详情与血缘", "aria-label": `查看 ${t.table_fqn} 的快照与血缘`, onclick: (ev) => { updateParams({ table: t.table_fqn }, { push: true, reload: false }); openTableDrawer(t.table_fqn, ev.currentTarget); } })),

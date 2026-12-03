@@ -647,6 +647,31 @@ async fn web_shell_and_ops_endpoints_serve_live_lakehouse_and_pipeline_telemetry
         assert_eq!(p_arr[0]["status"], "DEAD_LETTER");
         assert!(p_arr[0]["lease_epoch"].as_i64().unwrap_or(0) >= 1);
 
+        // Protected DAG node partitions must be hidden from unauthenticated callers, visible when authenticated
+        let hidden_p: Value = cli
+            .get(format!(
+                "{base}/ext/web-ops/pipelines/partitions?dag_id=nyse_daily_lakehouse&run_id=backfill-2025q4&node_id=holdout_quality_audit"
+            ))
+            .send()
+            .await
+            .expect("hidden p")
+            .json()
+            .await
+            .expect("hidden p json");
+        assert_eq!(hidden_p["total"], 0);
+        let auth_p: Value = cli
+            .get(format!(
+                "{base}/ext/web-ops/pipelines/partitions?dag_id=nyse_daily_lakehouse&run_id=backfill-2025q4&node_id=holdout_quality_audit"
+            ))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .expect("auth p")
+            .json()
+            .await
+            .expect("auth p json");
+        assert!(auth_p["total"].as_u64().unwrap_or(0) > 0);
+
         // Boundary validation ① checks
         for bad_qs in [
             "dag_id=%20&run_id=r1",

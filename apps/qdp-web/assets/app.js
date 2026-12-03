@@ -65,8 +65,9 @@ export function fmtDurationMs(ms) {
 export async function apiJson(url) {
   const resp = await fetch(url, { headers: { Accept: "application/json" } });
   const text = await resp.text();
+  const safe = text.replace(/("(?:current_|parent_|output_)?snapshot_id"\s*:\s*)(-?\d{16,})/g, '$1"$2"');
   let data = null;
-  try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+  try { data = safe ? JSON.parse(safe) : null; } catch { data = null; }
   if (!resp.ok) { const err = new Error(data?.error?.message || `HTTP ${resp.status}`); err.status = resp.status; throw err; }
   return data;
 }
@@ -82,7 +83,7 @@ export const errorBanner = (title, detail, onRetry) => el(
   onRetry ? el("button", { type: "button", class: "btn", text: "重新加载", onclick: onRetry }) : null,
 );
 
-const state = { view: "lakehouse", params: new URLSearchParams(window.location.search), returnFocus: null, drawerOpen: false, drawerSeq: 0 };
+const state = { view: "lakehouse", params: new URLSearchParams(window.location.search), returnFocus: null, drawerOpen: false, drawerSeq: 0, renderSeq: 0 };
 export const getParam = (k, fb = "") => state.params.get(k) ?? fb;
 export const isDrawerCurrent = (seq) => state.drawerOpen && state.drawerSeq === seq;
 export const announce = (msg) => { const b = document.getElementById("live-announcer"); if (b) b.textContent = msg; };
@@ -169,16 +170,20 @@ export async function refreshCurrentView() {
   const btn = document.getElementById("btn-refresh");
   const root = document.getElementById("view-root");
   if (!root) return;
+  const seq = ++state.renderSeq;
+  const isCurrent = () => state.renderSeq === seq;
   if (btn) { btn.disabled = true; btn.classList.add("is-loading"); }
   try {
     await refreshReadyz();
-    if (state.view === "pipelines") await renderPipelinesView(root);
-    else await renderLakehouseView(root);
+    if (!isCurrent()) return;
+    if (state.view === "pipelines") await renderPipelinesView(root, isCurrent);
+    else await renderLakehouseView(root, isCurrent);
+    if (!isCurrent()) return;
     const deepTable = getParam("table");
     if (state.view === "lakehouse" && deepTable) await openTableDrawer(deepTable);
-    announce(`已刷新 ${state.view === "pipelines" ? "Pipelines" : "Lakehouse Operations"} 视图`);
+    if (isCurrent()) announce(`已刷新 ${state.view === "pipelines" ? "Pipelines" : "Lakehouse Operations"} 视图`);
   } finally {
-    if (btn) { btn.disabled = false; btn.classList.remove("is-loading"); }
+    if (btn && isCurrent()) { btn.disabled = false; btn.classList.remove("is-loading"); }
   }
 }
 

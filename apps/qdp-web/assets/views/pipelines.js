@@ -30,7 +30,7 @@ function topoSortNodes(list) {
   return [...list].sort((a, b) => calc(a.node_id) - calc(b.node_id) || a.node_id.localeCompare(b.node_id));
 }
 
-export async function renderPipelinesView(root) {
+export async function renderPipelinesView(root, isCurrent = () => true) {
   const [reqDag, reqRun, nodeF, statusF, pq] = ["dag", "run", "node", "status", "pq"].map((k) => getParam(k));
   const page = Math.max(0, Number.parseInt(getParam("page", "0"), 10) || 0);
   const ovQs = new URLSearchParams();
@@ -41,9 +41,11 @@ export async function renderPipelinesView(root) {
   try {
     overview = await apiJson(`/ext/web-ops/pipelines/overview${ovQs.toString() ? `?${ovQs}` : ""}`);
   } catch (err) {
+    if (!isCurrent()) return;
     root.replaceChildren(el("h1", { class: "page-title", text: "Pipelines 调度与表维护" }), errorBanner("无法读取调度管线总览", err.message, refreshCurrentView));
     return;
   }
+  if (!isCurrent()) return;
 
   const selDag = overview.selected?.dag_id || "";
   const selRun = overview.selected?.run_id || "";
@@ -171,5 +173,5 @@ export async function renderPipelinesView(root) {
     )));
   }
   nodes.push(maintPanel);
-  root.replaceChildren(...nodes);
+  if (isCurrent()) root.replaceChildren(...nodes);
 }
