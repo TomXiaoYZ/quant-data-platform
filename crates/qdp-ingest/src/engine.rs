@@ -147,7 +147,10 @@ impl StreamWorker {
             return Ok(None);
         };
         let win_start = self.window_cutoff(k, upto).unwrap_or(Ts(0));
-        let stored = self.wm.load_sealed_window(k, win_start, upto).await?;
+        let stored = self
+            .wm
+            .load_sealed_window(k, win_start, Ts(upto.0.saturating_sub(1)))
+            .await?;
         let (Some(&first), Some(&last)) = (stored.keys().next(), stored.keys().next_back()) else {
             return Ok(None);
         };
@@ -225,11 +228,13 @@ impl StreamWorker {
             return Ok(None);
         };
         let upto = last.bar.close_time;
-        let records = sealed_bars_to_record_batch(bars)?;
+        let staged = self.wm.stage_sealed_bars(k, bars, upto).await?;
+        let records = sealed_bars_to_record_batch(&staged)?;
         let idempotency_key = compute_batch_idempotency_key(
             "qdp.batch.sealed.v1",
             k,
-            bars.iter()
+            staged
+                .iter()
                 .map(|b| (b.bar.open_time.0, b.revision_seq, b.content_sha256.as_str())),
         );
         self.sink
@@ -243,7 +248,7 @@ impl StreamWorker {
         let wm = &self.wm;
         wm.commit_sealed_bars(
             k,
-            bars,
+            &staged,
             upto,
             st,
             now,

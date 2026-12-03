@@ -92,6 +92,60 @@ impl WatermarkStore {
         Ok(())
     }
 
+    /// Durably stages bars in `stream_sealed_window` before sink publication (`ON CONFLICT DO NOTHING`)
+    /// and returns the canonical staged records so replays publish identical content and hashes.
+    pub async fn stage_sealed_bars(
+        &self,
+        k: &StreamKey,
+        bars: &[SealedBarRecord],
+        upto: Ts,
+    ) -> Res<Vec<SealedBarRecord>> {
+        let (Some(first), Some(last)) = (bars.first(), bars.last()) else {
+            return Ok(Vec::new());
+        };
+        with_backend!(&self.0, |pool, c| {
+            let mut tx = pool.begin_with(c::BEGIN_WRITE).await?;
+            let sel = "SELECT sealed_upto FROM stream_watermarks WHERE venue=$1 AND symbol=$2 AND interval_code=$3";
+            let cur: Option<(Option<c::Ts>,)> = bind_key!(sqlx::query_as(sel), k)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if let Some((Some(raw),)) = cur {
+                let p = c::from_ts(raw)?;
+                if upto < p {
+                    return Err(IngestError::WatermarkRegression {
+                        current_us: p.0,
+                        proposed_us: upto.0,
+                    });
+                }
+            }
+            for r in bars {
+                bind_key!(sqlx::query(INS_WIN_SQL), k)
+                    .bind(r.bar.open_time.0)
+                    .bind(&r.content_sha256)
+                    .bind(serde_json::to_string(&r.bar)?)
+                    .bind(r.revision_seq as i64)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+        });
+        let staged = self
+            .load_sealed_window(k, first.bar.open_time, last.bar.open_time)
+            .await?;
+        Ok(bars
+            .iter()
+            .map(|r| match staged.get(&r.bar.open_time) {
+                Some(e) => SealedBarRecord {
+                    key: r.key.clone(),
+                    bar: e.bar,
+                    revision_seq: e.revision_seq,
+                    content_sha256: e.content_sha256.clone(),
+                },
+                None => r.clone(),
+            })
+            .collect())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn commit_sealed_bars(
         &self,
