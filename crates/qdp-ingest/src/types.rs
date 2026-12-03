@@ -15,6 +15,13 @@ use sha2::{Digest, Sha256};
 const MIN_US: i64 = -62_167_219_200_000_000;
 const MAX_US: i64 = 253_402_300_799_999_999;
 
+fn bad(field: &'static str, detail: &str) -> IngestError {
+    IngestError::InvalidPayload {
+        field,
+        detail: detail.into(),
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum IngestError {
     #[error("invalid shard config: shard_id={shard_id}, total_shards={total_shards}")]
@@ -140,10 +147,7 @@ impl StreamHealthState {
             "HEALTHY" => Ok(Self::Healthy),
             "INIT" | "BACKFILLING" => Ok(Self::CatchingUp),
             "DATA_DEGRADED" | "ERROR" => Ok(Self::DataDegraded),
-            other => Err(IngestError::InvalidPayload {
-                field: "health_state",
-                detail: other.into(),
-            }),
+            other => Err(bad("health_state", other)),
         }
     }
 }
@@ -196,31 +200,21 @@ impl RawBarPayload {
         domain: PriceDomain,
         available_at: TimestampUs,
     ) -> Result<SealedBarRecord, IngestError> {
-        let bad = |field, d: &str| {
-            Err(IngestError::InvalidPayload {
-                field,
-                detail: d.into(),
-            })
-        };
+        let in_rng = |t| (MIN_US..=MAX_US).contains(&t);
         if self.symbol.trim().is_empty() || self.symbol.trim() != key.symbol {
-            return bad("symbol", "empty or mismatched symbol");
+            return Err(bad("symbol", "empty or mismatched symbol"));
         }
-        let ok = |t| (MIN_US..=MAX_US).contains(&t);
-        if !ok(self.open_time_us) || !ok(self.close_time_us) {
-            return bad("open_time_us", "timestamp out of UTC range");
+        if !in_rng(self.open_time_us) || !in_rng(self.close_time_us) {
+            return Err(bad("open_time_us", "timestamp out of UTC range"));
         }
         if self.close_time_us.checked_sub(self.open_time_us) != Some(key.interval.duration_us()) {
-            return bad("close_time_us", "duration mismatch");
+            return Err(bad("close_time_us", "duration mismatch"));
         }
-        let (open_time, close_time) = (
-            TimestampUs(self.open_time_us),
-            TimestampUs(self.close_time_us),
-        );
         let bar = ClosedBar::try_new_with_domain(
             ClosedBarInput {
                 instrument_id: key.instrument_id(),
-                open_time,
-                close_time,
+                open_time: TimestampUs(self.open_time_us),
+                close_time: TimestampUs(self.close_time_us),
                 available_at,
                 open: self.open,
                 high: self.high,
@@ -233,9 +227,10 @@ impl RawBarPayload {
             },
             domain,
         )?;
+        let content_sha256 = compute_bar_content_sha256(&bar);
         Ok(SealedBarRecord {
             key: key.clone(),
-            content_sha256: compute_bar_content_sha256(&bar),
+            content_sha256,
             bar,
             revision_seq: 0,
         })

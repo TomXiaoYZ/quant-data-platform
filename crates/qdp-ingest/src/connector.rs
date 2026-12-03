@@ -66,10 +66,11 @@ impl HttpWsVenueConnector {
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(ce)?;
+        let (ws_base, rest_base) = (Url::parse(ws).map_err(ce)?, Url::parse(rest).map_err(ce)?);
         Ok(Self {
             source_id: src.into(),
-            ws_base: Url::parse(ws).map_err(ce)?,
-            rest_base: Url::parse(rest).map_err(ce)?,
+            ws_base,
+            rest_base,
             caps,
             http,
         })
@@ -91,9 +92,13 @@ impl StreamVenueConnector for HttpWsVenueConnector {
         cancel: CancellationToken,
     ) -> Res<mpsc::Receiver<WsStreamEvent>> {
         let url = with_stream_query(self.ws_base.clone(), k);
-        let (ws, _) = tokio_tungstenite::connect_async(url.as_str())
-            .await
-            .map_err(ce)?;
+        let timeout = self.caps.heartbeat_timeout.max(Duration::from_secs(1));
+        let connect = tokio::time::timeout(timeout, tokio_tungstenite::connect_async(url.as_str()));
+        let (ws, _) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ce("ws connect cancelled")),
+            res = connect => res.map_err(|_| ce("ws handshake timeout"))?.map_err(ce)?,
+        };
         let (_, mut read) = ws.split();
         let (tx, rx) = mpsc::channel(1024);
         tokio::spawn(async move {

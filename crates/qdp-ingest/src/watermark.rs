@@ -8,44 +8,23 @@ use sqlx::types::Json;
 
 use crate::{IngestError, RevisionRecord, SealedBarRecord, StreamHealthState as HS, StreamKey};
 
-const CREATE_WIN_SQL: &str = "CREATE TABLE IF NOT EXISTS stream_sealed_window (\
-    venue TEXT NOT NULL, symbol TEXT NOT NULL, interval_code TEXT NOT NULL, \
-    event_time_us BIGINT NOT NULL, content_sha256 CHAR(64) NOT NULL, \
-    ohlcv_json TEXT NOT NULL, revision_seq BIGINT NOT NULL DEFAULT 0, \
-    PRIMARY KEY (venue, symbol, interval_code, event_time_us))";
-
-const UPSERT_HEALTH_SQL: &str = "INSERT INTO stream_watermarks (venue, symbol, interval_code, \
-    health_state, open_gap_count, reconnect_count_24h, last_error_redacted, updated_at) \
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8) \
-    ON CONFLICT (venue, symbol, interval_code) DO UPDATE SET \
-    health_state = excluded.health_state, open_gap_count = excluded.open_gap_count, \
-    reconnect_count_24h = stream_watermarks.reconnect_count_24h + excluded.reconnect_count_24h, \
-    last_error_redacted = excluded.last_error_redacted, updated_at = excluded.updated_at";
-
-const UPSERT_SEAL_SQL: &str = "INSERT INTO stream_watermarks (venue, symbol, interval_code, \
-    sealed_upto, last_ws_msg_at, last_rest_check_at, health_state, open_gap_count, \
-    ws_mismatch_count_24h, last_error_redacted, updated_at) \
-    VALUES ($1,$2,$3,$4,$5,$5,$6,$7,$8,NULL,$5) \
-    ON CONFLICT (venue, symbol, interval_code) DO UPDATE SET \
-    sealed_upto = excluded.sealed_upto, last_ws_msg_at = excluded.last_ws_msg_at, \
-    last_rest_check_at = excluded.last_rest_check_at, health_state = excluded.health_state, \
-    open_gap_count = excluded.open_gap_count, \
-    ws_mismatch_count_24h = stream_watermarks.ws_mismatch_count_24h + excluded.ws_mismatch_count_24h, \
-    last_error_redacted = NULL, updated_at = excluded.updated_at";
-
-const INS_WIN_SQL: &str = "INSERT INTO stream_sealed_window (venue, symbol, interval_code, \
-    event_time_us, content_sha256, ohlcv_json, revision_seq) VALUES ($1,$2,$3,$4,$5,$6,$7) \
-    ON CONFLICT (venue, symbol, interval_code, event_time_us) DO NOTHING";
-
-const INS_REV_SQL: &str = "INSERT INTO bar_revisions (venue, symbol, interval_code, open_time, \
-    old_content_sha256, new_content_sha256, old_ohlcv_json, new_ohlcv_json, detected_at, \
-    replay_status, replayed_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'REPLAYED',$9)";
-
-const UPD_WIN_SQL: &str = "UPDATE stream_sealed_window SET content_sha256=$1, ohlcv_json=$2, \
-    revision_seq=$3 WHERE venue=$4 AND symbol=$5 AND interval_code=$6 AND event_time_us=$7";
+const CREATE_WIN_SQL: &str = "CREATE TABLE IF NOT EXISTS stream_sealed_window (venue TEXT NOT NULL, symbol TEXT NOT NULL, interval_code TEXT NOT NULL, event_time_us BIGINT NOT NULL, content_sha256 CHAR(64) NOT NULL, ohlcv_json TEXT NOT NULL, revision_seq BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (venue, symbol, interval_code, event_time_us))";
+const UPSERT_HEALTH_SQL: &str = "INSERT INTO stream_watermarks (venue, symbol, interval_code, health_state, open_gap_count, reconnect_count_24h, last_error_redacted, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (venue, symbol, interval_code) DO UPDATE SET health_state = excluded.health_state, open_gap_count = excluded.open_gap_count, reconnect_count_24h = stream_watermarks.reconnect_count_24h + excluded.reconnect_count_24h, last_error_redacted = excluded.last_error_redacted, updated_at = excluded.updated_at";
+const UPSERT_SEAL_SQL: &str = "INSERT INTO stream_watermarks (venue, symbol, interval_code, sealed_upto, last_ws_msg_at, last_rest_check_at, health_state, open_gap_count, ws_mismatch_count_24h, last_error_redacted, updated_at) VALUES ($1,$2,$3,$4,$5,$5,$6,$7,$8,NULL,$5) ON CONFLICT (venue, symbol, interval_code) DO UPDATE SET sealed_upto = excluded.sealed_upto, last_ws_msg_at = excluded.last_ws_msg_at, last_rest_check_at = excluded.last_rest_check_at, health_state = excluded.health_state, open_gap_count = excluded.open_gap_count, ws_mismatch_count_24h = stream_watermarks.ws_mismatch_count_24h + excluded.ws_mismatch_count_24h, last_error_redacted = NULL, updated_at = excluded.updated_at";
+const INS_WIN_SQL: &str = "INSERT INTO stream_sealed_window (venue, symbol, interval_code, event_time_us, content_sha256, ohlcv_json, revision_seq) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (venue, symbol, interval_code, event_time_us) DO NOTHING";
+const INS_REV_SQL: &str = "INSERT INTO bar_revisions (venue, symbol, interval_code, open_time, old_content_sha256, new_content_sha256, old_ohlcv_json, new_ohlcv_json, detected_at, replay_status, replayed_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'REPLAYED',$9)";
+const UPD_WIN_SQL: &str = "UPDATE stream_sealed_window SET content_sha256=$1, ohlcv_json=$2, revision_seq=$3 WHERE venue=$4 AND symbol=$5 AND interval_code=$6 AND event_time_us=$7";
 
 type WmRow<T> = (Option<T>, String, i32, i32);
 type Res<T> = Result<T, IngestError>;
+
+macro_rules! bind_key {
+    ($q:expr, $k:expr) => {
+        $q.bind(&$k.venue)
+            .bind(&$k.symbol)
+            .bind($k.interval.as_str())
+    };
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatermarkRecord {
@@ -81,21 +60,18 @@ impl WatermarkStore {
         let sql = "SELECT sealed_upto, health_state, open_gap_count, ws_mismatch_count_24h \
             FROM stream_watermarks WHERE venue=$1 AND symbol=$2 AND interval_code=$3";
         with_backend!(&self.0, |pool, c| {
-            let row: Option<WmRow<c::Ts>> = sqlx::query_as(sql)
-                .bind(&k.venue)
-                .bind(&k.symbol)
-                .bind(k.interval.as_str())
+            let row: Option<WmRow<c::Ts>> = bind_key!(sqlx::query_as(sql), k)
                 .fetch_optional(pool)
                 .await?;
-            let Some((su, hs, open_gap_count, ws_mismatch_count_24h)) = row else {
-                return Ok(None);
-            };
-            Ok(Some(WatermarkRecord {
-                sealed_upto: c::from_opt_ts(su)?,
-                health_state: HS::from_db_str(&hs)?,
-                open_gap_count,
-                ws_mismatch_count_24h,
-            }))
+            row.map(|(su, hs, open_gap_count, ws_mismatch_count_24h)| {
+                Ok(WatermarkRecord {
+                    sealed_upto: c::from_opt_ts(su)?,
+                    health_state: HS::from_db_str(&hs)?,
+                    open_gap_count,
+                    ws_mismatch_count_24h,
+                })
+            })
+            .transpose()
         })
     }
 
@@ -110,10 +86,7 @@ impl WatermarkStore {
     ) -> Res<()> {
         with_backend!(&self.0, |pool, c| {
             let mut tx = pool.begin_with(c::BEGIN_WRITE).await?;
-            sqlx::query(UPSERT_HEALTH_SQL)
-                .bind(&k.venue)
-                .bind(&k.symbol)
-                .bind(k.interval.as_str())
+            bind_key!(sqlx::query(UPSERT_HEALTH_SQL), k)
                 .bind(st.as_db_str())
                 .bind(gaps)
                 .bind(rec)
@@ -138,18 +111,13 @@ impl WatermarkStore {
         gaps: i32,
         mis: i32,
     ) -> Res<()> {
-        let iv = k.interval.as_str();
         with_backend!(&self.0, |pool, c| {
             let mut tx = pool.begin_with(c::BEGIN_WRITE).await?;
             let sel = format!(
-                "SELECT sealed_upto FROM stream_watermarks \
-                 WHERE venue=$1 AND symbol=$2 AND interval_code=$3{}",
+                "SELECT sealed_upto FROM stream_watermarks WHERE venue=$1 AND symbol=$2 AND interval_code=$3{}",
                 c::FOR_UPDATE
             );
-            let prev: Option<(Option<c::Ts>,)> = sqlx::query_as(&sel)
-                .bind(&k.venue)
-                .bind(&k.symbol)
-                .bind(iv)
+            let prev: Option<(Option<c::Ts>,)> = bind_key!(sqlx::query_as(&sel), k)
                 .fetch_optional(&mut *tx)
                 .await?;
             if let Some((Some(raw),)) = prev {
@@ -162,33 +130,22 @@ impl WatermarkStore {
                 }
             }
             for r in bars {
-                let json = serde_json::to_string(&r.bar)?;
-                sqlx::query(INS_WIN_SQL)
-                    .bind(&k.venue)
-                    .bind(&k.symbol)
-                    .bind(iv)
+                bind_key!(sqlx::query(INS_WIN_SQL), k)
                     .bind(r.bar.open_time.0)
                     .bind(&r.content_sha256)
-                    .bind(&json)
+                    .bind(serde_json::to_string(&r.bar)?)
                     .bind(r.revision_seq as i64)
                     .execute(&mut *tx)
                     .await?;
             }
             if let Some(cut) = retain {
-                let del = "DELETE FROM stream_sealed_window \
-                    WHERE venue=$1 AND symbol=$2 AND interval_code=$3 AND event_time_us < $4";
-                sqlx::query(del)
-                    .bind(&k.venue)
-                    .bind(&k.symbol)
-                    .bind(iv)
+                let del = "DELETE FROM stream_sealed_window WHERE venue=$1 AND symbol=$2 AND interval_code=$3 AND event_time_us < $4";
+                bind_key!(sqlx::query(del), k)
                     .bind(cut.0)
                     .execute(&mut *tx)
                     .await?;
             }
-            sqlx::query(UPSERT_SEAL_SQL)
-                .bind(&k.venue)
-                .bind(&k.symbol)
-                .bind(iv)
+            bind_key!(sqlx::query(UPSERT_SEAL_SQL), k)
                 .bind(c::ts(upto)?)
                 .bind(c::ts(now)?)
                 .bind(st.as_db_str())
@@ -211,10 +168,7 @@ impl WatermarkStore {
             FROM stream_sealed_window WHERE venue=$1 AND symbol=$2 AND interval_code=$3 \
             AND event_time_us >= $4 AND event_time_us <= $5 ORDER BY event_time_us ASC";
         let rows: Vec<(i64, String, String, i64)> = with_backend!(&self.0, |pool| {
-            sqlx::query_as(sql)
-                .bind(&k.venue)
-                .bind(&k.symbol)
-                .bind(k.interval.as_str())
+            bind_key!(sqlx::query_as(sql), k)
                 .bind(start.0)
                 .bind(end.0)
                 .fetch_all(pool)
@@ -235,17 +189,14 @@ impl WatermarkStore {
     }
 
     pub async fn record_revisions(&self, k: &StreamKey, revs: &[RevisionRecord]) -> Res<()> {
-        let iv = k.interval.as_str();
         with_backend!(&self.0, |pool, c| {
             let mut tx = pool.begin_with(c::BEGIN_WRITE).await?;
             for r in revs {
-                let ov = serde_json::to_value(r.old_bar)?;
-                let nv = serde_json::to_value(r.new_bar)?;
-                let ns = serde_json::to_string(&r.new_bar)?;
-                sqlx::query(INS_REV_SQL)
-                    .bind(&k.venue)
-                    .bind(&k.symbol)
-                    .bind(iv)
+                let (ov, nv) = (
+                    serde_json::to_value(r.old_bar)?,
+                    serde_json::to_value(r.new_bar)?,
+                );
+                bind_key!(sqlx::query(INS_REV_SQL), k)
                     .bind(c::ts(r.new_bar.open_time)?)
                     .bind(&r.old_content_sha256)
                     .bind(&r.new_content_sha256)
@@ -254,16 +205,16 @@ impl WatermarkStore {
                     .bind(c::ts(r.detected_at)?)
                     .execute(&mut *tx)
                     .await?;
-                sqlx::query(UPD_WIN_SQL)
-                    .bind(&r.new_content_sha256)
-                    .bind(&ns)
-                    .bind(r.revision_seq as i64)
-                    .bind(&k.venue)
-                    .bind(&k.symbol)
-                    .bind(iv)
-                    .bind(r.new_bar.open_time.0)
-                    .execute(&mut *tx)
-                    .await?;
+                bind_key!(
+                    sqlx::query(UPD_WIN_SQL)
+                        .bind(&r.new_content_sha256)
+                        .bind(serde_json::to_string(&r.new_bar)?)
+                        .bind(r.revision_seq as i64),
+                    k
+                )
+                .bind(r.new_bar.open_time.0)
+                .execute(&mut *tx)
+                .await?;
             }
             tx.commit().await?;
         });

@@ -13,28 +13,24 @@ use crate::{IngestError, RevisionRecord, SealedBarRecord};
 
 pub fn sealed_bar_arrow_schema() -> Arc<Schema> {
     let ts = DT::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
-    let f = |n, dt, nul| Field::new(n, dt, nul);
-    Arc::new(Schema::new(vec![
-        f("source", DT::Utf8, false),
-        f("venue", DT::Utf8, false),
-        f("symbol", DT::Utf8, false),
-        f("interval_code", DT::Utf8, false),
-        f("instrument_id", DT::Int64, false),
-        f("event_time_us", ts.clone(), false),
-        f("close_time_us", ts.clone(), false),
-        f("available_at_us", ts, false),
-        f("open", DT::Float64, false),
-        f("high", DT::Float64, false),
-        f("low", DT::Float64, false),
-        f("close", DT::Float64, false),
-        f("volume", DT::Float64, false),
-        f("turnover", DT::Float64, true),
-        f("mark_close", DT::Float64, true),
-        f("funding_rate", DT::Float64, true),
-        f("revision_seq", DT::UInt64, false),
-        f("is_revision", DT::Boolean, false),
-        f("content_sha256", DT::Utf8, false),
-    ]))
+    let mut fields = Vec::with_capacity(19);
+    for n in ["source", "venue", "symbol", "interval_code"] {
+        fields.push(Field::new(n, DT::Utf8, false));
+    }
+    fields.push(Field::new("instrument_id", DT::Int64, false));
+    for n in ["event_time_us", "close_time_us", "available_at_us"] {
+        fields.push(Field::new(n, ts.clone(), false));
+    }
+    for n in ["open", "high", "low", "close", "volume"] {
+        fields.push(Field::new(n, DT::Float64, false));
+    }
+    for n in ["turnover", "mark_close", "funding_rate"] {
+        fields.push(Field::new(n, DT::Float64, true));
+    }
+    fields.push(Field::new("revision_seq", DT::UInt64, false));
+    fields.push(Field::new("is_revision", DT::Boolean, false));
+    fields.push(Field::new("content_sha256", DT::Utf8, false));
+    Arc::new(Schema::new(fields))
 }
 
 pub fn sealed_bars_to_record_batch(bars: &[SealedBarRecord]) -> Result<RecordBatch, IngestError> {
@@ -56,8 +52,9 @@ pub fn revisions_to_record_batch(revs: &[RevisionRecord]) -> Result<RecordBatch,
 
 fn encode_rows(rows: &[SealedBarRecord], force_rev: bool) -> Result<RecordBatch, IngestError> {
     let ts = |f: fn(&SealedBarRecord) -> i64| -> ArrayRef {
-        let v: Vec<i64> = rows.iter().map(f).collect();
-        Arc::new(TimestampMicrosecondArray::from(v).with_timezone("UTC"))
+        Arc::new(
+            TimestampMicrosecondArray::from_iter_values(rows.iter().map(f)).with_timezone("UTC"),
+        )
     };
     let s = |f: fn(&SealedBarRecord) -> &str| -> ArrayRef {
         Arc::new(StringArray::from_iter_values(rows.iter().map(f)))
@@ -68,15 +65,14 @@ fn encode_rows(rows: &[SealedBarRecord], force_rev: bool) -> Result<RecordBatch,
     let opt = |f: fn(&SealedBarRecord) -> Option<f64>| -> ArrayRef {
         Arc::new(Float64Array::from_iter(rows.iter().map(f)))
     };
-    let inst = Int64Array::from_iter_values(rows.iter().map(|r| r.bar.instrument_id.0));
-    let rseq = UInt64Array::from_iter_values(rows.iter().map(|r| r.revision_seq));
-    let rev = BooleanArray::from_iter(rows.iter().map(|r| Some(force_rev || r.revision_seq > 0)));
     let cols: Vec<ArrayRef> = vec![
         s(|r| &r.key.source),
         s(|r| &r.key.venue),
         s(|r| &r.key.symbol),
         s(|r| r.key.interval.as_str()),
-        Arc::new(inst),
+        Arc::new(Int64Array::from_iter_values(
+            rows.iter().map(|r| r.bar.instrument_id.0),
+        )),
         ts(|r| r.bar.open_time.0),
         ts(|r| r.bar.close_time.0),
         ts(|r| r.bar.available_at.0),
@@ -88,8 +84,12 @@ fn encode_rows(rows: &[SealedBarRecord], force_rev: bool) -> Result<RecordBatch,
         opt(|r| r.bar.turnover),
         opt(|r| r.bar.mark_close),
         opt(|r| r.bar.funding_rate),
-        Arc::new(rseq),
-        Arc::new(rev),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.revision_seq),
+        )),
+        Arc::new(BooleanArray::from_iter(
+            rows.iter().map(|r| Some(force_rev || r.revision_seq > 0)),
+        )),
         s(|r| &r.content_sha256),
     ];
     Ok(RecordBatch::try_new(sealed_bar_arrow_schema(), cols)?)

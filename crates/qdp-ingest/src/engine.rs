@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use qdp_core::{TimestampUs as Ts, telemetry};
 use tokio::sync::mpsc;
-use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::{
@@ -97,12 +97,25 @@ impl StreamWorker {
         self.wm.ensure_tables().await?;
         let caps = self.conn.capabilities();
         let eff = eff_start(start, end, &caps);
-        let mut upto = self.wm.load_watermark(k).await?.and_then(|w| w.sealed_upto);
+        let upto = self.wm.load_watermark(k).await?.and_then(|w| w.sealed_upto);
         let (pages, raw) = self.fetch_pages(k, eff, end, &caps).await?;
         let mut dedup = BTreeMap::new();
-        for r in raw.into_iter().filter(|b| b.is_closed) {
+        for r in raw
+            .into_iter()
+            .filter(|b| b.is_closed && b.open_time_us >= eff.0)
+        {
             let rec = r.validate_into_sealed(k, caps.price_domain, self.clock.now_us())?;
             dedup.insert(rec.bar.open_time, rec);
+        }
+        let iv = k.interval.duration_us();
+        if upto.is_none()
+            && let Some(&first) = dedup.keys().next()
+            && first.0 >= eff.0.saturating_add(iv)
+        {
+            return Err(IngestError::WatermarkGap {
+                expected_open_us: eff.0,
+                actual_open_us: first.0,
+            });
         }
         let (bars, gap) = collect_contiguous(dedup, upto);
         if let Some((expected_open_us, actual_open_us)) = gap {
@@ -111,18 +124,16 @@ impl StreamWorker {
                 actual_open_us,
             });
         }
-        let bars_sealed = bars.len() as u64;
-        if let Some(u) = self
+        let sealed_upto = self
             .commit(k, &bars, HS::Healthy, self.clock.now_us(), 0, 0)
             .await?
-        {
-            upto = Some(u);
-        }
+            .or(upto);
+        let bars_sealed = bars.len() as u64;
         Ok(BackfillReport {
             pages_fetched: pages,
             bars_sealed,
             effective_start_us: eff,
-            sealed_upto: upto,
+            sealed_upto,
         })
     }
 
@@ -162,12 +173,11 @@ impl StreamWorker {
             return Ok(None);
         }
         revs.sort_by_key(|r| r.new_bar.open_time);
-        let rb = revisions_to_record_batch(&revs)?;
         let batch = RevisionBatch {
             key: k.clone(),
             detected_at: now,
+            record_batch: revisions_to_record_batch(&revs)?,
             revisions: revs.clone(),
-            record_batch: rb,
         };
         self.sink.write_revision_batch(batch.clone()).await?;
         self.wm.record_revisions(k, &revs).await?;
@@ -197,15 +207,24 @@ impl StreamWorker {
         };
         let upto = last.bar.close_time;
         let records = sealed_bars_to_record_batch(bars)?;
-        let b = IngestBatch {
-            key: k.clone(),
-            records,
-            sealed_upto: Some(upto),
-        };
-        self.sink.write_sealed_batch(b).await?;
-        let cut = self.window_cutoff(k, upto);
+        self.sink
+            .write_sealed_batch(IngestBatch {
+                key: k.clone(),
+                records,
+                sealed_upto: Some(upto),
+            })
+            .await?;
         self.wm
-            .commit_sealed_bars(k, bars, upto, st, now, cut, gaps, mis)
+            .commit_sealed_bars(
+                k,
+                bars,
+                upto,
+                st,
+                now,
+                self.window_cutoff(k, upto),
+                gaps,
+                mis,
+            )
             .await?;
         self.bump(k, |m| {
             m.bars_sealed += bars.len() as u64;
@@ -275,41 +294,45 @@ impl<'a> StreamRunner<'a> {
             w.wm.load_watermark(&k).await?,
             w.clock.now_us(),
         );
-        let lag = k.interval.duration_us() * 2 + dur_us(caps.finality_lag);
         let upto = p.as_ref().and_then(|x| x.sealed_upto);
-        let behind = upto.is_some_and(|s| now.0 >= s.0.saturating_add(lag));
-        let (state, needs_catchup, gaps) =
-            match p.as_ref().map(|x| (x.health_state, x.open_gap_count)) {
-                Some((HS::DataDegraded, g)) => (HS::DataDegraded, true, g.max(1) as u32),
-                Some((HS::CatchingUp, g)) => (HS::CatchingUp, true, g.max(1) as u32),
-                Some((HS::Healthy, _)) if behind => (HS::DataDegraded, true, 1),
-                _ => (HS::Healthy, false, 0),
-            };
-        w.bump(&k, |m| {
-            (m.state, m.sealed_upto, m.open_gap_count) = (state, upto, gaps)
-        });
-        if p.is_none() || needs_catchup {
-            w.wm.update_health_state(&k, state, now, gaps as i32, 0, None)
-                .await?;
-        }
-        Ok(Self {
+        let mut s = Self {
             w,
             k,
             caps,
-            state,
+            state: HS::Healthy,
             upto,
             last_seq: None,
-            gaps,
-            needs_catchup,
+            gaps: 0,
+            needs_catchup: false,
             buf: BTreeMap::new(),
-        })
+        };
+        let stale = s.is_stale(now);
+        (s.state, s.needs_catchup, s.gaps) =
+            match p.as_ref().map(|x| (x.health_state, x.open_gap_count)) {
+                Some((HS::DataDegraded, g)) => (HS::DataDegraded, true, g.max(1) as u32),
+                Some((HS::CatchingUp, g)) => (HS::CatchingUp, true, g.max(1) as u32),
+                Some((HS::Healthy, _)) if stale => (HS::DataDegraded, true, 1),
+                _ => (HS::Healthy, false, 0),
+            };
+        w.bump(&s.k, |m| {
+            (m.state, m.sealed_upto, m.open_gap_count) = (s.state, s.upto, s.gaps)
+        });
+        if p.is_none() || s.needs_catchup {
+            w.wm.update_health_state(&s.k, s.state, now, s.gaps as i32, 0, None)
+                .await?;
+        }
+        Ok(s)
     }
 
     async fn run(&mut self, cancel: CancellationToken) -> Res<()> {
         let mut ws: Option<(mpsc::Receiver<WsStreamEvent>, DropGuard)> = None;
-        let mut wait = self.w.cfg.reconnect_base_delay;
+        let (base_w, max_w) = (
+            self.w.cfg.reconnect_base_delay,
+            self.w.cfg.reconnect_max_delay,
+        );
+        let (mut wait, mut next_ws, mut conn_at) = (base_w, Instant::now(), Instant::now());
         let mut rec_tick = interval(self.w.cfg.rest_reconcile_interval);
-        let mut cu_tick = interval(self.w.cfg.reconnect_base_delay);
+        let mut cu_tick = interval(base_w);
         for t in [&mut rec_tick, &mut cu_tick] {
             t.set_missed_tick_behavior(MissedTickBehavior::Delay);
         }
@@ -317,51 +340,51 @@ impl<'a> StreamRunner<'a> {
         let mut hb = Instant::now() + self.caps.heartbeat_timeout;
 
         loop {
-            if cancel.is_cancelled() {
-                return Ok(());
-            }
-            if ws.is_none() {
-                let child = cancel.child_token();
-                match self.w.conn.subscribe_ws(&self.k, child.clone()).await {
-                    Ok(rx) => {
-                        (ws, self.last_seq, wait) = (
-                            Some((rx, child.drop_guard())),
-                            None,
-                            self.w.cfg.reconnect_base_delay,
-                        );
-                        hb = Instant::now() + self.caps.heartbeat_timeout;
-                    }
-                    Err(e) => {
-                        self.set_state(HS::DataDegraded, format!("ws: {e}"), 1, 1)
-                            .await?;
-                        tokio::select! { () = cancel.cancelled() => return Ok(()), () = sleep(wait) => {} }
-                        wait = (wait * 2).min(self.w.cfg.reconnect_max_delay);
-                        continue;
-                    }
-                }
-            }
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Ok(()),
+                () = sleep_until(next_ws), if ws.is_none() => {
+                    let child = cancel.child_token();
+                    match self.w.conn.subscribe_ws(&self.k, child.clone()).await {
+                        Ok(rx) => {
+                            (ws, self.last_seq, conn_at) = (Some((rx, child.drop_guard())), None, Instant::now());
+                            hb = conn_at + self.caps.heartbeat_timeout;
+                        }
+                        Err(e) => {
+                            if !cancel.is_cancelled() { self.degrade(format!("ws: {e}"), 1).await?; }
+                            (next_ws, wait) = (Instant::now() + wait, (wait * 2).min(max_w));
+                        }
+                    }
+                }
                 ev = recv_opt(&mut ws) => match ev {
                     Some(e) => {
                         hb = Instant::now() + self.caps.heartbeat_timeout;
-                        if self.on_ws(e).await? { ws = None; }
+                        if conn_at.elapsed() >= base_w { wait = base_w; }
+                        if self.on_ws(e).await? { (ws, next_ws, wait) = (None, Instant::now() + wait, (wait * 2).min(max_w)); }
                     }
                     None if cancel.is_cancelled() => return Ok(()),
-                    None => { ws = None; self.set_state(HS::DataDegraded, "ws closed", 1, 1).await?; }
+                    None => {
+                        if conn_at.elapsed() >= base_w { wait = base_w; }
+                        (ws, next_ws, wait) = (None, Instant::now() + wait, (wait * 2).min(max_w));
+                        self.degrade("ws closed", 1).await?;
+                    }
                 },
-                () = sleep_until(hb) => {
-                    hb = Instant::now() + self.caps.heartbeat_timeout;
-                    if self.state == HS::Healthy { self.set_state(HS::DataDegraded, "ws heartbeat timeout", 1, 0).await?; }
+                () = sleep_until(hb), if ws.is_some() => {
+                    (ws, next_ws, wait) = (None, Instant::now() + wait, (wait * 2).min(max_w));
+                    self.degrade("ws heartbeat timeout", 1).await?;
                 }
                 _ = cu_tick.tick() => {
                     if self.needs_catchup { self.catch_up(ws.is_some()).await?; }
-                    else if self.state == HS::Healthy { self.flush_buf(HS::Healthy).await?; }
+                    else if self.state == HS::Healthy {
+                        self.flush_buf(HS::Healthy).await?;
+                        if self.state == HS::Healthy && self.is_stale(self.w.clock.now_us()) {
+                            self.degrade("watermark stale", 0).await?;
+                        }
+                    }
                 }
                 _ = rec_tick.tick() => {
                     if self.state == HS::Healthy && let Err(e) = self.w.reconcile_revisions(&self.k).await {
-                        self.set_state(HS::DataDegraded, format!("reconcile: {e}"), 1, 0).await?;
+                        self.degrade(format!("reconcile: {e}"), 0).await?;
                     }
                 }
             }
@@ -372,12 +395,12 @@ impl<'a> StreamRunner<'a> {
         match ev {
             WsStreamEvent::Heartbeat { .. } => Ok(false),
             WsStreamEvent::Disconnected { reason } => {
-                self.set_state(HS::DataDegraded, reason, 1, 1).await?;
+                self.degrade(reason, 1).await?;
                 Ok(true)
             }
             WsStreamEvent::Malformed { detail } => {
                 self.w.bump(&self.k, |m| m.ws_bad_packets += 1);
-                self.set_state(HS::DataDegraded, detail, 1, 0).await?;
+                self.degrade(detail, 0).await?;
                 Ok(false)
             }
             WsStreamEvent::Bar(p) => {
@@ -402,8 +425,8 @@ impl<'a> StreamRunner<'a> {
                     self.buf.pop_last();
                 }
                 if seq_gap || (self.state == HS::Healthy && time_gap) {
-                    let msg = if seq_gap { "ws seq gap" } else { "ws time gap" };
-                    self.set_state(HS::DataDegraded, msg, 1, 0).await?;
+                    self.degrade(if seq_gap { "ws seq gap" } else { "ws time gap" }, 0)
+                        .await?;
                 } else if self.state == HS::Healthy && !self.needs_catchup {
                     self.flush_buf(HS::Healthy).await?;
                 }
@@ -413,21 +436,23 @@ impl<'a> StreamRunner<'a> {
     }
 
     async fn catch_up(&mut self, ws_up: bool) -> Res<()> {
-        let (fin_us, now) = (dur_us(self.caps.finality_lag), self.w.clock.now_us());
-        let end = Ts(now
-            .0
-            .saturating_sub(fin_us)
-            .saturating_sub(self.k.interval.duration_us()));
+        let (fin_us, now, iv) = (
+            dur_us(self.caps.finality_lag),
+            self.w.clock.now_us(),
+            self.k.interval.duration_us(),
+        );
+        let end = Ts(now.0.saturating_sub(fin_us).saturating_sub(iv));
         let start = self
             .upto
             .unwrap_or_else(|| self.buf.keys().next().copied().unwrap_or(end));
         if start > end {
-            let probe = self
+            let ok = self
                 .w
                 .conn
                 .fetch_rest_bars_page(&self.k, start, start, 1)
-                .await;
-            if ws_up && !self.has_gap() && probe.is_ok() {
+                .await
+                .is_ok();
+            if ws_up && !self.has_gap() && ok {
                 if self.state == HS::DataDegraded {
                     self.set_state(HS::CatchingUp, "rest probe ok", 0, 0)
                         .await?;
@@ -440,47 +465,21 @@ impl<'a> StreamRunner<'a> {
         }
         let eff = eff_start(start, end, &self.caps);
         let Ok((_, raw)) = self.w.fetch_pages(&self.k, eff, end, &self.caps).await else {
-            let g = self.gaps.max(1) as i32;
-            let e = Some("rest unavailable");
-            return self
-                .w
-                .wm
-                .update_health_state(&self.k, self.state, now, g, 0, e)
+            let (wm, g) = (&self.w.wm, self.gaps.max(1) as i32);
+            return wm
+                .update_health_state(&self.k, self.state, now, g, 0, Some("rest unavailable"))
                 .await;
         };
         if self.state == HS::DataDegraded {
             self.set_state(HS::CatchingUp, "rest catchup started", self.gaps.max(1), 0)
                 .await?;
         }
-        let cu_now = self.w.clock.now_us();
-        let Ok((merged, mis)) =
-            merge_rest_and_buf(&self.k, raw, &mut self.buf, &self.caps, cu_now, fin_us)
-        else {
-            self.w.bump(&self.k, |m| m.ws_bad_packets += 1);
-            return self
-                .set_state(HS::DataDegraded, "invalid rest bar", 1, 0)
-                .await;
-        };
-        if mis > 0 {
-            self.w.bump(&self.k, |m| m.ws_mismatches += mis as u64);
-        }
-
-        let (bars, gap) = collect_contiguous(merged, self.upto);
-        let mut unresolved = gap.is_some();
-        if let Some(u) = self
-            .w
-            .commit(
-                &self.k,
-                &bars,
-                HS::CatchingUp,
-                cu_now,
-                self.gaps as i32,
-                mis,
-            )
+        let Some(mut unresolved) = self
+            .verify_and_commit(raw, self.upto, HS::CatchingUp)
             .await?
-        {
-            self.upto = Some(u);
-        }
+        else {
+            return Ok(());
+        };
         if !unresolved && self.flush_buf(HS::CatchingUp).await? {
             unresolved = true;
         }
@@ -489,49 +488,78 @@ impl<'a> StreamRunner<'a> {
             self.set_state(HS::Healthy, "rest catchup complete", 0, 0)
                 .await?;
         } else if unresolved && self.state != HS::DataDegraded {
-            self.set_state(HS::DataDegraded, "unresolved gap", 1, 0)
-                .await?;
+            self.degrade("unresolved gap", 0).await?;
         }
         Ok(())
     }
 
     async fn flush_buf(&mut self, st: HS) -> Res<bool> {
-        let (fin_us, mut ready, mut cur) = (dur_us(self.caps.finality_lag), Vec::new(), self.upto);
-        while let Some((&open_ts, p)) = self.buf.first_key_value() {
-            if let Some(u) = cur {
-                if p.close_time_us <= u.0 {
-                    self.buf.pop_first();
-                    continue;
-                }
-                if open_ts != u {
-                    break;
-                }
-            }
-            let now = self.w.clock.now_us();
-            if now.0 < p.close_time_us.saturating_add(fin_us) {
-                break;
-            }
-            let Some((_, popped)) = self.buf.pop_first() else {
-                break;
-            };
-            let Ok(r) = popped.validate_into_sealed(&self.k, self.caps.price_domain, now) else {
-                self.w.bump(&self.k, |m| m.ws_bad_packets += 1);
-                self.set_state(HS::DataDegraded, "invalid buffered bar", 1, 0)
-                    .await?;
-                return Ok(true);
-            };
-            cur = Some(r.bar.close_time);
-            ready.push(r);
+        let (fin_us, now) = (dur_us(self.caps.finality_lag), self.w.clock.now_us());
+        while self
+            .buf
+            .first_key_value()
+            .is_some_and(|(_, p)| self.upto.is_some_and(|u| p.close_time_us <= u.0))
+        {
+            self.buf.pop_first();
         }
-        let now = self.w.clock.now_us();
+        let (mut cur, mut range) = (self.upto, None::<(Ts, Ts)>);
+        for (&open_ts, p) in &self.buf {
+            if cur.is_some_and(|u| open_ts != u) || now.0 < p.close_time_us.saturating_add(fin_us) {
+                break;
+            }
+            range = Some((range.map_or(open_ts, |(f, _)| f), open_ts));
+            cur = Some(Ts(p.close_time_us));
+        }
+        let Some((first, last)) = range else {
+            return Ok(false);
+        };
+        let Ok((_, raw)) = self.w.fetch_pages(&self.k, first, last, &self.caps).await else {
+            self.degrade("rest verify failed", 0).await?;
+            return Ok(true);
+        };
+        let Some(gap) = self
+            .verify_and_commit(raw, Some(self.upto.unwrap_or(first)), st)
+            .await?
+        else {
+            return Ok(true);
+        };
+        if gap || self.upto.is_none_or(|u| u.0 <= last.0) {
+            self.degrade("rest verify gap", 0).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn verify_and_commit(
+        &mut self,
+        raw: Vec<RawBarPayload>,
+        anchor: Option<Ts>,
+        st: HS,
+    ) -> Res<Option<bool>> {
+        let (now, fin_us) = (self.w.clock.now_us(), dur_us(self.caps.finality_lag));
+        let Ok((merged, mis)) =
+            merge_rest_and_buf(&self.k, raw, &mut self.buf, &self.caps, now, fin_us)
+        else {
+            self.w.bump(&self.k, |m| m.ws_bad_packets += 1);
+            self.degrade("invalid rest bar", 0).await?;
+            return Ok(None);
+        };
+        if mis > 0 {
+            self.w.bump(&self.k, |m| m.ws_mismatches += mis as u64);
+        }
+        let (bars, gap) = collect_contiguous(merged, anchor);
         if let Some(u) = self
             .w
-            .commit(&self.k, &ready, st, now, self.gaps as i32, 0)
+            .commit(&self.k, &bars, st, now, self.gaps as i32, mis)
             .await?
         {
             self.upto = Some(u);
         }
-        Ok(false)
+        Ok(Some(gap.is_some()))
+    }
+
+    async fn degrade(&mut self, msg: impl Into<String>, rec: i32) -> Res<()> {
+        self.set_state(HS::DataDegraded, msg, 1, rec).await
     }
 
     async fn set_state(
@@ -575,6 +603,10 @@ impl<'a> StreamRunner<'a> {
         self.upto
             .is_some_and(|u| self.buf.keys().any(|&open| open > u))
     }
+    fn is_stale(&self, now: Ts) -> bool {
+        let lag = self.k.interval.duration_us() * 2 + dur_us(self.caps.finality_lag);
+        self.upto.is_some_and(|s| now.0 >= s.0.saturating_add(lag))
+    }
 }
 
 fn merge_rest_and_buf(
@@ -592,8 +624,11 @@ fn merge_rest_and_buf(
         }
         let rec = raw.validate_into_sealed(k, caps.price_domain, now)?;
         if let Some(ws) = buf.remove(&rec.bar.open_time)
-            && let Ok(wr) = ws.validate_into_sealed(k, caps.price_domain, now)
-            && compute_bar_content_sha256(&wr.bar) != rec.content_sha256
+            && ws
+                .validate_into_sealed(k, caps.price_domain, now)
+                .map_or(true, |wr| {
+                    compute_bar_content_sha256(&wr.bar) != rec.content_sha256
+                })
         {
             mis += 1;
         }

@@ -367,17 +367,18 @@ async fn seventeen_min_outage_and_crash_restart_recover_zero_loss_zero_out_of_or
             WatermarkStore::new(catalog.clone()),
         );
 
+        let outage_go = Arc::new(Notify::new());
         let mut s1: Vec<_> = (0..5)
             .map(|i| WsStep::Bar(b(i, 40_000.0 + i as f64, Some(i as u64 + 1), true)))
             .collect();
         s1.extend([
+            WsStep::Wait(Arc::clone(&outage_go)),
             WsStep::Bar(b(5, 40_005.0, Some(6), false)),
             WsStep::Bar(b(20, 40_020.0, Some(12), true)),
             WsStep::Raw("{bad_json".into()),
             WsStep::Close,
         ]);
         ex.push_ws(s1);
-        ex.st.rest_ok.store(false, Ordering::SeqCst);
 
         let cfg = StreamWorkerConfig {
             reorder_buffer_capacity: 64,
@@ -393,12 +394,17 @@ async fn seventeen_min_outage_and_crash_restart_recover_zero_loss_zero_out_of_or
             async move { w.run_stream(k, CancellationToken::new()).await }
         });
         wait_for(
+            || sink.sealed_rows().len() == 5,
+            "w1 seals 5 REST-verified bars",
+        )
+        .await;
+        ex.st.rest_ok.store(false, Ordering::SeqCst);
+        outage_go.notify_one();
+        wait_for(
             || {
-                sink.sealed_rows().len() == 5
-                    && w1
-                        .transition_history()
-                        .iter()
-                        .any(|t| t.from == HS::Healthy && t.to == HS::DataDegraded)
+                w1.transition_history()
+                    .iter()
+                    .any(|t| t.from == HS::Healthy && t.to == HS::DataDegraded)
             },
             "w1 enters DataDegraded",
         )
@@ -430,7 +436,7 @@ async fn seventeen_min_outage_and_crash_restart_recover_zero_loss_zero_out_of_or
             WsStep::Bar(b(22, 40_022.0, Some(4), true)),
             WsStep::Bar(b(23, 40_023.0, Some(5), true)),
             WsStep::Wait(Arc::clone(&live_go)),
-            WsStep::Bar(b(25, 40_025.0, Some(6), true)),
+            WsStep::Bar(b(25, 99_925.0, Some(6), true)),
         ]);
         ex.st.ws_ok.store(true, Ordering::SeqCst);
 
@@ -465,6 +471,7 @@ async fn seventeen_min_outage_and_crash_restart_recover_zero_loss_zero_out_of_or
             "w2 recovers to Healthy",
         )
         .await;
+        ex.seed(&key, b(25, 40_025.0, None, true));
         clock.set(Ts(T0 + 26 * MIN_US + 5_000_000));
         live_go.notify_one();
         wait_for(
@@ -520,7 +527,7 @@ async fn seventeen_min_outage_and_crash_restart_recover_zero_loss_zero_out_of_or
             (fin.health_state, fin.open_gap_count, fin.sealed_upto),
             (HS::Healthy, 0, Some(Ts(T0 + 26 * MIN_US)))
         );
-        assert!(fin.ws_mismatch_count_24h >= 1);
+        assert!(fin.ws_mismatch_count_24h >= 2);
     })
     .await;
 }
@@ -619,6 +626,15 @@ async fn dynamic_capability_backfill_exceeds_legacy_thirty_day_ceiling() {
         (96, Ts(T0 + 24 * DAY_US))
     );
     assert!(sink2.sealed_rows().iter().any(|r| r.close < 0.0));
+    let k_gap = StreamKey::new("mock", "BYBIT", "GAPUSDT", IntervalCode::D1);
+    ex.seed(
+        &k_gap,
+        bar("GAPUSDT", T0 + DAY_US, DAY_US, 10.0, 5.0, None, true),
+    );
+    assert!(matches!(
+        w1.backfill_range(&k_gap, Ts(T0), Ts(T0 + DAY_US)).await,
+        Err(IngestError::WatermarkGap { .. })
+    ));
     cat.close().await;
 }
 
