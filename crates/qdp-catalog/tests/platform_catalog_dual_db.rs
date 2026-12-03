@@ -103,7 +103,7 @@ fn instrument(id: i64, symbol: &str, from: i64, available: i64) -> InstrumentVer
 async fn platform_migrations_run_standalone_without_quant_apps() {
     on_every_backend("standalone", async |s| {
         s.run_migrations().await.expect("re-running platform migrations is a no-op");
-        assert_eq!(count(s, "_qdp_platform_migrations").await, 1);
+        assert_eq!(count(s, "_qdp_platform_migrations").await, 2);
         for app_table in ["instrument_mappings", "indicator_specs", "promotion_packages", "kill_orders_log", "_sqlx_migrations"] {
             let probe = format!("SELECT COUNT(*) FROM {app_table}");
             assert!(s.query_i64(&probe).await.is_err(), "{app_table} must not exist on {}", s.backend_name());

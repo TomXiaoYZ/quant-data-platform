@@ -22,9 +22,12 @@ use datafusion::physical_plan::{
 };
 use datafusion::prelude::SessionContext;
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use qdp_catalog::{AccessClass, CatalogStore, TableOwner, with_backend};
+use qdp_catalog::{AccessClass, CatalogStore, StreamTableSpec, TableOwner, with_backend};
 use qdp_core::{LicenseClass, TimestampUs};
-use qdp_query::{ExecutionBackend, IcebergTableProvider, QueryEngine, SnapshotSelector};
+use qdp_query::{
+    ExecutionBackend, IcebergTableProvider, QueryEngine, SnapshotSelector,
+    provider::StreamTailProvider,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -42,6 +45,8 @@ static EXTRA_GEN: AtomicU64 = AtomicU64::new(1);
 type AuditRef = Arc<Mutex<AuditLog>>;
 type PinMap = BTreeMap<String, (Option<String>, Option<i64>)>;
 type Req = AccessRequestContext;
+/// Pin suffix binding a stream table's replay to the exact WAL tail (`seq <= N`) it was planned on.
+const WAL_PIN: &str = "#qdp-wal-upto=";
 #[derive(Clone)]
 pub struct GatewayConfig {
     pub catalog_name: String,
@@ -275,6 +280,10 @@ impl AccessGateway {
             .timed(self.load_iceberg((cat, &ns, &name), None))
             .await?;
         let (prov, own, _) = found.ok_or_else(|| AE::TableNotFound(fqn.clone()))?;
+        if StreamTableSpec::from_properties(prov.metadata().properties()).is_some() {
+            let msg = format!("`{fqn}` is a stream table; scan tasks would skip its WAL tail");
+            return Err(AE::InvalidArgument(msg));
+        }
         let sc = prov.schema();
         let (cut, unl) = self.2.eval_policy(req, &own, &fqn, &sc, now)?;
         let out_p: Vec<usize> =
@@ -695,6 +704,13 @@ impl SchemaProvider for GuardedSchema {
         let cat = gw.2.catalog_name.as_str();
         let (short, fqn) = (format!("{ns}.{name}"), format!("{cat}.{ns}.{name}"));
         let pin_raw = ctx.3.get(&fqn).and_then(|(l, _)| l.as_deref());
+        let (pin_raw, wal_pin) = match pin_raw.and_then(|l| l.split_once(WAL_PIN)) {
+            Some((l, n)) => {
+                let bad = || ext(AE::InvalidTicket("bad WAL pin".into()));
+                (Some(l), Some(n.parse::<i64>().map_err(|_| bad())?))
+            }
+            None => (pin_raw, None),
+        };
         let loaded = if pin_raw.is_some_and(|l| l.starts_with("registered://")) {
             None
         } else {
@@ -703,8 +719,15 @@ impl SchemaProvider for GuardedSchema {
                 .map_err(ext)?
         };
         let (iceberg, loc, inner, own) = if let Some((p, own, loc)) = loaded {
-            let dp: TProv = p.clone();
-            (Some(p), Some(loc), dp, own)
+            if StreamTableSpec::from_properties(p.metadata().properties()).is_some() {
+                let o = StreamTailProvider::open(&gw.1, &gw.0, &own.table_fqn, &loc, wal_pin);
+                let stp = o.await.map_err(|e| ext(e.into()))?;
+                let loc = format!("{loc}{WAL_PIN}{}", stp.wal_upto());
+                (None, Some(loc), Arc::new(stp) as TProv, own)
+            } else {
+                let dp: TProv = p.clone();
+                (Some(p), Some(loc), dp, own)
+            }
         } else {
             let extra = {
                 let g = gw.4.read().unwrap_or_else(PoisonError::into_inner);
@@ -763,6 +786,14 @@ impl TableProvider for GuardedTable {
             None => None,
         };
         let cols = col_names(&sc, proj.map(Vec::as_slice));
+        // Stream tails get only availability upper bounds and the clip below the barrier (so the
+        // as-of dedup sees them); every other user predicate stays above `ClipBarrierExec`.
+        let stp = (&*self.1.1 as &dyn std::any::Any).downcast_ref::<StreamTailProvider>();
+        let stream_fs = stp.map(|p| {
+            let mut v = p.pit_filters(fs);
+            v.extend(clip.as_ref().map(|c| c.2.clone()));
+            v
+        });
         let (snap, kept_keys, mut files) = match &self.1.0 {
             Some(ice) => {
                 let kept = ice
@@ -777,10 +808,19 @@ impl TableProvider for GuardedTable {
                     .collect();
                 (ice.snapshot_id(), Some(keys), fs)
             }
-            None => {
-                let tag = loc.as_deref().unwrap_or("registered://unknown");
-                (None, None, vec![format!("{fqn}|{tag}|0")])
-            }
+            // Stream tables: the receipt binds exactly the cold Parquet and hot WAL segments that
+            // the inner scan below reads with the same filters.
+            None => match (stp, &stream_fs) {
+                (Some(stp), Some(sf)) => {
+                    let fs = stp.scan_files(sf).await.map_err(|e| ext(e.into()))?;
+                    let fs = fs.into_iter().map(|(u, n)| format!("{fqn}|{u}|{n}"));
+                    (stp.snapshot_id(), None, fs.collect())
+                }
+                _ => {
+                    let tag = loc.as_deref().unwrap_or("registered://unknown");
+                    (None, None, vec![format!("{fqn}|{tag}|0")])
+                }
+            },
         };
         if files.is_empty() {
             files.push(format!("{fqn}|empty"));
@@ -806,7 +846,8 @@ impl TableProvider for GuardedTable {
             return Ok(Arc::new(EmptyExec::new(out_sc()?)));
         }
         let Some((pit_idx, cutoff, clip_expr)) = clip else {
-            return self.1.1.scan(st, proj, &eff, lim).await;
+            let inner = stream_fs.as_deref().unwrap_or(&eff);
+            return self.1.1.scan(st, proj, inner, lim).await;
         };
         let (scan_p, pit_pos, post_p) = match proj {
             None => (None, pit_idx, None),
@@ -819,11 +860,8 @@ impl TableProvider for GuardedTable {
                 ),
             },
         };
-        let mut plan = self
-            .1
-            .1
-            .scan(st, scan_p.as_ref(), std::slice::from_ref(&clip_expr), None)
-            .await?;
+        let inner_fs = (stream_fs.as_deref()).unwrap_or(std::slice::from_ref(&clip_expr));
+        let mut plan = self.1.1.scan(st, scan_p.as_ref(), inner_fs, None).await?;
         if let Some(keys) = &kept_keys {
             plan = prune_plan_files(plan, keys)?;
             if (&*plan as &dyn std::any::Any).is::<EmptyExec>() {

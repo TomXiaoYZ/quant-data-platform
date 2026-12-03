@@ -7,6 +7,7 @@ pub mod connector;
 pub mod engine;
 pub mod shard;
 pub mod types;
+pub mod wal;
 pub mod watermark;
 
 pub use batch::{revisions_to_record_batch, sealed_bar_arrow_schema, sealed_bars_to_record_batch};
@@ -19,4 +20,5 @@ pub use types::{
     StreamMetricsSnapshot, SystemClock, VenueCapabilities, WsStreamEvent,
     compute_bar_content_sha256, compute_batch_idempotency_key,
 };
+pub use wal::{ObjectStoreWalSink, WalSinkConfig};
 pub use watermark::{SealedWindowEntry, WatermarkRecord, WatermarkStore};
