@@ -261,6 +261,17 @@ async fn exercise(remote: Arc<dyn ObjectStore>, pfx: &str) {
         "blocks of a different alignment survived reopen"
     );
     scan(&c, &hot).await;
+
+    // A read-only (or full) cache disk degrades to uncached reads instead of failing the query.
+    use std::os::unix::fs::PermissionsExt;
+    let perm = |m| std::fs::set_permissions(cache_dir.path(), std::fs::Permissions::from_mode(m));
+    perm(0o555).expect("chmod ro");
+    scan(&c, &cold[..2]).await;
+    perm(0o755).expect("chmod rw");
+    assert!(std::fs::read_dir(cache_dir.path()).expect("ls").all(|e| {
+        let n = e.expect("e").file_name();
+        !n.to_string_lossy().ends_with(".tmp")
+    }));
 }
 
 #[tokio::test]

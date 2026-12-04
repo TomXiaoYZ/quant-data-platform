@@ -449,8 +449,9 @@ impl AccessGateway {
             met,
             ..AuditLog::default()
         };
-        let pk: String = preds.iter().map(|p| format!("|{p}")).collect();
-        let pred = sha256_hex(format!("scan_task:{fqn}{pk}").as_bytes());
+        // JSON array keeps predicate boundaries unambiguous (raw text may contain `|` or comments).
+        let pk = serde_json::to_string(&(fqn.as_str(), preds))?;
+        let pred = sha256_hex(format!("scan_task:{pk}").as_bytes());
         let receipt = self.record(req, log, pred, now).await?;
         let protected = own.access_class == AccessClass::Protected && !unl;
         let shard = ShardScan {

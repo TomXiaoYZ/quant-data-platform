@@ -302,13 +302,15 @@ impl Shared {
         let path = self.block_path(&k);
         let seq = TMP_SEQ.fetch_add(1, Relaxed);
         let tmp = path.with_extension(format!("{}-{seq}.tmp", std::process::id()));
-        tokio::fs::write(
-            &tmp,
-            encode_block(self.cfg.block_size, meta.0, meta.1, data),
-        )
-        .await
-        .map_err(gen_err)?;
-        tokio::fs::rename(&tmp, &path).await.map_err(gen_err)?;
+        let blk = encode_block(self.cfg.block_size, meta.0, meta.1, data);
+        let w = match tokio::fs::write(&tmp, blk).await {
+            Ok(()) => tokio::fs::rename(&tmp, &path).await,
+            e => e,
+        };
+        if let Err(e) = w {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(gen_err(e));
+        }
         let evicted = self.lock().admit(k, len, self.cfg.max_bytes, mask);
         self.metrics
             .l2_evictions
@@ -390,7 +392,8 @@ impl Shared {
             return Ok(d);
         }
         let d = self.inner.get_range(loc, start..start + blen).await?;
-        self.store_block(k, meta, &d, mask).await?;
+        // Admission is best effort: a full or read-only cache disk degrades to an uncached read.
+        let _ = self.store_block(k, meta, &d, mask).await;
         Ok(d)
     }
 }

@@ -187,6 +187,17 @@ impl AccessGateway {
         if staged.is_empty() {
             return Err(inv("empty put"));
         }
+        // Files carry partition values of the spec loaded above; refuse to commit them under another.
+        // (The in-CAS spec guard is crate-private to qdp-lake; this narrows the race to the CAS itself.)
+        let spec = meta.default_partition_spec_id();
+        let now = lake
+            .load_table(&short)
+            .await
+            .map(|(_, m)| m.default_partition_spec_id());
+        if now.as_ref().ok() != Some(&spec) {
+            cleanup(&staged).await;
+            return Err(inv("partition spec changed during put"));
+        }
         let files = staged.len();
         let op = CommitOp::FastAppend {
             branch: branch.into(),
