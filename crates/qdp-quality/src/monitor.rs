@@ -139,7 +139,7 @@ impl HealthMonitor {
                 .collect()
         })
     }
-    /// 传入表元数据时只统计 `main` 祖先链上的提交：丢弃的审计分支不刷新新鲜度与行数基线。
+    /// 只统计改数据的提交（`replace` 维护不重置新鲜度）；传入表元数据时再限定 `main` 祖先链，审计分支不计。
     pub async fn evaluate(
         &self,
         policy: &HealthPolicy,
@@ -149,10 +149,10 @@ impl HealthMonitor {
         policy.validate()?;
         let fqn = policy.table_fqn.clone();
         let mut events = self.events(&fqn).await?;
-        if let Some(meta) = meta {
-            let main: HashSet<i64> = main_lineage(meta).map(|s| s.snapshot_id()).collect();
-            events.retain(|e| main.contains(&e.snapshot_id));
-        }
+        let main: Option<HashSet<i64>> =
+            meta.map(|m| main_lineage(m).map(|s| s.snapshot_id()).collect());
+        let on_main = |id: &i64| main.as_ref().is_none_or(|m| m.contains(id));
+        events.retain(|e| e.operation != "replace" && on_main(&e.snapshot_id));
         let mut alerts = Vec::new();
         let last = events.last().map(|e| e.committed_us);
         let lag = last.map(|t| now_us - t);

@@ -576,6 +576,22 @@ async fn freshness_and_volume_anomaly_monitor_fires_within_two_cycles() {
         assert!(alerts.expect("all").iter().any(
             |a| matches!(a, HealthAlert::DistributionDrift { column, .. } if column == "close")
         ));
+        // 停更后的 manifest 维护（`replace`）不得重置新鲜度时钟。
+        let short = HealthPolicy::new(FQN, Duration::from_millis(500));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let rw = lake
+            .maintainer()
+            .rewrite_manifests(WriterRole::Worker, FQN, &opts)
+            .await;
+        assert!(rw.expect("rewrite manifests").snapshot_id.is_some());
+        let now = chrono::Utc::now().timestamp_micros();
+        let alerts = monitor.evaluate(&short, now, Some(&meta().await)).await;
+        assert!(
+            alerts
+                .expect("stale")
+                .iter()
+                .any(|a| matches!(a, HealthAlert::FreshnessBreach { .. }))
+        );
         let never = HealthPolicy::new("silver.never_written", Duration::from_secs(60));
         let alerts = HealthMonitor::new(store.clone(), None)
             .evaluate(&never, now, None)
