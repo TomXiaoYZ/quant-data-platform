@@ -25,8 +25,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 type OsRes<T> = os::Result<T>;
 type OsStream<T> = BoxStream<'static, OsRes<T>>;
 type Key = (String, u64);
-const MAGIC: &[u8; 8] = b"QDPL2v02";
-const HDR: usize = 40;
+const MAGIC: &[u8; 8] = b"QDPL2v03";
+const HDR: usize = 44;
+/// Object-size entries kept per cacheable block (plus a floor), bounding the size index.
+const SIZES_PER_BLOCK: u64 = 4;
 /// Missing blocks fetched concurrently ahead of the reader; bounds a response's in-flight memory.
 const PREFETCH: usize = 4;
 const IMMUTABLE_SUFFIXES: [&str; 3] = [".parquet", ".ipc", ".avro"];
@@ -72,6 +74,16 @@ struct Slru {
     sizes: HashMap<String, (u64, i64)>,
 }
 impl Slru {
+    /// Records an object size, first dropping an arbitrary entry once `cap` is reached (a dropped
+    /// size is re-fetched by HEAD and every block still checks it against its header).
+    fn put_size(&mut self, h: String, s: (u64, i64), cap: u64) {
+        if self.sizes.len() as u64 >= cap
+            && let Some(old) = self.sizes.keys().next().cloned()
+        {
+            self.sizes.remove(&old);
+        }
+        self.sizes.insert(h, s);
+    }
     fn place(&mut self, k: Key, seg: usize, len: u64, seen: u64) {
         self.tick += 1;
         self.segs[seg].insert(self.tick, k.clone());
@@ -135,6 +147,8 @@ pub struct NvmeBlockCacheStore(Arc<Shared>);
 #[derive(Debug)]
 struct Shared {
     inner: Arc<dyn ObjectStore>,
+    /// Backing-store identity (its `Display`, e.g. bucket or root URL) mixed into every block key.
+    ns: String,
     cfg: L2CacheConfig,
     idx: Mutex<Slru>,
     metrics: Arc<QueryMetrics>,
@@ -154,9 +168,9 @@ fn gen_err(e: impl std::error::Error + Send + Sync + 'static) -> os::Error {
 pub fn is_immutable_data_object(p: &str) -> bool {
     IMMUTABLE_SUFFIXES.iter().any(|s| p.ends_with(s))
 }
-/// Hex SHA-256 of the object path: the only path-derived component of a block file name.
-fn path_hash(p: &P) -> String {
-    format!("{:x}", Sha256::digest(p.as_ref().as_bytes()))
+/// Hex SHA-256 of store namespace + object path: the only path-derived part of a block file name.
+fn path_hash(ns: &str, p: &P) -> String {
+    format!("{:x}", Sha256::digest(format!("{ns}\0{p}").as_bytes()))
 }
 /// Parses `{64 hex}-{16 hex}.blk`; anything else in the cache directory is not a block.
 fn parse_block_name(name: &str) -> Option<Key> {
@@ -170,7 +184,8 @@ fn parse_block_name(name: &str) -> Option<Key> {
         })
         .flatten()
 }
-/// Header: magic, block size (alignment), object size, mtime, payload len, CRC32 of the payload.
+/// Header: magic, block size (alignment), object size, mtime, payload len, CRC32 of the payload,
+/// CRC32 of the preceding header bytes (the object size is trusted on reopen).
 fn encode_block(bs: u64, size: u64, mtime_us: i64, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HDR + data.len());
     out.extend_from_slice(MAGIC);
@@ -179,6 +194,7 @@ fn encode_block(bs: u64, size: u64, mtime_us: i64, data: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&mtime_us.to_le_bytes());
     out.extend_from_slice(&u32::try_from(data.len()).unwrap_or(u32::MAX).to_le_bytes());
     out.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
+    out.extend_from_slice(&crc32fast::hash(&out).to_le_bytes());
     out.extend_from_slice(data);
     out
 }
@@ -187,7 +203,8 @@ fn encode_block(bs: u64, size: u64, mtime_us: i64, data: &[u8]) -> Vec<u8> {
 fn decode_header(b: &[u8], bs: u64) -> Option<(u64, i64, u64, u32)> {
     let le8 = |r: Range<usize>| b.get(r)?.try_into().ok();
     let le4 = |r: Range<usize>| b.get(r)?.try_into().ok();
-    (b.get(..8)? == MAGIC && u64::from_le_bytes(le8(8..16)?) == bs).then_some(())?;
+    let hdr_ok = u32::from_le_bytes(le4(40..44)?) == crc32fast::hash(b.get(..40)?);
+    (hdr_ok && b.get(..8)? == MAGIC && u64::from_le_bytes(le8(8..16)?) == bs).then_some(())?;
     Some((
         u64::from_le_bytes(le8(16..24)?),
         i64::from_le_bytes(le8(24..32)?),
@@ -225,6 +242,7 @@ impl NvmeBlockCacheStore {
         }
         found.sort_by_key(|f| f.0);
         let me = Shared {
+            ns: inner.to_string(),
             inner,
             cfg,
             idx: Mutex::new(Slru::default()),
@@ -234,7 +252,7 @@ impl NvmeBlockCacheStore {
         {
             let mut g = me.lock();
             for (_, k, size, mt, len) in found {
-                g.sizes.insert(k.0.clone(), (size, mt));
+                g.put_size(k.0.clone(), (size, mt), me.size_cap());
                 evict.extend(g.admit(k, len, me.cfg.max_bytes, 0));
             }
         }
@@ -252,7 +270,7 @@ impl NvmeBlockCacheStore {
         g.bytes[0] + g.bytes[1]
     }
     pub fn block_path_for(&self, location: &P, block: u64) -> PathBuf {
-        self.0.block_path(&(path_hash(location), block))
+        self.0.block_path(&(path_hash(&self.0.ns, location), block))
     }
 }
 impl Shared {
@@ -290,6 +308,9 @@ impl Shared {
         let _ = tokio::fs::remove_file(&path).await;
         None
     }
+    fn size_cap(&self) -> u64 {
+        (self.cfg.max_bytes / self.cfg.block_size.max(1)).saturating_mul(SIZES_PER_BLOCK) + 1024
+    }
     fn protected_cap(cfg: &L2CacheConfig) -> u64 {
         cfg.max_bytes / 100 * cfg.protected_pct
     }
@@ -326,12 +347,13 @@ impl Shared {
         }
         let m = self.inner.head(loc).await?;
         let s = (m.size, m.last_modified.timestamp_micros());
-        self.lock().sizes.insert(h.to_owned(), s);
+        let cap = self.size_cap();
+        self.lock().put_size(h.to_owned(), s, cap);
         Ok(s)
     }
     /// Serves `r` of `loc` as a lazy stream of aligned blocks, at most [`PREFETCH`] in flight.
     async fn cached_get(self: &Arc<Self>, loc: &P, o: os::GetOptions) -> OsRes<os::GetResult> {
-        let h = path_hash(loc);
+        let h = path_hash(&self.ns, loc);
         let (size, mtime) = self.object_size(loc, &h).await?;
         let r = match &o.range {
             None => 0..size,
@@ -440,7 +462,7 @@ mod tests {
     use super::*;
     #[test]
     fn block_names_reject_traversal_and_foreign_files() {
-        let h = path_hash(&P::from("a/../b.parquet"));
+        let h = path_hash("s3", &P::from("a/../b.parquet"));
         assert!(parse_block_name(&format!("{h}-{:016x}.blk", 7)).is_some());
         for bad in [
             "../x.blk",

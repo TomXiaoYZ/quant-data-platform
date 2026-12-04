@@ -268,10 +268,23 @@ async fn exercise(remote: Arc<dyn ObjectStore>, pfx: &str) {
     perm(0o555).expect("chmod ro");
     scan(&c, &cold[..2]).await;
     perm(0o755).expect("chmod rw");
-    assert!(std::fs::read_dir(cache_dir.path()).expect("ls").all(|e| {
-        let n = e.expect("e").file_name();
-        !n.to_string_lossy().ends_with(".tmp")
-    }));
+    let names = std::fs::read_dir(cache_dir.path()).expect("ls").flatten();
+    let tmps = names.filter(|e| e.path().extension() == Some("tmp".as_ref()));
+    assert_eq!(tmps.count(), 0, "temp files left behind");
+
+    // Header fields are checksummed, and blocks are bound to the backing store's namespace.
+    let blk = c.block_path_for(&hot[0].0, 0);
+    drop(c);
+    let mut raw = std::fs::read(&blk).expect("block");
+    raw[16..24].copy_from_slice(&0u64.to_le_bytes());
+    std::fs::write(&blk, raw).expect("corrupt header");
+    let other = TempDir::new().expect("other");
+    let lfs = Arc::new(LocalFileSystem::new_with_prefix(other.path()).expect("lfs"));
+    let mut cfg = L2CacheConfig::new(cache_dir.path(), max);
+    cfg.block_size = 2 * MIB;
+    let c = NvmeBlockCacheStore::open(cfg, lfs, Arc::new(QueryMetrics::default())).expect("o");
+    assert!(!blk.exists(), "corrupt header survived reopen");
+    assert!(c.get(&hot[1].0).await.is_err(), "foreign blocks served");
 }
 
 #[tokio::test]
