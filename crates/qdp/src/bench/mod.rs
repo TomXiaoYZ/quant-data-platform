@@ -68,7 +68,7 @@ pub(crate) struct Params {
 }
 
 /// S2 symbols per day and S4 synthetic per-partition work (identical in both profiles).
-pub(crate) const S2_SYMBOLS: usize = 4;
+pub(crate) const S2_SYMBOLS: usize = 16;
 pub(crate) const S4_WORK: Duration = Duration::from_millis(50);
 
 impl Profile {

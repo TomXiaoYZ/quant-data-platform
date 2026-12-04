@@ -167,7 +167,8 @@ impl Storage for ObjectStoreStorage {
     async fn writer(&self, path: &str) -> iceberg::Result<Box<dyn FileWrite>> {
         let (store, p) = resolve(&self.registry, path)?;
         Ok(Box::new(StreamWriter {
-            inner: BufWriter::new(store, p),
+            // 10 MiB parts (above S3's 5 MiB minimum) with at most 2 uploads in flight.
+            inner: BufWriter::with_capacity(store, p, 10 << 20).with_max_concurrency(2),
             written: 0,
         }))
     }

@@ -30,6 +30,9 @@ use crate::{LakeError, ObjectStoreRegistry};
 
 /// Iceberg's default `write.metadata.metrics.default = truncate(16)` for string bounds.
 const BOUND_CHARS: usize = 16;
+/// Row-group ceilings; whichever is hit first closes the group.
+const MAX_ROW_GROUP_ROWS: usize = 65_536;
+const MAX_ROW_GROUP_BYTES: usize = 64 << 20;
 
 type Rolling =
     RollingFileWriter<ParquetWriterBuilder, DefaultLocationGenerator, DefaultFileNameGenerator>;
@@ -237,6 +240,10 @@ fn writer_properties(
     sorting_override: Option<Vec<(String, bool, bool)>>,
 ) -> Result<WriterProperties, LakeError> {
     let mut props = WriterProperties::builder()
+        // Bounded row groups cap the in-flight encoder / dictionary / page-index memory per file
+        // (parquet-rs defaults to 1 Mi rows, which held up to ~550 MiB RSS on a 2 GiB partition).
+        .set_max_row_group_row_count(Some(MAX_ROW_GROUP_ROWS))
+        .set_max_row_group_bytes(Some(MAX_ROW_GROUP_BYTES))
         .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
         .set_statistics_enabled(EnabledStatistics::Page)
         // Exact min/max: iceberg drops inexact bounds, qdp truncates strings itself afterwards.

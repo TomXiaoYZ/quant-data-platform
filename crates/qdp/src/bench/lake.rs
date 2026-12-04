@@ -6,8 +6,8 @@ use super::{BenchResult, Check, MIB, Outcome, Params, RssSampler, percentile};
 use qdp_lake::iceberg::spec::{Literal, MAIN_BRANCH};
 use qdp_lake::{
     CommitOp, ExpireSnapshotsOptions, LakeCommitter, LakeError, ObjectStoreRegistry,
-    OverwriteValidation, PartitionPredicate, RewriteManifestsOptions, RollingPartitionedWriter,
-    WriterRole,
+    OverwriteValidation, ParquetWriteOptions, PartitionPredicate, RewriteManifestsOptions,
+    RollingPartitionedWriter, WriterRole, write_data_file,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -81,27 +81,48 @@ pub(crate) async fn s1_commit_envelope(p: &Params, db: &Db) -> BenchResult<Outco
     })
 }
 
-/// S2: 10y × multi-symbol 1m bars (monthly commits); single-symbol single-day read amplification.
+/// S2: 10y of daily multi-symbol 1m-bar files sorted by `(symbol, event_time)`, committed monthly
+/// and then maintained (`expire_snapshots`); single-symbol single-day read amplification.
 pub(crate) async fn s2_read_amplification(p: &Params, db: &Db) -> BenchResult<Outcome> {
     let lake = Lake::new(db, "s2", "silver.bench_s2").await?;
     let days = sessions(p.s2_sessions);
-    let syms: Vec<String> = (0..super::S2_SYMBOLS).map(|s| format!("SYM{s}")).collect();
+    let mut syms: Vec<String> = (0..super::S2_SYMBOLS).map(|s| format!("SYM{s}")).collect();
+    syms.sort();
+    let opts = ParquetWriteOptions {
+        sort_columns: vec!["symbol".into(), "event_time".into()],
+        ..write_opts()
+    };
     let (mut id, mut files_total, mut bytes_total) = (0i64, 0usize, 0u64);
     for month in days.chunks(21) {
         let (_, meta) = lake.meta().await?;
         let mut files = Vec::new();
         for &d in month {
+            let mut parts = Vec::new();
             for (si, s) in syms.iter().enumerate() {
-                let b = bars(d, s, id, 390, (d as u64) << 8 | si as u64)?;
-                let f = lake.write(&meta, &b).await?;
-                bytes_total += f.file_size_in_bytes();
-                files.push(f);
+                parts.push(bars(d, s, id, 390, (d as u64) << 8 | si as u64)?);
                 id += 390;
             }
+            let b = arrow::compute::concat_batches(&parts[0].schema(), &parts)?;
+            let f = write_data_file(&meta, &b, &opts).await?;
+            bytes_total += f.file_size_in_bytes();
+            files.push(f);
         }
         files_total += files.len();
         lake.commit(append(files)).await?;
     }
+    let exp = ExpireSnapshotsOptions {
+        max_snapshot_age_ms: 0,
+        min_snapshots_to_keep: 8,
+        previous_versions_max: Some(8),
+        ..Default::default()
+    };
+    let r = WriterRole::Maintainer;
+    let expired = lake
+        .c
+        .maintainer()
+        .expire_snapshots(r, lake.fqn, &exp)
+        .await?;
+    let (meta_loc, _) = lake.meta().await?;
     let target = iso(days[days.len() / 2]);
     let eng = engine(db, "s2")?;
     let sql = |s: &str| {
@@ -126,17 +147,49 @@ pub(crate) async fn s2_read_amplification(p: &Params, db: &Db) -> BenchResult<Ou
             "manifests_kept": d.manifests_kept, "manifests_pruned": d.manifests_pruned,
             "data_files_kept": d.data_files_kept, "data_files_pruned": d.data_files_pruned})
     };
-    let kept = warm.data_files_kept as f64;
+    let f = |v: u64| v as f64;
     Ok(Outcome {
         checks: vec![
-            Check::new("read_amplification_x", amp(warm), "<=", 3.0, "x"),
-            Check::new("rows_returned", *rows as f64, "==", 390.0, "rows"),
-            Check::new("data_files_kept", kept, "==", 1.0, "files"),
+            Check::new("read_amplification_cold_x", amp(cold), "<=", 3.0, "x"),
+            Check::new(
+                "manifests_kept_cold",
+                f(cold.manifests_kept),
+                "==",
+                1.0,
+                "manifests",
+            ),
+            Check::new(
+                "manifests_kept_warm",
+                f(warm.manifests_kept),
+                "==",
+                1.0,
+                "manifests",
+            ),
+            Check::new(
+                "data_files_kept_cold",
+                f(cold.data_files_kept),
+                "==",
+                1.0,
+                "files",
+            ),
+            Check::new(
+                "data_files_kept_warm",
+                f(warm.data_files_kept),
+                "==",
+                1.0,
+                "files",
+            ),
+            Check::new("rows_returned_cold", *cold_rows as f64, "==", 390.0, "rows"),
+            Check::new("rows_returned_warm", *rows as f64, "==", 390.0, "rows"),
         ],
         details: json!({
             "sessions": days.len(), "symbols": syms.len(), "data_files": files_total,
             "data_bytes": bytes_total, "commits": days.len().div_ceil(21), "target_day": target,
-            "warm": dump(warm), "cold": dump(cold), "cold_rows": cold_rows,
+            "rows_per_file": 390 * syms.len(), "sort_columns": opts.sort_columns,
+            "expired_snapshots": expired.expired_snapshot_ids.len(),
+            "retained_snapshots": expired.retained_snapshot_count,
+            "metadata_json_bytes": file_size(&meta_loc)?,
+            "cold": dump(cold), "warm": dump(warm),
         }),
     })
 }

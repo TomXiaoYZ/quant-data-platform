@@ -76,14 +76,16 @@ pub(crate) async fn s4_scheduler_backfill(p: &Params, db: &Db) -> BenchResult<Ou
         let counts = store.run_status_counts(DAG, &run).await?;
         let acked: usize = stats.iter().map(|s| s.snapshot().succeeded).sum();
         let ex = execs.lock().map_err(|_| "poisoned")?;
-        let dup =
-            ex.values().map(|&c| c as i64 - 1).sum::<i64>() + (acked as i64 - counts.succeeded);
+        // Re-executions and ack/commit drift are each non-negative, so neither can mask the other.
+        let exec_dups: i64 = ex.values().map(|&c| (c as i64 - 1).max(0)).sum();
+        let dup = exec_dups + (acked as i64).abs_diff(counts.succeeded) as i64;
         let lost = planned - counts.succeeded;
         dup_total += dup;
         lost_total += lost;
         tps.push(planned as f64 / secs);
         rows.push(json!({"workers": n, "partitions": planned, "seconds": secs,
-            "partitions_per_s": planned as f64 / secs, "succeeded": counts.succeeded,
+            "partitions_per_s": planned as f64 / secs,
+            "partitions_per_min": planned as f64 * 60.0 / secs, "succeeded": counts.succeeded,
             "dead_letter": counts.dead_letter, "duplicate_commits": dup}));
     }
     let steps = tps.windows(2).map(|w| w[1] / w[0]);
