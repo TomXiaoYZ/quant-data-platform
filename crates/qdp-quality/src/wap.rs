@@ -75,12 +75,12 @@ impl AuditAssertion {
             ),
         )
     }
-    /// 双时态因果序：`available` 非空且不早于 `event`。
+    /// 双时态因果序：两列均非空且 `available` 不早于 `event`。
     pub fn causal_order(event: &str, available: &str) -> Self {
         let (e, a) = (ident(event), ident(available));
         Self::custom(
             "audit_causal_order",
-            format!("SELECT COUNT(*) FROM audit WHERE {a} IS NULL OR {a} < {e}"),
+            format!("SELECT COUNT(*) FROM audit WHERE {a} IS NULL OR {e} IS NULL OR {a} < {e}"),
         )
     }
     /// 交易日覆盖：`sessions` 中每个交易日都至少有一行。

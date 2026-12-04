@@ -195,7 +195,7 @@ impl<T: BarTable + AdjustedTable> Rule<T> for AdjustmentAfterAnnouncement {
     }
 }
 
-/// 期权 `bid <= ask`；任一侧为空跳过。
+/// 期权 `bid <= ask`；任一侧为空跳过，NaN 等无序比较判违规。
 pub struct OptionBidAsk;
 impl<T: OptionQuoteTable> Rule<T> for OptionBidAsk {
     type Sev = Blocking;
@@ -203,7 +203,7 @@ impl<T: OptionQuoteTable> Rule<T> for OptionBidAsk {
         const R: &str = "option_bid_ask";
         need!(b, R, bid: Float64Array = "bid", ask: Float64Array = "ask");
         let bad = (0..b.num_rows())
-            .filter(|&i| !bid.is_null(i) && !ask.is_null(i) && bid.value(i) > ask.value(i))
+            .filter(|&i| !bid.is_null(i) && !ask.is_null(i) && !bid.value(i).le(&ask.value(i)))
             .map(|i| json!({ "row": i, "bid": bid.value(i), "ask": ask.value(i) }))
             .collect();
         report(R, bad)

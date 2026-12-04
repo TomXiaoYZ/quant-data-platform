@@ -94,12 +94,13 @@ async fn table_health(
         .into_iter()
         .map(|(ns, name, loc)| (st.norm_fqn(&format!("{ns}.{name}")), loc))
         .collect();
-    let (monitor, rd) = (HealthMonitor::new(st.store.clone()), &st.resolver);
+    let rd = &st.resolver;
+    let monitor = HealthMonitor::new(st.store.clone(), Some(rd.file_io()));
     let now_us = Utc::now().timestamp_micros();
     let mut out = Vec::with_capacity(vis.len());
     for (id, (access_class, owner)) in vis {
         let raw = commit_fqn.get(id).cloned().unwrap_or_else(|| id.clone());
-        // 只统计 `main` 祖先链：被丢弃的审计分支提交不得刷新新鲜度或行数基线。
+        // 只统计 `main` 祖先链（审计分支不刷新新鲜度与行数基线），并对全部顶层列做分布漂移。
         let meta: Option<TableMetadata> = match locs.get(id) {
             Some(loc) => {
                 let bytes = rd.read_bytes(loc).await.map_err(OpsError::internal)?;

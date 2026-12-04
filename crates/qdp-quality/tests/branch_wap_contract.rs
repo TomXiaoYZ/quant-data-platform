@@ -17,9 +17,9 @@ use qdp_lake::iceberg::spec::{NestedField, PrimitiveType, Schema, Transform, Typ
 use qdp_lake::{
     CommitOp, LakeCommitter, ParquetWriteOptions, SqlLakeCommitter, WriterRole, arrow_schema,
 };
-use qdp_quality::gate::{AdjustedTable, BarTable, HasAvailableTime};
+use qdp_quality::gate::{AdjustedTable, BarTable, HasAvailableTime, OptionQuoteTable, Rule};
 use qdp_quality::rules::{
-    AdjustmentAfterAnnouncement, AvailableTimeAfterClose, InstrumentCoverage,
+    AdjustmentAfterAnnouncement, AvailableTimeAfterClose, InstrumentCoverage, OptionBidAsk,
     PreviousSessionContiguous, PriceJumpExplained, TradingCalendarAlignment,
 };
 use qdp_quality::{
@@ -52,6 +52,15 @@ impl Table for Bars {
 impl BarTable for Bars {}
 impl HasAvailableTime for Bars {}
 impl AdjustedTable for Bars {}
+
+struct Quotes;
+impl Table for Quotes {
+    const NAME: &'static str = "silver.option_quotes";
+    const PRIMARY_KEY: &'static [&'static str] = &["row"];
+    const COLUMNS: &'static [(&'static str, ColumnKind)] =
+        &[("bid", ColumnKind::Float64), ("ask", ColumnKind::Float64)];
+}
+impl OptionQuoteTable for Quotes {}
 
 fn close_us(d: i32) -> i64 {
     i64::from(d) * DAY_US + 21 * 3_600_000_000
@@ -437,6 +446,24 @@ fn typestate_fast_gate_and_domain_rules_classify_blocking_vs_warning() {
         UnverifiedBatch::<Bars>::new(narrow),
         Err(QualityError::InvalidBatch(_))
     ));
+    // 期权报价：NaN 与 bid > ask 一样是无序/交叉报价，必须阻断；空侧跳过。
+    let quotes = |bid: Vec<Option<f64>>, ask: Vec<Option<f64>>| {
+        let q = RecordBatch::try_from_iter([
+            ("bid", Arc::new(Float64Array::from(bid)) as _),
+            ("ask", Arc::new(Float64Array::from(ask)) as _),
+        ]);
+        let v = Rule::<Quotes>::eval(&OptionBidAsk, &q.expect("quotes"), &ctx).into_result();
+        v.details["violations"].as_u64()
+    };
+    let (n, x) = (f64::NAN, Some(1.0));
+    assert_eq!(
+        quotes(vec![Some(n), Some(2.0), None, x], vec![x, x, x, Some(n)]),
+        Some(3)
+    );
+    assert_eq!(
+        quotes(vec![x, Some(0.5), None], vec![x, x, Some(n)]),
+        Some(0)
+    );
     let bad = Thresholds {
         adj_abs_tol: f64::NAN,
         ..Thresholds::default()
@@ -463,7 +490,7 @@ async fn freshness_and_volume_anomaly_monitor_fires_within_two_cycles() {
             )
             .await;
         }
-        let monitor = HealthMonitor::new(store.clone()).with_lake(lake.clone());
+        let monitor = HealthMonitor::new(store.clone(), Some(lake.file_io().clone()));
         let mut policy = HealthPolicy::new(FQN, Duration::from_secs(3_600));
         policy.drift_columns = vec!["close".into()];
         let now = chrono::Utc::now().timestamp_micros();
@@ -532,8 +559,14 @@ async fn freshness_and_volume_anomaly_monitor_fires_within_two_cycles() {
             "FreshnessBreach within two cycles"
         );
         assert_eq!(drift_at, Some(1));
+        // 默认策略（未指定列）监控全部顶层列，同样捕获 `close` 漂移。
+        let all = HealthPolicy::new(FQN, Duration::from_secs(3_600));
+        let alerts = monitor.evaluate(&all, now, Some(&meta().await)).await;
+        assert!(alerts.expect("all").iter().any(
+            |a| matches!(a, HealthAlert::DistributionDrift { column, .. } if column == "close")
+        ));
         let never = HealthPolicy::new("silver.never_written", Duration::from_secs(60));
-        let alerts = HealthMonitor::new(store.clone())
+        let alerts = HealthMonitor::new(store.clone(), None)
             .evaluate(&never, now, None)
             .await
             .expect("evaluate");

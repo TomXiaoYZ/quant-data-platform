@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use iceberg::io::FileIO;
 use iceberg::spec::{Datum, ManifestStatus, PrimitiveLiteral, SnapshotRef, TableMetadata};
 use qdp_catalog::{CatalogStore, with_backend};
-use qdp_lake::SqlLakeCommitter;
 use serde::Serialize;
 
 use crate::{QualityError, QualityMetrics};
@@ -21,6 +21,7 @@ pub struct HealthPolicy {
     /// 最新 append 行数低于 / 高于 `基线 × ratio` 即骤降 / 激增。
     pub volume_drop_ratio: f64,
     pub volume_spike_ratio: f64,
+    /// 为空即监控当前 schema 的全部顶层列。
     pub drift_columns: Vec<String>,
     /// 空值率绝对变化上限（0..1）。
     pub null_rate_delta: f64,
@@ -92,7 +93,7 @@ struct Event {
 #[derive(Clone)]
 pub struct HealthMonitor {
     store: CatalogStore,
-    lake: Option<SqlLakeCommitter>,
+    io: Option<FileIO>,
 }
 
 /// 单个快照新增文件按列汇总：(行数, 空值数, 最小值, 最大值)。
@@ -109,13 +110,9 @@ fn as_f64(l: &PrimitiveLiteral) -> Option<f64> {
 }
 
 impl HealthMonitor {
-    pub fn new(store: CatalogStore) -> Self {
-        Self { store, lake: None }
-    }
-    /// 接入湖后对 `main` 头与父快照新增文件启用分布漂移。
-    pub fn with_lake(mut self, lake: SqlLakeCommitter) -> Self {
-        self.lake = Some(lake);
-        self
+    /// 传入湖 I/O 即对 `main` 头与父快照新增文件启用分布漂移。
+    pub fn new(store: CatalogStore, io: Option<FileIO>) -> Self {
+        Self { store, io }
     }
     async fn events(&self, fqn: &str) -> Result<Vec<Event>, QualityError> {
         let sql = "SELECT snapshot_id, operation, added_rows, committed_at FROM table_commit_events \
@@ -185,10 +182,8 @@ impl HealthMonitor {
                 });
             }
         }
-        if let (Some(lake), Some(meta)) = (&self.lake, meta)
-            && !policy.drift_columns.is_empty()
-        {
-            alerts.extend(self.drift(lake, meta, policy).await?);
+        if let (Some(io), Some(meta)) = (&self.io, meta) {
+            alerts.extend(Self::drift(io, meta, policy).await?);
         }
         let m = QualityMetrics::global();
         for a in &alerts {
@@ -203,7 +198,7 @@ impl HealthMonitor {
         Ok(alerts)
     }
     async fn added_stats(
-        lake: &SqlLakeCommitter,
+        io: &FileIO,
         meta: &TableMetadata,
         snapshot_id: i64,
     ) -> Result<ColumnStats, QualityError> {
@@ -211,11 +206,11 @@ impl HealthMonitor {
         let Some(snap) = meta.snapshot_by_id(snapshot_id) else {
             return Ok(out);
         };
-        for mf in qdp_lake::manifest_files(lake.file_io(), snap).await? {
+        for mf in qdp_lake::manifest_files(io, snap).await? {
             if mf.added_snapshot_id != snapshot_id {
                 continue;
             }
-            for e in qdp_lake::manifest_entries(lake.file_io(), &mf).await? {
+            for e in qdp_lake::manifest_entries(io, &mf).await? {
                 if e.status() != ManifestStatus::Added {
                     continue;
                 }
@@ -246,8 +241,7 @@ impl HealthMonitor {
         Ok(out)
     }
     async fn drift(
-        &self,
-        lake: &SqlLakeCommitter,
+        io: &FileIO,
         meta: &TableMetadata,
         policy: &HealthPolicy,
     ) -> Result<Vec<HealthAlert>, QualityError> {
@@ -255,11 +249,16 @@ impl HealthMonitor {
         let Some((head, parent)) = head.and_then(|h| Some((h, h.parent_snapshot_id()?))) else {
             return Ok(Vec::new());
         };
-        let cur = Self::added_stats(lake, meta, head.snapshot_id()).await?;
-        let base = Self::added_stats(lake, meta, parent).await?;
+        let cur = Self::added_stats(io, meta, head.snapshot_id()).await?;
+        let base = Self::added_stats(io, meta, parent).await?;
         let schema = meta.current_schema();
         let mut out = Vec::new();
-        for col in &policy.drift_columns {
+        let all = schema.as_struct().fields().iter().map(|f| f.name.clone());
+        let cols = match &policy.drift_columns[..] {
+            [] => all.collect(),
+            named => named.to_vec(),
+        };
+        for col in &cols {
             let id = schema.field_id_by_name(col);
             let Some((c, b)) = id.and_then(|id| Some((cur.get(&id)?, base.get(&id)?))) else {
                 continue;
