@@ -625,6 +625,25 @@ async fn freshness_and_volume_anomaly_monitor_fires_within_two_cycles() {
         let alerts = monitor.evaluate(&policy, now, Some(&meta().await)).await;
         assert!(alerts.expect("const").iter().any(|a| matches!(a,
             HealthAlert::DistributionDrift { metric: "range_width", column, .. } if column == "close")));
+        // 维护重写后过期快照只剩 Replace 头：已过期的 main 祖先仍凭持久化父指针计入新鲜度。
+        let mt = lake.maintainer();
+        let rw = mt.rewrite_manifests(WriterRole::Worker, FQN, &opts).await;
+        assert!(rw.expect("rewrite manifests").snapshot_id.is_some());
+        let exp = qdp_lake::ExpireSnapshotsOptions {
+            max_snapshot_age_ms: 0,
+            now_ms: Some(now / 1_000 + 86_400_000),
+            ..Default::default()
+        };
+        let rep = mt.expire_snapshots(WriterRole::Worker, FQN, &exp).await;
+        assert!(!rep.expect("expire").expired_snapshot_ids.is_empty());
+        let m = meta().await;
+        let head = m.snapshot_for_ref("main").expect("head");
+        assert!(m.snapshot_by_id(head.parent_snapshot_id().expect("parent")).is_none());
+        let alerts = monitor.evaluate(&policy, now, Some(&m)).await.expect("expired");
+        assert!(
+            !alerts.iter().any(|a| matches!(a, HealthAlert::FreshnessBreach { .. })),
+            "{alerts:?}"
+        );
         let never = HealthPolicy::new("silver.never_written", Duration::from_secs(60));
         let alerts = HealthMonitor::new(store.clone(), None)
             .evaluate(&never, now, None)

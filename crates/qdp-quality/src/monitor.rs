@@ -95,6 +95,7 @@ pub enum HealthAlert {
 
 struct Event {
     snapshot_id: i64,
+    parent: Option<i64>,
     operation: String,
     added_rows: i64,
     committed_us: i64,
@@ -114,6 +115,23 @@ fn main_lineage(meta: &TableMetadata) -> impl Iterator<Item = &SnapshotRef> {
     std::iter::successors(meta.snapshot_for_ref("main"), parent)
 }
 
+/// `main` 祖先集合：保留快照之外沿持久化事件的父指针继续回溯，快照过期不抹掉发布史；
+/// 被拒/丢弃分支的快照不在 `main` 父链上，仍被排除。
+fn main_ancestors(meta: &TableMetadata, events: &[Event]) -> HashSet<i64> {
+    let parents: HashMap<i64, Option<i64>> =
+        events.iter().map(|e| (e.snapshot_id, e.parent)).collect();
+    let mut set = HashSet::new();
+    let mut next = None;
+    for s in main_lineage(meta) {
+        set.insert(s.snapshot_id());
+        next = s.parent_snapshot_id();
+    }
+    while let Some(id) = next.filter(|id| set.insert(*id)) {
+        next = parents.get(&id).copied().flatten();
+    }
+    set
+}
+
 fn as_f64(d: &Datum) -> Option<f64> {
     match (d.data_type(), d.literal()) {
         (Decimal { scale, .. }, L::Int128(v)) => Some(*v as f64 / 10f64.powi(*scale as i32)),
@@ -131,15 +149,16 @@ impl HealthMonitor {
         Self { store, io }
     }
     async fn events(&self, fqn: &str) -> Result<Vec<Event>, QualityError> {
-        let sql = "SELECT snapshot_id, operation, added_rows, committed_at FROM table_commit_events \
+        let sql = "SELECT snapshot_id, parent_snapshot_id, operation, added_rows, committed_at FROM table_commit_events \
                    WHERE table_fqn = $1 ORDER BY committed_at, event_id";
         with_backend!(self.store, |p, c| {
-            let rows: Vec<(i64, String, i64, c::Ts)> =
+            let rows: Vec<(i64, Option<i64>, String, i64, c::Ts)> =
                 sqlx::query_as(sql).bind(fqn).fetch_all(p).await?;
             rows.into_iter()
-                .map(|(snapshot_id, operation, added_rows, ts)| {
+                .map(|(snapshot_id, parent, operation, added_rows, ts)| {
                     Ok(Event {
                         snapshot_id,
+                        parent,
                         operation,
                         added_rows,
                         committed_us: c::from_ts(ts)?.0,
@@ -170,7 +189,7 @@ impl HealthMonitor {
         Ok(alerts)
     }
     /// 纯只读评估，不写计数、不打日志。只统计改数据的提交（`replace` 维护不重置新鲜度）；
-    /// 传入表元数据时再限定 `main` 祖先链，审计分支不计。
+    /// 传入表元数据时再限定 `main` 祖先链（含已过期祖先），审计分支不计。
     pub async fn inspect(
         &self,
         policy: &HealthPolicy,
@@ -180,8 +199,7 @@ impl HealthMonitor {
         policy.validate()?;
         let fqn = policy.table_fqn.clone();
         let mut events = self.events(&fqn).await?;
-        let main: Option<HashSet<i64>> =
-            meta.map(|m| main_lineage(m).map(|s| s.snapshot_id()).collect());
+        let main = meta.map(|m| main_ancestors(m, &events));
         let on_main = |id: &i64| main.as_ref().is_none_or(|m| m.contains(id));
         events.retain(|e| e.operation != "replace" && on_main(&e.snapshot_id));
         let mut alerts = Vec::new();
