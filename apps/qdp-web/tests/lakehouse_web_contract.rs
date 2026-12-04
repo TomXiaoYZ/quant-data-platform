@@ -19,6 +19,10 @@ use qdp_lake::{
     CommitOp, LakeCommitter, ParquetWriteOptions, SqlLakeCommitter, StreamWalCompactor, WriterRole,
     arrow_schema, create_stream_table, write_data_file,
 };
+use qdp_quality::{
+    AuditAssertion, BranchWapCoordinator, HealthMonitor, HealthPolicy, QualityMetrics, WapConfig,
+    WapOutcome,
+};
 use qdp_query::{QueryEngine, QueryEngineConfig};
 use qdp_scheduler::{
     AssetDag, DagNodeSpec, DependencyRule, MarketCalendar, PartitionOutcome, SchedulerStore,
@@ -28,7 +32,7 @@ use qdp_web::{
 };
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Command;
@@ -509,6 +513,328 @@ async fn seed_lakehouse_and_scheduler(
     (res, gw, health)
 }
 
+/// 质量门报告（WAP 审计结论）+ 经无主表的旁路血缘：用于验证服务端零泄露裁剪。
+async fn seed_quality(store: &CatalogStore) {
+    let long_fqn = format!("qdp.{LONG_TABLE}");
+    let gate = |table: &str, verdict: &str, failed: &[&str]| {
+        let results: Vec<Value> = failed
+            .iter()
+            .map(|r| json!({"rule_name": r, "status": "failed", "severity": "blocking"}))
+            .chain([json!({"rule_name": "row_count_positive", "status": "passed"})])
+            .collect();
+        LineageEdge {
+            workspace_id: WS,
+            src: LineageNode::new("snapshot", &format!("qdp.{table}@audit/run-{verdict}")),
+            dst: LineageNode::new("table", &format!("qdp.{table}")),
+            relation: qdp_quality::QUALITY_GATE_RELATION.into(),
+            run_id: Some(format!("run-{verdict}")),
+            metadata_json: json!({
+                "verdict": verdict, "table_fqn": format!("qdp.{table}"),
+                "run_id": format!("run-{verdict}"), "branch": format!("audit/run-{verdict}"),
+                "snapshot_id": 7, "fast_forward_us": 840, "results": results,
+            }),
+        }
+    };
+    let edges = [
+        gate(LONG_TABLE, "published", &[]),
+        gate(
+            PROTECTED_TABLE,
+            "rejected",
+            &["pk_not_null", "ohlc_consistency"],
+        ),
+        LineageEdge {
+            workspace_id: WS,
+            src: LineageNode::new("table", long_fqn.as_str()),
+            dst: LineageNode::new("table", "qdp.unowned.shadow_tbl"),
+            relation: "derived_from".into(),
+            run_id: None,
+            metadata_json: json!({}),
+        },
+        LineageEdge {
+            workspace_id: WS,
+            src: LineageNode::new("table", "qdp.unowned.shadow_tbl"),
+            dst: LineageNode::new("table", "qdp.reference.nyse_trading_calendar"),
+            relation: "derived_from".into(),
+            run_id: None,
+            metadata_json: json!({}),
+        },
+    ];
+    for e in &edges {
+        store.record_lineage_edge(e).await.expect("quality lineage");
+    }
+}
+
+#[tokio::test]
+async fn interactive_lineage_and_quality_endpoints_hide_protected_tables() {
+    on_every_backend("web_lineage_quality", async |store| {
+        let tmp = TempDir::new().expect("tmp");
+        let (res, gw, health) = seed_lakehouse_and_scheduler(store, tmp.path(), false).await;
+        seed_quality(store).await;
+        // 后台真实触发受保护表的 WAP 拒绝（一条断言失败、一条断言出错）与健康告警，写进程级计数。
+        let wh = format!("file://{}/wh", tmp.path().display());
+        let lake = SqlLakeCommitter::from_pool(store.pool().clone(), "qdp", &wh);
+        let cfg = WapConfig {
+            workspace_id: WS,
+            catalog_name: "qdp".into(),
+            role: WriterRole::Worker,
+            table_fqn: PROTECTED_TABLE.into(),
+        };
+        let wap = BranchWapCoordinator::new(lake.clone(), gw.query_engine().clone(), cfg);
+        let run = wap.begin("prot-reject").await.expect("begin");
+        let checks = [
+            AuditAssertion::custom("audit_seeded_violation", "SELECT 1"),
+            AuditAssertion::custom("audit_broken_sql", "SELECT * FROM no_such_table"),
+        ];
+        let out = wap.publish(run, &checks).await.expect("publish");
+        assert!(matches!(out, WapOutcome::Rejected(_)), "{out:?}");
+        let sla = Duration::from_micros(1);
+        let prot_alerts = HealthMonitor::new(store.clone(), None)
+            .evaluate(
+                &HealthPolicy::new(PROTECTED_TABLE, sla),
+                Utc::now().timestamp_micros(),
+                None,
+            )
+            .await
+            .expect("evaluate");
+        assert!(!prot_alerts.is_empty(), "protected freshness alert");
+        // 匿名可见的长表再追加 10 行：行数激增 + 取值跨度漂移，告警携带真实 63 位 snapshot_id。
+        let (_, meta) = lake.load_table(LONG_TABLE).await.expect("load");
+        let rows: Vec<_> = (10..20)
+            .map(|i| (i, "MSFT", T0 + i * 60_000_000, 400.0 + i as f64))
+            .collect();
+        let df = write_data_file(&meta, &bar_batch(&rows), &ParquetWriteOptions::default())
+            .await
+            .expect("df");
+        let op = CommitOp::FastAppend {
+            branch: "main".into(),
+            added_files: vec![df],
+            properties_patch: BTreeMap::new(),
+        };
+        let committed = lake.commit(WriterRole::Etl, LONG_TABLE, op).await;
+        let drift_snap = committed.expect("commit").snapshot_id.expect("snapshot");
+        let before = QualityMetrics::global().snapshot();
+        let mut api_cfg = PlatformApiConfig::new(
+            "qdp",
+            format!("file://{}/wh", tmp.path().display()),
+            "http://127.0.0.1:50051",
+        );
+        api_cfg.default_workspace_id = WS;
+        let ext = Arc::new(WebOpsExtension::new(
+            store.clone(),
+            res.clone(),
+            gw.clone(),
+            WebOpsConfig::new("qdp"),
+        ));
+        let api = PlatformApiBuilder::new(store.clone(), res, gw, api_cfg)
+            .with_health(health)
+            .with_extension(ext)
+            .build()
+            .expect("build api");
+        let srv = spawn_platform_server(
+            attach_web_shell(api),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("spawn");
+        let base = srv.base_url();
+        let cli = Client::new();
+        let long_fqn = format!("qdp.{LONG_TABLE}");
+        let prot_fqn = format!("qdp.{PROTECTED_TABLE}");
+        let get = async |path: &str, auth: bool| {
+            let mut rq = cli.get(format!("{base}/ext/web-ops{path}"));
+            if auth {
+                rq = rq.bearer_auth(TOKEN);
+            }
+            let r = rq.send().await.expect("send");
+            let code = r.status();
+            (code, r.text().await.expect("body"))
+        };
+        let ids = |v: &Value, key: &str| -> BTreeSet<String> {
+            v[key]
+                .as_array()
+                .expect("array")
+                .iter()
+                .map(|n| n["id"].as_str().expect("id").to_owned())
+                .collect()
+        };
+        let edge_set = |v: &Value| -> BTreeSet<(String, String)> {
+            v["edges"]
+                .as_array()
+                .expect("edges")
+                .iter()
+                .map(|e| {
+                    (
+                        e["src"].as_str().expect("s").into(),
+                        e["dst"].as_str().expect("d").into(),
+                    )
+                })
+                .collect()
+        };
+
+        // 1. 匿名：只剩 3 张 Open/Metered 表；经受保护表/无主表的边与计数全部剔除
+        let (code, body) = get("/lineage/graph", false).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        for leak in [
+            "secret_holdout_panel",
+            "unowned",
+            "shadow_tbl",
+            "rogue",
+            "pk_not_null",
+        ] {
+            assert!(
+                !body.contains(leak),
+                "anonymous lineage leaked {leak}: {body}"
+            );
+        }
+        let g: Value = serde_json::from_str(&body).expect("graph json");
+        let expect_nodes: BTreeSet<String> = [
+            "qdp.silver.crypto_bars_1m",
+            "qdp.reference.nyse_trading_calendar",
+            long_fqn.as_str(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(ids(&g, "nodes"), expect_nodes);
+        assert_eq!(g["node_count"], 3);
+        let expect_edges: BTreeSet<(String, String)> = [
+            ("qdp.silver.crypto_bars_1m".to_owned(), long_fqn.clone()),
+            (
+                "qdp.reference.nyse_trading_calendar".to_owned(),
+                long_fqn.clone(),
+            ),
+        ]
+        .into();
+        assert_eq!(
+            edge_set(&g),
+            expect_edges,
+            "edge via unowned/protected must vanish"
+        );
+        assert_eq!(g["edge_count"], 2);
+        let long = g["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .find(|n| n["id"] == long_fqn.as_str())
+            .expect("long node");
+        assert_eq!(long["quality_gate"]["verdict"], "published");
+        assert_eq!(long["quality_gate"]["fast_forward_us"], 840);
+        assert_eq!(long["access_class"], "metered");
+        assert_ne!(long["status"], "blocked");
+        // 64 位 snapshot_id 以十进制字符串无损下发（与 /lakehouse 契约一致）。
+        let snap_ids: Vec<&Value> = long["alerts"]
+            .as_array()
+            .expect("alerts")
+            .iter()
+            .filter_map(|a| a.get("snapshot_id"))
+            .collect();
+        assert!(snap_ids.len() >= 2, "volume + drift alerts: {long}");
+        for id in snap_ids {
+            assert_eq!(id.as_str(), Some(drift_snap.to_string().as_str()));
+        }
+
+        let (code, body) = get("/quality/health", false).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert!(!body.contains("secret_holdout_panel") && !body.contains("unowned"));
+        let h: Value = serde_json::from_str(&body).expect("health json");
+        assert_eq!(h["table_count"], 3);
+        assert_eq!(h["sla_hours"], 26);
+        assert_eq!(ids(&h, "tables"), expect_nodes);
+        // 计数只按可见表汇总：受保护表的拒绝与告警不经进程级计数旁路泄露。
+        let m = &h["metrics"];
+        let kind_count = |kind: &str| {
+            let tables = h["tables"].as_array().expect("tables").iter();
+            let alerts = tables.flat_map(|t| t["alerts"].as_array().expect("alerts"));
+            alerts.filter(|a| a["kind"] == kind).count()
+        };
+        assert_eq!(m["qdp_quality_wap_published_total"], 1, "{m}");
+        assert_eq!(m["qdp_quality_wap_rejected_total"], 0, "{m}");
+        assert_eq!(m["qdp_quality_last_fast_forward_us"], 840, "{m}");
+        for (key, kind) in [
+            ("qdp_quality_freshness_breach_total", "FreshnessBreach"),
+            ("qdp_quality_volume_anomaly_total", "VolumeAnomaly"),
+            ("qdp_quality_drift_alert_total", "DistributionDrift"),
+        ] {
+            assert_eq!(m[key], kind_count(kind), "{key}: {m}");
+        }
+        assert!(kind_count("VolumeAnomaly") >= 1 && kind_count("DistributionDrift") >= 1);
+        for bad in ["?sla_hours=0", "?sla_hours=721", "?sla_hours=abc"] {
+            let (code, _) = get(&format!("/quality/health{bad}"), false).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{bad}");
+            let (code, _) = get(&format!("/lineage/graph{bad}"), false).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{bad}");
+        }
+
+        // 2. 持凭据：受保护表出现并被质量门阻断；无主表仍零泄露
+        let (code, body) = get("/lineage/graph?sla_hours=48", true).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert!(
+            !body.contains("unowned") && !body.contains("shadow_tbl") && !body.contains("rogue")
+        );
+        let g: Value = serde_json::from_str(&body).expect("auth graph");
+        assert_eq!(g["node_count"], 4);
+        assert!(edge_set(&g).contains(&(long_fqn.clone(), prot_fqn.clone())));
+        assert_eq!(g["edge_count"], 3);
+        let prot = g["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .find(|n| n["id"] == prot_fqn.as_str())
+            .expect("protected visible with auth");
+        assert_eq!(prot["status"], "blocked");
+        assert_eq!(prot["access_class"], "protected");
+        assert_eq!(prot["quality_gate"]["verdict"], "rejected");
+        // 断言出错（status = "error"）与断言失败同样计入阻断。
+        assert_eq!(
+            prot["quality_gate"]["failed_rules"],
+            json!(["audit_seeded_violation", "audit_broken_sql"])
+        );
+        let (_, body) = get("/quality/health", true).await;
+        let h: Value = serde_json::from_str(&body).expect("auth health");
+        assert_eq!(h["metrics"]["qdp_quality_wap_rejected_total"], 2, "{body}");
+        // 只读 GET 反复刷新不累加进程级 OTel 计数。
+        for _ in 0..3 {
+            for path in ["/quality/health", "/lineage/graph"] {
+                for auth in [false, true] {
+                    assert_eq!(get(path, auth).await.0, StatusCode::OK);
+                }
+            }
+        }
+        assert_eq!(QualityMetrics::global().snapshot(), before);
+
+        // 3. 坏凭据 fail-closed，不降级为匿名视图
+        let r = cli
+            .get(format!("{base}/ext/web-ops/lineage/graph"))
+            .bearer_auth("not-a-real-bearer")
+            .send()
+            .await
+            .expect("bad auth");
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. 单表元数据不可读只降级该表，整页仍 200
+        store
+            .execute_sql(
+                "UPDATE iceberg_tables SET metadata_location = 'file:///nonexistent/qdp/m.json' \
+                 WHERE table_name = 'nyse_trading_calendar'",
+            )
+            .await
+            .expect("break metadata");
+        let (code, body) = get("/lineage/graph", false).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let g: Value = serde_json::from_str(&body).expect("graph");
+        let mut nodes = g["nodes"].as_array().expect("nodes").iter();
+        let cal = nodes.find(|n| n["id"] == "qdp.reference.nyse_trading_calendar");
+        let cal = cal.expect("calendar node");
+        assert_eq!(cal["inspection_error"], "metadata_unavailable");
+        assert_eq!(cal["status"], "degraded");
+        assert_eq!(g["node_count"], 3);
+
+        srv.shutdown().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn web_shell_and_ops_endpoints_serve_live_lakehouse_and_pipeline_telemetry() {
     on_every_backend("web_ops_contract", async |store| {
@@ -546,6 +872,7 @@ async fn web_shell_and_ops_endpoints_serve_live_lakehouse_and_pipeline_telemetry
             ("/assets/app.js", "text/javascript"),
             ("/assets/views/lakehouse.js", "text/javascript"),
             ("/assets/views/pipelines.js", "text/javascript"),
+            ("/assets/views/lineage.js", "text/javascript"),
         ] {
             let r = cli.get(format!("{base}{path}")).send().await.expect("asset");
             assert_eq!(r.status(), StatusCode::OK, "asset {path}");
@@ -877,7 +1204,9 @@ async fn serve_visual_demo() {
         h.set_role("serve", true, true);
         (res, gw, h)
     } else {
-        seed_lakehouse_and_scheduler(&store, dir.path(), true).await
+        let seeded = seed_lakehouse_and_scheduler(&store, dir.path(), true).await;
+        seed_quality(&store).await;
+        seeded
     };
     let mut api_cfg = PlatformApiConfig::new(
         "qdp",

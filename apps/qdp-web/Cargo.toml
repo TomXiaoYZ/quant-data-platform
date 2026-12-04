@@ -16,6 +16,7 @@ qdp-access = { path = "../../crates/qdp-access", version = "0.1.0" }
 qdp-api = { path = "../../crates/qdp-api", version = "0.1.0" }
 qdp-catalog.workspace = true
 qdp-core.workspace = true
+qdp-quality = { path = "../../crates/qdp-quality", version = "0.1.0" }
 qdp-query.workspace = true
 qdp-scheduler = { path = "../../crates/qdp-scheduler", version = "0.1.0" }
 rust-embed = "8"

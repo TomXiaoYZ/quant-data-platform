@@ -1,5 +1,6 @@
 import { renderLakehouseView, openTableDrawer } from "/assets/views/lakehouse.js";
 import { renderPipelinesView } from "/assets/views/pipelines.js";
+import { renderLineageView } from "/assets/views/lineage.js";
 
 const NBSP = "\u00A0";
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -91,6 +92,12 @@ export const errorBanner = (title, detail, onRetry) => el(
   onRetry ? el("button", { type: "button", class: "btn", text: "重新加载", onclick: onRetry }) : null,
 );
 
+const VIEWS = {
+  lakehouse: { title: "Lakehouse Operations", render: (r, c, s) => renderLakehouseView(r, c, s) },
+  pipelines: { title: "Pipelines", render: (r, c, s) => renderPipelinesView(r, c, s) },
+  lineage: { title: "Catalog & Lineage", render: (r, c, s) => renderLineageView(r, c, s) },
+};
+const viewOf = (p) => (Object.hasOwn(VIEWS, p.get("view") || "") ? p.get("view") : "lakehouse");
 const state = { view: "lakehouse", params: new URLSearchParams(window.location.search), returnFocus: null, returnFocusFqn: null, drawerOpen: false, drawerSeq: 0, renderSeq: 0, viewAbort: null, drawerAbort: null };
 export const getParam = (k, fb = "") => state.params.get(k) ?? fb;
 export const isDrawerCurrent = (seq) => state.drawerOpen && state.drawerSeq === seq;
@@ -99,7 +106,7 @@ export const announce = (msg) => { const b = document.getElementById("live-annou
 
 export function updateParams(patch, { push = false, reload = true } = {}) {
   for (const [k, v] of Object.entries(patch)) { if (v === null || v === undefined || v === "") state.params.delete(k); else state.params.set(k, String(v)); }
-  state.view = state.params.get("view") === "pipelines" ? "pipelines" : "lakehouse";
+  state.view = viewOf(state.params);
   const qs = state.params.toString();
   window.history[push ? "pushState" : "replaceState"]({}, "", `${window.location.pathname}${qs ? `?${qs}` : ""}`);
   syncNav();
@@ -107,7 +114,7 @@ export function updateParams(patch, { push = false, reload = true } = {}) {
 }
 
 function syncNav() {
-  document.title = state.view === "pipelines" ? "Pipelines — QDP 湖仓运维台" : "Lakehouse Operations — QDP 湖仓运维台";
+  document.title = `${VIEWS[state.view].title} — QDP 湖仓运维台`;
   document.querySelectorAll(".nav-tab[data-nav]").forEach((a) => {
     if (a.getAttribute("data-nav") === state.view) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
   });
@@ -201,12 +208,11 @@ export async function refreshCurrentView() {
   try {
     await refreshReadyz(ac.signal);
     if (!isCurrent()) return;
-    if (state.view === "pipelines") await renderPipelinesView(root, isCurrent, ac.signal);
-    else await renderLakehouseView(root, isCurrent, ac.signal);
+    await VIEWS[state.view].render(root, isCurrent, ac.signal);
     if (!isCurrent()) return;
     const deepTable = getParam("table");
     if (state.view === "lakehouse" && deepTable) await openTableDrawer(deepTable);
-    if (isCurrent()) announce(`已刷新 ${state.view === "pipelines" ? "Pipelines" : "Lakehouse Operations"} 视图`);
+    if (isCurrent()) announce(`已刷新 ${VIEWS[state.view].title} 视图`);
   } finally {
     if (btn && state.renderSeq === seq) { btn.disabled = false; btn.classList.remove("is-loading"); }
   }
@@ -218,13 +224,13 @@ function bootstrap() {
   if (sel) { sel.value = saved; sel.addEventListener("change", () => { window.localStorage.setItem("qdp-web-theme", sel.value); applyTheme(sel.value); }); }
   applyTheme(saved);
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if ((sel?.value || "system") === "system") applyTheme("system"); });
-  state.view = state.params.get("view") === "pipelines" ? "pipelines" : "lakehouse";
+  state.view = viewOf(state.params);
   syncNav();
   document.querySelectorAll("[data-nav]").forEach((a) => a.addEventListener("click", (ev) => {
     if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) return;
     ev.preventDefault();
     closeDrawer({ clearParam: false });
-    updateParams({ view: a.getAttribute("data-nav"), table: null }, { push: true, reload: true });
+    updateParams({ view: a.getAttribute("data-nav"), table: null, focus: null }, { push: true, reload: true });
   }));
   document.getElementById("btn-refresh")?.addEventListener("click", () => refreshCurrentView());
   document.getElementById("drawer-close")?.addEventListener("click", () => closeDrawer());
@@ -241,7 +247,7 @@ function bootstrap() {
   });
   window.addEventListener("popstate", () => {
     state.params = new URLSearchParams(window.location.search);
-    state.view = state.params.get("view") === "pipelines" ? "pipelines" : "lakehouse";
+    state.view = viewOf(state.params);
     syncNav();
     if (!state.params.has("table")) closeDrawer({ clearParam: false });
     refreshCurrentView();
