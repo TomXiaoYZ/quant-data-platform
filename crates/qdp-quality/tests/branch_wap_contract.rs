@@ -467,6 +467,11 @@ fn typestate_fast_gate_and_domain_rules_classify_blocking_vs_warning() {
         quotes(vec![x, Some(0.5), None], vec![x, x, Some(n)]),
         Some(0)
     );
+    // 可空 `trade_date` 为空无法确认是交易日，按违规计。
+    let days = Arc::new(Date32Array::from(vec![None, Some(D0)])) as _;
+    let days = RecordBatch::try_from_iter([("trade_date", days)]).expect("days");
+    let v = Rule::<Bars>::eval(&TradingCalendarAlignment, &days, &ctx).into_result();
+    assert_eq!(v.details["violations"].as_u64(), Some(1));
     let bad = Thresholds {
         adj_abs_tol: f64::NAN,
         ..Thresholds::default()
@@ -592,6 +597,12 @@ async fn freshness_and_volume_anomaly_monitor_fires_within_two_cycles() {
                 .iter()
                 .any(|a| matches!(a, HealthAlert::FreshnessBreach { .. }))
         );
+        // 常量基线（跨度 0）后值域展开，同样判 `range_width` 漂移。
+        append_main(&lake, &bars(&sch, D0 + 6, &ids, |_| 10.0, 1.0)).await;
+        append_main(&lake, &bars(&sch, D0 + 7, &ids, |i| i as f64, 1.0)).await;
+        let alerts = monitor.evaluate(&policy, now, Some(&meta().await)).await;
+        assert!(alerts.expect("const").iter().any(|a| matches!(a,
+            HealthAlert::DistributionDrift { metric: "range_width", column, .. } if column == "close")));
         let never = HealthPolicy::new("silver.never_written", Duration::from_secs(60));
         let alerts = HealthMonitor::new(store.clone(), None)
             .evaluate(&never, now, None)

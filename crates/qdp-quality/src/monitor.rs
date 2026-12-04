@@ -272,8 +272,9 @@ impl HealthMonitor {
             if (rate(c) - rate(b)).abs() > policy.null_rate_delta {
                 push("null_rate", rate(b), rate(c));
             }
+            // 基线跨度为 0 时，扩到正跨度得 inf 判漂移；两批皆常量得 NaN、缺边界得 -inf，均不报。
             let (wc, wb) = (c.3 - c.2, b.3 - b.2);
-            if wb > 0.0
+            if wb >= 0.0
                 && wc.is_finite()
                 && (wc / wb > policy.drift_range_ratio || wc / wb < 1.0 / policy.drift_range_ratio)
             {

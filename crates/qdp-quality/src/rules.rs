@@ -73,17 +73,16 @@ impl<T: Table> Rule<T> for PrimaryKeyUnique {
     }
 }
 
-/// 每个 `trade_date` 必须是交易日历中的交易日。
+/// 每个 `trade_date` 必须是交易日历中的交易日；空值无法确认，判违规。
 pub struct TradingCalendarAlignment;
 impl<T: BarTable> Rule<T> for TradingCalendarAlignment {
     type Sev = Blocking;
     fn eval(&self, b: &RecordBatch, ctx: &GateContext) -> Verdict<Blocking> {
         const R: &str = "trading_calendar_alignment";
         need!(b, R, d: Date32Array = "trade_date");
-        let bad: BTreeSet<i32> = d
+        let bad: BTreeSet<Option<i32>> = d
             .iter()
-            .flatten()
-            .filter(|x| !ctx.sessions.contains_key(x))
+            .filter(|x| x.is_none_or(|x| !ctx.sessions.contains_key(&x)))
             .collect();
         report(R, bad.into_iter().map(|x| json!(x)).collect())
     }
