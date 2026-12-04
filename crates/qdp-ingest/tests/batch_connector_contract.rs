@@ -38,6 +38,10 @@ async fn bars(State(m): Shared, Query(q): Query<BTreeMap<String, String>>) -> Re
         q.get("page_token"),
     );
     lock(&m.bar_requests).push((symbols.clone(), token.cloned()));
+    if !q.contains_key("asof") || q.get("asof") != q.get("start") {
+        let msg = r#"{"message":"asof must pin the requested day"}"#;
+        return (StatusCode::BAD_REQUEST, msg.into());
+    }
     let list: Vec<&str> = symbols.split(',').collect();
     let bad = list.iter().find(|s| s.starts_with("BAD"));
     if list.contains(&"PARAM!") || bad.is_some() {

@@ -118,6 +118,9 @@ impl EquityBatchClient {
                 ("timeframe", "1Day".into()),
                 ("start", day.to_string()),
                 ("end", day.to_string()),
+                // Map symbols as of `day`, not today: a reused ticker must not pull the new
+                // owner's history; continuity across renames is SCD2's job.
+                ("asof", day.to_string()),
             ];
             query.extend(token.take().map(|t| ("page_token", t)));
             let url = format!("{}/v2/stocks/bars", self.base_url);
