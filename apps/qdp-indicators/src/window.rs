@@ -16,7 +16,12 @@ pub struct Ring<T> {
 }
 
 impl<T: Copy> Ring<T> {
+    /// Appends `value`, evicting the oldest entries beyond `cap`; a zero-capacity ring stays empty.
     pub fn push(&mut self, value: T, cap: usize) {
+        if cap == 0 {
+            self.buf.clear();
+            return;
+        }
         while self.buf.len() >= cap {
             self.buf.pop_front();
         }

@@ -641,6 +641,27 @@ fn warmup_zero_division_and_welford_stability_match_reference_oracles() {
         );
     }
     assert!(DonchianChannel::new(0).is_err() && BasisBps::new(0, RefPrice::MarkClose).is_err());
+
+    // Dotted source/field names stay distinct identities (no `a.b` + `c` == `a` + `b.c`).
+    let hash = |s: &str, f: &str| -> Result<[String; 2], IndicatorError> {
+        let asof = RefPrice::AsOf {
+            source: s.into(),
+            field: f.into(),
+        };
+        let beta = RollingBetaCorr::new(5, ChangeKind::Difference, s, f)?;
+        Ok([
+            beta.spec().spec_hash(),
+            BasisBps::new(5, asof)?.spec().spec_hash(),
+        ])
+    };
+    assert_ne!(hash("a.b", "c"), hash("a", "b.c"));
+
+    let mut ring = qdp_indicators::window::Ring::default();
+    ring.push(1.0f64, 0);
+    assert!(
+        ring.is_empty(),
+        "zero-capacity ring holds nothing and terminates"
+    );
 }
 
 #[test]

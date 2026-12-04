@@ -63,7 +63,8 @@ impl RollingBetaCorr {
         let p = params([
             ("period", period.to_string()),
             ("change", kind_name.to_owned()),
-            ("benchmark", format!("{source}.{field}")),
+            ("benchmark_source", source.to_owned()),
+            ("benchmark_field", field.to_owned()),
         ]);
         let outs = outputs([("beta", FieldKind::F64), ("corr", FieldKind::F64)]);
         let spec = IndicatorSpecMeta::new("rolling_beta_corr", 1, period + 1, p, outs);
@@ -191,11 +192,19 @@ pub struct BasisBps {
 impl BasisBps {
     pub fn new(period: usize, reference: RefPrice) -> Result<Self, IndicatorError> {
         let period = check_period("basis_bps", period, 1)?;
-        let ref_name = match &reference {
-            RefPrice::MarkClose => "mark_close".to_owned(),
-            RefPrice::AsOf { source, field } => format!("asof:{source}.{field}"),
+        // Source and field are separate length-prefixed params, so dotted names cannot collide.
+        let p = match &reference {
+            RefPrice::MarkClose => params([
+                ("period", period.to_string()),
+                ("reference", "mark_close".to_owned()),
+            ]),
+            RefPrice::AsOf { source, field } => params([
+                ("period", period.to_string()),
+                ("reference", "asof".to_owned()),
+                ("reference_source", source.clone()),
+                ("reference_field", field.clone()),
+            ]),
         };
-        let p = params([("period", period.to_string()), ("reference", ref_name)]);
         let outs = outputs([
             ("basis_bps", FieldKind::F64),
             ("basis_mean_bps", FieldKind::F64),
