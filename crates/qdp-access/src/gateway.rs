@@ -8,10 +8,15 @@ use arrow_flight::sql::metadata::{GetCatalogsBuilder, GetDbSchemasBuilder, GetTa
 use async_trait::async_trait;
 use chrono::Utc;
 use datafusion::catalog::*;
-use datafusion::common::{DataFusionError as DfErr, Result as DfResult, ScalarValue as SV};
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::{
+    DFSchema, DataFusionError as DfErr, Result as DfResult, ScalarValue as SV,
+};
 use datafusion::datasource::TableType;
 use datafusion::execution::{SendableRecordBatchStream as BatchStream, TaskContext};
-use datafusion::logical_expr::{Expr, Operator as Op, TableProviderFilterPushDown, col, lit};
+use datafusion::logical_expr::{
+    Expr, Operator as Op, TableProviderFilterPushDown, Volatility, col, lit,
+};
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, IsNotNullExpr, Literal};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties,
@@ -28,6 +33,7 @@ use qdp_query::{
     ExecutionBackend, IcebergTableProvider, QueryEngine, SnapshotSelector,
     provider::StreamTailProvider,
 };
+use sha2::Digest as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -60,6 +66,11 @@ pub struct GatewayConfig {
     pub ticket_mac_key: [u8; 32],
     pub bearer_tokens: HashMap<String, String>,
     pub basic_credentials: HashMap<String, (String, String, String)>,
+    /// `grpc://` replica locations that `GetFlightInfo` shards scans across (empty = single node).
+    pub replicas: Vec<String>,
+    /// principal -> `ns.table` set the principal may append to through Flight `DoPut`.
+    pub writers: HashMap<String, BTreeSet<String>>,
+    pub put_target_file_bytes: usize,
 }
 impl std::fmt::Debug for GatewayConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -87,7 +98,21 @@ impl GatewayConfig {
             ticket_mac_key,
             bearer_tokens: HashMap::new(),
             basic_credentials: HashMap::new(),
+            replicas: Vec::new(),
+            writers: HashMap::new(),
+            put_target_file_bytes: 64 << 20,
         }
+    }
+    pub fn with_replicas(mut self, locs: impl IntoIterator<Item = String>) -> Self {
+        self.replicas = locs.into_iter().collect();
+        self
+    }
+    pub fn with_writer(mut self, who: &str, table: &str) -> Self {
+        self.writers
+            .entry(who.into())
+            .or_default()
+            .insert(table.into());
+        self
     }
     pub fn with_basic_credential(mut self, u: &str, p: &str, who: &str, tok: &str) -> Self {
         self.bearer_tokens.insert(tok.into(), who.into());
@@ -165,7 +190,32 @@ pub struct PlannedScanTasks {
     pub schema: SchemaRef,
     pub receipt: ReadReceiptV2,
     pub signed_tickets: Vec<Vec<u8>>,
+    /// Replica location per ticket (`None` = any node / the coordinator itself).
+    pub locations: Vec<Option<String>>,
 }
+/// JSON `GetFlightInfo` command for a sharded table scan, e.g.
+/// `{"scan":"ns.t","columns":["ts","close"],"predicates":["close > 10"]}`.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanCommand {
+    pub scan: String,
+    #[serde(default)]
+    pub columns: Option<Vec<String>>,
+    #[serde(default)]
+    pub predicates: Vec<String>,
+}
+/// Fixed-seed Rendezvous (HRW) hash: the replica with the highest `sha256(seed|replica|key)` owns `key`.
+/// Adding or removing a replica only moves the keys won or lost by that replica.
+pub fn rendezvous_owner(key: &str, replicas: &[String]) -> usize {
+    let w = |r: &str| {
+        let d = sha2::Sha256::digest([b"qdp-hrw-v1|", r.as_bytes(), b"|", key.as_bytes()].concat());
+        u64::from_be_bytes(d[..8].try_into().unwrap_or_default())
+    };
+    (0..replicas.len())
+        .max_by_key(|&i| (w(&replicas[i]), std::cmp::Reverse(i)))
+        .unwrap_or(0)
+}
+struct ScanPlan(SchemaRef, ReadReceiptV2, ShardScan);
 #[derive(Debug, Clone, Default)]
 struct AuditLog {
     snaps: BTreeMap<String, Option<i64>>,
@@ -178,9 +228,9 @@ struct AuditLog {
 }
 #[derive(Debug, Clone)]
 pub struct AccessGateway(
-    CatalogStore,
+    pub(crate) CatalogStore,
     QueryEngine,
-    GatewayConfig,
+    pub(crate) GatewayConfig,
     TicketSigner,
     ExtraMap,
 );
@@ -273,7 +323,64 @@ impl AccessGateway {
         fqn: &str,
         p: Option<&[usize]>,
     ) -> Res<PlannedScanTasks> {
-        let (now, cat) = (req.now_us.unwrap_or_else(now_us), &self.2.catalog_name);
+        let now = req.now_us.unwrap_or_else(now_us);
+        let ScanPlan(schema, receipt, base) = self.plan_scan(req, fqn, p, None, &[], now).await?;
+        let mut signed_tickets = Vec::with_capacity(base.tasks.len());
+        for t in &base.tasks {
+            let k = TicketKind::ScanTask(ShardScan {
+                tasks: vec![t.clone()],
+                ..base.clone()
+            });
+            signed_tickets.push(self.sign_tkt(req, now, Some(&receipt), k)?);
+        }
+        let locations = vec![None; signed_tickets.len()];
+        Ok(PlannedScanTasks {
+            schema,
+            receipt,
+            signed_tickets,
+            locations,
+        })
+    }
+    /// Shards a pruned table scan across `replicas` by file-level Rendezvous hash: one signed ticket
+    /// (exact file set + clip + safe predicates) per replica, one `ReadReceiptV2` for the union.
+    pub async fn plan_shards(&self, req: &Req, cmd: &ScanCommand) -> Res<PlannedScanTasks> {
+        let now = req.now_us.unwrap_or_else(now_us);
+        let (cols, preds) = (cmd.columns.as_deref(), &cmd.predicates);
+        let ScanPlan(schema, receipt, base) = self
+            .plan_scan(req, &cmd.scan, None, cols, preds, now)
+            .await?;
+        let reps = &self.2.replicas;
+        let mut groups: BTreeMap<usize, Vec<_>> = BTreeMap::new();
+        for t in &base.tasks {
+            let i = rendezvous_owner(&t.file_path, reps);
+            groups.entry(i).or_default().push(t.clone());
+        }
+        let (mut signed_tickets, mut locations) = (Vec::new(), Vec::new());
+        for (i, tasks) in groups {
+            let k = TicketKind::ScanTask(ShardScan {
+                tasks,
+                ..base.clone()
+            });
+            signed_tickets.push(self.sign_tkt(req, now, Some(&receipt), k)?);
+            locations.push(reps.get(i).cloned());
+        }
+        Ok(PlannedScanTasks {
+            schema,
+            receipt,
+            signed_tickets,
+            locations,
+        })
+    }
+    async fn plan_scan(
+        &self,
+        req: &Req,
+        fqn: &str,
+        p: Option<&[usize]>,
+        names: Option<&[String]>,
+        preds: &[String],
+        now: i64,
+    ) -> Res<ScanPlan> {
+        let cat = &self.2.catalog_name;
         let (ns, name) = parse_table(cat, fqn)?;
         let fqn = format!("{cat}.{ns}.{name}");
         let found = self
@@ -286,8 +393,14 @@ impl AccessGateway {
         }
         let sc = prov.schema();
         let (cut, unl) = self.2.eval_policy(req, &own, &fqn, &sc, now)?;
-        let out_p: Vec<usize> =
-            p.map_or_else(|| (0..sc.fields().len()).collect(), <[usize]>::to_vec);
+        let out_p: Vec<usize> = match (p, names) {
+            (Some(p), _) => p.to_vec(),
+            (None, Some(ns)) => {
+                let idx = |n: &String| sc.index_of(n).map_err(|_| bad_col(n));
+                ns.iter().map(idx).collect::<Res<_>>()?
+            }
+            (None, None) => (0..sc.fields().len()).collect(),
+        };
         let (mut scan_p, mut fs, mut pit_col) = (out_p.clone(), Vec::new(), None);
         if let Some(c) = cut {
             let (idx, expr) = build_clip(&sc, &fqn, &own.pit_time_col, c)?;
@@ -295,6 +408,20 @@ impl AccessGateway {
             pit_col = Some(own.pit_time_col.clone());
             if !scan_p.contains(&idx) {
                 scan_p.push(idx);
+            }
+        }
+        let dfs = DFSchema::try_from(sc.as_ref().clone())?;
+        let (sess, mut rec_p) = (self.1.new_session(), out_p.clone());
+        for pr in preds {
+            no_ctrl(pr, false)?;
+            let e = safe_pred(&sess, pr, &dfs)?;
+            for c in e.column_refs() {
+                let i = sc.index_of(&c.name).map_err(|_| bad_col(&c.name))?;
+                for v in [&mut scan_p, &mut rec_p] {
+                    if !v.contains(&i) {
+                        v.push(i);
+                    }
+                }
             }
         }
         let tasks: Vec<_> = self
@@ -315,27 +442,29 @@ impl AccessGateway {
         let met = !matches!(own.access_class, AccessClass::Open);
         let log = AuditLog {
             snaps: BTreeMap::from([(fqn.clone(), prov.snapshot_id())]),
-            cols: BTreeMap::from([(fqn.clone(), col_names(&sc, Some(&out_p)))]),
+            cols: BTreeMap::from([(fqn.clone(), col_names(&sc, Some(&rec_p)))]),
             files,
             cut,
             unl,
             met,
             ..AuditLog::default()
         };
-        let pred = sha256_hex(format!("scan_task:{fqn}").as_bytes());
+        // JSON array keeps predicate boundaries unambiguous (raw text may contain `|` or comments).
+        let pk = serde_json::to_string(&(fqn.as_str(), preds))?;
+        let pred = sha256_hex(format!("scan_task:{pk}").as_bytes());
         let receipt = self.record(req, log, pred, now).await?;
-        let mut signed_tickets = Vec::with_capacity(tasks.len());
-        let op: Vec<usize> = (0..out_p.len()).collect();
-        for task in tasks {
-            let k = TicketKind::ScanTask(task, pit_col.clone(), op.clone(), fqn.clone(), met);
-            signed_tickets.push(self.sign_tkt(req, now, Some(&receipt), k)?);
-        }
-        let schema = Arc::new(sc.project(&out_p)?);
-        Ok(PlannedScanTasks {
-            schema,
-            receipt,
-            signed_tickets,
-        })
+        let protected = own.access_class == AccessClass::Protected && !unl;
+        let shard = ShardScan {
+            table_fqn: fqn,
+            snapshot_id: prov.snapshot_id(),
+            tasks,
+            pit_col,
+            holdout_cutoff_us: self.2.holdout_cutoff_us.filter(|_| protected),
+            out_proj: (0..out_p.len()).collect(),
+            safe_predicates: preds.to_vec(),
+            metered: met,
+        };
+        Ok(ScanPlan(Arc::new(sc.project(&out_p)?), receipt, shard))
     }
     pub fn issue_metadata_ticket(&self, who: &str, ws: Uuid, kind: MetaKind) -> Res<Vec<u8>> {
         self.sign_tkt(
@@ -387,27 +516,29 @@ impl AccessGateway {
                 }
                 Ok(self.1.execute_plan(&ctx, plan, None)?)
             }
-            TicketKind::ScanTask(task, pit_col, out_proj, fqn, was_metered) => {
-                let cat = self.2.catalog_name.as_str();
-                let (ns, name) = parse_table(cat, &fqn)?;
+            TicketKind::ScanTask(s) => {
+                let (cat, fqn) = (self.2.catalog_name.as_str(), &s.table_fqn);
+                let (ns, name) = parse_table(cat, fqn)?;
                 let own = self
                     .timed(self.resolve_owner((cat, &ns, &name)))
                     .await?
                     .ok_or_else(|| AE::UnownedTable(fqn.clone()))?;
-                self.2
-                    .check_lic(p.allowed_licenses.as_deref(), &own, &fqn)?;
+                self.2.check_lic(p.allowed_licenses.as_deref(), &own, fqn)?;
                 let cur_met = !matches!(own.access_class, AccessClass::Open);
                 let h_ok = matches!((p.effective_cutoff_us, self.2.holdout_cutoff_us), (Some(c), Some(h)) if c <= h);
                 let p_bad = own.access_class == AccessClass::Protected
                     && !p.holdout_unlocked
-                    && (!h_ok || pit_col.as_deref() != Some(&own.pit_time_col));
-                if (cur_met && !was_metered) || p_bad {
+                    && (!h_ok || s.pit_col.as_deref() != Some(&own.pit_time_col));
+                let h_bad = s
+                    .holdout_cutoff_us
+                    .is_some_and(|h| Some(h) != self.2.holdout_cutoff_us);
+                if (cur_met && !s.metered) || p_bad || h_bad {
                     return Err(AE::PermissionDenied(
                         "policy changed; re-plan required".into(),
                     ));
                 }
                 let st = self
-                    .timed(async { Ok(self.1.embedded_backend().execute_tasks(vec![task]).await?) })
+                    .timed(async { Ok(self.1.embedded_backend().execute_tasks(s.tasks).await?) })
                     .await?;
                 let (sc, sess) = (st.schema(), self.1.new_session());
                 let ps: Arc<dyn PartitionStream> =
@@ -420,15 +551,24 @@ impl AccessGateway {
                     false,
                     None,
                 )?);
-                if let (Some(c), Some(cn)) = (p.effective_cutoff_us, pit_col) {
-                    let idx = pit_col_idx(&sc, "scan_task", &cn)?;
-                    let pred = clip_phys_expr(&sc, (idx, &cn), c)?;
-                    plan = Arc::new(
-                        FilterExecBuilder::new(pred, plan)
-                            .apply_projection(Some(out_proj))?
-                            .build()?,
-                    );
+                if let (Some(c), Some(cn)) = (p.effective_cutoff_us, &s.pit_col) {
+                    let idx = pit_col_idx(&sc, "scan_task", cn)?;
+                    let clip = clip_phys_expr(&sc, (idx, cn), c)?;
+                    plan = Arc::new(FilterExecBuilder::new(clip, plan).build()?);
                 }
+                // Safe predicates only ever see rows that already passed the PIT/holdout clip.
+                plan = Arc::new(ClipBarrierExec(plan));
+                let dfs = DFSchema::try_from(sc.as_ref().clone())?;
+                let mut pe = lit(true);
+                for pr in &s.safe_predicates {
+                    pe = pe.and(safe_pred(&sess, pr, &dfs)?);
+                }
+                let pe = sess.create_physical_expr(pe, &dfs)?;
+                plan = Arc::new(
+                    FilterExecBuilder::new(pe, plan)
+                        .apply_projection(Some(s.out_proj))?
+                        .build()?,
+                );
                 Ok(self.1.execute_plan(&sess, plan, None)?)
             }
             TicketKind::Metadata(meta) => {
@@ -557,7 +697,10 @@ impl AccessGateway {
         ctx.register_catalog_list(Arc::new(GuardedCat(Arc::new(pc))));
         ctx
     }
-    async fn resolve_owner(&self, (c, n, t): (&str, &str, &str)) -> Res<Option<TableOwner>> {
+    pub(crate) async fn resolve_owner(
+        &self,
+        (c, n, t): (&str, &str, &str),
+    ) -> Res<Option<TableOwner>> {
         if c.contains('.') || t.contains('.') {
             return Ok(None);
         }
@@ -1002,6 +1145,35 @@ fn clip_phys_expr(sc: &SchemaRef, pit: (usize, &str), us: i64) -> DfResult<PExpr
     let nn: PExpr = Arc::new(IsNotNullExpr::new(Arc::clone(&c)));
     let le: PExpr = Arc::new(BinaryExpr::new(c, Op::LtEq, Arc::new(Literal::new(sv))));
     Ok(Arc::new(BinaryExpr::new(nn, Op::And, le)))
+}
+fn bad_col(n: &str) -> AE {
+    AE::InvalidArgument(format!("unknown column `{n}`"))
+}
+/// Parses one externally supplied predicate as a pure row expression over the table schema.
+fn safe_pred(sess: &SessionContext, sql: &str, dfs: &DFSchema) -> Res<Expr> {
+    let bad = |m: String| AE::InvalidArgument(format!("bad predicate: {m}"));
+    let e = sess
+        .parse_sql_expr(sql, dfs)
+        .map_err(|e| bad(e.to_string()))?;
+    // Shards run at different times: only immutable functions (no `now()`, `random()`) may appear.
+    let mut pure = true;
+    e.apply(|n| {
+        if let Expr::ScalarFunction(f) = n {
+            pure &= f.func.signature().volatility == Volatility::Immutable;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .map_err(|e| bad(e.to_string()))?;
+    if !pure {
+        return Err(bad("time-dependent or volatile function".into()));
+    }
+    let pe = sess
+        .create_physical_expr(e.clone(), dfs)
+        .map_err(|e| bad(e.to_string()))?;
+    match pe.data_type(dfs.as_arrow()) {
+        Ok(DT::Boolean) => Ok(e),
+        _ => Err(bad("not boolean".into())),
+    }
 }
 fn now_us() -> i64 {
     TimestampUs::from_datetime_utc(Utc::now()).0

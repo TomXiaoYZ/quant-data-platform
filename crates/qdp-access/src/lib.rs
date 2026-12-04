@@ -4,11 +4,13 @@ pub mod crypto;
 pub mod flight;
 pub mod gateway;
 pub mod ledger;
+pub mod put;
 pub use crypto::*;
 use datafusion::error::DataFusionError as DfErr;
 pub use flight::*;
 pub use gateway::*;
 pub use ledger::*;
+pub use put::*;
 use thiserror::Error;
 use tonic::Status;
 #[derive(Debug, Error)]

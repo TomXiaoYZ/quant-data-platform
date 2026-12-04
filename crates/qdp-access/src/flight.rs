@@ -1,10 +1,15 @@
 //! Pure-Rust Arrow Flight + Arrow Flight SQL gRPC server backed by [`AccessGateway`].
 
-use crate::{AccessError as AE, AccessGateway, AccessRequestContext, HoldoutUnlockToken, MetaKind};
+use crate::{
+    AccessError as AE, AccessGateway, AccessRequestContext, HoldoutUnlockToken, MetaKind,
+    ScanCommand,
+};
 use arrow::datatypes::SchemaRef;
 use arrow_flight::{
+    decode::FlightRecordBatchStream,
     encode::FlightDataEncoderBuilder,
     error::FlightError,
+    flight_descriptor::DescriptorType as descriptor_type,
     flight_service_server::{FlightService, FlightServiceServer},
     sql::{Any, Command as Cmd, ProstMessageExt, TicketStatementQuery as Tsq},
     *,
@@ -47,13 +52,7 @@ fn hdr<'a>(md: &'a MetadataMap, k: &str) -> Result<Option<&'a str>, Status> {
         .then_some(Some(s.trim()))
         .ok_or_else(|| Status::invalid_argument("Ctrl"))
 }
-fn mk_info(
-    sc: &SchemaRef,
-    d: Desc,
-    raw: Vec<u8>,
-    wrap: bool,
-    meta: Option<&str>,
-) -> SRes<FlightInfo> {
+fn ep(raw: Vec<u8>, wrap: bool) -> FlightEndpoint {
     let tkt = if wrap {
         Tsq {
             statement_handle: raw.into(),
@@ -63,12 +62,21 @@ fn mk_info(
     } else {
         raw
     };
-    let ep = FlightEndpoint::new().with_ticket(Ticket::new(tkt));
+    FlightEndpoint::new().with_ticket(Ticket::new(tkt))
+}
+fn mk_info(
+    sc: &SchemaRef,
+    d: Desc,
+    eps: Vec<FlightEndpoint>,
+    meta: Option<&str>,
+) -> SRes<FlightInfo> {
     let mut info = FlightInfo::new()
         .try_with_schema(sc)
         .map_err(|_| Status::internal(INT_ERR))?
-        .with_descriptor(d)
-        .with_endpoint(ep);
+        .with_descriptor(d);
+    for e in eps {
+        info = info.with_endpoint(e);
+    }
     if let Some(rj) = meta {
         info = info.with_app_metadata(rj.as_bytes().to_vec());
     }
@@ -123,12 +131,24 @@ impl QdpFlightService {
         let t = self
             .0
             .issue_metadata_ticket(&ctx.principal, ctx.workspace_id, k)?;
-        mk_info(&sc, d, t, true, None)
+        mk_info(&sc, d, vec![ep(t, true)], None)
     }
     async fn sql(&self, ctx: &Ctx, sql: &str, d: Desc, wrap: bool) -> SRes<FlightInfo> {
         let p = self.0.plan_query(ctx, sql).await?;
         let rj = p.receipt.to_canonical_json()?;
-        mk_info(&p.schema, d, p.signed_ticket, wrap, Some(&rj))
+        mk_info(&p.schema, d, vec![ep(p.signed_ticket, wrap)], Some(&rj))
+    }
+    /// JSON [`ScanCommand`]: one endpoint per replica shard, each pinned to its `grpc://` location.
+    async fn shards(&self, ctx: &Ctx, cmd: &ScanCommand, d: Desc) -> SRes<FlightInfo> {
+        let p = self.0.plan_shards(ctx, cmd).await?;
+        let rj = p.receipt.to_canonical_json()?;
+        let eps = (p.signed_tickets.into_iter().zip(p.locations))
+            .map(|(t, loc)| match loc {
+                Some(l) => ep(t, false).with_location(l),
+                None => ep(t, false),
+            })
+            .collect();
+        mk_info(&p.schema, d, eps, Some(&rj))
     }
 }
 #[tonic::async_trait]
@@ -198,6 +218,11 @@ impl FlightService for QdpFlightService {
         let sql = std::str::from_utf8(&d.cmd)
             .map_err(|_| Status::invalid_argument("Bad cmd"))?
             .to_owned();
+        if sql.trim_start().starts_with('{') {
+            let cmd: ScanCommand = serde_json::from_str(&sql)
+                .map_err(|_| Status::invalid_argument("Bad scan command"))?;
+            return self.shards(&ctx, &cmd, d).await;
+        }
         self.sql(&ctx, &sql, d, false).await
     }
     async fn do_get(&self, req: Req<Ticket>) -> SRes<BoxSt<FlightData>> {
@@ -226,8 +251,25 @@ impl FlightService for QdpFlightService {
     async fn get_schema(&self, _: Req<Desc>) -> SRes<SchemaResult> {
         Err(Status::unimplemented("no"))
     }
-    async fn do_put(&self, _: Req<St<FlightData>>) -> SRes<BoxSt<PutResult>> {
-        Err(Status::permission_denied("RO"))
+    async fn do_put(&self, req: Req<St<FlightData>>) -> SRes<BoxSt<PutResult>> {
+        let who = self.auth(req.metadata())?;
+        let mut st = req.into_inner();
+        let inv = || Status::invalid_argument("Put requires a path descriptor");
+        let first = st.message().await?.ok_or_else(inv)?;
+        let path = (first.flight_descriptor.as_ref())
+            .filter(|d| d.r#type == descriptor_type::Path as i32)
+            .map(|d| d.path.clone())
+            .ok_or_else(inv)?;
+        let rest = st.map(|r| r.map_err(|e| FlightError::Tonic(Box::new(e))));
+        let all = futures::stream::once(async { Ok(first) }).chain(rest);
+        let batches = FlightRecordBatchStream::new_from_flight_data(all).map(|r| {
+            r.map_err(|_| AE::InvalidArgument("put stream aborted or undecodable".into()))
+        });
+        let out = self.0.put_stream(&who, &path, batches).await?;
+        let body = PutResult {
+            app_metadata: serde_json::to_vec(&out).map_err(AE::from)?.into(),
+        };
+        Ok(Resp::new(Box::pin(futures::stream::iter([Ok(body)]))))
     }
     async fn do_action(&self, _: Req<Action>) -> SRes<BoxSt<arrow_flight::Result>> {
         Err(Status::permission_denied("RO"))
