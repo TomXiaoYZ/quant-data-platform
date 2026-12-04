@@ -317,6 +317,9 @@ async fn sixteen_workers_branch_wap_blocks_dirty_commit_with_zero_main_pollution
         for r in [run.branch().to_owned(), format!("{}/sealed", run.branch())] {
             assert!(meta.snapshot_for_ref(&r).is_none(), "{r} dropped");
         }
+        // 同 run_id 重试换新一代分支：迟到的旧 Worker 提交无法混入重试分支。
+        let retry = wap.begin("dirty-1").await.expect("retry");
+        assert_ne!(retry.branch(), run.branch());
 
         // 干净运行：终审通过后 < 100 ms 快进发布，新数据原子可见。
         let run = wap.begin("clean-1").await.expect("begin");
@@ -511,6 +514,14 @@ async fn freshness_and_volume_anomaly_monitor_fires_within_two_cycles() {
             &bars(&sch, D0 + 9, &ids[..1], |_| 10.0, 1.0),
         )
         .await;
+
+        // 日常 manifest 重写产出只含 Existing 条目的 Replace 快照，漂移比较必须越过它。
+        let opts = qdp_lake::RewriteManifestsOptions::default();
+        let rw = lake
+            .maintainer()
+            .rewrite_manifests(WriterRole::Worker, FQN, &opts)
+            .await;
+        assert!(rw.expect("rewrite manifests").snapshot_id.is_some());
 
         // 注入故障：行数骤降到 5%，且值域突然放大；随后停更。
         let snap = append_main(

@@ -1,4 +1,4 @@
-//! 表级健康监控：读 `table_commit_events` 判定新鲜度与行数突变，读 `main` 头/父快照新增文件的
+//! 表级健康监控：读 `table_commit_events` 判定新鲜度与行数突变，读 `main` 最近两个数据快照新增文件的
 //! Manifest 列统计判定分布漂移。每次 [`HealthMonitor::evaluate`] 即一个评估周期。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -6,7 +6,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use iceberg::io::FileIO;
-use iceberg::spec::{Datum, ManifestStatus, PrimitiveLiteral, SnapshotRef, TableMetadata};
+use iceberg::spec::{Datum, ManifestStatus, Operation, SnapshotRef, TableMetadata};
+use iceberg::spec::{PrimitiveLiteral as L, PrimitiveType::Decimal};
 use qdp_catalog::{CatalogStore, with_backend};
 use serde::Serialize;
 
@@ -99,18 +100,24 @@ pub struct HealthMonitor {
 /// 单个快照新增文件按列汇总：(行数, 空值数, 最小值, 最大值)。
 type ColumnStats = BTreeMap<i32, (u64, u64, f64, f64)>;
 
-fn as_f64(l: &PrimitiveLiteral) -> Option<f64> {
-    match l {
-        PrimitiveLiteral::Int(v) => Some(f64::from(*v)),
-        PrimitiveLiteral::Long(v) => Some(*v as f64),
-        PrimitiveLiteral::Float(v) => Some(f64::from(v.0)),
-        PrimitiveLiteral::Double(v) => Some(v.0),
+fn main_lineage(meta: &TableMetadata) -> impl Iterator<Item = &SnapshotRef> {
+    let parent = |s: &&SnapshotRef| meta.snapshot_by_id(s.parent_snapshot_id()?);
+    std::iter::successors(meta.snapshot_for_ref("main"), parent)
+}
+
+fn as_f64(d: &Datum) -> Option<f64> {
+    match (d.data_type(), d.literal()) {
+        (Decimal { scale, .. }, L::Int128(v)) => Some(*v as f64 / 10f64.powi(*scale as i32)),
+        (_, L::Int(v)) => Some(f64::from(*v)),
+        (_, L::Long(v)) => Some(*v as f64),
+        (_, L::Float(v)) => Some(f64::from(v.0)),
+        (_, L::Double(v)) => Some(v.0),
         _ => None,
     }
 }
 
 impl HealthMonitor {
-    /// 传入湖 I/O 即对 `main` 头与父快照新增文件启用分布漂移。
+    /// 传入湖 I/O 即对 `main` 最近两个数据快照的新增文件启用分布漂移。
     pub fn new(store: CatalogStore, io: Option<FileIO>) -> Self {
         Self { store, io }
     }
@@ -143,10 +150,7 @@ impl HealthMonitor {
         let fqn = policy.table_fqn.clone();
         let mut events = self.events(&fqn).await?;
         if let Some(meta) = meta {
-            let parent = |s: &&SnapshotRef| meta.snapshot_by_id(s.parent_snapshot_id()?);
-            let main: HashSet<i64> = std::iter::successors(meta.snapshot_for_ref("main"), parent)
-                .map(|s| s.snapshot_id())
-                .collect();
+            let main: HashSet<i64> = main_lineage(meta).map(|s| s.snapshot_id()).collect();
             events.retain(|e| main.contains(&e.snapshot_id));
         }
         let mut alerts = Vec::new();
@@ -197,17 +201,10 @@ impl HealthMonitor {
         }
         Ok(alerts)
     }
-    async fn added_stats(
-        io: &FileIO,
-        meta: &TableMetadata,
-        snapshot_id: i64,
-    ) -> Result<ColumnStats, QualityError> {
+    async fn added_stats(io: &FileIO, snap: &SnapshotRef) -> Result<ColumnStats, QualityError> {
         let mut out = ColumnStats::new();
-        let Some(snap) = meta.snapshot_by_id(snapshot_id) else {
-            return Ok(out);
-        };
         for mf in qdp_lake::manifest_files(io, snap).await? {
-            if mf.added_snapshot_id != snapshot_id {
+            if mf.added_snapshot_id != snap.snapshot_id() {
                 continue;
             }
             for e in qdp_lake::manifest_entries(io, &mf).await? {
@@ -222,7 +219,7 @@ impl HealthMonitor {
                     .chain(f.lower_bounds().keys())
                     .collect();
                 for id in ids {
-                    let num = |m: &HashMap<i32, Datum>| m.get(id).and_then(|d| as_f64(d.literal()));
+                    let num = |m: &HashMap<i32, Datum>| m.get(id).and_then(as_f64);
                     let nulls = f.null_value_counts().get(id).copied().unwrap_or_default();
                     let s = out
                         .entry(*id)
@@ -245,22 +242,20 @@ impl HealthMonitor {
         meta: &TableMetadata,
         policy: &HealthPolicy,
     ) -> Result<Vec<HealthAlert>, QualityError> {
-        let head = meta.snapshot_for_ref("main");
-        let Some((head, parent)) = head.and_then(|h| Some((h, h.parent_snapshot_id()?))) else {
+        // 比较最近两个改数据的快照：跳过 manifest 重写/compaction 等 Replace 快照。
+        let mut data = main_lineage(meta).filter(|s| s.summary().operation != Operation::Replace);
+        let (Some(head), Some(parent)) = (data.next(), data.next()) else {
             return Ok(Vec::new());
         };
-        let cur = Self::added_stats(io, meta, head.snapshot_id()).await?;
-        let base = Self::added_stats(io, meta, parent).await?;
-        let schema = meta.current_schema();
+        let (cur, base) = (
+            Self::added_stats(io, head).await?,
+            Self::added_stats(io, parent).await?,
+        );
         let mut out = Vec::new();
-        let all = schema.as_struct().fields().iter().map(|f| f.name.clone());
-        let cols = match &policy.drift_columns[..] {
-            [] => all.collect(),
-            named => named.to_vec(),
-        };
-        for col in &cols {
-            let id = schema.field_id_by_name(col);
-            let Some((c, b)) = id.and_then(|id| Some((cur.get(&id)?, base.get(&id)?))) else {
+        let (cols, all) = (&policy.drift_columns, policy.drift_columns.is_empty());
+        let fields = meta.current_schema().as_struct().fields().iter();
+        for f in fields.filter(|f| all || cols.contains(&f.name)) {
+            let Some((c, b)) = cur.get(&f.id).zip(base.get(&f.id)) else {
                 continue;
             };
             let rate = |s: &(u64, u64, f64, f64)| s.1 as f64 / s.0.max(1) as f64;
@@ -268,7 +263,7 @@ impl HealthMonitor {
                 out.push(HealthAlert::DistributionDrift {
                     table_fqn: policy.table_fqn.clone(),
                     snapshot_id: head.snapshot_id(),
-                    column: col.clone(),
+                    column: f.name.clone(),
                     metric,
                     baseline,
                     observed,
@@ -287,4 +282,9 @@ impl HealthMonitor {
         }
         Ok(out)
     }
+}
+#[test]
+fn decimal_bounds_are_scaled() {
+    let d = Datum::decimal_from_str("-12.345").expect("decimal");
+    assert_eq!(as_f64(&d), Some(-12.345));
 }

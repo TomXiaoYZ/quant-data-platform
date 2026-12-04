@@ -178,10 +178,10 @@ impl BranchWapCoordinator {
             .commit(self.cfg.role, &self.cfg.table_fqn, op)
             .await
     }
-    /// 从 `main` 当前头建 `audit/{run_id}`；空表时由第一次 `stage` 建出无父分支。
+    /// 从 `main` 头建本代独占的 `audit/{run_id}-{uuid}`（重试不复用）；空表由首次 `stage` 建无父分支。
     pub async fn begin(&self, run_id: &str) -> Result<AuditRun, QualityError> {
         validate_run_id(run_id)?;
-        let branch = format!("audit/{run_id}");
+        let branch = format!("audit/{run_id}-{}", Uuid::new_v4().simple());
         let (_, meta) = self.lake.load_table(&self.cfg.table_fqn).await?;
         let base_main = meta.snapshot_for_ref("main").map(|s| s.snapshot_id());
         if let Some(snapshot_id) = base_main {
