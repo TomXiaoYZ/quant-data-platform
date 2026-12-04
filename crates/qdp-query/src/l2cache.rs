@@ -1,0 +1,475 @@
+//! Local NVMe L2 aligned block cache: a transparent [`ObjectStore`] wrapper that keeps fixed-size,
+//! CRC-checked blocks of immutable data objects (`.parquet` / `.ipc` / `.avro`) on local disk.
+//!
+//! Mutable objects (`*.metadata.json`, `version-hint.text`, ...) and conditional / versioned / HEAD
+//! requests always go straight to the remote store. Admission and eviction use a segmented LRU:
+//! new blocks enter a probation segment and only blocks hit again are promoted to the protected
+//! segment, so one cold full-table scan cannot flush the hot working set. Reopening the same
+//! directory rebuilds the index from block headers, so a restarted node serves hot blocks with
+//! zero remote bytes.
+
+use crate::provider::QueryMetrics;
+use async_trait::async_trait;
+use bytes::{Bytes, BytesMut};
+use chrono::{DateTime, Utc};
+use futures::stream::BoxStream;
+use object_store::{self as os, ObjectStore, ObjectStoreExt, path::Path as P};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, PoisonError};
+
+type OsRes<T> = os::Result<T>;
+type OsStream<T> = BoxStream<'static, OsRes<T>>;
+type Key = (String, u64);
+const MAGIC: &[u8; 8] = b"QDPL2v01";
+const HDR: usize = 32;
+const IMMUTABLE_SUFFIXES: [&str; 3] = [".parquet", ".ipc", ".avro"];
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Cache directory, byte budget and block alignment of one [`NvmeBlockCacheStore`].
+#[derive(Debug, Clone)]
+pub struct L2CacheConfig {
+    pub dir: PathBuf,
+    pub max_bytes: u64,
+    pub block_size: u64,
+    /// Share of `max_bytes` the protected (re-referenced) segment may hold, in percent.
+    pub protected_pct: u64,
+}
+impl L2CacheConfig {
+    pub fn new(dir: impl Into<PathBuf>, max_bytes: u64) -> Self {
+        Self {
+            dir: dir.into(),
+            max_bytes,
+            block_size: 1 << 20,
+            protected_pct: 80,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Ent {
+    seg: usize,
+    tick: u64,
+    len: u64,
+    /// 64 sub-slot bitmap of the bytes already served from this block.
+    seen: u64,
+}
+/// Segmented LRU index: segment 0 is probation, segment 1 protected; the lowest tick is the LRU.
+/// Only a re-read of bytes already served promotes a block, so the sub-block reads of one
+/// sequential scan (correlated references) never count as reuse.
+#[derive(Debug, Default)]
+struct Slru {
+    ents: HashMap<Key, Ent>,
+    segs: [BTreeMap<u64, Key>; 2],
+    bytes: [u64; 2],
+    tick: u64,
+    sizes: HashMap<String, (u64, i64)>,
+}
+impl Slru {
+    fn place(&mut self, k: Key, seg: usize, len: u64, seen: u64) {
+        self.tick += 1;
+        self.segs[seg].insert(self.tick, k.clone());
+        self.bytes[seg] += len;
+        let tick = self.tick;
+        self.ents.insert(
+            k,
+            Ent {
+                seg,
+                tick,
+                len,
+                seen,
+            },
+        );
+    }
+    fn remove(&mut self, k: &Key) -> Option<Ent> {
+        let e = self.ents.remove(k)?;
+        self.segs[e.seg].remove(&e.tick);
+        self.bytes[e.seg] -= e.len;
+        Some(e)
+    }
+    /// Promotes a re-referenced block to protected, demoting protected LRU blocks past its share.
+    fn touch(&mut self, k: &Key, protected_cap: u64, mask: u64) {
+        let Some(e) = self.remove(k) else { return };
+        let seg = usize::from(e.seg == 1 || e.seen & mask != 0);
+        self.place(k.clone(), seg, e.len, e.seen | mask);
+        while self.bytes[1] > protected_cap {
+            let Some((_, lru)) = self.segs[1].pop_first() else {
+                break;
+            };
+            let (d, seen) = self.ents.remove(&lru).map_or((0, 0), |d| (d.len, d.seen));
+            self.bytes[1] -= d;
+            self.place(lru, 0, d, seen);
+        }
+    }
+    /// Admits a new block into probation and returns the blocks evicted to stay within `max`.
+    fn admit(&mut self, k: Key, len: u64, max: u64, seen: u64) -> Vec<Key> {
+        if self.ents.contains_key(&k) {
+            return Vec::new();
+        }
+        self.place(k.clone(), 0, len, seen);
+        let mut out = Vec::new();
+        while self.bytes[0] + self.bytes[1] > max {
+            let seg = usize::from(self.segs[0].len() <= 1 && !self.segs[1].is_empty());
+            let Some((_, v)) = self.segs[seg]
+                .first_key_value()
+                .map(|(t, v)| (*t, v.clone()))
+            else {
+                break;
+            };
+            self.remove(&v);
+            out.push(v);
+        }
+        out
+    }
+}
+
+/// Transparent local-disk aligned block cache over a remote [`ObjectStore`].
+#[derive(Debug)]
+pub struct NvmeBlockCacheStore {
+    inner: Arc<dyn ObjectStore>,
+    cfg: L2CacheConfig,
+    idx: Mutex<Slru>,
+    metrics: Arc<QueryMetrics>,
+}
+impl fmt::Display for NvmeBlockCacheStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "NvmeL2({})", self.inner)
+    }
+}
+fn gen_err(e: impl std::error::Error + Send + Sync + 'static) -> os::Error {
+    os::Error::Generic {
+        store: "NvmeL2",
+        source: Box::new(e),
+    }
+}
+/// Whether `p` names an immutable data object whose bytes may be served from local blocks.
+pub fn is_immutable_data_object(p: &str) -> bool {
+    IMMUTABLE_SUFFIXES.iter().any(|s| p.ends_with(s))
+}
+/// Hex SHA-256 of the object path: the only path-derived component of a block file name.
+fn path_hash(p: &P) -> String {
+    format!("{:x}", Sha256::digest(p.as_ref().as_bytes()))
+}
+/// Parses `{64 hex}-{16 hex}.blk`; anything else in the cache directory is not a block.
+fn parse_block_name(name: &str) -> Option<Key> {
+    let (h, rest) = name.strip_suffix(".blk")?.split_once('-')?;
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    (hex(h, 64) && hex(rest, 16) && h == h.to_ascii_lowercase())
+        .then(|| {
+            u64::from_str_radix(rest, 16)
+                .ok()
+                .map(|i| (h.to_owned(), i))
+        })
+        .flatten()
+}
+fn encode_block(size: u64, mtime_us: i64, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HDR + data.len());
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&mtime_us.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(data.len()).unwrap_or(u32::MAX).to_le_bytes());
+    out.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
+    out.extend_from_slice(data);
+    out
+}
+/// Header fields `(object size, mtime, payload len, crc)` of a block file.
+fn decode_header(b: &[u8]) -> Option<(u64, i64, u64, u32)> {
+    let le8 = |r: std::ops::Range<usize>| b.get(r)?.try_into().ok();
+    let le4 = |r: std::ops::Range<usize>| b.get(r)?.try_into().ok();
+    (b.get(..8)? == MAGIC).then_some(())?;
+    Some((
+        u64::from_le_bytes(le8(8..16)?),
+        i64::from_le_bytes(le8(16..24)?),
+        u64::from(u32::from_le_bytes(le4(24..28)?)),
+        u32::from_le_bytes(le4(28..32)?),
+    ))
+}
+impl NvmeBlockCacheStore {
+    /// Opens (or creates) the cache directory and rebuilds the block index from block headers,
+    /// discarding torn temp files and unrecognised entries.
+    pub fn open(
+        cfg: L2CacheConfig,
+        inner: Arc<dyn ObjectStore>,
+        metrics: Arc<QueryMetrics>,
+    ) -> std::io::Result<Self> {
+        use std::io::Read;
+        std::fs::create_dir_all(&cfg.dir)?;
+        let mut found = Vec::new();
+        for de in std::fs::read_dir(&cfg.dir)? {
+            let de = de?;
+            let name = de.file_name().to_string_lossy().into_owned();
+            let Some(k) = parse_block_name(&name) else {
+                std::fs::remove_file(de.path())?;
+                continue;
+            };
+            let mut hdr = [0u8; HDR];
+            let ok = std::fs::File::open(de.path()).and_then(|mut f| f.read_exact(&mut hdr));
+            match ok.ok().and_then(|()| decode_header(&hdr)) {
+                Some((size, mt, len, _)) => {
+                    let m = de.metadata()?.modified()?;
+                    found.push((m, k, size, mt, len));
+                }
+                None => std::fs::remove_file(de.path())?,
+            }
+        }
+        found.sort_by_key(|f| f.0);
+        let me = Self {
+            inner,
+            cfg,
+            idx: Mutex::new(Slru::default()),
+            metrics,
+        };
+        let mut evict = Vec::new();
+        {
+            let mut g = me.lock();
+            for (_, k, size, mt, len) in found {
+                g.sizes.insert(k.0.clone(), (size, mt));
+                evict.extend(g.admit(k, len, me.cfg.max_bytes, 0));
+            }
+        }
+        for k in evict {
+            let _ = std::fs::remove_file(me.block_path(&k));
+        }
+        Ok(me)
+    }
+    pub fn metrics(&self) -> &Arc<QueryMetrics> {
+        &self.metrics
+    }
+    /// Total bytes of blocks currently indexed on disk.
+    pub fn cached_bytes(&self) -> u64 {
+        let g = self.lock();
+        g.bytes[0] + g.bytes[1]
+    }
+    pub fn block_path_for(&self, location: &P, block: u64) -> PathBuf {
+        self.block_path(&(path_hash(location), block))
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, Slru> {
+        self.idx.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn block_path(&self, k: &Key) -> PathBuf {
+        self.cfg.dir.join(format!("{}-{:016x}.blk", k.0, k.1))
+    }
+    /// Reads and verifies one cached block; a torn or corrupt block is deleted and reported as a miss.
+    async fn read_block(&self, k: &Key, size: u64, want: u64, mask: u64) -> Option<Bytes> {
+        if !self.lock().ents.contains_key(k) {
+            return None;
+        }
+        let path = self.block_path(k);
+        let raw = tokio::fs::read(&path).await.ok();
+        let valid = raw
+            .as_deref()
+            .and_then(decode_header)
+            .is_some_and(|(s, _, l, c)| {
+                let body = raw
+                    .as_deref()
+                    .and_then(|r| r.get(HDR..))
+                    .unwrap_or_default();
+                s == size && l == want && body.len() as u64 == want && crc32fast::hash(body) == c
+            });
+        if valid {
+            let cap = Self::protected_cap(&self.cfg);
+            self.lock().touch(k, cap, mask);
+            return raw.map(|r| Bytes::from(r).slice(HDR..));
+        }
+        if self.lock().remove(k).is_some() && raw.is_some() {
+            self.metrics.l2_corrupt_blocks.fetch_add(1, Relaxed);
+        }
+        let _ = tokio::fs::remove_file(&path).await;
+        None
+    }
+    fn protected_cap(cfg: &L2CacheConfig) -> u64 {
+        cfg.max_bytes / 100 * cfg.protected_pct
+    }
+    /// Writes a block via temp file + atomic rename, then admits it and deletes evicted blocks.
+    async fn store_block(&self, k: Key, meta: (u64, i64), data: &[u8], mask: u64) -> OsRes<()> {
+        let len = data.len() as u64;
+        if len > self.cfg.max_bytes {
+            return Ok(());
+        }
+        let path = self.block_path(&k);
+        let seq = TMP_SEQ.fetch_add(1, Relaxed);
+        let tmp = path.with_extension(format!("{}-{seq}.tmp", std::process::id()));
+        tokio::fs::write(&tmp, encode_block(meta.0, meta.1, data))
+            .await
+            .map_err(gen_err)?;
+        tokio::fs::rename(&tmp, &path).await.map_err(gen_err)?;
+        let evicted = self.lock().admit(k, len, self.cfg.max_bytes, mask);
+        self.metrics
+            .l2_evictions
+            .fetch_add(evicted.len() as u64, Relaxed);
+        for e in evicted {
+            let _ = tokio::fs::remove_file(self.block_path(&e)).await;
+        }
+        Ok(())
+    }
+    async fn object_size(&self, loc: &P, h: &str) -> OsRes<(u64, i64)> {
+        if let Some(s) = self.lock().sizes.get(h).copied() {
+            return Ok(s);
+        }
+        let m = self.inner.head(loc).await?;
+        let s = (m.size, m.last_modified.timestamp_micros());
+        self.lock().sizes.insert(h.to_owned(), s);
+        Ok(s)
+    }
+    async fn cached_get(&self, loc: &P, o: os::GetOptions) -> OsRes<os::GetResult> {
+        let h = path_hash(loc);
+        let (size, mtime) = self.object_size(loc, &h).await?;
+        let r = match &o.range {
+            None => 0..size,
+            Some(g) => g.as_range(size).map_err(gen_err)?,
+        };
+        let bs = self.cfg.block_size;
+        let blocks: Vec<u64> = if r.is_empty() {
+            Vec::new()
+        } else {
+            (r.start / bs..=(r.end - 1) / bs).collect()
+        };
+        let blen = |b: u64| (size - b * bs).min(bs);
+        // Bitmap of the 64 equal sub-slots of block `b` that this request touches.
+        let mask = |b: u64| {
+            let slot = bs.div_ceil(64).max(1);
+            let s = r.start.max(b * bs) - b * bs;
+            let e = r.end.min(b * bs + blen(b)) - b * bs;
+            let (lo, hi) = (s / slot, (e.max(s + 1) - 1) / slot);
+            (lo..=hi.min(63)).fold(0u64, |m, i| m | (1 << i))
+        };
+        let mut parts = Vec::with_capacity(blocks.len());
+        for &b in &blocks {
+            let got = self
+                .read_block(&(h.clone(), b), size, blen(b), mask(b))
+                .await;
+            let (n, by) = if got.is_some() {
+                (&self.metrics.l2_hits, &self.metrics.l2_hit_bytes)
+            } else {
+                (&self.metrics.l2_misses, &self.metrics.l2_miss_bytes)
+            };
+            n.fetch_add(1, Relaxed);
+            by.fetch_add(blen(b), Relaxed);
+            parts.push(got);
+        }
+        let mut i = 0;
+        while i < parts.len() {
+            if parts[i].is_some() {
+                i += 1;
+                continue;
+            }
+            let j = (i..parts.len())
+                .find(|&j| parts[j].is_some())
+                .unwrap_or(parts.len());
+            let start = blocks[i] * bs;
+            let data = self
+                .inner
+                .get_range(loc, start..(blocks[j - 1] * bs + blen(blocks[j - 1])))
+                .await?;
+            for (k, part) in parts.iter_mut().enumerate().take(j).skip(i) {
+                let off = usize::try_from((blocks[k] - blocks[i]) * bs).map_err(gen_err)?;
+                let end = off + usize::try_from(blen(blocks[k])).map_err(gen_err)?;
+                let blk = data.slice(off..end);
+                self.store_block((h.clone(), blocks[k]), (size, mtime), &blk, mask(blocks[k]))
+                    .await?;
+                *part = Some(blk);
+            }
+            i = j;
+        }
+        let mut buf = BytesMut::with_capacity(usize::try_from(r.end - r.start).map_err(gen_err)?);
+        for (b, p) in blocks.iter().zip(parts.into_iter().flatten()) {
+            let s = usize::try_from(r.start.saturating_sub(b * bs)).map_err(gen_err)?;
+            let e = usize::try_from((r.end - b * bs).min(p.len() as u64)).map_err(gen_err)?;
+            buf.extend_from_slice(&p[s..e]);
+        }
+        let body = buf.freeze();
+        let last_modified = DateTime::<Utc>::from_timestamp_micros(mtime).unwrap_or_default();
+        Ok(os::GetResult {
+            payload: os::GetResultPayload::Stream(Box::pin(futures::stream::once(async {
+                Ok(body)
+            }))),
+            meta: os::ObjectMeta {
+                location: loc.clone(),
+                last_modified,
+                size,
+                e_tag: None,
+                version: None,
+            },
+            range: r,
+            attributes: os::Attributes::default(),
+        })
+    }
+}
+#[async_trait]
+impl ObjectStore for NvmeBlockCacheStore {
+    async fn put_opts(&self, l: &P, p: os::PutPayload, o: os::PutOptions) -> OsRes<os::PutResult> {
+        self.inner.put_opts(l, p, o).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        l: &P,
+        o: os::PutMultipartOptions,
+    ) -> OsRes<Box<dyn os::MultipartUpload>> {
+        self.inner.put_multipart_opts(l, o).await
+    }
+    async fn get_opts(&self, l: &P, o: os::GetOptions) -> OsRes<os::GetResult> {
+        let conditional = o.if_match.is_some()
+            || o.if_none_match.is_some()
+            || o.if_modified_since.is_some()
+            || o.if_unmodified_since.is_some()
+            || o.version.is_some();
+        if o.head || conditional || !is_immutable_data_object(l.as_ref()) {
+            self.metrics.l2_bypass.fetch_add(1, Relaxed);
+            return self.inner.get_opts(l, o).await;
+        }
+        self.cached_get(l, o).await
+    }
+    fn delete_stream(&self, l: OsStream<P>) -> OsStream<P> {
+        self.inner.delete_stream(l)
+    }
+    fn list(&self, p: Option<&P>) -> OsStream<os::ObjectMeta> {
+        self.inner.list(p)
+    }
+    async fn list_with_delimiter(&self, p: Option<&P>) -> OsRes<os::ListResult> {
+        self.inner.list_with_delimiter(p).await
+    }
+    async fn copy_opts(&self, a: &P, b: &P, o: os::CopyOptions) -> OsRes<()> {
+        self.inner.copy_opts(a, b, o).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn block_names_reject_traversal_and_foreign_files() {
+        let h = path_hash(&P::from("a/../b.parquet"));
+        assert!(parse_block_name(&format!("{h}-{:016x}.blk", 7)).is_some());
+        for bad in [
+            "../x.blk",
+            "a-b.blk",
+            &format!("{h}-1.blk"),
+            &format!("{h}-0.tmp"),
+        ] {
+            assert!(parse_block_name(bad).is_none(), "{bad}");
+        }
+    }
+    #[test]
+    fn slru_keeps_protected_blocks_through_a_cold_scan() {
+        let mut s = Slru::default();
+        let k = |i: u64| ("h".to_owned(), i);
+        s.admit(k(0), 10, 40, 0b1);
+        s.touch(&k(0), 32, 0b10);
+        assert_eq!(
+            s.ents[&k(0)].seg,
+            0,
+            "disjoint sub-block read is a correlated reference"
+        );
+        s.touch(&k(0), 32, 0b1);
+        assert_eq!(s.ents[&k(0)].seg, 1);
+        for i in 1..20 {
+            s.admit(k(i), 10, 40, 0b1);
+            s.touch(&k(i), 32, 0b10);
+        }
+        assert!(s.ents.contains_key(&k(0)));
+        assert!(s.bytes[0] + s.bytes[1] <= 40);
+    }
+}

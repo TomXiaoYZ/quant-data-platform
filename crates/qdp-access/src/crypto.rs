@@ -245,10 +245,23 @@ pub enum MetaKind {
     DbSchemas(OStr, OStr),
     Tables((OStr, OStr, OStr), Vec<String>, bool),
 }
+/// One signed shard of a table scan: the exact files a replica may read, the PIT column and holdout
+/// cutoff it must clip on, the output projection and the safe predicates applied after the clip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardScan {
+    pub table_fqn: String,
+    pub snapshot_id: Option<i64>,
+    pub tasks: Vec<ScanTask>,
+    pub pit_col: OStr,
+    pub holdout_cutoff_us: Option<i64>,
+    pub out_proj: Vec<usize>,
+    pub safe_predicates: Vec<String>,
+    pub metered: bool,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TicketKind {
     Query(String, QPinMap, Option<i64>, OStr, bool),
-    ScanTask(ScanTask, OStr, Vec<usize>, String, bool),
+    ScanTask(ShardScan),
     Metadata(MetaKind),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

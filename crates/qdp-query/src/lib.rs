@@ -1,6 +1,7 @@
 //! Pure-Rust Apache DataFusion query engine for the QDP Apache Iceberg v2 lakehouse.
 
 pub mod asof;
+pub mod l2cache;
 pub mod provider;
 pub mod udf;
 use crate::provider::load_cached;
@@ -14,6 +15,7 @@ use datafusion::physical_plan::{ExecutionPlan, execute_stream, stream::RecordBat
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::TryStreamExt;
 use iceberg::spec::TableMetadata;
+pub use l2cache::{L2CacheConfig, NvmeBlockCacheStore, is_immutable_data_object};
 pub use provider::{
     CacheConfig, EmbeddedBackend, ExecutionBackend, FieldIdExprAdapterFactory,
     IcebergTableProvider, MetadataCache, MeteredObjectStore, QueryMetrics, QueryMetricsSnapshot,

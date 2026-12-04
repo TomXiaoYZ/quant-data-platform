@@ -111,10 +111,14 @@ macro_rules! define_metrics {
                 let t = self.l1_hits + self.l1_misses;
                 if t == 0 { 0.0 } else { self.l1_hits as f64 / t as f64 }
             }
+            pub fn l2_hit_ratio(&self) -> f64 {
+                let t = self.l2_hits + self.l2_misses;
+                if t == 0 { 0.0 } else { self.l2_hits as f64 / t as f64 }
+            }
         }
     };
 }
-define_metrics!(l1_hits l1_misses manifests_pruned manifests_kept data_files_pruned data_files_kept pruned_bytes kept_bytes object_store_bytes_read object_store_reads);
+define_metrics!(l1_hits l1_misses manifests_pruned manifests_kept data_files_pruned data_files_kept pruned_bytes kept_bytes object_store_bytes_read object_store_reads l2_hits l2_misses l2_hit_bytes l2_miss_bytes l2_evictions l2_corrupt_blocks l2_bypass);
 /// Bounded LRU L1 cache keyed exclusively by immutable object URIs.
 pub struct MetadataCache(CacheConfig, Mutex<LruState>, Arc<QueryMetrics>);
 impl fmt::Debug for MetadataCache {
