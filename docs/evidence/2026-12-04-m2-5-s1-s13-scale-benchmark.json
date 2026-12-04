@@ -1,0 +1,719 @@
+{
+  "schema": "qdp.bench.v1",
+  "profile": "scale",
+  "generated_at": "2026-12-04T15:13:42.275832+00:00",
+  "env": {
+    "os": "macos",
+    "arch": "x86_64",
+    "cpu_model": "Apple M6",
+    "logical_cpus": 12,
+    "mem_total_bytes": 34359738368,
+    "git_sha": "f7416fc9582d9813f751b998765ff64c41d3dd57",
+    "git_dirty": false,
+    "build": "release",
+    "catalog_backend": "sqlite-wal",
+    "object_store": "file://"
+  },
+  "scenarios": [
+    {
+      "id": "S1",
+      "title": "metadata.json & commit p95, 10k commits",
+      "metric": "metadata_json_max_bytes",
+      "value": 95815.0,
+      "op": "<",
+      "threshold": 1048576.0,
+      "unit": "bytes",
+      "duration_ms": 97156,
+      "pass": true,
+      "checks": [
+        {
+          "name": "metadata_json_max_bytes",
+          "value": 95815.0,
+          "op": "<",
+          "threshold": 1048576.0,
+          "unit": "bytes",
+          "pass": true
+        },
+        {
+          "name": "commit_p95_ms",
+          "value": 5.33425,
+          "op": "<",
+          "threshold": 1000.0,
+          "unit": "ms",
+          "pass": true
+        },
+        {
+          "name": "commits",
+          "value": 10000.0,
+          "op": "==",
+          "threshold": 10000.0,
+          "unit": "count",
+          "pass": true
+        }
+      ],
+      "details": {
+        "commit_ms": {
+          "max": 69.74366599999999,
+          "p50": 2.2972919999999997,
+          "p95": 5.33425,
+          "p99": 8.337000000000002
+        },
+        "commits": 10000,
+        "maintain_every": 100,
+        "maintenance_p95_ms": 1135.815375,
+        "maintenance_runs": 100,
+        "metadata_json_final_bytes": 30001,
+        "metadata_log_entries": 32,
+        "snapshots_retained": 33
+      },
+      "error": null
+    },
+    {
+      "id": "S2",
+      "title": "single-symbol day read amplification",
+      "metric": "read_amplification_x",
+      "value": 0.9083982390789028,
+      "op": "<=",
+      "threshold": 3.0,
+      "unit": "x",
+      "duration_ms": 7081,
+      "pass": true,
+      "checks": [
+        {
+          "name": "read_amplification_x",
+          "value": 0.9083982390789028,
+          "op": "<=",
+          "threshold": 3.0,
+          "unit": "x",
+          "pass": true
+        },
+        {
+          "name": "rows_returned",
+          "value": 390.0,
+          "op": "==",
+          "threshold": 390.0,
+          "unit": "rows",
+          "pass": true
+        },
+        {
+          "name": "data_files_kept",
+          "value": 1.0,
+          "op": "==",
+          "threshold": 1.0,
+          "unit": "files",
+          "pass": true
+        }
+      ],
+      "details": {
+        "cold": {
+          "amplification_x": 8.32658238552281,
+          "bytes_read": 196932,
+          "data_files_kept": 1,
+          "data_files_pruned": 83,
+          "kept_bytes": 23651,
+          "l1_hits": 0,
+          "manifests_kept": 1,
+          "manifests_pruned": 119,
+          "reads": 7
+        },
+        "cold_rows": 390,
+        "commits": 120,
+        "data_bytes": 238120416,
+        "data_files": 10080,
+        "sessions": 2520,
+        "symbols": 4,
+        "target_day": "2020-11-02",
+        "warm": {
+          "amplification_x": 0.9083982390789028,
+          "bytes_read": 21460,
+          "data_files_kept": 1,
+          "data_files_pruned": 83,
+          "kept_bytes": 23624,
+          "l1_hits": 3,
+          "manifests_kept": 1,
+          "manifests_pruned": 119,
+          "reads": 4
+        }
+      },
+      "error": null
+    },
+    {
+      "id": "S3",
+      "title": "overwrite + append: no loss, explicit",
+      "metric": "rows_lost",
+      "value": 0.0,
+      "op": "==",
+      "threshold": 0.0,
+      "unit": "rows",
+      "duration_ms": 1647,
+      "pass": true,
+      "checks": [
+        {
+          "name": "rows_lost",
+          "value": 0.0,
+          "op": "==",
+          "threshold": 0.0,
+          "unit": "rows",
+          "pass": true
+        },
+        {
+          "name": "explicit_conflict_ratio",
+          "value": 1.0,
+          "op": ">=",
+          "threshold": 1.0,
+          "unit": "ratio",
+          "pass": true
+        },
+        {
+          "name": "explicit_conflicts",
+          "value": 48.0,
+          "op": ">=",
+          "threshold": 1.0,
+          "unit": "count",
+          "pass": true
+        },
+        {
+          "name": "unexpected_rows",
+          "value": 0.0,
+          "op": "==",
+          "threshold": 0.0,
+          "unit": "rows",
+          "pass": true
+        }
+      ],
+      "details": {
+        "commits_acknowledged": 48,
+        "explicit_conflicts": 48,
+        "non_conflict_errors": [],
+        "rounds": 48,
+        "rounds_both_committed": 0,
+        "rows_expected": 6144,
+        "rows_read": 6144
+      },
+      "error": null
+    },
+    {
+      "id": "S4",
+      "title": "backfill N=1/4/16: no dups, monotonic",
+      "metric": "duplicate_commits",
+      "value": 0.0,
+      "op": "==",
+      "threshold": 0.0,
+      "unit": "commits",
+      "duration_ms": 186894,
+      "pass": true,
+      "checks": [
+        {
+          "name": "duplicate_commits",
+          "value": 0.0,
+          "op": "==",
+          "threshold": 0.0,
+          "unit": "commits",
+          "pass": true
+        },
+        {
+          "name": "partitions_lost",
+          "value": 0.0,
+          "op": "==",
+          "threshold": 0.0,
+          "unit": "partitions",
+          "pass": true
+        },
+        {
+          "name": "min_throughput_step_ratio",
+          "value": 3.7510217116242854,
+          "op": ">",
+          "threshold": 1.0,
+          "unit": "ratio",
+          "pass": true
+        }
+      ],
+      "details": {
+        "partitions": 2520,
+        "runs": [
+          {
+            "dead_letter": 0,
+            "duplicate_commits": 0,
+            "partitions": 2520,
+            "partitions_per_s": 17.77549030416616,
+            "seconds": 141.768241375,
+            "succeeded": 2520,
+            "workers": 1
+          },
+          {
+            "dead_letter": 0,
+            "duplicate_commits": 0,
+            "partitions": 2520,
+            "partitions_per_s": 70.82651825292196,
+            "seconds": 35.579893833,
+            "succeeded": 2520,
+            "workers": 4
+          },
+          {
+            "dead_letter": 0,
+            "duplicate_commits": 0,
+            "partitions": 2520,
+            "partitions_per_s": 265.671807725464,
+            "seconds": 9.485387334,
+            "succeeded": 2520,
+            "workers": 16
+          }
+        ],
+        "scheduler_backend": "sqlite",
+        "work_ms": 50
+      },
+      "error": null
+    },
+    {
+      "id": "S5",
+      "title": "rolling writer, one partition, RSS",
+      "metric": "peak_rss_delta_mib",
+      "value": 550.60546875,
+      "op": "<",
+      "threshold": 512.0,
+      "unit": "MiB",
+      "duration_ms": 17524,
+      "pass": false,
+      "checks": [
+        {
+          "name": "peak_rss_delta_mib",
+          "value": 550.60546875,
+          "op": "<",
+          "threshold": 512.0,
+          "unit": "MiB",
+          "pass": false
+        },
+        {
+          "name": "peak_rss_total_mib",
+          "value": 566.73046875,
+          "op": "<",
+          "threshold": 512.0,
+          "unit": "MiB",
+          "pass": false
+        },
+        {
+          "name": "leftover_staging_files",
+          "value": 0.0,
+          "op": "==",
+          "threshold": 0.0,
+          "unit": "files",
+          "pass": true
+        },
+        {
+          "name": "rows_lost",
+          "value": 0.0,
+          "op": "==",
+          "threshold": 0.0,
+          "unit": "rows",
+          "pass": true
+        },
+        {
+          "name": "partitions_written",
+          "value": 1.0,
+          "op": "==",
+          "threshold": 1.0,
+          "unit": "count",
+          "pass": true
+        }
+      ],
+      "details": {
+        "arrow_input_bytes": 2148865416,
+        "baseline_rss_mib": 16.125,
+        "data_files": 8,
+        "input_mib_per_s": 117.3604499725317,
+        "parquet_bytes": 1026961658,
+        "rows": 29032448,
+        "target_file_size_bytes": 134217728,
+        "write_seconds": 17.461740792
+      },
+      "error": null
+    },
+    {
+      "id": "S6",
+      "title": "1m WAL host loss: sealed rows, RPO",
+      "metric": "sealed_rows_lost",
+      "value": 0.0,
+      "op": "==",
+      "threshold": 0.0,
+      "unit": "rows",
+      "duration_ms": 1318,
+      "pass": true,
+      "checks": [
+        {
+          "name": "sealed_rows_lost",
+          "value": 0.0,
+          "op": "==",
+          "threshold": 0.0,
+          "unit": "rows",
+          "pass": true
+        },
+        {
+          "name": "rpo_seconds",
+          "value": 60.0,
+          "op": "<=",
+          "threshold": 60.0,
+          "unit": "s",
+          "pass": true
+        },
+        {
+          "name": "duplicate_rows",
+          "value": 0.0,
+          "op": "==",
+          "threshold": 0.0,
+          "unit": "rows",
+          "pass": true
+        }
+      ],
+      "details": {
+        "lake_folds_before_crash": 95,
+        "minutes_written": 1440,
+        "rows_read": 1439,
+        "sealed_rows": 1439,
+        "unfolded_tail_minutes": 15,
+        "wal_segments": 1439
+      },
+      "error": null
+    },
+    {
+      "id": "S7",
+      "title": "Flight SQL DoGet throughput",
+      "metric": "rows_per_second",
+      "value": 129864408.20601068,
+      "op": ">=",
+      "threshold": 10000000.0,
+      "unit": "rows/s",
+      "duration_ms": 400,
+      "pass": true,
+      "checks": [
+        {
+          "name": "rows_per_second",
+          "value": 129864408.20601068,
+          "op": ">=",
+          "threshold": 10000000.0,
+          "unit": "rows/s",
+          "pass": true
+        },
+        {
+          "name": "rows_received",
+          "value": 50069504.0,
+          "op": "==",
+          "threshold": 50069504.0,
+          "unit": "rows",
+          "pass": true
+        },
+        {
+          "name": "id_checksum_mismatch",
+          "value": 0.0,
+          "op": "==",
+          "threshold": 0.0,
+          "unit": "flag",
+          "pass": true
+        }
+      ],
+      "details": {
+        "batches": 382,
+        "floor_note": "10M rows/s is the release threshold; debug builds use a 1M rows/s floor",
+        "rows_per_batch": 131072,
+        "seconds": 0.385552167
+      },
+      "error": null
+    },
+    {
+      "id": "S8",
+      "title": "freshness staleness MTTD (cycles)",
+      "metric": "mttd_max_cycles",
+      "value": 1.0,
+      "op": "<=",
+      "threshold": 2.0,
+      "unit": "cycles",
+      "duration_ms": 1027,
+      "pass": true,
+      "checks": [
+        {
+          "name": "mttd_max_cycles",
+          "value": 1.0,
+          "op": "<=",
+          "threshold": 2.0,
+          "unit": "cycles",
+          "pass": true
+        },
+        {
+          "name": "detection_ratio",
+          "value": 1.0,
+          "op": ">=",
+          "threshold": 1.0,
+          "unit": "ratio",
+          "pass": true
+        },
+        {
+          "name": "false_positives",
+          "value": 0.0,
+          "op": "==",
+          "threshold": 0.0,
+          "unit": "alerts",
+          "pass": true
+        }
+      ],
+      "details": {
+        "cycle_s": 1800,
+        "evaluations": 289,
+        "mttd_mean_cycles": 0.5052083333333334,
+        "sla_s": 3600,
+        "trials": 96
+      },
+      "error": null
+    },
+    {
+      "id": "S9",
+      "title": "ReadReceiptV2 ledger coverage",
+      "metric": "ledger_coverage_ratio",
+      "value": 1.0,
+      "op": ">=",
+      "threshold": 1.0,
+      "unit": "ratio",
+      "duration_ms": 489,
+      "pass": true,
+      "checks": [
+        {
+          "name": "ledger_coverage_ratio",
+          "value": 1.0,
+          "op": ">=",
+          "threshold": 1.0,
+          "unit": "ratio",
+          "pass": true
+        },
+        {
+          "name": "orphan_ledger_entries",
+          "value": 0.0,
+          "op": "==",
+          "threshold": 0.0,
+          "unit": "entries",
+          "pass": true
+        }
+      ],
+      "details": {
+        "covered": 400,
+        "families": 4,
+        "reads": 400,
+        "via_flight_sql": 133,
+        "via_plan_query": 134,
+        "via_scan_tasks": 133
+      },
+      "error": null
+    },
+    {
+      "id": "S10",
+      "title": "Tier-1 all roles: cold start & RSS",
+      "metric": "cold_start_to_first_query_ms",
+      "value": 11.168667,
+      "op": "<",
+      "threshold": 3000.0,
+      "unit": "ms",
+      "duration_ms": 182,
+      "pass": true,
+      "checks": [
+        {
+          "name": "cold_start_to_first_query_ms",
+          "value": 11.168667,
+          "op": "<",
+          "threshold": 3000.0,
+          "unit": "ms",
+          "pass": true
+        },
+        {
+          "name": "resident_rss_mib",
+          "value": 46.52734375,
+          "op": "<",
+          "threshold": 1536.0,
+          "unit": "MiB",
+          "pass": true
+        },
+        {
+          "name": "first_query_rows",
+          "value": 390.0,
+          "op": "==",
+          "threshold": 390.0,
+          "unit": "rows",
+          "pass": true
+        }
+      ],
+      "details": {
+        "catalog_backend": "sqlite-wal",
+        "object_store": "file://",
+        "ready_ms": 3.159542,
+        "readyz_status": "ready",
+        "roles": [
+          "serve",
+          "query",
+          "ingest",
+          "etl",
+          "maintainer"
+        ],
+        "rss_before_start_mib": 22.07421875,
+        "runtime_start_ms": 1.604583
+      },
+      "error": null
+    },
+    {
+      "id": "S11",
+      "title": "tampered / forged tickets rejected",
+      "metric": "rejection_ratio",
+      "value": 1.0,
+      "op": ">=",
+      "threshold": 1.0,
+      "unit": "ratio",
+      "duration_ms": 103,
+      "pass": true,
+      "checks": [
+        {
+          "name": "rejection_ratio",
+          "value": 1.0,
+          "op": ">=",
+          "threshold": 1.0,
+          "unit": "ratio",
+          "pass": true
+        },
+        {
+          "name": "accepted_forgeries",
+          "value": 0.0,
+          "op": "==",
+          "threshold": 0.0,
+          "unit": "tickets",
+          "pass": true
+        },
+        {
+          "name": "valid_controls_accepted",
+          "value": 48.0,
+          "op": "==",
+          "threshold": 48.0,
+          "unit": "tickets",
+          "pass": true
+        }
+      ],
+      "details": {
+        "attacks": 1776,
+        "by_kind": {
+          "envelope_byte_flip": 768,
+          "expired": 48,
+          "foreign_key_forgery": 48,
+          "mac_replaced": 48,
+          "payload_bit_flip": 768,
+          "principal_replay": 48,
+          "wire_tampered": 48
+        },
+        "rejected": 1776
+      },
+      "error": null
+    },
+    {
+      "id": "S12",
+      "title": "REST loadTable 403, zero vended creds",
+      "metric": "forbidden_ratio",
+      "value": 1.0,
+      "op": ">=",
+      "threshold": 1.0,
+      "unit": "ratio",
+      "duration_ms": 150,
+      "pass": true,
+      "checks": [
+        {
+          "name": "forbidden_ratio",
+          "value": 1.0,
+          "op": ">=",
+          "threshold": 1.0,
+          "unit": "ratio",
+          "pass": true
+        },
+        {
+          "name": "vended_credentials",
+          "value": 0.0,
+          "op": "==",
+          "threshold": 0.0,
+          "unit": "responses",
+          "pass": true
+        },
+        {
+          "name": "credentials_granted",
+          "value": 0.0,
+          "op": "==",
+          "threshold": 0.0,
+          "unit": "responses",
+          "pass": true
+        },
+        {
+          "name": "open_table_load_status",
+          "value": 200.0,
+          "op": "==",
+          "threshold": 200.0,
+          "unit": "http",
+          "pass": true
+        }
+      ],
+      "details": {
+        "load_table_requests": 268,
+        "open_table_has_metadata": true,
+        "requests": 402,
+        "status_counts": {
+          "credentials:405": 134,
+          "load+delegation:403": 134,
+          "load:403": 134
+        }
+      },
+      "error": null
+    },
+    {
+      "id": "S13",
+      "title": "72h x 15min stream commits: metadata",
+      "metric": "metadata_json_max_bytes",
+      "value": 204602.0,
+      "op": "<",
+      "threshold": 262144.0,
+      "unit": "bytes",
+      "duration_ms": 4702,
+      "pass": true,
+      "checks": [
+        {
+          "name": "metadata_json_max_bytes",
+          "value": 204602.0,
+          "op": "<",
+          "threshold": 262144.0,
+          "unit": "bytes",
+          "pass": true
+        },
+        {
+          "name": "rows_lost",
+          "value": 0.0,
+          "op": "==",
+          "threshold": 0.0,
+          "unit": "rows",
+          "pass": true
+        },
+        {
+          "name": "rows_read",
+          "value": 4320.0,
+          "op": "==",
+          "threshold": 4320.0,
+          "unit": "rows",
+          "pass": true
+        },
+        {
+          "name": "folds",
+          "value": 288.0,
+          "op": "==",
+          "threshold": 288.0,
+          "unit": "count",
+          "pass": true
+        }
+      ],
+      "details": {
+        "cycles": 288,
+        "metadata_log_entries": 16,
+        "snapshots": 293,
+        "wal_segments_gc": 4260,
+        "wal_segments_left": 60
+      },
+      "error": null
+    }
+  ],
+  "all_passed": false
+}
