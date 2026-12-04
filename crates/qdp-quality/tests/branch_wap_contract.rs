@@ -1,0 +1,548 @@
+//! 双层质量门契约：Typestate 快速门分级、16 Worker 分支 WAP 零污染发布、表级健康监控。
+//! 目录腿跑临时 SQLite，设置 `QDP_TEST_PG_URL` 时再跑 PostgreSQL 16。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::time::Duration;
+
+use arrow::array::{
+    Array, Date32Array, Float64Array, Int64Array, RecordBatch, TimestampMicrosecondArray,
+};
+use arrow::datatypes::SchemaRef;
+use futures::TryStreamExt;
+use qdp_catalog::{AccessClass, CatalogDbConfig, CatalogStore, ObjectStoreResolver, TableOwner};
+use qdp_core::LicenseClass;
+use qdp_lake::iceberg::spec::{NestedField, PrimitiveType, Schema, Transform, Type};
+use qdp_lake::{
+    CommitOp, LakeCommitter, ParquetWriteOptions, SqlLakeCommitter, WriterRole, arrow_schema,
+};
+use qdp_quality::gate::{AdjustedTable, BarTable, HasAvailableTime};
+use qdp_quality::rules::{
+    AdjustmentAfterAnnouncement, AvailableTimeAfterClose, InstrumentCoverage,
+    PreviousSessionContiguous, PriceJumpExplained, TradingCalendarAlignment,
+};
+use qdp_quality::{
+    AuditAssertion, BranchWapCoordinator, ColumnKind, Gate, GateContext, HealthAlert,
+    HealthMonitor, HealthPolicy, QualityError, Table, Thresholds, UnverifiedBatch, WapConfig,
+    WapOutcome, validate_run_id,
+};
+use qdp_query::{QueryEngine, QueryEngineConfig, SnapshotSelector};
+use tempfile::TempDir;
+use uuid::Uuid;
+
+const FQN: &str = "silver.bars";
+const DAY_US: i64 = 86_400_000_000;
+const D0: i32 = 20_000;
+const WORKERS: i32 = 16;
+const PER_WORKER: i64 = 50;
+
+struct Bars;
+impl Table for Bars {
+    const NAME: &'static str = FQN;
+    const PRIMARY_KEY: &'static [&'static str] = &["instrument_id", "trade_date"];
+    const COLUMNS: &'static [(&'static str, ColumnKind)] = &[
+        ("instrument_id", ColumnKind::Int64),
+        ("trade_date", ColumnKind::Date32),
+        ("close", ColumnKind::Float64),
+        ("adj_factor", ColumnKind::Float64),
+        ("available_time", ColumnKind::TimestampUs),
+    ];
+}
+impl BarTable for Bars {}
+impl HasAvailableTime for Bars {}
+impl AdjustedTable for Bars {}
+
+fn close_us(d: i32) -> i64 {
+    i64::from(d) * DAY_US + 21 * 3_600_000_000
+}
+
+fn iceberg_schema() -> Schema {
+    use PrimitiveType::{Date, Double, Long, Timestamptz};
+    let req = |id, n, t| Arc::new(NestedField::required(id, n, Type::Primitive(t)));
+    let opt = |id, n, t| Arc::new(NestedField::optional(id, n, Type::Primitive(t)));
+    Schema::builder()
+        .with_fields([
+            req(1, "instrument_id", Long),
+            req(2, "trade_date", Date),
+            opt(3, "close", Double),
+            opt(4, "adj_factor", Double),
+            opt(5, "available_time", Timestamptz),
+        ])
+        .build()
+        .expect("schema")
+}
+
+/// 一个交易日的 bar 批次：`ids` 证券，收盘价 `close(id)`，复权因子 `factor`。
+fn bars(
+    sch: &SchemaRef,
+    d: i32,
+    ids: &[i64],
+    close: impl Fn(i64) -> f64,
+    factor: f64,
+) -> RecordBatch {
+    let n = ids.len();
+    RecordBatch::try_new(
+        sch.clone(),
+        vec![
+            Arc::new(Int64Array::from(ids.to_vec())),
+            Arc::new(Date32Array::from(vec![d; n])),
+            Arc::new(Float64Array::from(
+                ids.iter().map(|&i| close(i)).collect::<Vec<_>>(),
+            )),
+            Arc::new(Float64Array::from(vec![factor; n])),
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![close_us(d) + 3_600_000_000; n])
+                    .with_timezone("+00:00"),
+            ),
+        ],
+    )
+    .expect("batch")
+}
+
+fn context(days: impl IntoIterator<Item = i32>, ids: &[i64]) -> GateContext {
+    let mut ctx = GateContext::default();
+    for d in days {
+        ctx.sessions.insert(d, close_us(d));
+        for &i in ids {
+            ctx.expected_adj_factors.insert((i, d), 1.0);
+        }
+    }
+    ctx
+}
+
+fn worker_gate() -> Gate<Bars> {
+    Gate::new()
+        .block(TradingCalendarAlignment)
+        .block(AvailableTimeAfterClose)
+        .block(AdjustmentAfterAnnouncement)
+}
+
+async fn on_every_backend(test: &str, check: impl AsyncFn(&CatalogStore, &TempDir)) {
+    let dir = TempDir::new().expect("tmp");
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("q.db").display());
+    let sq = CatalogStore::connect(&url).await.expect("sqlite");
+    sq.run_migrations().await.expect("sqlite mig");
+    check(&sq, &dir).await;
+    sq.close().await;
+    let Ok(pg_url) = std::env::var("QDP_TEST_PG_URL") else {
+        eprintln!("QDP_TEST_PG_URL unset: PG16 leg of `{test}` skipped");
+        return;
+    };
+    let db = format!("qdp_quality_it_{test}");
+    let (base, _) = pg_url.rsplit_once('/').expect("pg db");
+    let admin = CatalogStore::connect(&pg_url).await.expect("pg admin");
+    let drop_sql = format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)");
+    admin.execute_sql(&drop_sql).await.expect("drop stale");
+    admin
+        .execute_sql(&format!("CREATE DATABASE {db}"))
+        .await
+        .expect("create db");
+    let pool = CatalogDbConfig::new(format!("{base}/{db}"))
+        .max_connections(24)
+        .acquire_timeout(Duration::from_secs(20))
+        .connect()
+        .await
+        .expect("pg pool");
+    let pg = CatalogStore::from_pool(pool);
+    assert_eq!(pg.backend_name(), "postgres");
+    pg.run_migrations().await.expect("pg mig");
+    let pg_dir = TempDir::new().expect("tmp");
+    check(&pg, &pg_dir).await;
+    pg.close().await;
+    admin.execute_sql(&drop_sql).await.expect("drop db");
+    admin.close().await;
+}
+
+async fn bars_table(store: &CatalogStore, dir: &TempDir) -> (SqlLakeCommitter, SchemaRef) {
+    let own = TableOwner {
+        table_fqn: FQN.into(),
+        table_owner: "qdp-worker".into(),
+        access_class: AccessClass::Open,
+        pit_time_col: "available_time".into(),
+        license_class: LicenseClass::SyntheticPublic,
+    };
+    store.register_table_owner(&own).await.expect("owner");
+    let wh = format!("file://{}/wh", dir.path().display());
+    let lake = SqlLakeCommitter::from_pool(store.pool().clone(), "qdp", &wh);
+    let schema = iceberg_schema();
+    let parts = [("trade_date", Transform::Identity)];
+    lake.create_table(
+        WriterRole::Worker,
+        FQN,
+        schema.clone(),
+        &parts,
+        BTreeMap::new(),
+    )
+    .await
+    .expect("create");
+    (lake, arrow_schema(&schema).expect("arrow"))
+}
+
+async fn append_main(lake: &SqlLakeCommitter, batch: &RecordBatch) -> i64 {
+    append(lake, "main", batch).await
+}
+
+async fn append(lake: &SqlLakeCommitter, branch: &str, batch: &RecordBatch) -> i64 {
+    let (_, meta) = lake.load_table(FQN).await.expect("load");
+    let file = qdp_lake::write_data_file(&meta, batch, &ParquetWriteOptions::default())
+        .await
+        .expect("write");
+    let op = CommitOp::FastAppend {
+        branch: branch.into(),
+        added_files: vec![file],
+        properties_patch: BTreeMap::new(),
+    };
+    lake.commit(WriterRole::Worker, FQN, op)
+        .await
+        .expect("append")
+        .snapshot_id
+        .expect("head")
+}
+
+/// `main` 当前头快照与经 DataFusion 读到的行数。
+async fn read_main(lake: &SqlLakeCommitter, engine: &QueryEngine) -> (Option<i64>, i64) {
+    let (loc, meta) = lake.load_table(FQN).await.expect("load");
+    let head = meta.snapshot_for_ref("main").map(|s| s.snapshot_id());
+    let ctx = engine.new_session();
+    let p = engine
+        .iceberg_table_provider(FQN, &loc, &SnapshotSelector::Main)
+        .await
+        .expect("provider");
+    ctx.register_table("t", p).expect("register");
+    let stream = engine
+        .execute_sql(&ctx, "SELECT COUNT(*) FROM t", None)
+        .await
+        .expect("sql");
+    let batches: Vec<RecordBatch> = stream.try_collect().await.expect("collect");
+    let n = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("count")
+        .value(0);
+    (head, n)
+}
+
+/// 16 个 Worker 并发：每个过快速门后 stage 一个交易日分区；`dirty` 时第 16 个 Worker 重写第 15 个分区。
+async fn run_workers(
+    wap: &BranchWapCoordinator,
+    run: &qdp_quality::AuditRun,
+    sch: &SchemaRef,
+    dirty: bool,
+) {
+    let ids: Vec<i64> = (0..PER_WORKER).collect();
+    let mut tasks = Vec::new();
+    for w in 0..WORKERS {
+        let d = D0 + 1 + if dirty && w == WORKERS - 1 { w - 1 } else { w };
+        let (wap, run, batch, ids) = (
+            wap.clone(),
+            run.clone(),
+            bars(sch, d, &ids, |i| 10.0 + i as f64, 1.0),
+            ids.clone(),
+        );
+        tasks.push(tokio::spawn(async move {
+            let ctx = context([d], &ids);
+            let audited = worker_gate()
+                .enforce(UnverifiedBatch::<Bars>::new(batch).expect("boundary"), &ctx)
+                .expect("fast gate passes each single-partition batch");
+            wap.stage(&run, &audited, &ParquetWriteOptions::default())
+                .await
+                .expect("stage")
+        }));
+    }
+    for t in tasks {
+        t.await.expect("join");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn sixteen_workers_branch_wap_blocks_dirty_commit_with_zero_main_pollution() {
+    on_every_backend("wap16", async |store, dir| {
+        let (lake, sch) = bars_table(store, dir).await;
+        let ids: Vec<i64> = (0..PER_WORKER).collect();
+        let base_snap = append_main(&lake, &bars(&sch, D0, &ids, |i| 10.0 + i as f64, 1.0)).await;
+        let engine = QueryEngine::try_new(
+            QueryEngineConfig::with_spill_dir(dir.path().join("spill")),
+            ObjectStoreResolver::new(),
+        )
+        .expect("engine");
+        let cfg = WapConfig { workspace_id: Uuid::nil(), catalog_name: "qdp".into(), role: WriterRole::Worker, table_fqn: FQN.into() };
+        let wap = BranchWapCoordinator::new(lake.clone(), engine.clone(), cfg);
+        let sessions: Vec<_> = (1..=WORKERS)
+            .map(|k| chrono::NaiveDate::from_num_days_from_ce_opt(719_163 + D0 + k).expect("date"))
+            .collect();
+        let assertions = [
+            AuditAssertion::primary_key_unique(Bars::PRIMARY_KEY),
+            AuditAssertion::calendar_coverage("trade_date", &sessions),
+            AuditAssertion::causal_order("trade_date", "available_time"),
+        ];
+
+        // 高频在线读者：记录每次读到的 (main 头, 行数)。
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let (lake, engine, stop) = (lake.clone(), engine.clone(), stop.clone());
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                while !stop.load(SeqCst) {
+                    seen.push(read_main(&lake, &engine).await);
+                    tokio::task::yield_now().await;
+                }
+                seen
+            })
+        };
+
+        // 脏运行：跨分区主键冲突 + 交易日缺失，单批快速门全部放行，终审必须拦截。
+        assert!(matches!(wap.begin("bad run").await, Err(QualityError::InvalidRunId(_))));
+        let run = wap.begin("dirty-1").await.expect("begin");
+        assert_eq!(run.base_main(), Some(base_snap));
+        run_workers(&wap, &run, &sch, true).await;
+        let WapOutcome::Rejected { report } = wap.publish(run.clone(), &assertions).await.expect("publish") else {
+            panic!("dirty run must be rejected");
+        };
+        let failed: BTreeSet<&str> = report.results.iter().filter(|r| r.blocks()).map(|r| r.rule_name.as_str()).collect();
+        assert_eq!(failed, BTreeSet::from(["audit_calendar_coverage", "audit_primary_key_unique"]));
+        let (_, meta) = lake.load_table(FQN).await.expect("load");
+        assert_eq!(meta.snapshot_for_ref("main").map(|s| s.snapshot_id()), Some(base_snap));
+        assert!(meta.snapshot_for_ref(run.branch()).is_none(), "audit branch dropped");
+
+        // 干净运行：终审通过后 < 100 ms 快进发布，新数据原子可见。
+        let run = wap.begin("clean-1").await.expect("begin");
+        run_workers(&wap, &run, &sch, false).await;
+        let WapOutcome::Published { snapshot_id, fast_forward, report } =
+            wap.publish(run.clone(), &assertions).await.expect("publish")
+        else {
+            panic!("clean run must publish");
+        };
+        assert!(report.results.iter().all(|r| r.status == "passed"), "{:?}", report.results);
+        assert!(fast_forward < Duration::from_millis(100), "fast-forward took {fast_forward:?}");
+        assert_eq!(report.snapshot_id, Some(snapshot_id), "zero-copy: main points at the audited head");
+        let total = PER_WORKER * (1 + i64::from(WORKERS));
+        assert_eq!(read_main(&lake, &engine).await, (Some(snapshot_id), total));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        stop.store(true, SeqCst);
+        let seen = reader.await.expect("reader");
+        assert!(seen.len() > 3, "reader ran concurrently ({} reads)", seen.len());
+        for (head, n) in &seen {
+            let ok = (*head == Some(base_snap) && *n == PER_WORKER) || (*head == Some(snapshot_id) && *n == total);
+            assert!(ok, "dirty or torn read: head={head:?} rows={n}");
+        }
+        let gates = store
+            .query_i64("SELECT COUNT(*) FROM lineage_edges WHERE relation = 'quality_gate' AND dst_id = 'qdp.silver.bars'")
+            .await
+            .expect("edges");
+        assert_eq!(gates, 2, "both verdicts recorded as lineage");
+    })
+    .await;
+}
+
+#[test]
+fn typestate_fast_gate_and_domain_rules_classify_blocking_vs_warning() {
+    let sch = arrow_schema(&iceberg_schema()).expect("arrow");
+    let ids: Vec<i64> = (0..10).collect();
+    let d = D0 + 1;
+    let mut ctx = context([D0, d], &ids);
+    ctx.verifiable_instruments = ids.iter().copied().collect();
+    ctx.previous_session_instruments = Some(ids.iter().copied().collect());
+    ctx.previous_close = ids.iter().map(|&i| (i, 10.0)).collect();
+    let gate = worker_gate()
+        .block(InstrumentCoverage)
+        .block(PreviousSessionContiguous)
+        .warn(PriceJumpExplained);
+    let check = |b: RecordBatch, ctx: &GateContext| {
+        gate.enforce(UnverifiedBatch::<Bars>::new(b).expect("boundary"), ctx)
+    };
+
+    // 干净批次全部通过；未解释的 > 60% 跳变只告警放行。
+    let ok = check(
+        bars(&sch, d, &ids, |i| if i == 3 { 17.0 } else { 10.5 }, 1.0),
+        &ctx,
+    )
+    .expect("passes");
+    let warns: Vec<&str> = ok.warnings().map(|r| r.rule_name.as_str()).collect();
+    assert_eq!(warns, ["price_jump_explained"]);
+    assert_eq!(ok.batch().num_rows(), 10);
+    let mut explained = ctx.clone();
+    explained.non_consideration_actions.insert(3);
+    let ok = check(
+        bars(&sch, d, &ids, |i| if i == 3 { 17.0 } else { 10.5 }, 1.0),
+        &explained,
+    )
+    .expect("passes");
+    assert_eq!(ok.warnings().count(), 0, "split explains the jump");
+
+    let blocked = |b: RecordBatch, ctx: &GateContext| match check(b, ctx) {
+        Err(e) => e.failed,
+        Ok(_) => panic!("must block"),
+    };
+    // 主键冲突。
+    let dup = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9];
+    assert_eq!(
+        blocked(bars(&sch, d, &dup, |_| 10.0, 1.0), &ctx),
+        ["primary_key_unique"]
+    );
+    // 交易日历错位（周末/非交易日）：日历对齐、因果序同时失败。
+    let wrong = blocked(bars(&sch, d + 1, &ids, |_| 10.0, 1.0), &ctx);
+    assert!(
+        wrong.contains(&"trading_calendar_alignment".to_owned()),
+        "{wrong:?}"
+    );
+    // 复权偏差：容差 abs 5e-13（小因子下 rel 1e-9 更紧），6e-13 阻断、4e-13 放行。
+    let mut tiny = ctx.clone();
+    tiny.expected_adj_factors
+        .values_mut()
+        .for_each(|f| *f = 1e-6);
+    assert_eq!(
+        blocked(bars(&sch, d, &ids, |_| 10.0, 1e-6 + 6e-13), &tiny),
+        ["adjustment_after_announcement"]
+    );
+    check(bars(&sch, d, &ids, |_| 10.0, 1e-6 + 4e-13), &tiny).expect("within tolerance");
+    // 覆盖率与孤立缺口阈值 max(5, ceil(rows×0.001))。
+    assert_eq!(
+        blocked(bars(&sch, d, &ids[..9], |_| 10.0, 1.0), &ctx),
+        ["instrument_coverage"]
+    );
+    let mut gaps = ctx.clone();
+    gaps.previous_session_instruments = Some(ids[..4].iter().copied().collect());
+    gaps.verifiable_instruments.clear();
+    assert_eq!(
+        blocked(bars(&sch, d, &ids, |_| 10.0, 1.0), &gaps),
+        ["previous_session_contiguous"]
+    );
+    gaps.gap_reasons
+        .insert(4, qdp_quality::GapReason::Dormant(21));
+    check(bars(&sch, d, &ids, |_| 10.0, 1.0), &gaps).expect("5 isolated gaps within threshold");
+
+    // 外部边界：主键空值、列类型不符、非法阈值、非法 run_id。
+    let loose = Arc::new(arrow::datatypes::Schema::new(
+        sch.fields()
+            .iter()
+            .map(|f| f.as_ref().clone().with_nullable(true))
+            .collect::<Vec<_>>(),
+    ));
+    let mut cols = bars(&sch, d, &ids[..2], |_| 10.0, 1.0).columns().to_vec();
+    cols[0] = Arc::new(Int64Array::from(vec![None, Some(1)]));
+    let nulls = RecordBatch::try_new(loose, cols).expect("nullable batch");
+    assert!(matches!(
+        UnverifiedBatch::<Bars>::new(nulls),
+        Err(QualityError::InvalidBatch(_))
+    ));
+    let narrow = bars(&sch, d, &ids, |_| 10.0, 1.0)
+        .project(&[0, 1])
+        .expect("project");
+    assert!(matches!(
+        UnverifiedBatch::<Bars>::new(narrow),
+        Err(QualityError::InvalidBatch(_))
+    ));
+    let bad = Thresholds {
+        adj_abs_tol: f64::NAN,
+        ..Thresholds::default()
+    };
+    assert!(matches!(
+        GateContext::default().with_thresholds(bad),
+        Err(QualityError::InvalidThreshold(_))
+    ));
+    for id in ["", "-x", "a/b", "a b", &"x".repeat(65)] {
+        assert!(validate_run_id(id).is_err(), "{id:?}");
+    }
+    validate_run_id("2026-12-03_run-7").expect("valid");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn freshness_and_volume_anomaly_monitor_fires_within_two_cycles() {
+    on_every_backend("monitor", async |store, dir| {
+        let (lake, sch) = bars_table(store, dir).await;
+        let ids: Vec<i64> = (0..100).collect();
+        for k in 0..5 {
+            append_main(
+                &lake,
+                &bars(&sch, D0 + k, &ids, |i| 10.0 + (i % 2) as f64, 1.0),
+            )
+            .await;
+        }
+        let monitor = HealthMonitor::new(store.clone()).with_lake(lake.clone());
+        let mut policy = HealthPolicy::new(FQN, Duration::from_secs(3_600));
+        policy.drift_columns = vec!["close".into()];
+        let now = chrono::Utc::now().timestamp_micros();
+        assert_eq!(
+            monitor.evaluate(&policy, now).await.expect("healthy"),
+            [],
+            "steady state is quiet"
+        );
+
+        // 未发布的审计分支提交不属于 main 祖先链，不得计入行数基线。
+        append(
+            &lake,
+            "audit/x",
+            &bars(&sch, D0 + 9, &ids[..1], |_| 10.0, 1.0),
+        )
+        .await;
+
+        // 注入故障：行数骤降到 5%，且值域突然放大；随后停更。
+        let snap = append_main(
+            &lake,
+            &bars(&sch, D0 + 5, &ids[..5], |i| 10.0 + 50.0 * i as f64, 1.0),
+        )
+        .await;
+        let cycle = Duration::from_secs(1_800).as_micros() as i64;
+        let (mut drop_at, mut stale_at, mut drift_at) = (None, None, None);
+        for k in 1..=2 {
+            let alerts = monitor
+                .evaluate(&policy, now + k * cycle * 2)
+                .await
+                .expect("evaluate");
+            for a in alerts {
+                match a {
+                    HealthAlert::VolumeAnomaly {
+                        direction: "drop",
+                        snapshot_id,
+                        added_rows,
+                        baseline_rows,
+                        ..
+                    } => {
+                        assert_eq!((snapshot_id, added_rows, baseline_rows), (snap, 5, 100.0));
+                        drop_at.get_or_insert(k);
+                    }
+                    HealthAlert::FreshnessBreach { lag_us, sla_us, .. } => {
+                        assert!(lag_us.expect("lag") > sla_us);
+                        stale_at.get_or_insert(k);
+                    }
+                    HealthAlert::DistributionDrift { column, metric, .. } => {
+                        assert_eq!((column.as_str(), metric), ("close", "range_width"));
+                        drift_at.get_or_insert(k);
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+        assert_eq!(
+            drop_at,
+            Some(1),
+            "VolumeDrop on the first cycle after the fault"
+        );
+        assert!(
+            stale_at.is_some_and(|k| k <= 2),
+            "FreshnessBreach within two cycles"
+        );
+        assert_eq!(drift_at, Some(1));
+        let never = HealthPolicy::new("silver.never_written", Duration::from_secs(60));
+        let alerts = HealthMonitor::new(store.clone())
+            .evaluate(&never, now)
+            .await
+            .expect("evaluate");
+        assert!(matches!(
+            alerts[..],
+            [HealthAlert::FreshnessBreach {
+                last_commit_us: None,
+                ..
+            }]
+        ));
+        let mut bad = policy.clone();
+        bad.volume_drop_ratio = 1.5;
+        assert!(matches!(
+            monitor.evaluate(&bad, now).await,
+            Err(QualityError::InvalidThreshold(_))
+        ));
+    })
+    .await;
+}

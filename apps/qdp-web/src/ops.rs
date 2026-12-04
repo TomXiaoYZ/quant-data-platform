@@ -50,7 +50,7 @@ pub enum OpsError {
     Internal,
 }
 impl OpsError {
-    fn internal(e: impl std::fmt::Display) -> Self {
+    pub(crate) fn internal(e: impl std::fmt::Display) -> Self {
         tracing::error!(error = %e, "qdp-web ops internal error");
         Self::Internal
     }
@@ -85,7 +85,7 @@ pub(crate) struct WebOpsState {
 }
 
 impl WebOpsState {
-    fn auth_opt(&self, hdrs: &HeaderMap) -> Result<Option<String>, OpsError> {
+    pub(crate) fn auth_opt(&self, hdrs: &HeaderMap) -> Result<Option<String>, OpsError> {
         let Some(raw) = hdrs.get(axum::http::header::AUTHORIZATION) else {
             return Ok(None);
         };
@@ -102,7 +102,7 @@ impl WebOpsState {
             .map(Some)
             .map_err(|_| ua())
     }
-    async fn owner_map(&self) -> Result<HashMap<String, TableOwner>, OpsError> {
+    pub(crate) async fn owner_map(&self) -> Result<HashMap<String, TableOwner>, OpsError> {
         let rows: Vec<(String, String, String, String, String)> = sql_all!(
             &self.store,
             "SELECT table_fqn, table_owner, access_class, pit_time_col, license_class FROM catalog_table_owners"
@@ -162,7 +162,7 @@ impl WebOpsState {
                 .and_then(|(ns, t)| self.owner_of(m, &ns, &t))
         })
     }
-    fn is_visible(owner: Option<&TableOwner>, auth: bool) -> bool {
+    pub(crate) fn is_visible(owner: Option<&TableOwner>, auth: bool) -> bool {
         let c = owner.map(|o| o.access_class);
         matches!(c, Some(AccessClass::Open | AccessClass::Metered))
             || (auth && c == Some(AccessClass::Protected))
@@ -175,7 +175,7 @@ impl WebOpsState {
     ) -> bool {
         table_fqn.is_some_and(|f| !Self::is_visible(self.owner_fqn(owners, f), auth))
     }
-    fn norm_fqn(&self, raw: &str) -> String {
+    pub(crate) fn norm_fqn(&self, raw: &str) -> String {
         let pfx = format!("{}.", self.catalog_name);
         if raw.starts_with(&pfx) {
             raw.to_owned()

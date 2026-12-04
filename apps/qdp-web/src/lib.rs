@@ -2,6 +2,7 @@
 //! `qdp-api::RouteExtension` (`/ext/web-ops`) for Lakehouse Operations & Pipelines observability.
 
 mod ops;
+mod quality;
 
 use async_trait::async_trait;
 use axum::Router;
@@ -95,6 +96,8 @@ impl RouteExtension for WebOpsExtension {
             .route("/lakehouse/table-detail", get(ops::lakehouse_table_detail))
             .route("/pipelines/overview", get(ops::pipelines_overview))
             .route("/pipelines/partitions", get(ops::pipelines_partitions))
+            .route("/lineage/graph", get(quality::lineage_graph))
+            .route("/quality/health", get(quality::quality_health))
             .with_state(self.state.clone())
     }
     async fn health_check(&self) -> ExtensionHealth {
