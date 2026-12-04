@@ -1,14 +1,14 @@
 {
   "schema": "qdp.bench.v1",
   "profile": "scale",
-  "generated_at": "2026-12-04T15:13:42.275832+00:00",
+  "generated_at": "2026-12-04T16:59:11.635410+00:00",
   "env": {
     "os": "macos",
     "arch": "x86_64",
     "cpu_model": "Apple M6",
     "logical_cpus": 12,
     "mem_total_bytes": 34359738368,
-    "git_sha": "f7416fc9582d9813f751b998765ff64c41d3dd57",
+    "git_sha": "63eea213c4b83b481f60ce4bb5ccfe81918a88b8",
     "git_dirty": false,
     "build": "release",
     "catalog_backend": "sqlite-wal",
@@ -19,16 +19,16 @@
       "id": "S1",
       "title": "metadata.json & commit p95, 10k commits",
       "metric": "metadata_json_max_bytes",
-      "value": 95815.0,
+      "value": 95826.0,
       "op": "<",
       "threshold": 1048576.0,
       "unit": "bytes",
-      "duration_ms": 97156,
+      "duration_ms": 73357,
       "pass": true,
       "checks": [
         {
           "name": "metadata_json_max_bytes",
-          "value": 95815.0,
+          "value": 95826.0,
           "op": "<",
           "threshold": 1048576.0,
           "unit": "bytes",
@@ -36,7 +36,7 @@
         },
         {
           "name": "commit_p95_ms",
-          "value": 5.33425,
+          "value": 2.403625,
           "op": "<",
           "threshold": 1000.0,
           "unit": "ms",
@@ -53,16 +53,16 @@
       ],
       "details": {
         "commit_ms": {
-          "max": 69.74366599999999,
-          "p50": 2.2972919999999997,
-          "p95": 5.33425,
-          "p99": 8.337000000000002
+          "max": 15.537375,
+          "p50": 1.823208,
+          "p95": 2.403625,
+          "p99": 2.635
         },
         "commits": 10000,
         "maintain_every": 100,
-        "maintenance_p95_ms": 1135.815375,
+        "maintenance_p95_ms": 822.880083,
         "maintenance_runs": 100,
-        "metadata_json_final_bytes": 30001,
+        "metadata_json_final_bytes": 30017,
         "metadata_log_entries": 32,
         "snapshots_retained": 33
       },
@@ -71,24 +71,56 @@
     {
       "id": "S2",
       "title": "single-symbol day read amplification",
-      "metric": "read_amplification_x",
-      "value": 0.9083982390789028,
+      "metric": "read_amplification_cold_x",
+      "value": 1.221295089684722,
       "op": "<=",
       "threshold": 3.0,
       "unit": "x",
-      "duration_ms": 7081,
+      "duration_ms": 6637,
       "pass": true,
       "checks": [
         {
-          "name": "read_amplification_x",
-          "value": 0.9083982390789028,
+          "name": "read_amplification_cold_x",
+          "value": 1.221295089684722,
           "op": "<=",
           "threshold": 3.0,
           "unit": "x",
           "pass": true
         },
         {
-          "name": "rows_returned",
+          "name": "manifests_kept_cold",
+          "value": 1.0,
+          "op": "==",
+          "threshold": 1.0,
+          "unit": "manifests",
+          "pass": true
+        },
+        {
+          "name": "manifests_kept_warm",
+          "value": 1.0,
+          "op": "==",
+          "threshold": 1.0,
+          "unit": "manifests",
+          "pass": true
+        },
+        {
+          "name": "data_files_kept_cold",
+          "value": 1.0,
+          "op": "==",
+          "threshold": 1.0,
+          "unit": "files",
+          "pass": true
+        },
+        {
+          "name": "data_files_kept_warm",
+          "value": 1.0,
+          "op": "==",
+          "threshold": 1.0,
+          "unit": "files",
+          "pass": true
+        },
+        {
+          "name": "rows_returned_cold",
           "value": 390.0,
           "op": "==",
           "threshold": 390.0,
@@ -96,43 +128,50 @@
           "pass": true
         },
         {
-          "name": "data_files_kept",
-          "value": 1.0,
+          "name": "rows_returned_warm",
+          "value": 390.0,
           "op": "==",
-          "threshold": 1.0,
-          "unit": "files",
+          "threshold": 390.0,
+          "unit": "rows",
           "pass": true
         }
       ],
       "details": {
         "cold": {
-          "amplification_x": 8.32658238552281,
-          "bytes_read": 196932,
+          "amplification_x": 1.221295089684722,
+          "bytes_read": 179004,
           "data_files_kept": 1,
-          "data_files_pruned": 83,
-          "kept_bytes": 23651,
+          "data_files_pruned": 20,
+          "kept_bytes": 146569,
           "l1_hits": 0,
           "manifests_kept": 1,
           "manifests_pruned": 119,
-          "reads": 7
+          "reads": 9
         },
-        "cold_rows": 390,
         "commits": 120,
-        "data_bytes": 238120416,
-        "data_files": 10080,
+        "data_bytes": 368817445,
+        "data_files": 2520,
+        "expired_snapshots": 112,
+        "metadata_json_bytes": 8436,
+        "retained_snapshots": 8,
+        "rows_per_file": 6240,
         "sessions": 2520,
-        "symbols": 4,
+        "sort_columns": [
+          "symbol",
+          "event_time"
+        ],
+        "symbols": 16,
         "target_day": "2020-11-02",
         "warm": {
-          "amplification_x": 0.9083982390789028,
-          "bytes_read": 21460,
+          "amplification_x": 0.8632180065361706,
+          "bytes_read": 126521,
           "data_files_kept": 1,
-          "data_files_pruned": 83,
-          "kept_bytes": 23624,
-          "l1_hits": 3,
+          "data_files_pruned": 20,
+          "kept_bytes": 146569,
+          "l1_hits": 4,
           "manifests_kept": 1,
           "manifests_pruned": 119,
-          "reads": 4
+          "reads": 3
         }
       },
       "error": null
@@ -145,7 +184,7 @@
       "op": "==",
       "threshold": 0.0,
       "unit": "rows",
-      "duration_ms": 1647,
+      "duration_ms": 1348,
       "pass": true,
       "checks": [
         {
@@ -200,7 +239,7 @@
       "op": "==",
       "threshold": 0.0,
       "unit": "commits",
-      "duration_ms": 186894,
+      "duration_ms": 187867,
       "pass": true,
       "checks": [
         {
@@ -221,7 +260,7 @@
         },
         {
           "name": "min_throughput_step_ratio",
-          "value": 3.7510217116242854,
+          "value": 3.562889156241065,
           "op": ">",
           "threshold": 1.0,
           "unit": "ratio",
@@ -235,8 +274,9 @@
             "dead_letter": 0,
             "duplicate_commits": 0,
             "partitions": 2520,
-            "partitions_per_s": 17.77549030416616,
-            "seconds": 141.768241375,
+            "partitions_per_min": 1063.36780809686,
+            "partitions_per_s": 17.722796801614333,
+            "seconds": 142.189747375,
             "succeeded": 2520,
             "workers": 1
           },
@@ -244,8 +284,9 @@
             "dead_letter": 0,
             "duplicate_commits": 0,
             "partitions": 2520,
-            "partitions_per_s": 70.82651825292196,
-            "seconds": 35.579893833,
+            "partitions_per_min": 4246.520921685806,
+            "partitions_per_s": 70.77534869476342,
+            "seconds": 35.605617584,
             "succeeded": 2520,
             "workers": 4
           },
@@ -253,8 +294,9 @@
             "dead_letter": 0,
             "duplicate_commits": 0,
             "partitions": 2520,
-            "partitions_per_s": 265.671807725464,
-            "seconds": 9.485387334,
+            "partitions_per_min": 15129.88334362517,
+            "partitions_per_s": 252.16472239375284,
+            "seconds": 9.993467667,
             "succeeded": 2520,
             "workers": 16
           }
@@ -268,28 +310,28 @@
       "id": "S5",
       "title": "rolling writer, one partition, RSS",
       "metric": "peak_rss_delta_mib",
-      "value": 550.60546875,
+      "value": 117.01171875,
       "op": "<",
       "threshold": 512.0,
       "unit": "MiB",
-      "duration_ms": 17524,
-      "pass": false,
+      "duration_ms": 13908,
+      "pass": true,
       "checks": [
         {
           "name": "peak_rss_delta_mib",
-          "value": 550.60546875,
+          "value": 117.01171875,
           "op": "<",
           "threshold": 512.0,
           "unit": "MiB",
-          "pass": false
+          "pass": true
         },
         {
           "name": "peak_rss_total_mib",
-          "value": 566.73046875,
+          "value": 132.65625,
           "op": "<",
           "threshold": 512.0,
           "unit": "MiB",
-          "pass": false
+          "pass": true
         },
         {
           "name": "leftover_staging_files",
@@ -318,13 +360,13 @@
       ],
       "details": {
         "arrow_input_bytes": 2148865416,
-        "baseline_rss_mib": 16.125,
-        "data_files": 8,
-        "input_mib_per_s": 117.3604499725317,
-        "parquet_bytes": 1026961658,
+        "baseline_rss_mib": 15.64453125,
+        "data_files": 11,
+        "input_mib_per_s": 148.12157668719848,
+        "parquet_bytes": 1485370624,
         "rows": 29032448,
         "target_file_size_bytes": 134217728,
-        "write_seconds": 17.461740792
+        "write_seconds": 13.835376334
       },
       "error": null
     },
@@ -336,7 +378,7 @@
       "op": "==",
       "threshold": 0.0,
       "unit": "rows",
-      "duration_ms": 1318,
+      "duration_ms": 986,
       "pass": true,
       "checks": [
         {
@@ -378,16 +420,16 @@
       "id": "S7",
       "title": "Flight SQL DoGet throughput",
       "metric": "rows_per_second",
-      "value": 129864408.20601068,
+      "value": 161402393.41779885,
       "op": ">=",
       "threshold": 10000000.0,
       "unit": "rows/s",
-      "duration_ms": 400,
+      "duration_ms": 321,
       "pass": true,
       "checks": [
         {
           "name": "rows_per_second",
-          "value": 129864408.20601068,
+          "value": 161402393.41779885,
           "op": ">=",
           "threshold": 10000000.0,
           "unit": "rows/s",
@@ -414,7 +456,7 @@
         "batches": 382,
         "floor_note": "10M rows/s is the release threshold; debug builds use a 1M rows/s floor",
         "rows_per_batch": 131072,
-        "seconds": 0.385552167
+        "seconds": 0.310215375
       },
       "error": null
     },
@@ -426,7 +468,7 @@
       "op": "<=",
       "threshold": 2.0,
       "unit": "cycles",
-      "duration_ms": 1027,
+      "duration_ms": 710,
       "pass": true,
       "checks": [
         {
@@ -471,7 +513,7 @@
       "op": ">=",
       "threshold": 1.0,
       "unit": "ratio",
-      "duration_ms": 489,
+      "duration_ms": 331,
       "pass": true,
       "checks": [
         {
@@ -505,16 +547,16 @@
       "id": "S10",
       "title": "Tier-1 all roles: cold start & RSS",
       "metric": "cold_start_to_first_query_ms",
-      "value": 11.168667,
+      "value": 10.11425,
       "op": "<",
       "threshold": 3000.0,
       "unit": "ms",
-      "duration_ms": 182,
+      "duration_ms": 116,
       "pass": true,
       "checks": [
         {
           "name": "cold_start_to_first_query_ms",
-          "value": 11.168667,
+          "value": 10.11425,
           "op": "<",
           "threshold": 3000.0,
           "unit": "ms",
@@ -522,7 +564,7 @@
         },
         {
           "name": "resident_rss_mib",
-          "value": 46.52734375,
+          "value": 46.0625,
           "op": "<",
           "threshold": 1536.0,
           "unit": "MiB",
@@ -540,7 +582,7 @@
       "details": {
         "catalog_backend": "sqlite-wal",
         "object_store": "file://",
-        "ready_ms": 3.159542,
+        "ready_ms": 3.023833,
         "readyz_status": "ready",
         "roles": [
           "serve",
@@ -549,8 +591,8 @@
           "etl",
           "maintainer"
         ],
-        "rss_before_start_mib": 22.07421875,
-        "runtime_start_ms": 1.604583
+        "rss_before_start_mib": 21.8515625,
+        "runtime_start_ms": 1.388791
       },
       "error": null
     },
@@ -562,7 +604,7 @@
       "op": ">=",
       "threshold": 1.0,
       "unit": "ratio",
-      "duration_ms": 103,
+      "duration_ms": 89,
       "pass": true,
       "checks": [
         {
@@ -613,7 +655,7 @@
       "op": ">=",
       "threshold": 1.0,
       "unit": "ratio",
-      "duration_ms": 150,
+      "duration_ms": 142,
       "pass": true,
       "checks": [
         {
@@ -665,16 +707,16 @@
       "id": "S13",
       "title": "72h x 15min stream commits: metadata",
       "metric": "metadata_json_max_bytes",
-      "value": 204602.0,
+      "value": 204642.0,
       "op": "<",
       "threshold": 262144.0,
       "unit": "bytes",
-      "duration_ms": 4702,
+      "duration_ms": 4150,
       "pass": true,
       "checks": [
         {
           "name": "metadata_json_max_bytes",
-          "value": 204602.0,
+          "value": 204642.0,
           "op": "<",
           "threshold": 262144.0,
           "unit": "bytes",
@@ -715,5 +757,5 @@
       "error": null
     }
   ],
-  "all_passed": false
+  "all_passed": true
 }
