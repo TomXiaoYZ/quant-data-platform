@@ -115,6 +115,22 @@ fn run_ci(pg_admin: Option<&str>) -> BenchReport {
 }
 
 #[test]
+fn non_finite_measurements_round_trip_as_failed_null_values() {
+    let check = qdp::bench::Check {
+        name: "error".into(),
+        value: f64::INFINITY,
+        op: "<=".into(),
+        threshold: 2.0,
+        unit: String::new(),
+        pass: false,
+    };
+    let text = serde_json::to_string(&check).expect("ser");
+    assert!(text.contains("\"value\":null"), "{text}");
+    let back: qdp::bench::Check = serde_json::from_str(&text).expect("null reads back");
+    assert!(back.value.is_nan() && !back.pass);
+}
+
+#[test]
 fn ci_profile_verifies_all_thirteen_scenarios_end_to_end() {
     let bad = Command::new(env!("CARGO_BIN_EXE_qdp"))
         .args(["bench", "--profile", "bogus"])

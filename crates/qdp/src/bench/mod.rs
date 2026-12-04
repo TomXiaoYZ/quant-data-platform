@@ -99,6 +99,7 @@ impl Profile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Check {
     pub name: String,
+    #[serde(deserialize_with = "measured")]
     pub value: f64,
     pub op: String,
     pub threshold: f64,
@@ -126,6 +127,12 @@ impl Check {
     }
 }
 
+/// JSON has no NaN/Inf, so `serde_json` writes a non-finite measurement (an errored scenario,
+/// an undetected S8 trial) as `null`; read it back as NaN so reports stay round-trippable.
+fn measured<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or(f64::NAN))
+}
+
 /// Raw scenario measurement: the first check is the headline metric.
 pub(crate) struct Outcome {
     pub checks: Vec<Check>,
@@ -137,6 +144,7 @@ pub struct ScenarioResult {
     pub id: String,
     pub title: String,
     pub metric: String,
+    #[serde(deserialize_with = "measured")]
     pub value: f64,
     pub op: String,
     pub threshold: f64,

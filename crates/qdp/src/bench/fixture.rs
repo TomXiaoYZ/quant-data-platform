@@ -67,10 +67,7 @@ impl Db {
                     .map_err(|_| "poisoned")?
                     .push(name.clone());
                 admin_sql(admin_url, &[&format!("CREATE DATABASE {name}")]).await?;
-                let base = admin_url
-                    .rsplit_once('/')
-                    .map_or(admin_url.as_str(), |b| b.0);
-                format!("{base}/{name}")
+                with_database(admin_url, &name)
             }
         };
         let cfg = CatalogDbConfig::new(url.clone()).max_connections(32);
@@ -91,6 +88,15 @@ impl Db {
             let _ = admin_sql(admin_url, &refs).await;
         }
     }
+}
+
+/// Swaps only the database path of a PostgreSQL URL, keeping its query options (TLS etc.).
+fn with_database(url: &str, db: &str) -> String {
+    let (head, query) = url.split_once('?').map_or((url, ""), |(h, q)| (h, q));
+    let auth = head.find("://").map_or(0, |i| i + 3);
+    let base = head[auth..].find('/').map_or(head, |i| &head[..auth + i]);
+    let sep = if query.is_empty() { "" } else { "?" };
+    format!("{base}/{db}{sep}{query}")
 }
 
 /// Raw DDL on a short-lived PostgreSQL admin connection (`CREATE` / `DROP DATABASE`).
@@ -272,4 +278,17 @@ pub(crate) fn i64s(batches: &[RecordBatch], col: usize) -> BenchResult<Vec<i64>>
         out.extend_from_slice(c.ok_or("not Int64")?.values());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn with_database_keeps_query_options() {
+        let f = super::with_database;
+        let tls = "postgres://u@h:5/postgres?sslmode=verify-full&sslrootcert=/etc/ca.pem";
+        let want = "postgres://u@h:5/b?sslmode=verify-full&sslrootcert=/etc/ca.pem";
+        assert_eq!(f(tls, "b"), want);
+        assert_eq!(f("postgres://u@h/postgres", "b"), "postgres://u@h/b");
+        assert_eq!(f("postgres://u@h", "b"), "postgres://u@h/b");
+    }
 }
