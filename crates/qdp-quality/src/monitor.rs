@@ -1,5 +1,6 @@
 //! 表级健康监控：读 `table_commit_events` 判定新鲜度与行数突变，读 `main` 最近两个数据快照新增文件的
-//! Manifest 列统计判定分布漂移。每次 [`HealthMonitor::evaluate`] 即一个评估周期。
+//! Manifest 列统计判定分布漂移。每次 [`HealthMonitor::evaluate`] 即一个评估周期（写 OTel 计数与告警日志）；
+//! 只读查看用 [`HealthMonitor::inspect`]，不触碰进程级计数。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -9,7 +10,7 @@ use iceberg::io::FileIO;
 use iceberg::spec::{Datum, ManifestStatus, Operation, SnapshotRef, TableMetadata};
 use iceberg::spec::{PrimitiveLiteral as L, PrimitiveType::Decimal};
 use qdp_catalog::{CatalogStore, with_backend};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use crate::{QualityError, QualityMetrics};
 
@@ -48,13 +49,19 @@ impl HealthPolicy {
         let ratio = |r: f64| r.is_finite() && r > 1.0;
         let ok = self.freshness_sla_us > 0
             && self.volume_window > 0
-            && (0.0..1.0).contains(&self.volume_drop_ratio)
+            && self.volume_drop_ratio > 0.0
+            && self.volume_drop_ratio < 1.0
             && (0.0..=1.0).contains(&self.null_rate_delta)
             && ratio(self.volume_spike_ratio)
             && ratio(self.drift_range_ratio);
         ok.then_some(())
             .ok_or_else(|| QualityError::InvalidThreshold(format!("{self:?}")))
     }
+}
+
+/// 64 位 `snapshot_id` 以十进制字符串下发，浏览器 `JSON.parse` 不丢低位。
+fn id_str<S: Serializer>(id: &i64, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_str(id)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -70,12 +77,14 @@ pub enum HealthAlert {
     VolumeAnomaly {
         table_fqn: String,
         direction: &'static str,
+        #[serde(serialize_with = "id_str")]
         snapshot_id: i64,
         added_rows: i64,
         baseline_rows: f64,
     },
     DistributionDrift {
         table_fqn: String,
+        #[serde(serialize_with = "id_str")]
         snapshot_id: i64,
         column: String,
         metric: &'static str,
@@ -139,8 +148,30 @@ impl HealthMonitor {
                 .collect()
         })
     }
-    /// 只统计改数据的提交（`replace` 维护不重置新鲜度）；传入表元数据时再限定 `main` 祖先链，审计分支不计。
+    /// 一个评估周期：[`Self::inspect`] 的结果计入进程级 OTel 计数并逐条打告警日志。
+    /// 只读查看（如 Web 接口）请用 `inspect`，否则每次查看都会重复累加同一告警。
     pub async fn evaluate(
+        &self,
+        policy: &HealthPolicy,
+        now_us: i64,
+        meta: Option<&TableMetadata>,
+    ) -> Result<Vec<HealthAlert>, QualityError> {
+        let alerts = self.inspect(policy, now_us, meta).await?;
+        let m = QualityMetrics::global();
+        for a in &alerts {
+            let counter = match a {
+                HealthAlert::FreshnessBreach { .. } => &m.freshness,
+                HealthAlert::VolumeAnomaly { .. } => &m.volume,
+                HealthAlert::DistributionDrift { .. } => &m.drift,
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(target: "qdp.quality", alert = ?a, "table health alert");
+        }
+        Ok(alerts)
+    }
+    /// 纯只读评估，不写计数、不打日志。只统计改数据的提交（`replace` 维护不重置新鲜度）；
+    /// 传入表元数据时再限定 `main` 祖先链，审计分支不计。
+    pub async fn inspect(
         &self,
         policy: &HealthPolicy,
         now_us: i64,
@@ -188,16 +219,6 @@ impl HealthMonitor {
         }
         if let (Some(io), Some(meta)) = (&self.io, meta) {
             alerts.extend(Self::drift(io, meta, policy).await?);
-        }
-        let m = QualityMetrics::global();
-        for a in &alerts {
-            let counter = match a {
-                HealthAlert::FreshnessBreach { .. } => &m.freshness,
-                HealthAlert::VolumeAnomaly { .. } => &m.volume,
-                HealthAlert::DistributionDrift { .. } => &m.drift,
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(target: "qdp.quality", alert = ?a, "table health alert");
         }
         Ok(alerts)
     }
@@ -283,6 +304,21 @@ impl HealthMonitor {
         }
         Ok(out)
     }
+}
+#[test]
+fn snapshot_id_serializes_as_exact_string() {
+    let a = HealthAlert::VolumeAnomaly {
+        table_fqn: "t".into(),
+        direction: "drop",
+        snapshot_id: (1 << 53) + 1,
+        added_rows: 1,
+        baseline_rows: 2.0,
+    };
+    let v = serde_json::to_value(&a).expect("json");
+    assert_eq!(v["snapshot_id"], "9007199254740993");
+    let mut p = HealthPolicy::new("t", Duration::from_secs(1));
+    p.volume_drop_ratio = 0.0;
+    assert!(p.validate().is_err(), "0 silently disables drop detection");
 }
 #[test]
 fn decimal_bounds_are_scaled() {

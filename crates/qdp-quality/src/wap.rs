@@ -2,7 +2,7 @@
 //! 协调器对分支头做 DataFusion SQL 终审；任一阻断失败或查询出错即丢弃分支（fail closed），
 //! 全部通过才以 `FastForwardBranch` 元数据指针零拷贝发布到 `main`。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -85,7 +85,7 @@ impl AuditAssertion {
     }
     /// 交易日覆盖：`sessions` 中每个交易日都至少有一行。
     pub fn calendar_coverage(col: &str, sessions: &[NaiveDate]) -> Self {
-        let days: Vec<String> = sessions
+        let days: BTreeSet<String> = sessions
             .iter()
             .map(|d| format!("DATE '{}'", d.format("%Y-%m-%d")))
             .collect();
@@ -96,7 +96,7 @@ impl AuditAssertion {
             format!(
                 "SELECT {} - COUNT(DISTINCT {c}) FROM audit WHERE {c} IN ({})",
                 days.len(),
-                days.join(", ")
+                Vec::from_iter(days).join(", ")
             )
         };
         Self::custom("audit_calendar_coverage", sql)
@@ -157,6 +157,28 @@ fn blocking_result(rule: &str, status: &str, details: serde_json::Value) -> Rule
         severity,
         details,
     }
+}
+
+/// 首个非空批次的首行首列：DataFusion 可能先吐 0 行批次再吐结果。
+fn first_count(batches: &[RecordBatch]) -> Result<i64, QualityError> {
+    let first = batches
+        .iter()
+        .find(|b| b.num_rows() > 0 && b.num_columns() > 0);
+    let b = first.ok_or_else(|| QualityError::InvalidBatch("empty assertion result".into()))?;
+    let col = arrow::compute::cast(b.column(0), &arrow::datatypes::DataType::Int64)?;
+    match col.as_any().downcast_ref::<Int64Array>() {
+        Some(a) if !a.is_null(0) => Ok(a.value(0)),
+        _ => Err(QualityError::InvalidBatch("assertion returned null".into())),
+    }
+}
+
+#[test]
+fn leading_empty_batch_is_skipped() {
+    let one =
+        RecordBatch::try_from_iter([("n", std::sync::Arc::new(Int64Array::from(vec![3])) as _)]);
+    let one = one.expect("batch");
+    assert_eq!(first_count(&[one.slice(0, 0), one.clone()]).ok(), Some(3));
+    assert!(first_count(&[one.slice(0, 0)]).is_err());
 }
 
 fn error_result(rule: &str, e: &dyn std::fmt::Display) -> RuleResult {
@@ -225,13 +247,7 @@ impl BranchWapCoordinator {
     async fn violations(&self, ctx: &SessionContext, sql: &str) -> Result<i64, QualityError> {
         let stream = self.engine.execute_sql(ctx, sql, None).await?;
         let batches: Vec<RecordBatch> = stream.try_collect().await.map_err(QueryError::from)?;
-        let first = batches.first().filter(|b| b.num_rows() > 0);
-        let b = first.ok_or_else(|| QualityError::InvalidBatch("empty assertion result".into()))?;
-        let col = arrow::compute::cast(b.column(0), &arrow::datatypes::DataType::Int64)?;
-        match col.as_any().downcast_ref::<Int64Array>() {
-            Some(a) if !a.is_null(0) => Ok(a.value(0)),
-            _ => Err(QualityError::InvalidBatch("assertion returned null".into())),
-        }
+        first_count(&batches)
     }
     async fn audit(
         &self,

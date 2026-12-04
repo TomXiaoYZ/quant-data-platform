@@ -17,10 +17,13 @@ use qdp_lake::iceberg::spec::{NestedField, PrimitiveType, Schema, Transform, Typ
 use qdp_lake::{
     CommitOp, LakeCommitter, ParquetWriteOptions, SqlLakeCommitter, WriterRole, arrow_schema,
 };
-use qdp_quality::gate::{AdjustedTable, BarTable, HasAvailableTime, OptionQuoteTable, Rule};
+use qdp_quality::gate::{
+    AdjustedTable, BarTable, CorporateActionTable, HasAvailableTime, OptionQuoteTable, Rule,
+};
 use qdp_quality::rules::{
-    AdjustmentAfterAnnouncement, AvailableTimeAfterClose, InstrumentCoverage, OptionBidAsk,
-    PreviousSessionContiguous, PriceJumpExplained, TradingCalendarAlignment,
+    AdjustmentAfterAnnouncement, AvailableTimeAfterClose, InstrumentCoverage,
+    InvalidActionDatesNoBars, InvalidActionDatesWithBars, OptionBidAsk, PreviousSessionContiguous,
+    PriceJumpExplained, TradingCalendarAlignment,
 };
 use qdp_quality::{
     AuditAssertion, BranchWapCoordinator, ColumnKind, Gate, GateContext, HealthAlert,
@@ -61,6 +64,17 @@ impl Table for Quotes {
         &[("bid", ColumnKind::Float64), ("ask", ColumnKind::Float64)];
 }
 impl OptionQuoteTable for Quotes {}
+
+struct Actions;
+impl Table for Actions {
+    const NAME: &'static str = "silver.corporate_actions";
+    const PRIMARY_KEY: &'static [&'static str] = &["instrument_id", "ex_date"];
+    const COLUMNS: &'static [(&'static str, ColumnKind)] = &[
+        ("instrument_id", ColumnKind::Int64),
+        ("ex_date", ColumnKind::Date32),
+    ];
+}
+impl CorporateActionTable for Actions {}
 
 fn close_us(d: i32) -> i64 {
     i64::from(d) * DAY_US + 21 * 3_600_000_000
@@ -283,7 +297,8 @@ async fn sixteen_workers_branch_wap_blocks_dirty_commit_with_zero_main_pollution
             .collect();
         let assertions = [
             AuditAssertion::primary_key_unique(Bars::PRIMARY_KEY),
-            AuditAssertion::calendar_coverage("trade_date", &sessions),
+            // 重复交易日去重后再与 COUNT(DISTINCT) 比较，否则干净运行也会假失败。
+            AuditAssertion::calendar_coverage("trade_date", &[&sessions[..], &sessions[..3]].concat()),
             AuditAssertion::causal_order("trade_date", "available_time"),
         ];
 
@@ -458,10 +473,16 @@ fn typestate_fast_gate_and_domain_rules_classify_blocking_vs_warning() {
         let v = Rule::<Quotes>::eval(&OptionBidAsk, &q.expect("quotes"), &ctx).into_result();
         v.details["violations"].as_u64()
     };
-    let (n, x) = (f64::NAN, Some(1.0));
+    let (n, x, inf) = (f64::NAN, Some(1.0), Some(f64::INFINITY));
     assert_eq!(
         quotes(vec![Some(n), Some(2.0), None, x], vec![x, x, x, Some(n)]),
         Some(3)
+    );
+    let neg = Some(f64::NEG_INFINITY);
+    assert_eq!(
+        quotes(vec![neg, inf], vec![x, inf]),
+        Some(2),
+        "±inf is not a quote"
     );
     assert_eq!(
         quotes(vec![x, Some(0.5), None], vec![x, x, Some(n)]),
@@ -472,6 +493,7 @@ fn typestate_fast_gate_and_domain_rules_classify_blocking_vs_warning() {
     let days = RecordBatch::try_from_iter([("trade_date", days)]).expect("days");
     let v = Rule::<Bars>::eval(&TradingCalendarAlignment, &days, &ctx).into_result();
     assert_eq!(v.details["violations"].as_u64(), Some(1));
+    nullable_columns_fail_closed_with_null_samples(&ctx);
     let bad = Thresholds {
         adj_abs_tol: f64::NAN,
         ..Thresholds::default()
@@ -623,4 +645,72 @@ async fn freshness_and_volume_anomaly_monitor_fires_within_two_cycles() {
         ));
     })
     .await;
+}
+
+/// 可空列的空槽底层仍存着"合法"值（id 0/1、交易日 D0、收盘后时间）：规则必须看有效位，
+/// 阻断规则判违规并以 JSON `null` 输出样本，告警规则跳过；分区日逼近 `i32::MAX` 不溢出。
+fn nullable_columns_fail_closed_with_null_samples(ctx: &GateContext) {
+    use arrow::buffer::NullBuffer;
+    let mask = |v: &[bool]| Some(NullBuffer::from(v.to_vec()));
+    let ids = |v: Vec<i64>, m: &[bool]| Arc::new(Int64Array::new(v.into(), mask(m))) as _;
+    let days = |v: Vec<i32>, m: &[bool]| Arc::new(Date32Array::new(v.into(), mask(m))) as _;
+    let at = close_us(D0) + 1;
+    let ts = Arc::new(TimestampMicrosecondArray::new(
+        vec![at; 3].into(),
+        mask(&[true, true, false]),
+    ));
+    let b = RecordBatch::try_from_iter([
+        ("instrument_id", ids(vec![1; 3], &[true; 3])),
+        ("trade_date", days(vec![D0; 3], &[true, false, true])),
+        ("available_time", ts as _),
+    ])
+    .expect("batch");
+    let v = Rule::<Bars>::eval(&AvailableTimeAfterClose, &b, ctx).into_result();
+    assert_eq!(v.details["violations"], 2, "{v:?}");
+    assert_eq!(
+        v.details["samples"],
+        serde_json::json!([[1, null, at], [1, D0, null]])
+    );
+
+    let b = RecordBatch::try_from_iter([
+        ("instrument_id", ids(vec![0, 0], &[true, false])),
+        ("trade_date", days(vec![D0, D0], &[true, true])),
+        (
+            "adj_factor",
+            Arc::new(Float64Array::from(vec![1.0, 1.0])) as _,
+        ),
+    ])
+    .expect("batch");
+    let v = Rule::<Bars>::eval(&AdjustmentAfterAnnouncement, &b, ctx).into_result();
+    assert_eq!(v.details["violations"], 1, "{v:?}");
+    assert!(v.details["samples"][0]["instrument_id"].is_null());
+
+    let close = Float64Array::new(vec![17.0, 17.0].into(), mask(&[false, true]));
+    let b = RecordBatch::try_from_iter([
+        ("instrument_id", ids(vec![3, 4], &[true, true])),
+        ("close", Arc::new(close) as _),
+    ])
+    .expect("batch");
+    let v = Rule::<Bars>::eval(&PriceJumpExplained, &b, ctx).into_result();
+    assert_eq!(
+        v.details["samples"],
+        serde_json::json!([{ "instrument_id": 4, "previous_close": 10.0, "close": 17.0 }])
+    );
+
+    // 空证券（底层 7 无 bar）无法确认无 bar → 阻断级；ex_date = i32::MAX 恰在饱和上界内。
+    let mut actx = ctx.clone();
+    actx.partition_date = Some(i32::MAX - 1);
+    actx.instruments_with_bars = BTreeSet::from([1]);
+    let b = RecordBatch::try_from_iter([
+        ("instrument_id", ids(vec![7, 1, 1], &[false, true, true])),
+        ("ex_date", days(vec![0, i32::MAX, -1], &[false, true, true])),
+    ])
+    .expect("batch");
+    let v = Rule::<Actions>::eval(&InvalidActionDatesWithBars, &b, &actx).into_result();
+    assert_eq!(
+        v.details["samples"],
+        serde_json::json!([{ "instrument_id": null, "ex_date": null }, { "instrument_id": 1, "ex_date": -1 }])
+    );
+    let v = Rule::<Actions>::eval(&InvalidActionDatesNoBars, &b, &actx).into_result();
+    assert_eq!(v.details["violations"], 0, "{v:?}");
 }

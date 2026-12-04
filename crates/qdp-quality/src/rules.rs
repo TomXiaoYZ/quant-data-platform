@@ -4,7 +4,8 @@
 use std::collections::{BTreeSet, HashSet};
 
 use arrow::array::{
-    Array, ArrayRef, Date32Array, Float64Array, Int64Array, RecordBatch, TimestampMicrosecondArray,
+    Array, ArrayRef, ArrowPrimitiveType, Date32Array, Float64Array, Int64Array, PrimitiveArray,
+    RecordBatch, TimestampMicrosecondArray,
 };
 use arrow::row::{RowConverter, SortField};
 use arrow::util::display::array_value_to_string;
@@ -27,6 +28,11 @@ macro_rules! need {
             return Verdict::new($rule, false, json!({ "error": concat!("column `", $c, "` missing or mistyped") }));
         };)+
     };
+}
+
+/// 空槽取 `None`（样本里即 JSON `null`），绝不读被有效位遮蔽的底层值。
+fn val<T: ArrowPrimitiveType>(a: &PrimitiveArray<T>, i: usize) -> Option<T::Native> {
+    a.is_valid(i).then(|| a.value(i))
 }
 
 fn report<S: Severity>(rule: &'static str, mut samples: Vec<Value>) -> Verdict<S> {
@@ -143,7 +149,7 @@ impl<T: BarTable> Rule<T> for PreviousSessionContiguous {
     }
 }
 
-/// `available_time` 不得早于该交易日收盘（双时态因果序）。
+/// `available_time` 不得早于该交易日收盘（双时态因果序）；任一列为空判违规。
 pub struct AvailableTimeAfterClose;
 impl<T: BarTable + HasAvailableTime> Rule<T> for AvailableTimeAfterClose {
     type Sev = Blocking;
@@ -152,11 +158,13 @@ impl<T: BarTable + HasAvailableTime> Rule<T> for AvailableTimeAfterClose {
         need!(b, R, ids: Int64Array = "instrument_id", d: Date32Array = "trade_date",
             at: TimestampMicrosecondArray = "available_time");
         let bad = (0..b.num_rows())
-            .filter(|&i| match ctx.sessions.get(&d.value(i)) {
-                Some(close) => at.is_null(i) || at.value(i) < *close,
-                None => true,
-            })
-            .map(|i| json!([ids.value(i), d.value(i), at.value(i)]))
+            .filter(
+                |&i| match (val(d, i).and_then(|d| ctx.sessions.get(&d)), val(at, i)) {
+                    (Some(close), Some(t)) => t < *close,
+                    _ => true,
+                },
+            )
+            .map(|i| json!([val(ids, i), val(d, i), val(at, i)]))
             .collect();
         report(R, bad)
     }
@@ -174,10 +182,8 @@ impl<T: BarTable + AdjustedTable> Rule<T> for AdjustmentAfterAnnouncement {
         let bad = (0..b.num_rows())
             .filter_map(|i| {
                 let actual = (!f.is_null(i)).then(|| f.value(i));
-                let expected = ctx
-                    .expected_adj_factors
-                    .get(&(ids.value(i), d.value(i)))
-                    .copied();
+                let key = val(ids, i).zip(val(d, i));
+                let expected = key.and_then(|k| ctx.expected_adj_factors.get(&k).copied());
                 let ok = match (actual, expected) {
                     (Some(a), Some(e)) if a.is_finite() && e.is_finite() => {
                         (a - e).abs() <= (t.adj_rel_tol * a.abs().max(e.abs())).max(t.adj_abs_tol)
@@ -185,7 +191,7 @@ impl<T: BarTable + AdjustedTable> Rule<T> for AdjustmentAfterAnnouncement {
                     _ => false,
                 };
                 (!ok).then(|| {
-                    json!({ "instrument_id": ids.value(i), "trade_date": d.value(i),
+                    json!({ "instrument_id": val(ids, i), "trade_date": val(d, i),
                     "actual": actual, "expected": expected })
                 })
             })
@@ -194,7 +200,7 @@ impl<T: BarTable + AdjustedTable> Rule<T> for AdjustmentAfterAnnouncement {
     }
 }
 
-/// 期权 `bid <= ask`；任一侧为空跳过，NaN 等无序比较判违规。
+/// 期权 `bid <= ask` 且两侧有限；任一侧为空（单边报价）跳过，NaN/±inf 判违规。
 pub struct OptionBidAsk;
 impl<T: OptionQuoteTable> Rule<T> for OptionBidAsk {
     type Sev = Blocking;
@@ -202,14 +208,18 @@ impl<T: OptionQuoteTable> Rule<T> for OptionBidAsk {
         const R: &str = "option_bid_ask";
         need!(b, R, bid: Float64Array = "bid", ask: Float64Array = "ask");
         let bad = (0..b.num_rows())
-            .filter(|&i| !bid.is_null(i) && !ask.is_null(i) && !bid.value(i).le(&ask.value(i)))
+            .filter(|&i| match (val(bid, i), val(ask, i)) {
+                (Some(b), Some(a)) => !(b.is_finite() && a.is_finite() && b <= a),
+                _ => false,
+            })
             .map(|i| json!({ "row": i, "bid": bid.value(i), "ask": ask.value(i) }))
             .collect();
         report(R, bad)
     }
 }
 
-/// 非法行动日期：早于纪元或超出分区日 730 天；按该证券当日是否有 bar 分级。
+/// 非法行动日期：为空、早于纪元或超出分区日 730 天；按该证券当日是否有 bar 分级，
+/// 证券为空无法确认无 bar，归入阻断级。
 fn invalid_action_dates(
     b: &RecordBatch,
     ctx: &GateContext,
@@ -219,13 +229,14 @@ fn invalid_action_dates(
         .ok_or("column `instrument_id` missing or mistyped")?;
     let ex = col::<Date32Array>(b, "ex_date").ok_or("column `ex_date` missing or mistyped")?;
     let part = ctx.partition_date.ok_or("partition_date not provided")?;
+    let max = part.saturating_add(ACTION_DATE_MAX_AHEAD_DAYS);
     Ok((0..b.num_rows())
         .filter(|&i| {
-            let bad =
-                ex.is_null(i) || ex.value(i) < 0 || ex.value(i) > part + ACTION_DATE_MAX_AHEAD_DAYS;
-            bad && ctx.instruments_with_bars.contains(&ids.value(i)) == with_bars
+            let bad = val(ex, i).is_none_or(|x| x < 0 || x > max);
+            let bars = val(ids, i).is_none_or(|id| ctx.instruments_with_bars.contains(&id));
+            bad && bars == with_bars
         })
-        .map(|i| json!({ "instrument_id": ids.value(i), "ex_date": ex.value(i) }))
+        .map(|i| json!({ "instrument_id": val(ids, i), "ex_date": val(ex, i) }))
         .collect())
 }
 
@@ -267,11 +278,11 @@ impl<T: BarTable> Rule<T> for PriceJumpExplained {
         let limit = ctx.thresholds().price_jump;
         let bad = (0..b.num_rows())
             .filter_map(|i| {
-                let id = ids.value(i);
+                let (id, c) = (val(ids, i)?, val(close, i)?);
                 let prev = *ctx.previous_close.get(&id)?;
-                let jump = (close.value(i) / prev - 1.0).abs();
-                (!close.is_null(i) && prev > 0.0 && jump > limit && !ctx.non_consideration_actions.contains(&id))
-                    .then(|| json!({ "instrument_id": id, "previous_close": prev, "close": close.value(i) }))
+                let jump = (c / prev - 1.0).abs();
+                (prev > 0.0 && jump > limit && !ctx.non_consideration_actions.contains(&id))
+                    .then(|| json!({ "instrument_id": id, "previous_close": prev, "close": c }))
             })
             .collect();
         report(R, bad)

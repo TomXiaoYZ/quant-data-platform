@@ -237,10 +237,9 @@ button, input, select { font-family: var(--font-sans); touch-action: manipulatio
 .lg-node.is-up .lg-box, .lg-node.is-down .lg-box { stroke: var(--accent-border); stroke-width: 1.5; }
 .lg-node.is-focus .lg-box { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 2; }
 .lg-node:focus-visible .lg-box { stroke: var(--accent); stroke-width: 3; }
-.lg-stripe { fill: var(--neutral-bar); }
-.lg-healthy .lg-stripe { fill: var(--ok-bar); } .lg-healthy .lg-icon { color: var(--ok-ink); }
-.lg-degraded .lg-stripe { fill: var(--warn-bar); } .lg-degraded .lg-icon { color: var(--warn-ink); }
-.lg-blocked .lg-stripe { fill: var(--danger-bar); } .lg-blocked .lg-icon { color: var(--danger-ink); }
+.lg-healthy .lg-icon { color: var(--ok-ink); }
+.lg-degraded .lg-icon { color: var(--warn-ink); }
+.lg-blocked .lg-icon { color: var(--danger-ink); }
 .lg-name { font-family: var(--font-mono); font-size: var(--text-2xs); font-weight: 600; fill: var(--text); }
 .lg-meta { font-size: var(--text-2xs); fill: var(--text-muted); font-variant-numeric: tabular-nums; }
 .lg-detail-body { display: flex; flex-direction: column; gap: var(--sp-4); padding: var(--sp-4); }

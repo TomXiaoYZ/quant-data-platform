@@ -29,6 +29,7 @@ export function alertText(a) {
   if (a.kind === "DistributionDrift") return `分布漂移：${a.column} 的${a.metric === "null_rate" ? "空值率" : "取值跨度"}由 ${numFmt.format(a.baseline)} 变为 ${numFmt.format(a.observed)}`;
   return "未识别的健康告警";
 }
+const alertsOf = (n) => [...(n.inspection_error ? ["表元数据读取失败，本周期未评估健康"] : []), ...(n.alerts || []).map(alertText)];
 const gateText = (g) => !g ? "未经 WAP 审计" : g.verdict === "published" ? "已发布" : `已拒绝，${fmtInt(g.failed_rules?.length || 0)} 条断言失败`;
 
 function layout(nodes, edges) {
@@ -127,7 +128,7 @@ export async function renderLineageView(root, isCurrent = () => true, signal) {
     const g = svg("g", { class: `lg-node lg-${n.status}`, transform: `translate(${p.x} ${p.y})`, tabindex: -1, role: "button", "data-id": n.id, "aria-pressed": "false", "aria-label": `${n.id}，${st.label}，访问级别 ${n.access_class}` });
     const icon = svgIcon(st.icon, 12);
     icon.setAttribute("x", "14"); icon.setAttribute("y", "29"); icon.setAttribute("class", "lg-icon");
-    g.append(svg("title", {}, n.id), svg("rect", { class: "lg-box", width: NODE_W, height: NODE_H, rx: 6 }), svg("rect", { class: "lg-stripe", width: 4, height: NODE_H, rx: 2 }),
+    g.append(svg("title", {}, n.id), svg("rect", { class: "lg-box", width: NODE_W, height: NODE_H, rx: 6 }),
       svg("text", { class: "lg-name", x: 14, y: 21, translate: "no" }, clip(shortName(n.id), 27)), icon,
       svg("text", { class: "lg-meta", x: 31, y: 39 }, st.label), svg("text", { class: "lg-meta", x: NODE_W - 10, y: 39, "text-anchor": "end", translate: "no" }, n.access_class));
     g.addEventListener("click", () => setFocus(n.id));
@@ -150,7 +151,7 @@ export async function renderLineageView(root, isCurrent = () => true, signal) {
           ...[["访问级别", n.access_class], ["质量门", gateText(g)], ["审计批次", g?.run_id || "—"], ["发布快进耗时", g?.fast_forward_us != null ? `${fmtInt(g.fast_forward_us)} µs` : "—"]]
             .map(([k, v]) => el("div", { class: "kv-item" }, el("dt", { class: "kv-key cell-sub", text: k }), el("dd", { class: "kv-val tabular", text: v })))),
         g?.failed_rules?.length ? el("div", {}, el("h3", { class: "drawer-section-title", text: "失败断言" }), el("ul", { class: "lg-alerts" }, g.failed_rules.map((r) => el("li", { class: "mono", translate: "no", text: r })))) : null,
-        el("div", {}, el("h3", { class: "drawer-section-title", text: "健康告警" }), n.alerts?.length ? el("ul", { class: "lg-alerts" }, n.alerts.map((a) => el("li", { text: alertText(a) }))) : el("p", { class: "cell-sub", text: "当前评估周期无告警" })),
+        el("div", {}, el("h3", { class: "drawer-section-title", text: "健康告警" }), alertsOf(n).length ? el("ul", { class: "lg-alerts" }, alertsOf(n).map((t) => el("li", { text: t }))) : el("p", { class: "cell-sub", text: "当前评估周期无告警" })),
         el("div", { class: "lineage-grid" }, related("上游来源", anc), related("下游消费", desc))),
     ];
   }
@@ -212,7 +213,7 @@ export async function renderLineageView(root, isCurrent = () => true, signal) {
     return el("tr", { "data-id": n.id, class: n.status === "blocked" ? "row-alert" : n.status === "degraded" ? "row-warn" : null },
       el("td", { class: "cell-fqn" }, linkBtn(n.id, () => { setFocus(n.id, true); canvas.scrollIntoView({ block: "nearest" }); })),
       el("td", {}, badge(st.variant, st.label, st.icon)), el("td", { class: "cell-sub", text: gateText(n.quality_gate) }),
-      el("td", { class: "cell-sub" }, n.alerts?.length ? el("ul", { class: "lg-alerts" }, n.alerts.map((a) => el("li", { text: alertText(a) }))) : "无"));
+      el("td", { class: "cell-sub" }, alertsOf(n).length ? el("ul", { class: "lg-alerts" }, alertsOf(n).map((t) => el("li", { text: t }))) : "无"));
   });
   const healthPanel = el("section", { class: "panel" },
     el("div", { class: "panel-head" }, el("div", { class: "panel-title-group" }, el("h2", { class: "panel-title", text: "质量健康列表" }), el("p", { class: "panel-desc tabular", text: `按严重程度排序，共 ${fmtInt(nodes.length)} 张可见表` }))),
