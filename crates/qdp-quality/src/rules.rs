@@ -97,13 +97,8 @@ impl<T: BarTable> Rule<T> for InstrumentCoverage {
         const R: &str = "instrument_coverage";
         need!(b, R, ids: Int64Array = "instrument_id");
         let present = instruments(ids);
-        report(
-            R,
-            ctx.verifiable_instruments
-                .difference(&present)
-                .map(|x| json!(x))
-                .collect(),
-        )
+        let missing = ctx.verifiable_instruments.difference(&present);
+        report(R, missing.map(|x| json!(x)).collect())
     }
 }
 
@@ -185,7 +180,7 @@ impl<T: BarTable + AdjustedTable> Rule<T> for AdjustmentAfterAnnouncement {
                     .get(&(ids.value(i), d.value(i)))
                     .copied();
                 let ok = match (actual, expected) {
-                    (Some(a), Some(e)) => {
+                    (Some(a), Some(e)) if a.is_finite() && e.is_finite() => {
                         (a - e).abs() <= (t.adj_rel_tol * a.abs().max(e.abs())).max(t.adj_abs_tol)
                     }
                     _ => false,

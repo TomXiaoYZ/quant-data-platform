@@ -56,16 +56,18 @@ impl<S: Severity> Verdict<S> {
         }
     }
     pub fn into_result(self) -> RuleResult {
-        let status = if self.passed {
-            "passed"
-        } else {
-            S::FAILED_STATUS
-        };
+        let Self {
+            rule,
+            passed,
+            details,
+            ..
+        } = self;
+        let status = if passed { "passed" } else { S::FAILED_STATUS };
         RuleResult {
-            rule_name: self.rule.to_owned(),
+            rule_name: rule.to_owned(),
             status: status.to_owned(),
             severity: S::NAME.to_owned(),
-            details: self.details,
+            details,
         }
     }
 }
@@ -281,9 +283,6 @@ impl<T: Table> Default for Gate<T> {
 }
 
 impl<T: Table> Gate<T> {
-    pub fn new() -> Self {
-        Self::default()
-    }
     pub fn block(mut self, rule: impl Rule<T, Sev = Blocking> + 'static) -> Self {
         self.blocking.push(Box::new(rule));
         self
@@ -299,11 +298,8 @@ impl<T: Table> Gate<T> {
         ctx: &GateContext,
     ) -> Result<AuditedBatch<T>, GateFailed> {
         let b = &input.batch;
-        let mut results: Vec<RuleResult> = self
-            .blocking
-            .iter()
-            .map(|r| r.eval(b, ctx).into_result())
-            .collect();
+        let mut results = Vec::with_capacity(self.blocking.len() + self.warning.len());
+        results.extend(self.blocking.iter().map(|r| r.eval(b, ctx).into_result()));
         results.extend(self.warning.iter().map(|r| r.eval(b, ctx).into_result()));
         let failed: Vec<String> = results
             .iter()

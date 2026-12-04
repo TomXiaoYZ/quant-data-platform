@@ -42,16 +42,14 @@ pub fn validate_run_id(run_id: &str) -> Result<(), QualityError> {
 pub struct AuditRun {
     run_id: String,
     branch: String,
-    base_main: Option<i64>,
 }
 
 impl AuditRun {
     pub fn branch(&self) -> &str {
         &self.branch
     }
-    /// 建分支时 `main` 的头快照（空表为 `None`）。
-    pub fn base_main(&self) -> Option<i64> {
-        self.base_main
+    fn sealed(&self) -> String {
+        format!("{}/sealed", self.branch)
     }
 }
 
@@ -140,9 +138,7 @@ pub enum WapOutcome {
         fast_forward: Duration,
         report: WapReport,
     },
-    Rejected {
-        report: WapReport,
-    },
+    Rejected(WapReport),
 }
 
 #[derive(Clone)]
@@ -198,7 +194,6 @@ impl BranchWapCoordinator {
         Ok(AuditRun {
             run_id: run_id.to_owned(),
             branch,
-            base_main,
         })
     }
     /// Worker 入口：只接受 [`AuditedBatch`]，写一次 Parquet 后向审计分支追加；并发 CAS 落败时重试提交。
@@ -230,13 +225,9 @@ impl BranchWapCoordinator {
     async fn violations(&self, ctx: &SessionContext, sql: &str) -> Result<i64, QualityError> {
         let stream = self.engine.execute_sql(ctx, sql, None).await?;
         let batches: Vec<RecordBatch> = stream.try_collect().await.map_err(QueryError::from)?;
-        let col = batches
-            .first()
-            .filter(|b| b.num_rows() > 0)
-            .map(|b| b.column(0).clone());
-        let col =
-            col.ok_or_else(|| QualityError::InvalidBatch("assertion returned no row".into()))?;
-        let col = arrow::compute::cast(&col, &arrow::datatypes::DataType::Int64)?;
+        let first = batches.first().filter(|b| b.num_rows() > 0);
+        let b = first.ok_or_else(|| QualityError::InvalidBatch("empty assertion result".into()))?;
+        let col = arrow::compute::cast(b.column(0), &arrow::datatypes::DataType::Int64)?;
         match col.as_any().downcast_ref::<Int64Array>() {
             Some(a) if !a.is_null(0) => Ok(a.value(0)),
             _ => Err(QualityError::InvalidBatch("assertion returned null".into())),
@@ -252,8 +243,15 @@ impl BranchWapCoordinator {
             .snapshot_for_ref(&run.branch)
             .map(|s| s.snapshot_id())
             .ok_or_else(|| LakeError::RefNotFound(run.branch.clone()))?;
+        // 封存：审计与快进都钉在 `head`，审计期间迟到的 stage 只落在原分支，随分支丢弃。
+        let (branch, snapshot_id) = (run.sealed(), head);
+        self.commit(CommitOp::CreateBranch {
+            branch,
+            snapshot_id,
+        })
+        .await?;
         let ctx = self.engine.new_session();
-        let sel = SnapshotSelector::Branch(run.branch.clone());
+        let sel = SnapshotSelector::SnapshotId(head);
         let provider = self
             .engine
             .iceberg_table_provider(&self.cfg.table_fqn, &loc, &sel)
@@ -272,16 +270,14 @@ impl BranchWapCoordinator {
         }
         Ok((results, head))
     }
-    async fn drop_branch(&self, run: &AuditRun) -> Result<(), QualityError> {
-        match self
-            .commit(CommitOp::DropBranch {
-                branch: run.branch.clone(),
-            })
-            .await
-        {
-            Ok(_) | Err(LakeError::RefNotFound(_)) => Ok(()),
-            Err(e) => Err(e.into()),
+    async fn drop_branches(&self, run: &AuditRun) -> Result<(), QualityError> {
+        for branch in [run.sealed(), run.branch.clone()] {
+            match self.commit(CommitOp::DropBranch { branch }).await {
+                Ok(_) | Err(LakeError::RefNotFound(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
+        Ok(())
     }
     /// 终审 + 发布。阻断失败、断言出错或快进失败都丢弃分支，`main` 不变。
     pub async fn publish(
@@ -298,14 +294,14 @@ impl BranchWapCoordinator {
             let started = Instant::now();
             let ff = CommitOp::FastForwardBranch {
                 target: "main".to_owned(),
-                source: run.branch.clone(),
+                source: run.sealed(),
             };
             match self.commit(ff).await {
                 Ok(c) => published = c.snapshot_id.or(head).map(|s| (s, started.elapsed())),
                 Err(e) => results.push(error_result("fast_forward_publish", &e)),
             }
         }
-        self.drop_branch(&run).await?;
+        self.drop_branches(&run).await?;
         let report = WapReport {
             verdict: published.map_or("rejected", |_| "published"),
             table_fqn: self.cfg.table_fqn.clone(),
@@ -321,10 +317,8 @@ impl BranchWapCoordinator {
         Ok(match published {
             Some((snapshot_id, fast_forward)) => {
                 m.wap_published.fetch_add(1, Ordering::Relaxed);
-                m.last_ff_us.store(
-                    report.fast_forward_us.unwrap_or_default(),
-                    Ordering::Relaxed,
-                );
+                let us = report.fast_forward_us.unwrap_or_default();
+                m.last_ff_us.store(us, Ordering::Relaxed);
                 if fast_forward > FAST_FORWARD_BUDGET {
                     tracing::warn!(target: "qdp.quality", ?fast_forward, "fast-forward exceeded budget");
                 }
@@ -338,15 +332,17 @@ impl BranchWapCoordinator {
                 m.wap_rejected.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(target: "qdp.quality", table = %report.table_fqn, run_id = %report.run_id,
                     "WAP audit rejected; branch dropped");
-                WapOutcome::Rejected { report }
+                WapOutcome::Rejected(report)
             }
         })
     }
     async fn record(&self, report: &WapReport) -> Result<(), QualityError> {
         let table = format!("{}.{}", self.cfg.catalog_name, report.table_fqn);
+        // 每次执行独立身份：复用 run_id 的重试不会撞唯一键而丢报告。
+        let src = format!("{table}@{}#{}", report.branch, Uuid::new_v4());
         let edge = LineageEdge {
             workspace_id: self.cfg.workspace_id,
-            src: LineageNode::new("snapshot", &format!("{table}@{}", report.branch)),
+            src: LineageNode::new("snapshot", &src),
             dst: LineageNode::new("table", &table),
             relation: QUALITY_GATE_RELATION.to_owned(),
             run_id: Some(report.run_id.clone()),

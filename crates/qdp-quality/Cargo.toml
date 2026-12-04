@@ -23,7 +23,7 @@ sqlx.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", features = ["time"] }
 tracing = "0.1"
-uuid.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 qdp-catalog = { path = "../qdp-catalog", features = ["test-utils"] }

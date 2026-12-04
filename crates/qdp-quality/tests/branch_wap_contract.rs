@@ -112,7 +112,7 @@ fn context(days: impl IntoIterator<Item = i32>, ids: &[i64]) -> GateContext {
 }
 
 fn worker_gate() -> Gate<Bars> {
-    Gate::new()
+    Gate::default()
         .block(TradingCalendarAlignment)
         .block(AvailableTimeAfterClose)
         .block(AdjustmentAfterAnnouncement)
@@ -295,16 +295,19 @@ async fn sixteen_workers_branch_wap_blocks_dirty_commit_with_zero_main_pollution
         // 脏运行：跨分区主键冲突 + 交易日缺失，单批快速门全部放行，终审必须拦截。
         assert!(matches!(wap.begin("bad run").await, Err(QualityError::InvalidRunId(_))));
         let run = wap.begin("dirty-1").await.expect("begin");
-        assert_eq!(run.base_main(), Some(base_snap));
+        let fork = lake.load_table(FQN).await.expect("load").1;
+        assert_eq!(fork.snapshot_for_ref(run.branch()).map(|s| s.snapshot_id()), Some(base_snap));
         run_workers(&wap, &run, &sch, true).await;
-        let WapOutcome::Rejected { report } = wap.publish(run.clone(), &assertions).await.expect("publish") else {
+        let WapOutcome::Rejected(report) = wap.publish(run.clone(), &assertions).await.expect("publish") else {
             panic!("dirty run must be rejected");
         };
         let failed: BTreeSet<&str> = report.results.iter().filter(|r| r.blocks()).map(|r| r.rule_name.as_str()).collect();
         assert_eq!(failed, BTreeSet::from(["audit_calendar_coverage", "audit_primary_key_unique"]));
         let (_, meta) = lake.load_table(FQN).await.expect("load");
         assert_eq!(meta.snapshot_for_ref("main").map(|s| s.snapshot_id()), Some(base_snap));
-        assert!(meta.snapshot_for_ref(run.branch()).is_none(), "audit branch dropped");
+        for r in [run.branch().to_owned(), format!("{}/sealed", run.branch())] {
+            assert!(meta.snapshot_for_ref(&r).is_none(), "{r} dropped");
+        }
 
         // 干净运行：终审通过后 < 100 ms 快进发布，新数据原子可见。
         let run = wap.begin("clean-1").await.expect("begin");
@@ -464,8 +467,12 @@ async fn freshness_and_volume_anomaly_monitor_fires_within_two_cycles() {
         let mut policy = HealthPolicy::new(FQN, Duration::from_secs(3_600));
         policy.drift_columns = vec!["close".into()];
         let now = chrono::Utc::now().timestamp_micros();
+        let meta = async || lake.load_table(FQN).await.expect("load").1;
         assert_eq!(
-            monitor.evaluate(&policy, now).await.expect("healthy"),
+            monitor
+                .evaluate(&policy, now, Some(&meta().await))
+                .await
+                .expect("healthy"),
             [],
             "steady state is quiet"
         );
@@ -488,7 +495,7 @@ async fn freshness_and_volume_anomaly_monitor_fires_within_two_cycles() {
         let (mut drop_at, mut stale_at, mut drift_at) = (None, None, None);
         for k in 1..=2 {
             let alerts = monitor
-                .evaluate(&policy, now + k * cycle * 2)
+                .evaluate(&policy, now + k * cycle * 2, Some(&meta().await))
                 .await
                 .expect("evaluate");
             for a in alerts {
@@ -527,7 +534,7 @@ async fn freshness_and_volume_anomaly_monitor_fires_within_two_cycles() {
         assert_eq!(drift_at, Some(1));
         let never = HealthPolicy::new("silver.never_written", Duration::from_secs(60));
         let alerts = HealthMonitor::new(store.clone())
-            .evaluate(&never, now)
+            .evaluate(&never, now, None)
             .await
             .expect("evaluate");
         assert!(matches!(
@@ -540,7 +547,7 @@ async fn freshness_and_volume_anomaly_monitor_fires_within_two_cycles() {
         let mut bad = policy.clone();
         bad.volume_drop_ratio = 1.5;
         assert!(matches!(
-            monitor.evaluate(&bad, now).await,
+            monitor.evaluate(&bad, now, None).await,
             Err(QualityError::InvalidThreshold(_))
         ));
     })

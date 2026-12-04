@@ -1,11 +1,11 @@
 //! 表级健康监控：读 `table_commit_events` 判定新鲜度与行数突变，读 `main` 头/父快照新增文件的
 //! Manifest 列统计判定分布漂移。每次 [`HealthMonitor::evaluate`] 即一个评估周期。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use iceberg::spec::{ManifestStatus, PrimitiveLiteral, TableMetadata};
+use iceberg::spec::{Datum, ManifestStatus, PrimitiveLiteral, SnapshotRef, TableMetadata};
 use qdp_catalog::{CatalogStore, with_backend};
 use qdp_lake::SqlLakeCommitter;
 use serde::Serialize;
@@ -112,7 +112,7 @@ impl HealthMonitor {
     pub fn new(store: CatalogStore) -> Self {
         Self { store, lake: None }
     }
-    /// 接入湖后只统计 `main` 祖先链上的提交（丢弃的审计分支不计入），并启用分布漂移。
+    /// 接入湖后对 `main` 头与父快照新增文件启用分布漂移。
     pub fn with_lake(mut self, lake: SqlLakeCommitter) -> Self {
         self.lake = Some(lake);
         self
@@ -135,27 +135,21 @@ impl HealthMonitor {
                 .collect()
         })
     }
+    /// 传入表元数据时只统计 `main` 祖先链上的提交：丢弃的审计分支不刷新新鲜度与行数基线。
     pub async fn evaluate(
         &self,
         policy: &HealthPolicy,
         now_us: i64,
+        meta: Option<&TableMetadata>,
     ) -> Result<Vec<HealthAlert>, QualityError> {
         policy.validate()?;
         let fqn = policy.table_fqn.clone();
         let mut events = self.events(&fqn).await?;
-        let meta = match &self.lake {
-            Some(lake) => Some(lake.load_table(&fqn).await?.1),
-            None => None,
-        };
-        if let Some(meta) = &meta {
-            let mut main = HashSet::new();
-            let mut cur = meta.snapshot_for_ref("main").cloned();
-            while let Some(s) = cur {
-                main.insert(s.snapshot_id());
-                cur = s
-                    .parent_snapshot_id()
-                    .and_then(|p| meta.snapshot_by_id(p).cloned());
-            }
+        if let Some(meta) = meta {
+            let parent = |s: &&SnapshotRef| meta.snapshot_by_id(s.parent_snapshot_id()?);
+            let main: HashSet<i64> = std::iter::successors(meta.snapshot_for_ref("main"), parent)
+                .map(|s| s.snapshot_id())
+                .collect();
             events.retain(|e| main.contains(&e.snapshot_id));
         }
         let mut alerts = Vec::new();
@@ -191,7 +185,7 @@ impl HealthMonitor {
                 });
             }
         }
-        if let (Some(lake), Some(meta)) = (&self.lake, &meta)
+        if let (Some(lake), Some(meta)) = (&self.lake, meta)
             && !policy.drift_columns.is_empty()
         {
             alerts.extend(self.drift(lake, meta, policy).await?);
@@ -226,17 +220,20 @@ impl HealthMonitor {
                     continue;
                 }
                 let f = e.data_file();
-                for (id, lo) in f.lower_bounds() {
-                    let (Some(lo), Some(hi)) = (
-                        as_f64(lo.literal()),
-                        f.upper_bounds().get(id).and_then(|d| as_f64(d.literal())),
-                    ) else {
-                        continue;
-                    };
+                // 行数与空值数独立于上下界累计：整列全空的文件没有边界，但必须计入空值率。
+                let ids: HashSet<&i32> = f
+                    .null_value_counts()
+                    .keys()
+                    .chain(f.lower_bounds().keys())
+                    .collect();
+                for id in ids {
+                    let num = |m: &HashMap<i32, Datum>| m.get(id).and_then(|d| as_f64(d.literal()));
                     let nulls = f.null_value_counts().get(id).copied().unwrap_or_default();
                     let s = out
                         .entry(*id)
                         .or_insert((0, 0, f64::INFINITY, f64::NEG_INFINITY));
+                    let lo = num(f.lower_bounds()).unwrap_or(f64::INFINITY);
+                    let hi = num(f.upper_bounds()).unwrap_or(f64::NEG_INFINITY);
                     *s = (
                         s.0 + f.record_count(),
                         s.1 + nulls,
@@ -263,10 +260,8 @@ impl HealthMonitor {
         let schema = meta.current_schema();
         let mut out = Vec::new();
         for col in &policy.drift_columns {
-            let Some(id) = schema.field_id_by_name(col) else {
-                continue;
-            };
-            let (Some(c), Some(b)) = (cur.get(&id), base.get(&id)) else {
+            let id = schema.field_id_by_name(col);
+            let Some((c, b)) = id.and_then(|id| Some((cur.get(&id)?, base.get(&id)?))) else {
                 continue;
             };
             let rate = |s: &(u64, u64, f64, f64)| s.1 as f64 / s.0.max(1) as f64;
@@ -285,6 +280,7 @@ impl HealthMonitor {
             }
             let (wc, wb) = (c.3 - c.2, b.3 - b.2);
             if wb > 0.0
+                && wc.is_finite()
                 && (wc / wb > policy.drift_range_ratio || wc / wb < 1.0 / policy.drift_range_ratio)
             {
                 push("range_width", wb, wc);

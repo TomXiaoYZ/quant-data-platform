@@ -5,6 +5,7 @@ use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use chrono::Utc;
+use qdp_catalog::iceberg::spec::TableMetadata;
 use qdp_catalog::with_backend;
 use qdp_quality::{HealthMonitor, HealthPolicy, QUALITY_GATE_RELATION, QualityMetrics};
 use serde::Deserialize;
@@ -55,38 +56,59 @@ async fn table_health(
     vis: &BTreeMap<String, (&'static str, String)>,
     sla: Duration,
 ) -> Result<Vec<Value>, OpsError> {
-    let (raw_fqns, gates): (Vec<(String,)>, Vec<(String, String)>) =
-        with_backend!(&st.store, |p| {
-            let a = sqlx::query_as("SELECT DISTINCT table_fqn FROM table_commit_events")
-                .fetch_all(p)
-                .await
-                .map_err(OpsError::internal)?;
-            let b = sqlx::query_as(
-                "SELECT dst_id, CAST(metadata_json AS TEXT) FROM lineage_edges \
-                 WHERE relation = $1 AND dst_kind = 'table' ORDER BY edge_id",
-            )
-            .bind(QUALITY_GATE_RELATION)
+    type S = String;
+    type Rows = (Vec<(S,)>, Vec<(S, S)>, Vec<(S, S, S)>);
+    let (raw_fqns, gates, locs): Rows = with_backend!(&st.store, |p| {
+        let a = sqlx::query_as("SELECT DISTINCT table_fqn FROM table_commit_events")
             .fetch_all(p)
             .await
             .map_err(OpsError::internal)?;
-            (a, b)
-        });
+        let b = sqlx::query_as(
+            "SELECT dst_id, CAST(metadata_json AS TEXT) FROM lineage_edges \
+             WHERE relation = $1 AND dst_kind = 'table' ORDER BY edge_id",
+        )
+        .bind(QUALITY_GATE_RELATION)
+        .fetch_all(p)
+        .await
+        .map_err(OpsError::internal)?;
+        let c = sqlx::query_as(
+            "SELECT table_namespace, table_name, metadata_location FROM iceberg_tables \
+             WHERE catalog_name = $1 AND metadata_location IS NOT NULL",
+        )
+        .bind(&st.catalog_name)
+        .fetch_all(p)
+        .await
+        .map_err(OpsError::internal)?;
+        (a, b, c)
+    });
     let mut commit_fqn: HashMap<String, String> = HashMap::new();
     for (raw,) in raw_fqns {
         commit_fqn.entry(st.norm_fqn(&raw)).or_insert(raw);
     }
     let mut latest: HashMap<String, Value> = HashMap::new();
-    for (dst, meta) in gates {
-        let report: Value = serde_json::from_str(&meta).unwrap_or(Value::Null);
+    for (dst, m) in gates {
+        let report = serde_json::from_str(&m).unwrap_or(Value::Null);
         latest.insert(st.norm_fqn(&dst), report);
     }
-    let monitor = HealthMonitor::new(st.store.clone());
+    let locs: HashMap<String, String> = locs
+        .into_iter()
+        .map(|(ns, name, loc)| (st.norm_fqn(&format!("{ns}.{name}")), loc))
+        .collect();
+    let (monitor, rd) = (HealthMonitor::new(st.store.clone()), &st.resolver);
     let now_us = Utc::now().timestamp_micros();
     let mut out = Vec::with_capacity(vis.len());
     for (id, (access_class, owner)) in vis {
         let raw = commit_fqn.get(id).cloned().unwrap_or_else(|| id.clone());
+        // 只统计 `main` 祖先链：被丢弃的审计分支提交不得刷新新鲜度或行数基线。
+        let meta: Option<TableMetadata> = match locs.get(id) {
+            Some(loc) => {
+                let bytes = rd.read_bytes(loc).await.map_err(OpsError::internal)?;
+                Some(serde_json::from_slice(&bytes).map_err(OpsError::internal)?)
+            }
+            None => None,
+        };
         let alerts = monitor
-            .evaluate(&HealthPolicy::new(raw, sla), now_us)
+            .evaluate(&HealthPolicy::new(raw, sla), now_us, meta.as_ref())
             .await
             .map_err(OpsError::internal)?;
         let gate = latest.get(id).map(|r| {
