@@ -699,6 +699,35 @@ fn corporate_actions_18_types_and_scd2_match_golden_oracle_within_5e_13() {
     let mut want = [(pb, 2_000_000_000_000), (pa, 1_000_000_000_000)];
     want.sort();
     assert_eq!(factors, want, "p-a history untouched by p-b's split");
+
+    // Rename plus reuse of the outgoing ticker in one snapshot is order independent, and an
+    // old edge never hands the later owner of OLD to a new provider at NEW.
+    let mut swap = Scd2Builder::default();
+    push(&mut swap, "2026-11-30", 0, &[snap("p-a", "OLD", None)], &[]);
+    let edge = [SymbolContinuity {
+        old_symbol: "OLD".into(),
+        new_symbol: "NEW".into(),
+        effective: d("2026-12-01"),
+    }];
+    let day2 = [snap("p-b", "OLD", None), snap("p-c", "NEW", None)];
+    push(&mut swap, "2026-12-01", 0, &day2, &edge);
+    let holder = |b: &Scd2Builder, s: &str| {
+        let v = b.open_versions().find(|v| v.symbol == s);
+        v.map(|v| v.instrument_id)
+    };
+    assert_eq!(
+        (holder(&swap, "OLD"), holder(&swap, "NEW")),
+        (Some(pb), Some(pa))
+    );
+    push(
+        &mut swap,
+        "2026-12-02",
+        0,
+        &[snap("p-d", "NEW", None)],
+        &edge,
+    );
+    let pd = InstrumentId::from_canonical_key("p-d");
+    assert_eq!(holder(&swap, "NEW"), Some(pd), "no stale-edge merge");
 }
 
 fn push(

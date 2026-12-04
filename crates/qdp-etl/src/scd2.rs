@@ -135,11 +135,13 @@ impl Scd2Builder {
     ) -> Result<Vec<InstrumentVersion>, EtlError> {
         let near_day = (day..=day + Duration::days(5)).contains(&ingested_on);
         let present: HashSet<&str> = snapshot.iter().map(|a| a.provider_id.as_str()).collect();
-        let owner: HashMap<String, InstrumentId> = self
+        // Pre-partition ownership: alias resolution must not depend on snapshot order.
+        let held: HashMap<String, InstrumentVersion> = self
             .open
             .values()
-            .map(|v| (v.symbol.clone(), v.instrument_id))
+            .map(|v| (v.symbol.clone(), v.clone()))
             .collect();
+        let owner = |s: &str| held.get(s).map(|v| v.instrument_id);
         let mut touched = HashSet::new();
         let mut closed = Vec::new();
         for a in snapshot {
@@ -149,12 +151,14 @@ impl Scd2Builder {
                     .iter()
                     .filter(|c| c.new_symbol == a.symbol && c.effective <= day)
                     .find_map(|c| {
-                        let old = self.open.get(owner.get(&c.old_symbol)?)?;
-                        (!present.contains(old.provider_id.as_str())).then_some(old.instrument_id)
+                        // Only the holder of `old_symbol` before the edge took effect inherits.
+                        let old = held.get(&c.old_symbol)?;
+                        let vacated = !present.contains(old.provider_id.as_str());
+                        (vacated && old.effective_from < c.effective).then_some(old.instrument_id)
                     })
                     .unwrap_or_else(|| InstrumentId::from_canonical_key(&a.provider_id)),
             };
-            let displaced = owner.get(&a.symbol).copied().filter(|o| *o != id);
+            let displaced = owner(&a.symbol).filter(|o| *o != id);
             if displaced.is_some() && !near_day {
                 continue;
             }
