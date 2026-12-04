@@ -55,19 +55,24 @@ export function fmtBytes(bytes) {
 export function fmtDurationMs(ms) {
   if (ms === null || ms === undefined) return "—";
   const n = Number(ms);
-  if (n < 0) return "已过期";
+  if (n <= 0) return `0${NBSP}ms`;
   if (n < 1000) return `${Math.round(n)}${NBSP}ms`;
   if (n < 60000) return `${(n / 1000).toFixed(1)}${NBSP}s`;
   if (n < 3600000) return `${(n / 60000).toFixed(1)}${NBSP}min`;
   return `${(n / 3600000).toFixed(1)}${NBSP}h`;
 }
 
-export async function apiJson(url) {
-  const resp = await fetch(url, { headers: { Accept: "application/json" } });
+export async function apiJson(url, { signal } = {}) {
+  const resp = await fetch(url, { headers: { Accept: "application/json" }, signal });
   const text = await resp.text();
-  const safe = text.replace(/("(?:current_|parent_|output_)?snapshot_id"\s*:\s*)(-?\d{16,})/g, '$1"$2"');
   let data = null;
-  try { data = safe ? JSON.parse(safe) : null; } catch { data = null; }
+  if (text) {
+    try { data = JSON.parse(text); } catch {
+      if (resp.ok) throw new Error("响应格式无效（非 JSON）");
+    }
+  } else if (resp.ok) {
+    throw new Error("响应格式无效（空响应体）");
+  }
   if (!resp.ok) { const err = new Error(data?.error?.message || `HTTP ${resp.status}`); err.status = resp.status; throw err; }
   return data;
 }
@@ -79,13 +84,17 @@ export const stateBox = (title, copy, actionLabel, onAction) => el(
 
 export const errorBanner = (title, detail, onRetry) => el(
   "div", { class: "alert-banner", role: "alert" },
-  el("div", { class: "alert-banner-content" }, svgIcon("danger", 16), el("div", {}, el("strong", { text: title }), el("div", { class: "cell-sub", text: detail }))),
+  el("div", { class: "alert-banner-content" }, svgIcon("danger", 16), el("div", {},
+    el("strong", { text: title }),
+    el("div", { class: "cell-sub", text: detail ? `数据加载异常，请检查后端状态后重试（详情：${detail}）` : "数据加载异常，请稍后重试。" }),
+  )),
   onRetry ? el("button", { type: "button", class: "btn", text: "重新加载", onclick: onRetry }) : null,
 );
 
-const state = { view: "lakehouse", params: new URLSearchParams(window.location.search), returnFocus: null, drawerOpen: false, drawerSeq: 0, renderSeq: 0 };
+const state = { view: "lakehouse", params: new URLSearchParams(window.location.search), returnFocus: null, returnFocusFqn: null, drawerOpen: false, drawerSeq: 0, renderSeq: 0, viewAbort: null, drawerAbort: null };
 export const getParam = (k, fb = "") => state.params.get(k) ?? fb;
 export const isDrawerCurrent = (seq) => state.drawerOpen && state.drawerSeq === seq;
+export const resetDrawerSignal = () => { state.drawerAbort?.abort(); state.drawerAbort = new AbortController(); return state.drawerAbort.signal; };
 export const announce = (msg) => { const b = document.getElementById("live-announcer"); if (b) b.textContent = msg; };
 
 export function updateParams(patch, { push = false, reload = true } = {}) {
@@ -111,12 +120,13 @@ function applyTheme(mode) {
   document.getElementById("meta-theme-color")?.setAttribute("content", dark ? "#0f141e" : "#f9fafb");
 }
 
-async function refreshReadyz() {
+async function refreshReadyz(signal) {
   const roleList = document.getElementById("role-list");
   const backendBadge = document.getElementById("backend-badge");
   const syncTime = document.getElementById("last-sync");
   try {
-    const data = await (await fetch("/readyz", { headers: { Accept: "application/json" } })).json();
+    const resp = await fetch("/readyz", { headers: { Accept: "application/json" }, signal });
+    const data = await resp.json();
     const backend = data?.database?.backend || "unknown";
     if (backendBadge) backendBadge.textContent = `${backend === "postgres" ? "PostgreSQL" : "SQLite"} (${data?.database?.ok ? "已就绪" : "异常"})`;
     if (roleList) {
@@ -131,6 +141,7 @@ async function refreshReadyz() {
     }
     if (syncTime) syncTime.textContent = `更新于 ${timeFmt.format(new Date())}`;
   } catch (err) {
+    if (err?.name === "AbortError") return;
     if (backendBadge) backendBadge.textContent = "控制面离线";
     roleList?.replaceChildren(badge("danger", `就绪探针失败：${err.message}`, "danger"));
   }
@@ -142,7 +153,10 @@ export function showDrawer(titleText, metaNodes, bodyNode, triggerEl = null, kee
   if (!drawer || !backdrop) return 0;
   if (keepSeq !== null && (!state.drawerOpen || state.drawerSeq !== keepSeq)) return state.drawerSeq;
   if (keepSeq === null) state.drawerSeq += 1;
-  if (!state.drawerOpen) state.returnFocus = triggerEl || document.activeElement;
+  if (!state.drawerOpen) {
+    state.returnFocus = triggerEl || document.activeElement;
+    state.returnFocusFqn = triggerEl?.getAttribute?.("data-table-fqn") || titleText;
+  }
   document.getElementById("drawer-title").textContent = titleText;
   document.getElementById("drawer-meta").replaceChildren(...(metaNodes || []).filter(Boolean));
   document.getElementById("drawer-body").replaceChildren(bodyNode);
@@ -155,6 +169,8 @@ export function showDrawer(titleText, metaNodes, bodyNode, triggerEl = null, kee
 
 export function closeDrawer({ clearParam = true } = {}) {
   if (!state.drawerOpen) return;
+  state.drawerAbort?.abort();
+  state.drawerAbort = null;
   state.drawerSeq += 1;
   const drawer = document.getElementById("detail-drawer");
   const backdrop = document.getElementById("drawer-backdrop");
@@ -162,28 +178,37 @@ export function closeDrawer({ clearParam = true } = {}) {
   state.drawerOpen = false;
   window.setTimeout(() => { if (!state.drawerOpen) { drawer.hidden = true; backdrop.hidden = true; } }, 260);
   if (clearParam && state.params.has("table")) updateParams({ table: null }, { reload: false });
-  if (typeof state.returnFocus?.focus === "function") state.returnFocus.focus();
+  let target = state.returnFocus;
+  if (!target?.isConnected && state.returnFocusFqn) {
+    target = [...document.querySelectorAll("button[data-table-fqn]")].find((b) => b.getAttribute("data-table-fqn") === state.returnFocusFqn) || null;
+  }
+  if (!target?.isConnected) target = document.getElementById("main-content");
+  if (typeof target?.focus === "function") target.focus();
   state.returnFocus = null;
+  state.returnFocusFqn = null;
 }
 
 export async function refreshCurrentView() {
   const btn = document.getElementById("btn-refresh");
   const root = document.getElementById("view-root");
   if (!root) return;
+  state.viewAbort?.abort();
+  const ac = new AbortController();
+  state.viewAbort = ac;
   const seq = ++state.renderSeq;
-  const isCurrent = () => state.renderSeq === seq;
+  const isCurrent = () => state.renderSeq === seq && !ac.signal.aborted;
   if (btn) { btn.disabled = true; btn.classList.add("is-loading"); }
   try {
-    await refreshReadyz();
+    await refreshReadyz(ac.signal);
     if (!isCurrent()) return;
-    if (state.view === "pipelines") await renderPipelinesView(root, isCurrent);
-    else await renderLakehouseView(root, isCurrent);
+    if (state.view === "pipelines") await renderPipelinesView(root, isCurrent, ac.signal);
+    else await renderLakehouseView(root, isCurrent, ac.signal);
     if (!isCurrent()) return;
     const deepTable = getParam("table");
     if (state.view === "lakehouse" && deepTable) await openTableDrawer(deepTable);
     if (isCurrent()) announce(`已刷新 ${state.view === "pipelines" ? "Pipelines" : "Lakehouse Operations"} 视图`);
   } finally {
-    if (btn && isCurrent()) { btn.disabled = false; btn.classList.remove("is-loading"); }
+    if (btn && state.renderSeq === seq) { btn.disabled = false; btn.classList.remove("is-loading"); }
   }
 }
 

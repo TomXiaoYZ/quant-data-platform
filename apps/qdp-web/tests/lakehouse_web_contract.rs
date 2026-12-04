@@ -467,7 +467,7 @@ async fn seed_lakehouse_and_scheduler(
             .expect("cp");
     }
 
-    // Active maintenance lease on visible table + protected table (protected must be hidden!)
+    // Active maintenance lease on visible table + protected table + unowned table (only visible may appear unauth; unowned always fail-closed!)
     sched
         .try_acquire_maintenance_lease(
             &format!("qdp.{LONG_TABLE}"),
@@ -486,6 +486,15 @@ async fn seed_lakehouse_and_scheduler(
         )
         .await
         .expect("maint prot");
+    sched
+        .try_acquire_maintenance_lease(
+            "qdp.unowned.rogue_lease_tbl",
+            "maintainer-03",
+            Duration::from_secs(240),
+            now,
+        )
+        .await
+        .expect("maint unowned");
 
     let eng = QueryEngine::try_new(QueryEngineConfig::with_spill_dir(dir), res.clone())
         .expect("query engine");
@@ -575,6 +584,7 @@ async fn web_shell_and_ops_endpoints_serve_live_lakehouse_and_pipeline_telemetry
             .json()
             .await
             .expect("lh json");
+        assert_eq!(lh["authenticated"], false);
         let tbls = lh["tables"].as_array().expect("tables");
         assert_eq!(tbls.len(), 3, "only open+metered visible unauthenticated");
         assert!(
@@ -588,9 +598,46 @@ async fn web_shell_and_ops_endpoints_serve_live_lakehouse_and_pipeline_telemetry
             .find(|t| t["table_fqn"] == format!("qdp.{LONG_TABLE}"))
             .expect("long table");
         assert_eq!(long_t["snapshot_count"], 4);
+        assert!(
+            long_t["current_snapshot_id"].is_string(),
+            "64-bit snapshot_id serialized as exact string"
+        );
         assert_eq!(long_t["small_file_count"], 4);
         assert_eq!(long_t["needs_compaction"], true);
         assert_eq!(long_t["cas_conflicts"], 2);
+
+        // Table detail endpoint returns exact string 64-bit snapshot_ids and hides protected tables when unauth
+        let td: Value = cli
+            .get(format!(
+                "{base}/ext/web-ops/lakehouse/table-detail?table_fqn=qdp.{LONG_TABLE}"
+            ))
+            .send()
+            .await
+            .expect("td")
+            .json()
+            .await
+            .expect("td json");
+        assert!(td["current_snapshot_id"].is_string());
+        let td_snaps = td["snapshots"].as_array().expect("td snaps");
+        assert_eq!(td_snaps.len(), 4);
+        assert!(td_snaps.iter().all(|s| s["snapshot_id"].is_string()));
+        let prot_td = cli
+            .get(format!(
+                "{base}/ext/web-ops/lakehouse/table-detail?table_fqn=qdp.{PROTECTED_TABLE}"
+            ))
+            .send()
+            .await
+            .expect("prot td");
+        assert_eq!(prot_td.status(), StatusCode::NOT_FOUND);
+        let prot_td_auth = cli
+            .get(format!(
+                "{base}/ext/web-ops/lakehouse/table-detail?table_fqn=qdp.{PROTECTED_TABLE}"
+            ))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .expect("prot td auth");
+        assert_eq!(prot_td_auth.status(), StatusCode::OK);
 
         let stream_t = tbls
             .iter()
@@ -609,9 +656,10 @@ async fn web_shell_and_ops_endpoints_serve_live_lakehouse_and_pipeline_telemetry
             .json()
             .await
             .expect("lh auth json");
+        assert_eq!(lh_auth["authenticated"], true);
         assert_eq!(lh_auth["tables"].as_array().expect("t").len(), 4);
 
-        // 4. Pipelines overview & partition lease matrix + protected table redaction
+        // 4. Pipelines overview & partition lease matrix + strict protected & unowned fail-closed filtering (H1/M1)
         let pipe: Value = cli
             .get(format!("{base}/ext/web-ops/pipelines/overview"))
             .send()
@@ -626,10 +674,46 @@ async fn web_shell_and_ops_endpoints_serve_live_lakehouse_and_pipeline_telemetry
         assert_eq!(pipe["status_counts"]["retry_wait"], 1);
         assert_eq!(pipe["status_counts"]["dead_letter"], 1);
         assert!(pipe["status_counts"]["running"].as_i64().unwrap_or(0) >= 1);
+        let vis_nodes = pipe["nodes"].as_array().expect("vis nodes");
+        assert_eq!(vis_nodes.len(), 2, "protected node must be hidden from anonymous overview");
+        assert!(!vis_nodes.iter().any(|n| n["node_id"] == "holdout_quality_audit"));
+        assert!(vis_nodes.iter().all(|n| !n["upstreams"].as_array().expect("ups").iter().any(|u| u == "holdout_quality_audit")));
+        let vis_edges = pipe["edges"].as_array().expect("vis edges");
+        assert_eq!(vis_edges.len(), 1, "edges touching hidden node must be omitted");
+        assert!(!vis_edges.iter().any(|e| e["upstream_node"] == "holdout_quality_audit" || e["downstream_node"] == "holdout_quality_audit"));
+        let sum_vis_node_parts: i64 = vis_nodes
+            .iter()
+            .map(|n| n["counts"]["total"].as_i64().expect("node total"))
+            .sum();
+        assert_eq!(pipe["status_counts"]["total"].as_i64().expect("tot"), sum_vis_node_parts);
+        assert_eq!(
+            pipe["dags"][0]["runs"][0]["counts"]["total"].as_i64().expect("run tot"),
+            sum_vis_node_parts
+        );
         let pipe_str = pipe.to_string();
         assert!(
-            !pipe_str.contains("secret_holdout_panel"),
-            "protected table must not appear in unauthenticated pipeline overview or maintenance leases"
+            !pipe_str.contains("secret_holdout_panel")
+                && !pipe_str.contains("holdout_quality_audit")
+                && !pipe_str.contains("rogue_lease_tbl"),
+            "protected/unowned tables and hidden nodes must not leak in anonymous pipeline overview"
+        );
+        let pipe_auth: Value = cli
+            .get(format!("{base}/ext/web-ops/pipelines/overview"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .expect("pipe auth")
+            .json()
+            .await
+            .expect("pipe auth json");
+        assert_eq!(pipe_auth["nodes"].as_array().expect("auth nodes").len(), 3);
+        assert_eq!(pipe_auth["edges"].as_array().expect("auth edges").len(), 2);
+        assert!(
+            pipe_auth["status_counts"]["total"].as_i64().expect("auth tot") > sum_vis_node_parts
+        );
+        assert!(
+            !pipe_auth.to_string().contains("rogue_lease_tbl"),
+            "unowned table maintenance lease must remain fail-closed even when authenticated"
         );
 
         let parts: Value = cli
@@ -686,6 +770,29 @@ async fn web_shell_and_ops_endpoints_serve_live_lakehouse_and_pipeline_telemetry
                 .expect("bad qs");
             assert_eq!(r.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_qs}");
         }
+
+        // L3 & L13: unparseable checkpoint & expired RUNNING lease are explicitly reported
+        store
+            .execute_sql(
+                "UPDATE qdp_scheduler_partitions SET checkpoint_json = '{broken', lease_until_us = 1 WHERE status = 'RUNNING'",
+            )
+            .await
+            .expect("inject broken cp and expired lease");
+        let run_p: Value = cli
+            .get(format!(
+                "{base}/ext/web-ops/pipelines/partitions?dag_id=nyse_daily_lakehouse&run_id=backfill-2025q4&status=RUNNING"
+            ))
+            .send()
+            .await
+            .expect("run p")
+            .json()
+            .await
+            .expect("run p json");
+        let rp0 = &run_p["partitions"].as_array().expect("rp")[0];
+        assert!(rp0["checkpoint"].is_null());
+        assert_eq!(rp0["checkpoint_error"], "unparseable");
+        assert_eq!(rp0["lease_expired"], true);
+        assert_eq!(rp0["lease_remaining_ms"], 0);
 
         srv.shutdown().await;
     })
@@ -750,11 +857,12 @@ fn zero_trading_coupling_and_layer_gate_preserved() {
     assert!(stdout.contains("0 crates->apps edges"), "stdout={stdout}");
 }
 
-/// Ignored helper invoked during visual 2x browser verification (`cargo test -p qdp-web -- --ignored`).
+/// Visual 2x browser verification helper (no-op unless `QDP_WEB_DEMO_MODE` is set).
 #[tokio::test]
-#[ignore]
 async fn serve_visual_demo() {
-    let mode = std::env::var("QDP_WEB_DEMO_MODE").unwrap_or_else(|_| "dense".into());
+    let Ok(mode) = std::env::var("QDP_WEB_DEMO_MODE") else {
+        return;
+    };
     let dir = TempDir::new().expect("tmp");
     let url = format!("sqlite://{}?mode=rwc", dir.path().join("demo.db").display());
     let store = CatalogStore::connect(&url).await.expect("sqlite");

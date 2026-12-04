@@ -1,6 +1,7 @@
 import {
   apiJson, badge, el, errorBanner, fmtBytes, fmtDurationMs, fmtInt, fmtPct,
-  fmtTsMs, fmtTsUs, getParam, refreshCurrentView, showDrawer, stateBox, svgIcon, updateParams,
+  fmtTsMs, fmtTsUs, getParam, isDrawerCurrent, refreshCurrentView, resetDrawerSignal,
+  showDrawer, stateBox, svgIcon, updateParams,
 } from "/assets/app.js";
 
 const streamBadge = (st) => st === "HEALTHY" ? badge("ok", "Healthy", "ok")
@@ -19,24 +20,31 @@ function sortTables(rows, key) {
   return list;
 }
 
-async function fetchStreams(streamFilter) {
-  if (!streamFilter) return apiJson("/api/v1/streams?limit=1000");
+async function fetchStreams(streamFilter, signal) {
+  if (!streamFilter) {
+    const res = await apiJson("/api/v1/streams?limit=1000", { signal });
+    return { ...res, matched_total: res.summary?.total_streams ?? (res.watermarks?.length || 0) };
+  }
   if (streamFilter === "degraded") {
     const [sumRes, deg, err] = await Promise.all([
-      apiJson("/api/v1/streams?limit=1"),
-      apiJson("/api/v1/streams?limit=1000&state=DATA_DEGRADED"),
-      apiJson("/api/v1/streams?limit=1000&state=ERROR"),
+      apiJson("/api/v1/streams?limit=1", { signal }),
+      apiJson("/api/v1/streams?limit=1000&state=DATA_DEGRADED", { signal }),
+      apiJson("/api/v1/streams?limit=1000&state=ERROR", { signal }),
     ]);
-    return { ...sumRes, watermarks: [...(deg.watermarks || []), ...(err.watermarks || [])] };
+    return {
+      ...sumRes,
+      watermarks: [...(deg.watermarks || []), ...(err.watermarks || [])],
+      matched_total: (deg.summary?.total_streams || 0) + (err.summary?.total_streams || 0),
+    };
   }
   const [sumRes, filtered] = await Promise.all([
-    apiJson("/api/v1/streams?limit=1"),
-    apiJson(`/api/v1/streams?limit=1000&state=${encodeURIComponent(streamFilter)}`),
+    apiJson("/api/v1/streams?limit=1", { signal }),
+    apiJson(`/api/v1/streams?limit=1000&state=${encodeURIComponent(streamFilter)}`, { signal }),
   ]);
-  return { ...sumRes, watermarks: filtered.watermarks || [] };
+  return { ...sumRes, watermarks: filtered.watermarks || [], matched_total: filtered.summary?.total_streams || 0 };
 }
 
-export async function renderLakehouseView(root, isCurrent = () => true) {
+export async function renderLakehouseView(root, isCurrent = () => true, signal) {
   const [ns, access, q, streamFilter, sortKey] = ["ns", "access", "q", "stream_state", "sort"].map((k) => getParam(k));
   const tblQs = new URLSearchParams();
   if (ns) tblQs.set("namespace", ns);
@@ -44,9 +52,9 @@ export async function renderLakehouseView(root, isCurrent = () => true) {
   if (q) tblQs.set("q", q);
 
   const [streamsRes, tablesRes, commitsRes] = await Promise.allSettled([
-    fetchStreams(streamFilter),
-    apiJson(`/ext/web-ops/lakehouse/tables${tblQs.toString() ? `?${tblQs}` : ""}`),
-    apiJson("/api/v1/maintenance/commits?limit=200"),
+    fetchStreams(streamFilter, signal),
+    apiJson(`/ext/web-ops/lakehouse/tables${tblQs.toString() ? `?${tblQs}` : ""}`, { signal }),
+    apiJson("/api/v1/maintenance/commits?limit=200", { signal }),
   ]);
   if (!isCurrent()) return;
 
@@ -126,10 +134,16 @@ export async function renderLakehouseView(root, isCurrent = () => true) {
         el("thead", {}, el("tr", {}, ["交易所与标的", "周期", "状态", "sealed_upto", "封存滞后", "缺口 / 重连 / 偏差", "最近诊断"].map((h, i) => el("th", { class: i >= 3 && i <= 5 ? "num-col" : "", text: h })))),
         tbody,
       )));
+      if ((streamsData.matched_total || 0) > wms.length) {
+        streamPanel.append(el("div", { class: "pagination-bar tabular" }, el("span", { text: `仅显示前 ${fmtInt(wms.length)} 条，共 ${fmtInt(streamsData.matched_total)} 条匹配流` })));
+      }
     }
   }
   nodes.push(streamPanel);
 
+  const isAuth = Boolean(tablesData?.authenticated);
+  const accessOpts = [["", "全部访问级别"], ["open", "open"], ["metered", "metered"]];
+  if (isAuth) accessOpts.push(["protected", "protected"]);
   const mkSel = (label, param, val, opts) => el("select", { class: "select-control", "aria-label": label, onchange: (e) => updateParams({ [param]: e.target.value || null }) }, opts.map(([v, t]) => el("option", { value: v, text: t, selected: val === v })));
   const searchInput = el("input", {
     type: "search", class: "input-text", value: q, placeholder: "搜索表名或归属者…", "aria-label": "搜索湖表", autocomplete: "off", spellcheck: "false",
@@ -140,7 +154,7 @@ export async function renderLakehouseView(root, isCurrent = () => true) {
     el("div", { class: "panel-title-group" }, el("h2", { class: "panel-title", text: "湖表目录、小文件率与 CAS 提交健康" }), el("p", { class: "panel-desc", text: "仅呈现当前身份可见表（未授权请求不暴露 protected 表）；点击任一表展开快照时间线与血缘。" })),
     el("div", { class: "filter-bar" },
       mkSel("按命名空间筛选", "ns", ns, [["", "全部命名空间"], ...(tablesData?.namespaces || []).map((n) => [n, n])]),
-      mkSel("按访问级别筛选", "access", access, [["", "全部访问级别"], ["open", "open"], ["metered", "metered"], ["protected", "protected"]]),
+      mkSel("按访问级别筛选", "access", isAuth || access !== "protected" ? access : "", accessOpts),
       mkSel("湖表排序方式", "sort", sortKey, [["", "排序：名称"], ["small_ratio", "排序：小文件率优先"], ["cas_conflict", "排序：CAS 冲突率优先"], ["snapshots", "排序：快照数优先"], ["wal", "排序：WAL 积压优先"]]),
       searchInput,
     ),
@@ -149,8 +163,15 @@ export async function renderLakehouseView(root, isCurrent = () => true) {
   else {
     const rows = sortTables(tablesData.tables || [], sortKey);
     const hasFilter = Boolean(ns || access || q);
-    if (!rows.length) tablePanel.append(stateBox(hasFilter ? "无符合筛选条件的可见湖表" : "目录中尚无可见湖表", hasFilter ? "尝试放宽命名空间、访问级别或关键词筛选条件。" : "当数据表注册至 catalog_table_owners 并完成 Iceberg 提交后，将在此呈现健康指标。", hasFilter ? "重置筛选条件" : "刷新目录", hasFilter ? () => updateParams({ ns: null, access: null, q: null }) : refreshCurrentView));
-    else {
+    if (!rows.length) {
+      const unauthProt = !isAuth && access === "protected";
+      tablePanel.append(stateBox(
+        unauthProt ? "protected 级别湖表需授权身份" : hasFilter ? "无符合筛选条件的可见湖表" : "目录中尚无可见湖表",
+        unauthProt ? "当前为未授权会话，protected 级别表默认隐身；请清除访问级别筛选或通过授权网关访问。" : hasFilter ? "尝试放宽命名空间、访问级别或关键词筛选条件。" : "当数据表注册至 catalog_table_owners 并完成 Iceberg 提交后，将在此呈现健康指标。",
+        hasFilter ? "重置筛选条件" : "刷新目录",
+        hasFilter ? () => updateParams({ ns: null, access: null, q: null }) : refreshCurrentView,
+      ));
+    } else {
       const activeTable = getParam("table");
       const tbody = el("tbody", {}, rows.map((t) => el("tr", { class: activeTable === t.table_fqn ? "row-selected" : "" },
         el("td", { class: "cell-fqn" }, el("span", { class: "cell-fqn-main truncate", title: t.table_fqn, translate: "no", text: t.table_fqn }), el("div", { class: "cell-sub", text: `${t.table_owner} / ${t.license_class}${t.is_stream_table ? " / 流表" : ""}` })),
@@ -159,7 +180,7 @@ export async function renderLakehouseView(root, isCurrent = () => true) {
         el("td", { class: "num-col" }, t.inspection_error ? badge("danger", "元数据异常", "danger") : [el("div", { text: `${fmtInt(t.small_file_count)} / ${fmtInt(t.data_file_count)} (${fmtPct(t.small_file_ratio)})` }), t.needs_compaction ? el("div", {}, badge("warn", "待压实", "warn")) : el("div", { class: "cell-sub", text: fmtBytes(t.total_data_bytes) })]),
         el("td", { class: "num-col", text: t.wal_active_segments > 0 ? `${fmtInt(t.wal_active_segments)} 段 (${fmtBytes(t.wal_active_bytes)})` : "0 段" }),
         el("td", { class: "num-col" }, el("div", { text: fmtPct(t.cas_conflict_rate) }), el("div", { class: "cell-sub", text: `${fmtInt(t.cas_conflicts)} / ${fmtInt(t.cas_attempts)} 次` })),
-        el("td", { class: "num-col" }, el("button", { type: "button", class: "btn btn-link", text: "详情与血缘", "aria-label": `查看 ${t.table_fqn} 的快照与血缘`, onclick: (ev) => { updateParams({ table: t.table_fqn }, { push: true, reload: false }); openTableDrawer(t.table_fqn, ev.currentTarget); } })),
+        el("td", { class: "num-col" }, el("button", { type: "button", class: "btn btn-link", "data-table-fqn": t.table_fqn, text: "详情与血缘", "aria-label": `查看 ${t.table_fqn} 的快照与血缘`, onclick: (ev) => { updateParams({ table: t.table_fqn }, { push: true, reload: false }); openTableDrawer(t.table_fqn, ev.currentTarget); } })),
       )));
       tablePanel.append(el("div", { class: "table-wrap" }, el("table", { class: "data-table" },
         el("thead", {}, el("tr", {}, ["湖表 FQN", "级别", "快照", "小文件 / 总文件", "WAL 积压", "CAS 冲突率", "操作"].map((h, i) => el("th", { class: i >= 2 ? "num-col" : "", text: h })))),
@@ -172,19 +193,20 @@ export async function renderLakehouseView(root, isCurrent = () => true) {
 }
 
 export async function openTableDrawer(tableFqn, triggerEl = null) {
+  const signal = resetDrawerSignal();
   const seq = showDrawer(tableFqn, [badge("neutral", "加载中…", "clock")], el("div", { class: "skeleton-grid" }, el("div", { class: "skeleton-bar" }), el("div", { class: "skeleton-bar" })), triggerEl);
   const enc = encodeURIComponent(tableFqn);
   try {
-    const [detail, snaps, lineage] = await Promise.all([
-      apiJson(`/api/v1/catalog/tables/${enc}`),
-      apiJson(`/api/v1/catalog/tables/${enc}/snapshots`),
-      apiJson(`/api/v1/lineage?node_kind=table&node_id=${enc}&direction=both&max_depth=4`),
+    const [detail, lineage] = await Promise.all([
+      apiJson(`/ext/web-ops/lakehouse/table-detail?table_fqn=${enc}`, { signal }),
+      apiJson(`/api/v1/lineage?node_kind=table&node_id=${enc}&direction=both&max_depth=4`, { signal }),
     ]);
+    if (!isDrawerCurrent(seq)) return;
     const renderHops = (title, hops) => el("div", { class: "lineage-col" },
       el("h3", { class: "drawer-section-title", text: `${title} (${fmtInt(hops.length)})` }),
       hops.length ? el("ul", { class: "lineage-list" }, hops.map((h) => el("li", { class: "lineage-item" }, el("span", { class: "mono truncate", title: h.id, translate: "no", text: h.id }), el("span", { class: "badge badge-neutral tabular", text: `${h.kind} H${h.depth}` })))) : el("p", { class: "cell-sub", text: "无可见关联节点" }),
     );
-    const snapRows = (snaps.snapshots || []).slice(0, 12).map((s) => el("tr", {}, el("td", { class: "mono tabular", text: String(s.snapshot_id) }), el("td", { class: "mono", text: s.operation }), el("td", { class: "num-col", text: fmtInt(s.sequence_number) }), el("td", { class: "num-col", text: fmtTsMs(s.timestamp_ms) })));
+    const snapRows = (detail.snapshots || []).slice(0, 12).map((s) => el("tr", {}, el("td", { class: "mono tabular", text: String(s.snapshot_id) }), el("td", { class: "mono", text: s.operation }), el("td", { class: "num-col", text: fmtInt(s.sequence_number) }), el("td", { class: "num-col", text: fmtTsMs(s.timestamp_ms) })));
     const schemaRows = (detail.schema || []).map((f) => el("tr", {}, el("td", { class: "mono", translate: "no", text: f.name }), el("td", { class: "mono cell-sub", translate: "no", text: f.field_type }), el("td", { class: "num-col", text: f.required ? "必填" : "可空" })));
     const body = el("div", { class: "view-root" },
       el("div", { class: "kv-grid" },
@@ -196,6 +218,7 @@ export async function openTableDrawer(tableFqn, triggerEl = null) {
     );
     showDrawer(detail.table_fqn, [accessBadge(detail.access_class), badge("neutral", detail.table_owner, "table"), detail.is_stream_table ? badge("info", "Stream Table", "info") : null], body, triggerEl, seq);
   } catch (err) {
+    if (err?.name === "AbortError" || !isDrawerCurrent(seq)) return;
     showDrawer(tableFqn, [badge("danger", "加载失败", "danger")], errorBanner("无法读取表详情与血缘", err.message, () => openTableDrawer(tableFqn, triggerEl)), triggerEl, seq);
   }
 }

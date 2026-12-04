@@ -44,6 +44,8 @@ pub enum OpsError {
     BadRequest(String),
     #[error("unauthorized: {0}")]
     Unauthorized(String),
+    #[error("not found: {0}")]
+    NotFound(String),
     #[error("internal web ops error")]
     Internal,
 }
@@ -58,6 +60,7 @@ impl IntoResponse for OpsError {
         let (st, ty, msg) = match self {
             Self::BadRequest(m) => (StatusCode::BAD_REQUEST, "BadRequest", m),
             Self::Unauthorized(m) => (StatusCode::UNAUTHORIZED, "Unauthorized", m),
+            Self::NotFound(m) => (StatusCode::NOT_FOUND, "NotFound", m),
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "InternalServerError",
@@ -135,29 +138,42 @@ impl WebOpsState {
                     .flatten()
             })
     }
+    fn parse_fqn(&self, raw: &str) -> Result<(String, String), OpsError> {
+        let p: Vec<&str> = vtext("table_fqn", raw)?.split('.').collect();
+        if p.len() < 2 || p.iter().any(|s| s.trim().is_empty()) {
+            return Err(OpsError::BadRequest("invalid table_fqn".into()));
+        }
+        let n = p.len() - 1;
+        let ns = match p.len() {
+            2 => p[0].to_owned(),
+            _ if p[0] == self.catalog_name => p[1..n].join("."),
+            _ => p[..n].join("."),
+        };
+        Ok((ns, p[n].to_owned()))
+    }
     fn owner_fqn<'a>(
         &self,
         m: &'a HashMap<String, TableOwner>,
         raw: &str,
     ) -> Option<&'a TableOwner> {
         m.get(raw).or_else(|| {
-            let p: Vec<&str> = raw.split('.').collect();
-            if p.len() < 2 {
-                return None;
-            }
-            let n = p.len() - 1;
-            let ns = match p.len() {
-                2 => p[0].to_owned(),
-                _ if p[0] == self.catalog_name => p[1..n].join("."),
-                _ => p[..n].join("."),
-            };
-            self.owner_of(m, &ns, p[n])
+            self.parse_fqn(raw)
+                .ok()
+                .and_then(|(ns, t)| self.owner_of(m, &ns, &t))
         })
     }
     fn is_visible(owner: Option<&TableOwner>, auth: bool) -> bool {
         let c = owner.map(|o| o.access_class);
         matches!(c, Some(AccessClass::Open | AccessClass::Metered))
             || (auth && c == Some(AccessClass::Protected))
+    }
+    fn is_node_hidden(
+        &self,
+        owners: &HashMap<String, TableOwner>,
+        table_fqn: Option<&str>,
+        auth: bool,
+    ) -> bool {
+        table_fqn.is_some_and(|f| !Self::is_visible(self.owner_fqn(owners, f), auth))
     }
     fn norm_fqn(&self, raw: &str) -> String {
         let pfx = format!("{}.", self.catalog_name);
@@ -359,7 +375,7 @@ pub(crate) async fn lakehouse_tables(
                     files + fh.files,
                     compact + usize::from(need_cmp),
                 );
-                tables.push(json!({ "table_fqn": fqn, "catalog_name": st.catalog_name, "namespace": ns, "table_name": name, "table_owner": o.table_owner, "access_class": o.access_class.as_str(), "license_class": o.license_class.as_str(), "pit_time_col": o.pit_time_col, "is_stream_table": fh.stream, "current_snapshot_id": fh.cur_snap, "snapshot_count": fh.snaps, "manifest_count": fh.mfs, "data_file_count": fh.files, "small_file_count": fh.smalls, "small_file_ratio": small_ratio, "compaction_lag_files": fh.smalls, "needs_compaction": need_cmp, "total_data_bytes": fh.bytes, "last_snapshot_ms": fh.last_ms, "wal_active_segments": ws, "wal_active_rows": wr, "wal_active_bytes": wb, "commit_count": cm, "cas_attempts": att, "cas_conflicts": conf, "cas_conflict_rate": conf_rate, "last_committed_at_us": last_cm, "inspection_error": Value::Null }));
+                tables.push(json!({ "table_fqn": fqn, "catalog_name": st.catalog_name, "namespace": ns, "table_name": name, "table_owner": o.table_owner, "access_class": o.access_class.as_str(), "license_class": o.license_class.as_str(), "pit_time_col": o.pit_time_col, "is_stream_table": fh.stream, "current_snapshot_id": fh.cur_snap.map(|id| id.to_string()), "snapshot_count": fh.snaps, "manifest_count": fh.mfs, "data_file_count": fh.files, "small_file_count": fh.smalls, "small_file_ratio": small_ratio, "compaction_lag_files": fh.smalls, "needs_compaction": need_cmp, "total_data_bytes": fh.bytes, "last_snapshot_ms": fh.last_ms, "wal_active_segments": ws, "wal_active_rows": wr, "wal_active_bytes": wb, "commit_count": cm, "cas_attempts": att, "cas_conflicts": conf, "cas_conflict_rate": conf_rate, "last_committed_at_us": last_cm, "inspection_error": Value::Null }));
             }
             Err(_) => {
                 insp_errs += 1;
@@ -370,8 +386,90 @@ pub(crate) async fn lakehouse_tables(
     let qm = st.gateway.query_engine().metrics_snapshot();
     let l1_tot = qm.l1_hits.saturating_add(qm.l1_misses);
     Ok(Json(
-        json!({ "catalog_name": st.catalog_name, "small_file_threshold_bytes": st.small_file_threshold_bytes, "namespaces": nss.into_iter().collect::<Vec<_>>(), "tables": tables, "summary": { "visible_tables": tables.len(), "total_snapshots": snaps, "total_data_files": files, "total_small_files": smalls, "tables_needing_compaction": compact, "inspection_errors": insp_errs }, "query_cache": { "l1_hits": qm.l1_hits, "l1_misses": qm.l1_misses, "l1_hit_ratio": (l1_tot > 0).then(|| qm.l1_hits as f64 / l1_tot as f64), "manifests_pruned": qm.manifests_pruned, "data_files_pruned": qm.data_files_pruned, "object_store_reads": qm.object_store_reads, "object_store_bytes_read": qm.object_store_bytes_read } }),
+        json!({ "catalog_name": st.catalog_name, "authenticated": auth, "small_file_threshold_bytes": st.small_file_threshold_bytes, "namespaces": nss.into_iter().collect::<Vec<_>>(), "tables": tables, "summary": { "visible_tables": tables.len(), "total_snapshots": snaps, "total_data_files": files, "total_small_files": smalls, "tables_needing_compaction": compact, "inspection_errors": insp_errs }, "query_cache": { "l1_hits": qm.l1_hits, "l1_misses": qm.l1_misses, "l1_hit_ratio": (l1_tot > 0).then(|| qm.l1_hits as f64 / l1_tot as f64), "manifests_pruned": qm.manifests_pruned, "data_files_pruned": qm.data_files_pruned, "object_store_reads": qm.object_store_reads, "object_store_bytes_read": qm.object_store_bytes_read } }),
     ))
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct TableDetailQuery {
+    pub table_fqn: String,
+}
+
+pub(crate) async fn lakehouse_table_detail(
+    State(st): State<WebOpsState>,
+    hdrs: HeaderMap,
+    Query(q): Query<TableDetailQuery>,
+) -> Result<Json<Value>, OpsError> {
+    let auth = st.auth_opt(&hdrs)?.is_some();
+    let (ns, name) = st.parse_fqn(&q.table_fqn)?;
+    let nf = || OpsError::NotFound(format!("Table not found: {}", q.table_fqn));
+    let owners = st.owner_map().await?;
+    let Some(o) = st
+        .owner_of(&owners, &ns, &name)
+        .filter(|o| WebOpsState::is_visible(Some(o), auth))
+    else {
+        return Err(nf());
+    };
+    let loc: Vec<(Option<String>,)> = sql_all!(
+        &st.store,
+        "SELECT metadata_location FROM iceberg_tables WHERE catalog_name=$1 AND table_namespace=$2 AND table_name=$3 AND (iceberg_type IS NULL OR UPPER(iceberg_type)='TABLE')",
+        &st.catalog_name,
+        &ns,
+        &name
+    );
+    let Some(meta_loc) = loc
+        .into_iter()
+        .next()
+        .and_then(|(m,)| m)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Err(nf());
+    };
+    let raw = st
+        .resolver
+        .read_bytes(&meta_loc)
+        .await
+        .map_err(OpsError::internal)?;
+    let meta: TableMetadata = serde_json::from_slice(&raw).map_err(OpsError::internal)?;
+    let schema: Vec<Value> = meta
+        .current_schema()
+        .as_struct()
+        .fields()
+        .iter()
+        .map(|f| json!({ "id": f.id, "name": f.name, "field_type": f.field_type.to_string(), "required": f.required }))
+        .collect();
+    let mut snaps: Vec<(i64, i64, Value)> = meta
+        .snapshots()
+        .map(|s| {
+            let op = format!("{:?}", s.summary().operation).to_ascii_lowercase();
+            let v = json!({
+                "snapshot_id": s.snapshot_id().to_string(),
+                "parent_snapshot_id": s.parent_snapshot_id().map(|id| id.to_string()),
+                "sequence_number": s.sequence_number(),
+                "timestamp_ms": s.timestamp_ms(),
+                "operation": op,
+            });
+            (s.timestamp_ms(), s.snapshot_id(), v)
+        })
+        .collect();
+    snaps.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    let snapshots: Vec<Value> = snaps.into_iter().map(|(_, _, v)| v).collect();
+    let is_stream = StreamTableSpec::from_properties(meta.properties()).is_some();
+    Ok(Json(json!({
+        "table_fqn": format!("{}.{ns}.{name}", st.catalog_name),
+        "catalog_name": st.catalog_name,
+        "namespace": ns,
+        "table_name": name,
+        "table_owner": o.table_owner,
+        "access_class": o.access_class.as_str(),
+        "pit_time_col": o.pit_time_col,
+        "license_class": o.license_class.as_str(),
+        "current_snapshot_id": meta.current_snapshot_id().map(|id| id.to_string()),
+        "snapshot_count": snapshots.len(),
+        "is_stream_table": is_stream,
+        "schema": schema,
+        "snapshots": snapshots,
+    })))
 }
 
 #[derive(Deserialize, Default)]
@@ -417,22 +515,32 @@ pub(crate) async fn pipelines_overview(
         ));
     }
     let owners = st.owner_map().await?;
-    let run_rows: Vec<(String, String, String, i64, i64)> = sql_all!(
-        &st.store,
-        "SELECT dag_id, run_id, status, COUNT(*), MAX(updated_at_us) FROM qdp_scheduler_partitions GROUP BY dag_id, run_id, status ORDER BY 1 ASC, 2 DESC"
-    );
-    let mut dag_runs: BTreeMap<String, BTreeMap<String, (Tallies, i64)>> = BTreeMap::new();
-    for (d, r, s, c, u) in run_rows {
-        let e = dag_runs.entry(d).or_default().entry(r).or_default();
-        e.0.add(&s, c);
-        e.1 = e.1.max(u);
-    }
     let all_nodes: Vec<(String, String, String, Option<String>)> = sql_all!(
         &st.store,
         "SELECT dag_id, node_id, calendar_id, table_fqn FROM qdp_scheduler_nodes ORDER BY 1 ASC, 2 ASC"
     );
-    for (d, ..) in &all_nodes {
-        dag_runs.entry(d.clone()).or_default();
+    let hidden_all: BTreeSet<(String, String)> = all_nodes
+        .iter()
+        .filter(|(_, _, _, tf)| st.is_node_hidden(&owners, tf.as_deref(), auth))
+        .map(|(d, nid, _, _)| (d.clone(), nid.clone()))
+        .collect();
+    let run_rows: Vec<(String, String, String, String, i64, i64)> = sql_all!(
+        &st.store,
+        "SELECT dag_id, run_id, node_id, status, COUNT(*), MAX(updated_at_us) FROM qdp_scheduler_partitions GROUP BY dag_id, run_id, node_id, status ORDER BY 1 ASC, 2 DESC"
+    );
+    let mut dag_runs: BTreeMap<String, BTreeMap<String, (Tallies, i64)>> = BTreeMap::new();
+    for (d, r, nid, s, c, u) in run_rows {
+        if hidden_all.contains(&(d.clone(), nid)) {
+            continue;
+        }
+        let e = dag_runs.entry(d).or_default().entry(r).or_default();
+        e.0.add(&s, c);
+        e.1 = e.1.max(u);
+    }
+    for (d, nid, ..) in &all_nodes {
+        if !hidden_all.contains(&(d.clone(), nid.clone())) {
+            dag_runs.entry(d.clone()).or_default();
+        }
     }
     let dags: Vec<Value> = dag_runs.iter().map(|(d, runs)| {
         let mut rl: Vec<_> = runs.iter().collect();
@@ -453,6 +561,11 @@ pub(crate) async fn pipelines_overview(
     };
     let (mut nodes, mut edges, mut total_counts) = (Vec::new(), Vec::new(), Tallies::default());
     if let (Some(dag_id), Some(run_id)) = (&sel_dag, &sel_run) {
+        let hidden_nodes: BTreeSet<&str> = hidden_all
+            .iter()
+            .filter(|(d, _)| d == dag_id)
+            .map(|(_, nid)| nid.as_str())
+            .collect();
         let pn: Vec<(String, String, i64)> = sql_all!(
             &st.store,
             "SELECT node_id, status, COUNT(*) FROM qdp_scheduler_partitions WHERE dag_id=$1 AND run_id=$2 GROUP BY node_id, status",
@@ -461,6 +574,9 @@ pub(crate) async fn pipelines_overview(
         );
         let mut ncnt: HashMap<String, Tallies> = HashMap::new();
         for (nid, s, c) in pn {
+            if hidden_nodes.contains(nid.as_str()) {
+                continue;
+            }
             ncnt.entry(nid).or_default().add(&s, c);
             total_counts.add(&s, c);
         }
@@ -472,6 +588,9 @@ pub(crate) async fn pipelines_overview(
         );
         let mut ups: HashMap<String, Vec<String>> = HashMap::new();
         for (u, d, c) in er {
+            if hidden_nodes.contains(u.as_str()) || hidden_nodes.contains(d.as_str()) {
+                continue;
+            }
             ups.entry(d.clone()).or_default().push(u.clone());
             edges.push(json!({ "upstream_node": u, "downstream_node": d, "partition_edges": c }));
         }
@@ -488,14 +607,22 @@ pub(crate) async fn pipelines_overview(
             run_id,
             now_us
         );
-        let (bmap, rmap): (HashMap<String, i64>, HashMap<String, i64>) =
-            (br.into_iter().collect(), rr.into_iter().collect());
+        let bmap: HashMap<String, i64> = br
+            .into_iter()
+            .filter(|(nid, _)| !hidden_nodes.contains(nid.as_str()))
+            .collect();
+        let rmap: HashMap<String, i64> = rr
+            .into_iter()
+            .filter(|(nid, _)| !hidden_nodes.contains(nid.as_str()))
+            .collect();
         let mut seen = BTreeSet::new();
-        for (_, nid, cal, tf) in all_nodes.iter().filter(|(d, ..)| d == dag_id) {
+        for (_, nid, cal, tf) in all_nodes
+            .iter()
+            .filter(|(d, nid, ..)| d == dag_id && !hidden_nodes.contains(nid.as_str()))
+        {
             seen.insert(nid.clone());
             let vis_fqn = tf.as_deref().and_then(|f| {
-                let o = st.owner_fqn(&owners, f);
-                (o.is_none() || WebOpsState::is_visible(o, auth)).then(|| f.to_owned())
+                WebOpsState::is_visible(st.owner_fqn(&owners, f), auth).then(|| f.to_owned())
             });
             let (c, blk, rdy) = (
                 ncnt.remove(nid).unwrap_or_default(),
@@ -504,7 +631,10 @@ pub(crate) async fn pipelines_overview(
             );
             nodes.push(json!({ "node_id": nid, "calendar_id": cal, "table_fqn": vis_fqn, "upstreams": ups.get(nid).cloned().unwrap_or_default(), "blocked_partitions": blk, "ready_partitions": rdy, "counts": c }));
         }
-        for (nid, c) in ncnt.into_iter().filter(|(k, _)| !seen.contains(k)) {
+        for (nid, c) in ncnt
+            .into_iter()
+            .filter(|(k, _)| !seen.contains(k) && !hidden_nodes.contains(k.as_str()))
+        {
             let (blk, rdy) = (
                 bmap.get(&nid).copied().unwrap_or(0),
                 rmap.get(&nid).copied().unwrap_or(0),
@@ -516,8 +646,11 @@ pub(crate) async fn pipelines_overview(
         &st.store,
         "SELECT table_fqn, lease_owner, lease_epoch, lease_until_us, acquired_at_us, heartbeat_at_us FROM qdp_scheduler_maintenance_leases ORDER BY heartbeat_at_us DESC, table_fqn ASC"
     );
-    let mleases: Vec<Value> = mrows.into_iter().filter(|(fqn, ..)| { let o = st.owner_fqn(&owners, fqn); o.is_none() || WebOpsState::is_visible(o, auth) })
-        .map(|(fqn, owner, epoch, until, acq, hb)| json!({ "table_fqn": fqn, "lease_owner": owner, "lease_epoch": epoch, "lease_until_us": until, "acquired_at_us": acq, "heartbeat_at_us": hb, "active": until > now_us, "remaining_ms": (until.saturating_sub(now_us) / 1_000).max(0) })).collect();
+    let mleases: Vec<Value> = mrows
+        .into_iter()
+        .filter(|(fqn, ..)| WebOpsState::is_visible(st.owner_fqn(&owners, fqn), auth))
+        .map(|(fqn, owner, epoch, until, acq, hb)| json!({ "table_fqn": fqn, "lease_owner": owner, "lease_epoch": epoch, "lease_until_us": until, "acquired_at_us": acq, "heartbeat_at_us": hb, "active": until > now_us, "remaining_ms": (until.saturating_sub(now_us) / 1_000).max(0) }))
+        .collect();
     Ok(Json(
         json!({ "now_us": now_us, "scheduler_ready": true, "dags": dags, "selected": sel_dag.zip(sel_run).map(|(d, r)| json!({ "dag_id": d, "run_id": r })), "nodes": nodes, "edges": edges, "status_counts": total_counts, "maintenance_leases": mleases }),
     ))
@@ -583,8 +716,8 @@ pub(crate) async fn pipelines_partitions(
     let hidden_nodes: BTreeSet<String> = node_tbls
         .into_iter()
         .filter_map(|(nid, tf)| {
-            let f = tf?;
-            (!WebOpsState::is_visible(st.owner_fqn(&owners, &f), auth)).then_some(nid)
+            st.is_node_hidden(&owners, tf.as_deref(), auth)
+                .then_some(nid)
         })
         .collect();
     let rows: Vec<PartRow> = sql_all!(
@@ -618,15 +751,29 @@ pub(crate) async fn pipelines_partitions(
     } else {
         filtered.drain(offset..total.min(offset + limit)).collect()
     };
-    let partitions: Vec<Value> = page.into_iter().map(|r| json!({
-        "node_id": r.node_id, "partition_key": r.partition_key, "status": r.status, "attempt": r.attempt,
-        "max_attempts": r.max_attempts, "lease_owner": r.lease_owner, "lease_epoch": r.lease_epoch,
-        "lease_until_us": r.lease_until_us, "lease_remaining_ms": r.lease_until_us.map(|u| u.saturating_sub(now_us) / 1_000),
-        "heartbeat_at_us": r.heartbeat_at_us, "next_retry_at_us": r.next_retry_at_us,
-        "checkpoint": serde_json::from_str::<Value>(&r.checkpoint_json).unwrap_or_else(|_| json!({})),
-        "output_snapshot_id": r.output_snapshot_id, "rows_written": r.rows_written,
-        "last_error": r.last_error, "updated_at_us": r.updated_at_us
-    })).collect();
+    let partitions: Vec<Value> = page
+        .into_iter()
+        .map(|r| {
+            let lease_expired =
+                r.status == "RUNNING" && r.lease_until_us.is_some_and(|u| u <= now_us);
+            let lease_remaining_ms = r
+                .lease_until_us
+                .map(|u| (u.saturating_sub(now_us) / 1_000).max(0));
+            let (checkpoint, checkpoint_error) = match serde_json::from_str::<Value>(&r.checkpoint_json) {
+                Ok(v) => (v, Value::Null),
+                Err(_) => (Value::Null, json!("unparseable")),
+            };
+            json!({
+                "node_id": r.node_id, "partition_key": r.partition_key, "status": r.status, "attempt": r.attempt,
+                "max_attempts": r.max_attempts, "lease_owner": r.lease_owner, "lease_epoch": r.lease_epoch,
+                "lease_until_us": r.lease_until_us, "lease_remaining_ms": lease_remaining_ms, "lease_expired": lease_expired,
+                "heartbeat_at_us": r.heartbeat_at_us, "next_retry_at_us": r.next_retry_at_us,
+                "checkpoint": checkpoint, "checkpoint_error": checkpoint_error,
+                "output_snapshot_id": r.output_snapshot_id.map(|id| id.to_string()), "rows_written": r.rows_written,
+                "last_error": r.last_error, "updated_at_us": r.updated_at_us
+            })
+        })
+        .collect();
     Ok(Json(
         json!({ "dag_id": dag_id, "run_id": run_id, "now_us": now_us, "total": total, "limit": limit, "offset": offset, "partitions": partitions }),
     ))

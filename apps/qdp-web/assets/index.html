@@ -46,7 +46,6 @@
         </nav>
 
         <div class="shell-actions">
-          <span class="backend-pill" id="backend-badge" translate="no">连接中…</span>
           <button type="button" class="btn btn-secondary" id="btn-refresh" aria-label="刷新实时遥测">
             <svg class="icon-refresh" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path d="M20 12a8 8 0 1 1-2.34-5.66L20 8.5M20 4v4.5h-4.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
@@ -55,7 +54,7 @@
           </button>
           <label class="sr-only" for="theme-select">界面主题</label>
           <select id="theme-select" class="select-compact" aria-label="界面主题">
-            <option value="system">主题：跟随系统</option>
+            <option value="system">主题：系统</option>
             <option value="light">主题：浅色</option>
             <option value="dark">主题：深色</option>
           </select>
@@ -64,6 +63,7 @@
 
       <div class="role-strip" id="role-strip" aria-label="活跃角色与就绪状态">
         <span class="role-strip-label">节点就绪</span>
+        <span class="backend-pill" id="backend-badge" translate="no">连接中…</span>
         <div class="role-list" id="role-list"></div>
         <span class="sync-time tabular" id="last-sync">等待同步…</span>
       </div>

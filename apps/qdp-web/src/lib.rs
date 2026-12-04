@@ -92,6 +92,7 @@ impl RouteExtension for WebOpsExtension {
     fn router(&self) -> Router {
         Router::new()
             .route("/lakehouse/tables", get(ops::lakehouse_tables))
+            .route("/lakehouse/table-detail", get(ops::lakehouse_table_detail))
             .route("/pipelines/overview", get(ops::pipelines_overview))
             .route("/pipelines/partitions", get(ops::pipelines_partitions))
             .with_state(self.state.clone())

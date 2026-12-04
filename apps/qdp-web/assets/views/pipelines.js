@@ -30,7 +30,7 @@ function topoSortNodes(list) {
   return [...list].sort((a, b) => calc(a.node_id) - calc(b.node_id) || a.node_id.localeCompare(b.node_id));
 }
 
-export async function renderPipelinesView(root, isCurrent = () => true) {
+export async function renderPipelinesView(root, isCurrent = () => true, signal) {
   const [reqDag, reqRun, nodeF, statusF, pq] = ["dag", "run", "node", "status", "pq"].map((k) => getParam(k));
   const page = Math.max(0, Number.parseInt(getParam("page", "0"), 10) || 0);
   const ovQs = new URLSearchParams();
@@ -39,9 +39,9 @@ export async function renderPipelinesView(root, isCurrent = () => true) {
 
   let overview;
   try {
-    overview = await apiJson(`/ext/web-ops/pipelines/overview${ovQs.toString() ? `?${ovQs}` : ""}`);
+    overview = await apiJson(`/ext/web-ops/pipelines/overview${ovQs.toString() ? `?${ovQs}` : ""}`, { signal });
   } catch (err) {
-    if (!isCurrent()) return;
+    if (err?.name === "AbortError" || !isCurrent()) return;
     root.replaceChildren(el("h1", { class: "page-title", text: "Pipelines 调度与表维护" }), errorBanner("无法读取调度管线总览", err.message, refreshCurrentView));
     return;
   }
@@ -82,11 +82,10 @@ export async function renderPipelinesView(root, isCurrent = () => true) {
   if (!overview.nodes?.length) {
     dagPanel.append(stateBox(overview.scheduler_ready ? "暂无已规划的 DAG 运行批次" : "调度存储表尚未初始化", "通过 qdp-scheduler 注册金融日历 DAG 并调用 register_run 后，节点拓扑、上下游依赖阻塞与分区进度将实时呈现。", "刷新调度状态", refreshCurrentView));
   } else {
-    const tot = Math.max(counts.total, 1);
     const segs = [["succeeded", counts.succeeded, "SUCCEEDED"], ["running", counts.running, "RUNNING"], ["retry", counts.retry_wait, "RETRY_WAIT"], ["dead", counts.dead_letter, "DEAD_LETTER"], ["pending", counts.pending, "PENDING"]];
     dagPanel.append(el("div", { class: "dist-section" },
       el("div", { class: "dist-bar", role: "img", "aria-label": `分区状态分布：成功 ${counts.succeeded}，运行中 ${counts.running}，重试等待 ${counts.retry_wait}，死信 ${counts.dead_letter}，待运行 ${counts.pending}` },
-        segs.filter(([, n]) => n > 0).map(([c, n]) => el("div", { class: `dist-seg-${c}`, style: { width: `${(n / tot) * 100}%` } })),
+        segs.filter(([, n]) => n > 0).map(([c, n]) => el("div", { class: `dist-seg-${c}`, style: { flex: `${n} 1 0%` } })),
       ),
       el("div", { class: "dist-legend tabular" }, segs.map(([c, n, lbl]) => el("span", { class: "dist-legend-item" }, el("span", { class: `legend-swatch dist-seg-${c}`, "aria-hidden": "true" }), el("span", { translate: "no", text: lbl }), el("strong", { text: `${fmtInt(n)} (${fmtPct(counts.total ? n / counts.total : 0)})` })))),
     ));
@@ -124,7 +123,8 @@ export async function renderPipelinesView(root, isCurrent = () => true) {
       ),
     ));
     try {
-      const pData = await apiJson(`/ext/web-ops/pipelines/partitions?${pQs}`);
+      const pData = await apiJson(`/ext/web-ops/pipelines/partitions?${pQs}`, { signal });
+      if (!isCurrent()) return;
       if (!pData.partitions.length) partPanel.append(stateBox("当前筛选下无匹配分区", "尝试清除节点、状态或关键词筛选条件以查看该批次全部分区记录。", nodeF || statusF || pq ? "重置分区筛选" : null, nodeF || statusF || pq ? () => updateParams({ node: null, status: null, pq: null, page: null }) : null));
       else {
         const tbody = el("tbody", {}, pData.partitions.map((p) => el("tr", { class: p.status === "DEAD_LETTER" ? "row-alert" : p.status === "RETRY_WAIT" ? "row-warn" : "" },
@@ -133,8 +133,8 @@ export async function renderPipelinesView(root, isCurrent = () => true) {
           el("td", { class: "mono", translate: "no", text: p.lease_owner || "—" }),
           el("td", { class: "num-col mono", text: fmtInt(p.lease_epoch) }),
           el("td", { class: "num-col", text: `${fmtInt(p.attempt)} / ${fmtInt(p.max_attempts)}` }),
-          el("td", {}, p.last_error ? el("div", { class: "cell-error", text: p.last_error }) : el("div", { class: "cell-sub mono", text: p.rows_written ? `写入 ${fmtInt(p.rows_written)} 行` : summarizeCp(p.checkpoint) })),
-          el("td", { class: "num-col" }, el("div", { text: p.status === "RUNNING" ? fmtDurationMs(p.lease_remaining_ms) : "—" }), el("div", { class: "cell-sub mono", text: fmtTsUs(p.heartbeat_at_us || p.updated_at_us) })),
+          el("td", {}, p.last_error ? el("div", { class: "cell-error", text: p.last_error }) : p.checkpoint_error ? el("div", { class: "cell-error", text: "检查点不可解析" }) : el("div", { class: "cell-sub mono", text: p.rows_written ? `写入 ${fmtInt(p.rows_written)} 行` : summarizeCp(p.checkpoint) })),
+          el("td", { class: "num-col" }, p.status === "RUNNING" ? (p.lease_expired ? badge("danger", "租约已过期", "danger") : el("div", { text: fmtDurationMs(p.lease_remaining_ms) })) : el("div", { text: "—" }), el("div", { class: "cell-sub mono", text: fmtTsUs(p.heartbeat_at_us || p.updated_at_us) })),
         )));
         partPanel.append(el("div", { class: "table-wrap" }, el("table", { class: "data-table" },
           el("thead", {}, el("tr", {}, ["分区键 / 节点", "状态", "lease_owner", "lease_epoch", "尝试", "检查点 / 异常诊断", "租约剩余 / 心跳"].map((h, i) => el("th", { class: i === 3 || i === 4 || i === 6 ? "num-col" : "", text: h })))),
@@ -149,7 +149,10 @@ export async function renderPipelinesView(root, isCurrent = () => true) {
           ),
         ));
       }
-    } catch (err) { partPanel.append(errorBanner("无法读取分区租约矩阵", err.message, refreshCurrentView)); }
+    } catch (err) {
+      if (err?.name === "AbortError" || !isCurrent()) return;
+      partPanel.append(errorBanner("无法读取分区租约矩阵", err.message, refreshCurrentView));
+    }
     nodes.push(partPanel);
   }
 
@@ -158,8 +161,12 @@ export async function renderPipelinesView(root, isCurrent = () => true) {
     el("div", { class: "panel-title-group" }, el("h2", { class: "panel-title", text: "自动表维护互斥租约记录" }), el("p", { class: "panel-desc", text: "展示 AutoMaintenanceTrigger 持有的单表互斥压实 / 快照清理租约与心跳代际。" })),
     el("span", { class: "telemetry-chip tabular" }, "活跃租约", el("strong", { text: fmtInt(leases.filter((l) => l.active).length) })),
   ));
-  if (!leases.length) maintPanel.append(stateBox("暂无表维护互斥租约记录", "当表满足小文件比例、Manifest 数或快照保留阈值并触发自动维护时，租约与心跳会记录在此。"));
-  else {
+  if (!leases.length) {
+    maintPanel.append(stateBox(
+      overview.scheduler_ready ? "暂无表维护互斥租约记录" : "调度存储未初始化",
+      overview.scheduler_ready ? "当表满足小文件比例、Manifest 数或快照保留阈值并触发自动维护时，租约与心跳会记录在此。" : "尚未初始化 qdp-scheduler 调度存储表，请先完成调度存储初始化。",
+    ));
+  } else {
     maintPanel.append(el("div", { class: "table-wrap" }, el("table", { class: "data-table" },
       el("thead", {}, el("tr", {}, ["目标湖表", "租约持有者", "epoch", "状态", "剩余租期", "最近心跳"].map((h, i) => el("th", { class: i === 2 || i >= 4 ? "num-col" : "", text: h })))),
       el("tbody", {}, leases.map((l) => el("tr", {},
