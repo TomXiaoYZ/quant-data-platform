@@ -8,12 +8,15 @@ use arrow_flight::sql::metadata::{GetCatalogsBuilder, GetDbSchemasBuilder, GetTa
 use async_trait::async_trait;
 use chrono::Utc;
 use datafusion::catalog::*;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{
     DFSchema, DataFusionError as DfErr, Result as DfResult, ScalarValue as SV,
 };
 use datafusion::datasource::TableType;
 use datafusion::execution::{SendableRecordBatchStream as BatchStream, TaskContext};
-use datafusion::logical_expr::{Expr, Operator as Op, TableProviderFilterPushDown, col, lit};
+use datafusion::logical_expr::{
+    Expr, Operator as Op, TableProviderFilterPushDown, Volatility, col, lit,
+};
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, IsNotNullExpr, Literal};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties,
@@ -1151,6 +1154,18 @@ fn safe_pred(sess: &SessionContext, sql: &str, dfs: &DFSchema) -> Res<Expr> {
     let e = sess
         .parse_sql_expr(sql, dfs)
         .map_err(|e| bad(e.to_string()))?;
+    // Shards run at different times: only immutable functions (no `now()`, `random()`) may appear.
+    let mut pure = true;
+    e.apply(|n| {
+        if let Expr::ScalarFunction(f) = n {
+            pure &= f.func.signature().volatility == Volatility::Immutable;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .map_err(|e| bad(e.to_string()))?;
+    if !pure {
+        return Err(bad("time-dependent or volatile function".into()));
+    }
     let pe = sess
         .create_physical_expr(e.clone(), dfs)
         .map_err(|e| bad(e.to_string()))?;

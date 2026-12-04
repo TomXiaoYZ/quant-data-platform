@@ -10,13 +10,14 @@
 
 use crate::provider::QueryMetrics;
 use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures::stream::BoxStream;
+use futures::{StreamExt, stream::BoxStream};
 use object_store::{self as os, ObjectStore, ObjectStoreExt, path::Path as P};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -24,8 +25,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 type OsRes<T> = os::Result<T>;
 type OsStream<T> = BoxStream<'static, OsRes<T>>;
 type Key = (String, u64);
-const MAGIC: &[u8; 8] = b"QDPL2v01";
-const HDR: usize = 32;
+const MAGIC: &[u8; 8] = b"QDPL2v02";
+const HDR: usize = 40;
+/// Missing blocks fetched concurrently ahead of the reader; bounds a response's in-flight memory.
+const PREFETCH: usize = 4;
 const IMMUTABLE_SUFFIXES: [&str; 3] = [".parquet", ".ipc", ".avro"];
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -128,7 +131,9 @@ impl Slru {
 
 /// Transparent local-disk aligned block cache over a remote [`ObjectStore`].
 #[derive(Debug)]
-pub struct NvmeBlockCacheStore {
+pub struct NvmeBlockCacheStore(Arc<Shared>);
+#[derive(Debug)]
+struct Shared {
     inner: Arc<dyn ObjectStore>,
     cfg: L2CacheConfig,
     idx: Mutex<Slru>,
@@ -136,7 +141,7 @@ pub struct NvmeBlockCacheStore {
 }
 impl fmt::Display for NvmeBlockCacheStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "NvmeL2({})", self.inner)
+        write!(f, "NvmeL2({})", self.0.inner)
     }
 }
 fn gen_err(e: impl std::error::Error + Send + Sync + 'static) -> os::Error {
@@ -165,9 +170,11 @@ fn parse_block_name(name: &str) -> Option<Key> {
         })
         .flatten()
 }
-fn encode_block(size: u64, mtime_us: i64, data: &[u8]) -> Vec<u8> {
+/// Header: magic, block size (alignment), object size, mtime, payload len, CRC32 of the payload.
+fn encode_block(bs: u64, size: u64, mtime_us: i64, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HDR + data.len());
     out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&bs.to_le_bytes());
     out.extend_from_slice(&size.to_le_bytes());
     out.extend_from_slice(&mtime_us.to_le_bytes());
     out.extend_from_slice(&u32::try_from(data.len()).unwrap_or(u32::MAX).to_le_bytes());
@@ -175,16 +182,17 @@ fn encode_block(size: u64, mtime_us: i64, data: &[u8]) -> Vec<u8> {
     out.extend_from_slice(data);
     out
 }
-/// Header fields `(object size, mtime, payload len, crc)` of a block file.
-fn decode_header(b: &[u8]) -> Option<(u64, i64, u64, u32)> {
-    let le8 = |r: std::ops::Range<usize>| b.get(r)?.try_into().ok();
-    let le4 = |r: std::ops::Range<usize>| b.get(r)?.try_into().ok();
-    (b.get(..8)? == MAGIC).then_some(())?;
+/// Header fields `(object size, mtime, payload len, crc)` of a block written with block size `bs`;
+/// blocks aligned to any other block size are rejected.
+fn decode_header(b: &[u8], bs: u64) -> Option<(u64, i64, u64, u32)> {
+    let le8 = |r: Range<usize>| b.get(r)?.try_into().ok();
+    let le4 = |r: Range<usize>| b.get(r)?.try_into().ok();
+    (b.get(..8)? == MAGIC && u64::from_le_bytes(le8(8..16)?) == bs).then_some(())?;
     Some((
-        u64::from_le_bytes(le8(8..16)?),
-        i64::from_le_bytes(le8(16..24)?),
-        u64::from(u32::from_le_bytes(le4(24..28)?)),
-        u32::from_le_bytes(le4(28..32)?),
+        u64::from_le_bytes(le8(16..24)?),
+        i64::from_le_bytes(le8(24..32)?),
+        u64::from(u32::from_le_bytes(le4(32..36)?)),
+        u32::from_le_bytes(le4(36..40)?),
     ))
 }
 impl NvmeBlockCacheStore {
@@ -207,7 +215,7 @@ impl NvmeBlockCacheStore {
             };
             let mut hdr = [0u8; HDR];
             let ok = std::fs::File::open(de.path()).and_then(|mut f| f.read_exact(&mut hdr));
-            match ok.ok().and_then(|()| decode_header(&hdr)) {
+            match ok.ok().and_then(|()| decode_header(&hdr, cfg.block_size)) {
                 Some((size, mt, len, _)) => {
                     let m = de.metadata()?.modified()?;
                     found.push((m, k, size, mt, len));
@@ -216,7 +224,7 @@ impl NvmeBlockCacheStore {
             }
         }
         found.sort_by_key(|f| f.0);
-        let me = Self {
+        let me = Shared {
             inner,
             cfg,
             idx: Mutex::new(Slru::default()),
@@ -233,19 +241,21 @@ impl NvmeBlockCacheStore {
         for k in evict {
             let _ = std::fs::remove_file(me.block_path(&k));
         }
-        Ok(me)
+        Ok(Self(Arc::new(me)))
     }
     pub fn metrics(&self) -> &Arc<QueryMetrics> {
-        &self.metrics
+        &self.0.metrics
     }
     /// Total bytes of blocks currently indexed on disk.
     pub fn cached_bytes(&self) -> u64 {
-        let g = self.lock();
+        let g = self.0.lock();
         g.bytes[0] + g.bytes[1]
     }
     pub fn block_path_for(&self, location: &P, block: u64) -> PathBuf {
-        self.block_path(&(path_hash(location), block))
+        self.0.block_path(&(path_hash(location), block))
     }
+}
+impl Shared {
     fn lock(&self) -> std::sync::MutexGuard<'_, Slru> {
         self.idx.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -261,7 +271,7 @@ impl NvmeBlockCacheStore {
         let raw = tokio::fs::read(&path).await.ok();
         let valid = raw
             .as_deref()
-            .and_then(decode_header)
+            .and_then(|r| decode_header(r, self.cfg.block_size))
             .is_some_and(|(s, _, l, c)| {
                 let body = raw
                     .as_deref()
@@ -292,9 +302,12 @@ impl NvmeBlockCacheStore {
         let path = self.block_path(&k);
         let seq = TMP_SEQ.fetch_add(1, Relaxed);
         let tmp = path.with_extension(format!("{}-{seq}.tmp", std::process::id()));
-        tokio::fs::write(&tmp, encode_block(meta.0, meta.1, data))
-            .await
-            .map_err(gen_err)?;
+        tokio::fs::write(
+            &tmp,
+            encode_block(self.cfg.block_size, meta.0, meta.1, data),
+        )
+        .await
+        .map_err(gen_err)?;
         tokio::fs::rename(&tmp, &path).await.map_err(gen_err)?;
         let evicted = self.lock().admit(k, len, self.cfg.max_bytes, mask);
         self.metrics
@@ -314,7 +327,8 @@ impl NvmeBlockCacheStore {
         self.lock().sizes.insert(h.to_owned(), s);
         Ok(s)
     }
-    async fn cached_get(&self, loc: &P, o: os::GetOptions) -> OsRes<os::GetResult> {
+    /// Serves `r` of `loc` as a lazy stream of aligned blocks, at most [`PREFETCH`] in flight.
+    async fn cached_get(self: &Arc<Self>, loc: &P, o: os::GetOptions) -> OsRes<os::GetResult> {
         let h = path_hash(loc);
         let (size, mtime) = self.object_size(loc, &h).await?;
         let r = match &o.range {
@@ -322,70 +336,27 @@ impl NvmeBlockCacheStore {
             Some(g) => g.as_range(size).map_err(gen_err)?,
         };
         let bs = self.cfg.block_size;
-        let blocks: Vec<u64> = if r.is_empty() {
-            Vec::new()
+        let blocks = if r.is_empty() {
+            0..0
         } else {
-            (r.start / bs..=(r.end - 1) / bs).collect()
+            r.start / bs..(r.end - 1) / bs + 1
         };
-        let blen = |b: u64| (size - b * bs).min(bs);
-        // Bitmap of the 64 equal sub-slots of block `b` that this request touches.
-        let mask = |b: u64| {
-            let slot = bs.div_ceil(64).max(1);
-            let s = r.start.max(b * bs) - b * bs;
-            let e = r.end.min(b * bs + blen(b)) - b * bs;
-            let (lo, hi) = (s / slot, (e.max(s + 1) - 1) / slot);
-            (lo..=hi.min(63)).fold(0u64, |m, i| m | (1 << i))
-        };
-        let mut parts = Vec::with_capacity(blocks.len());
-        for &b in &blocks {
-            let got = self
-                .read_block(&(h.clone(), b), size, blen(b), mask(b))
-                .await;
-            let (n, by) = if got.is_some() {
-                (&self.metrics.l2_hits, &self.metrics.l2_hit_bytes)
-            } else {
-                (&self.metrics.l2_misses, &self.metrics.l2_miss_bytes)
-            };
-            n.fetch_add(1, Relaxed);
-            by.fetch_add(blen(b), Relaxed);
-            parts.push(got);
-        }
-        let mut i = 0;
-        while i < parts.len() {
-            if parts[i].is_some() {
-                i += 1;
-                continue;
-            }
-            let j = (i..parts.len())
-                .find(|&j| parts[j].is_some())
-                .unwrap_or(parts.len());
-            let start = blocks[i] * bs;
-            let data = self
-                .inner
-                .get_range(loc, start..(blocks[j - 1] * bs + blen(blocks[j - 1])))
-                .await?;
-            for (k, part) in parts.iter_mut().enumerate().take(j).skip(i) {
-                let off = usize::try_from((blocks[k] - blocks[i]) * bs).map_err(gen_err)?;
-                let end = off + usize::try_from(blen(blocks[k])).map_err(gen_err)?;
-                let blk = data.slice(off..end);
-                self.store_block((h.clone(), blocks[k]), (size, mtime), &blk, mask(blocks[k]))
-                    .await?;
-                *part = Some(blk);
-            }
-            i = j;
-        }
-        let mut buf = BytesMut::with_capacity(usize::try_from(r.end - r.start).map_err(gen_err)?);
-        for (b, p) in blocks.iter().zip(parts.into_iter().flatten()) {
-            let s = usize::try_from(r.start.saturating_sub(b * bs)).map_err(gen_err)?;
-            let e = usize::try_from((r.end - b * bs).min(p.len() as u64)).map_err(gen_err)?;
-            buf.extend_from_slice(&p[s..e]);
-        }
-        let body = buf.freeze();
+        let (me, l, rr) = (Arc::clone(self), loc.clone(), r.clone());
+        let body = futures::stream::iter(blocks)
+            .map(move |b| {
+                let (me, l, h, r) = (Arc::clone(&me), l.clone(), h.clone(), rr.clone());
+                async move {
+                    let p = me.block(&l, (h, b), (size, mtime), &r).await?;
+                    let s = usize::try_from(r.start.saturating_sub(b * bs)).map_err(gen_err)?;
+                    let e =
+                        usize::try_from((r.end - b * bs).min(p.len() as u64)).map_err(gen_err)?;
+                    Ok(p.slice(s..e))
+                }
+            })
+            .buffered(PREFETCH);
         let last_modified = DateTime::<Utc>::from_timestamp_micros(mtime).unwrap_or_default();
         Ok(os::GetResult {
-            payload: os::GetResultPayload::Stream(Box::pin(futures::stream::once(async {
-                Ok(body)
-            }))),
+            payload: os::GetResultPayload::Stream(Box::pin(body)),
             meta: os::ObjectMeta {
                 location: loc.clone(),
                 last_modified,
@@ -397,18 +368,43 @@ impl NvmeBlockCacheStore {
             attributes: os::Attributes::default(),
         })
     }
+    /// One aligned block `k` of an object with `meta = (size, mtime)`: local if valid, else fetched
+    /// from the remote store and admitted. `r` is the request range, used for the access bitmap.
+    async fn block(&self, loc: &P, k: Key, meta: (u64, i64), r: &Range<u64>) -> OsRes<Bytes> {
+        let (bs, b) = (self.cfg.block_size, k.1);
+        let (start, blen) = (b * bs, (meta.0 - b * bs).min(bs));
+        // Bitmap of the 64 equal sub-slots of the block that this request touches.
+        let slot = bs.div_ceil(64).max(1);
+        let (s, e) = (r.start.max(start) - start, r.end.min(start + blen) - start);
+        let (lo, hi) = (s / slot, (e.max(s + 1) - 1) / slot);
+        let mask = (lo..=hi.min(63)).fold(0u64, |m, i| m | (1 << i));
+        let got = self.read_block(&k, meta.0, blen, mask).await;
+        let (n, by) = if got.is_some() {
+            (&self.metrics.l2_hits, &self.metrics.l2_hit_bytes)
+        } else {
+            (&self.metrics.l2_misses, &self.metrics.l2_miss_bytes)
+        };
+        n.fetch_add(1, Relaxed);
+        by.fetch_add(blen, Relaxed);
+        if let Some(d) = got {
+            return Ok(d);
+        }
+        let d = self.inner.get_range(loc, start..start + blen).await?;
+        self.store_block(k, meta, &d, mask).await?;
+        Ok(d)
+    }
 }
 #[async_trait]
 impl ObjectStore for NvmeBlockCacheStore {
     async fn put_opts(&self, l: &P, p: os::PutPayload, o: os::PutOptions) -> OsRes<os::PutResult> {
-        self.inner.put_opts(l, p, o).await
+        self.0.inner.put_opts(l, p, o).await
     }
     async fn put_multipart_opts(
         &self,
         l: &P,
         o: os::PutMultipartOptions,
     ) -> OsRes<Box<dyn os::MultipartUpload>> {
-        self.inner.put_multipart_opts(l, o).await
+        self.0.inner.put_multipart_opts(l, o).await
     }
     async fn get_opts(&self, l: &P, o: os::GetOptions) -> OsRes<os::GetResult> {
         let conditional = o.if_match.is_some()
@@ -417,22 +413,22 @@ impl ObjectStore for NvmeBlockCacheStore {
             || o.if_unmodified_since.is_some()
             || o.version.is_some();
         if o.head || conditional || !is_immutable_data_object(l.as_ref()) {
-            self.metrics.l2_bypass.fetch_add(1, Relaxed);
-            return self.inner.get_opts(l, o).await;
+            self.0.metrics.l2_bypass.fetch_add(1, Relaxed);
+            return self.0.inner.get_opts(l, o).await;
         }
-        self.cached_get(l, o).await
+        self.0.cached_get(l, o).await
     }
     fn delete_stream(&self, l: OsStream<P>) -> OsStream<P> {
-        self.inner.delete_stream(l)
+        self.0.inner.delete_stream(l)
     }
     fn list(&self, p: Option<&P>) -> OsStream<os::ObjectMeta> {
-        self.inner.list(p)
+        self.0.inner.list(p)
     }
     async fn list_with_delimiter(&self, p: Option<&P>) -> OsRes<os::ListResult> {
-        self.inner.list_with_delimiter(p).await
+        self.0.inner.list_with_delimiter(p).await
     }
     async fn copy_opts(&self, a: &P, b: &P, o: os::CopyOptions) -> OsRes<()> {
-        self.inner.copy_opts(a, b, o).await
+        self.0.inner.copy_opts(a, b, o).await
     }
 }
 

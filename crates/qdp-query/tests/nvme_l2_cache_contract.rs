@@ -249,6 +249,18 @@ async fn exercise(remote: Arc<dyn ObjectStore>, pfx: &str) {
             "{n}"
         );
     }
+
+    // Reopening with another block alignment discards stale blocks instead of misreading them.
+    drop(c);
+    let mut cfg = L2CacheConfig::new(cache_dir.path(), max);
+    cfg.block_size = 2 * MIB;
+    let c = NvmeBlockCacheStore::open(cfg, r2, Arc::new(QueryMetrics::default())).expect("reopen");
+    assert_eq!(
+        c.cached_bytes(),
+        0,
+        "blocks of a different alignment survived reopen"
+    );
+    scan(&c, &hot).await;
 }
 
 #[tokio::test]

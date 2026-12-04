@@ -442,6 +442,7 @@ async fn multi_replica_parallel_doget_scales_throughput_with_rendezvous_affinity
             r#"{"scan":"silver.dist","predicates":["id + 1"]}"#,
             r#"{"scan":"silver.dist","predicates":["id > 0; DROP TABLE x"]}"#,
             r#"{"scan":"silver.dist","predicates":["nope > 1"]}"#,
+            r#"{"scan":"silver.dist","predicates":["available_at <= now()"]}"#,
             r#"{"scan":"silver.dist","limit":1}"#,
         ] {
             let e = flight_info(&coord, bad, "tok-alice").await.expect_err(bad);
