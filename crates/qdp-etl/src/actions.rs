@@ -248,12 +248,16 @@ pub fn normalize_actions(
             .push(a.ratio);
     }
     let same_day = |a: &CorporateAction| splits.get(&(a.symbol.clone(), a.action_date));
-    for (r, a) in &rows {
-        let same_symbol = a.new_symbol.as_ref().is_none_or(|n| *n == a.symbol);
-        let (Some(new), Some(src)) = (r.new_rate, r.source_rate) else {
-            continue;
+    for (r, a) in rows
+        .iter()
+        .filter(|(_, a)| a.kind == ActionType::Reorganizations)
+    {
+        let (new, src) = match (r.new_rate, r.source_rate) {
+            (Some(new), Some(src)) => (new, src),
+            (None, None) => continue,
+            _ => return Err(EtlError::InvalidReorganization(a.action_id.clone())),
         };
-        if a.kind != ActionType::Reorganizations || !same_symbol {
+        if a.new_symbol.as_ref().is_some_and(|n| *n != a.symbol) {
             continue;
         }
         if !(new.is_finite() && src.is_finite() && new > 0.0 && src > 0.0) {

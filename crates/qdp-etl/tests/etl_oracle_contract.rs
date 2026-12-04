@@ -143,6 +143,25 @@ fn streaming_xbrl_parser_processes_2gb_partition_under_512_mib_rss() {
     // 2024-05-01 23:59:59 America/New_York (EDT) == 2024-05-02T03:59:59Z.
     let fallback_ts = 1_714_622_399_000_000;
 
+    // Same-day daytime fetch without an acceptance entry: availability is lifted to the
+    // 23:59:59 ET fallback filing time; a `"cik": null` archive page is skipped.
+    let (day_fetch, eod) = (1_796_310_000_000_000, 1_796_360_399_000_000);
+    let tiny = br#"[{"cik":null,"facts":null},{"cik":"42","facts":{"us-gaap":{"Assets":{"units":{"USD":[{"end":"2026-09-30","val":7,"accn":"a-1","filed":"2026-12-03"}]}}}}}]"#;
+    let mut same_day = Vec::new();
+    let cfg = XbrlStreamConfig {
+        ingested_at: TimestampUs(day_fetch),
+        batch_rows: 16,
+    };
+    let stats = stream_companyfacts_partition(&tiny[..], cfg, &AcceptedIndex::new(), &mut |b| {
+        let filed = column::<TimestampMicrosecondType>(&b, "filed_at_us");
+        let avail = column::<TimestampMicrosecondType>(&b, "available_at_us");
+        same_day.extend(filed.iter().zip(avail).map(|(f, a)| (*f, *a)));
+        Ok(())
+    })
+    .expect("same-day");
+    assert_eq!((stats.companies, stats.companies_without_cik), (1, 1));
+    assert_eq!(same_day, [(eod, eod)], "available_at_us >= filed_at_us");
+
     let stop = Arc::new(AtomicBool::new(false));
     let peak_rss = Arc::new(AtomicUsize::new(rss_bytes()));
     let (stop2, peak2) = (stop.clone(), peak_rss.clone());
@@ -502,6 +521,11 @@ fn corporate_actions_18_types_and_scd2_match_golden_oracle_within_5e_13() {
     );
     let err = normalize_actions(&reax_bad, part, &cal, &prev_close);
     assert!(matches!(err, Err(EtlError::ReorgRatioMismatch { action_id, .. }) if action_id == "m"));
+    let half = parse_actions(
+        r#"{"action_id":"h","action_type":"reorganizations","symbol":"REAX","ex_date":"2026-11-23","new_rate":4}"#,
+    );
+    let err = normalize_actions(&half, part, &cal, &prev_close);
+    assert!(matches!(err, Err(EtlError::InvalidReorganization(id)) if id == "h"));
 
     // Actions are attributed by dated SCD2 identity, not by today's ticker.
     let mut listing = Scd2Builder::default();
@@ -627,6 +651,54 @@ fn corporate_actions_18_types_and_scd2_match_golden_oracle_within_5e_13() {
     push(&mut b, "2026-11-05", 0, &squat, &[]);
     assert_eq!(holders(&b), [InstrumentId::from_canonical_key("p-squat")]);
     assert_ne!(synthetic_instrument_id("SIX").0, SIX_REAL_ID);
+
+    // Ticker reuse: p-a holds AAA through D1, p-b takes it over on D2 and splits that day;
+    // the split goes to p-b, only the outgoing rename stays with p-a.
+    let [pa, pb] = ["p-a", "p-b"].map(InstrumentId::from_canonical_key);
+    let mut reuse = Scd2Builder::default();
+    push(
+        &mut reuse,
+        "2026-11-30",
+        0,
+        &[snap("p-a", "AAA", None)],
+        &[],
+    );
+    let gone = push(
+        &mut reuse,
+        "2026-12-01",
+        0,
+        &[snap("p-b", "AAA", None)],
+        &[],
+    );
+    let ends: Vec<_> = gone
+        .iter()
+        .map(|v| (v.instrument_id, v.effective_to))
+        .collect();
+    assert_eq!(ends, [(pa, Some(d("2026-11-30")))]);
+    let reused = parse_actions(
+        r#"
+{"action_id":"bs","action_type":"forward_splits","symbol":"AAA","ex_date":"2026-12-01","new_rate":2,"old_rate":1}
+{"action_id":"ax","action_type":"symbol_changes","symbol":"AAA","new_symbol":"AAAX","ex_date":"2026-12-01"}"#,
+    );
+    let reused = normalize_actions(&reused, part, &cal, &prev_close).expect("reuse");
+    let history: Vec<_> = gone
+        .into_iter()
+        .chain(reuse.open_versions().cloned())
+        .collect();
+    let owners = resolve_action_instruments(&reused.actions, &history);
+    let owner = |id: &str| owners.iter().find(|(_, a)| a.action_id == id).map(|o| o.0);
+    assert_eq!((owner("bs"), owner("ax")), (Some(pb), Some(pa)));
+    let d3 = d("2026-12-02");
+    let reuse_bars = [bar("AAA", pb, d3, 9.0, 1.0), bar("AAAX", pa, d3, 9.0, 1.0)];
+    let gold = build_equity_daily_adj(d3, &reuse_bars, &owners, &cal).expect("reuse gold");
+    let mut factors: Vec<_> = gold
+        .iter()
+        .map(|r| (r.instrument_id, r.adj_factor))
+        .collect();
+    factors.sort();
+    let mut want = [(pb, 2_000_000_000_000), (pa, 1_000_000_000_000)];
+    want.sort();
+    assert_eq!(factors, want, "p-a history untouched by p-b's split");
 }
 
 fn push(
@@ -861,6 +933,17 @@ fn dual_order_lossless_rle_and_out_of_order_backfill_preserve_exact_pit_reads() 
         );
     }
     assert_eq!(read(&out_of_order, ep, d3).as_deref(), Some("A"));
+    let mut rewrite = SecVersionTable::default();
+    for sparse in [true, false] {
+        let rows = vec![row(ep2, d3, 200, "Y")];
+        rewrite
+            .write_partition("ws1", d3, rows, sparse)
+            .expect("d3");
+    }
+    assert!(
+        rewrite.sparse.is_empty(),
+        "dense rewrite clears the sparse marker"
+    );
     let truth = pit_grid(&out_of_order, &out_of_order.rows);
     let mut compact = out_of_order.clone();
     compact.apply_rle().expect("rle");

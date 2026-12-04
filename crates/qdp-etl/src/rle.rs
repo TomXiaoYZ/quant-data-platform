@@ -258,6 +258,8 @@ impl SecVersionTable {
         self.rows.extend(rows);
         if sparse {
             self.sparse.insert((ws.to_owned(), d));
+        } else {
+            self.sparse.remove(&(ws.to_owned(), d));
         }
         Ok(())
     }

@@ -170,6 +170,9 @@ impl Ctx<'_> {
         }
         let c = std::mem::take(&mut self.cols);
         let n = c.end.len();
+        // Spec §2.2: `available_at = max(filed_at, ingested_at)`, so a same-day P1a-5m row waits.
+        let ingested = self.cfg.ingested_at.0;
+        let available: Vec<i64> = c.filed_at.iter().map(|f| (*f).max(ingested)).collect();
         let ts = |v: Vec<i64>| -> ArrayRef {
             Arc::new(TimestampMicrosecondArray::from(v).with_timezone("UTC"))
         };
@@ -182,7 +185,7 @@ impl Ctx<'_> {
             Arc::new(Float64Array::from(c.value)),
             Arc::new(StringArray::from(c.accn)),
             ts(c.filed_at),
-            ts(vec![self.cfg.ingested_at.0; n]),
+            ts(available),
         ];
         let batch = RecordBatch::try_new(fundamentals_schema(), cols)?;
         self.stats.rows_emitted += n as u64;
@@ -256,6 +259,10 @@ impl<'de> Visitor<'de> for Seed<'_, '_> {
         f.write_str("SEC companyfacts JSON")
     }
 
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         match self.1 {
             Level::Partition => {
@@ -288,6 +295,7 @@ impl<'de> Visitor<'de> for Seed<'_, '_> {
                 (Level::Company, "cik") => {
                     let raw = match map.next_value::<serde_json::Value>()? {
                         serde_json::Value::String(s) => s,
+                        serde_json::Value::Null => continue,
                         v => v.to_string(),
                     };
                     cik = Some(normalize_cik(&raw).map_err(|e| self.0.fail::<A::Error>(e))?);

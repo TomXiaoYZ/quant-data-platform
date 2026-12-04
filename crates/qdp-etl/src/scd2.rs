@@ -86,9 +86,11 @@ impl SymbolContinuity {
     }
 }
 
-/// Dated identity for actions: the instrument whose version carried `symbol` on the day before
-/// `action_date` (else on it), so adjustments survive renames and are never inherited by a later
-/// reuse of the ticker. Actions without a covering version are not attributed.
+/// Dated identity for actions: the instrument whose version carried `symbol` on `action_date`,
+/// unless a different instrument held it the day before and the action moves that holder out
+/// (symbol change, delisting, split with `new_symbol`), or the ticker retired on `action_date`
+/// (rename `OLD -> NEW`). Adjustments thus survive renames and never leak across a ticker reuse.
+/// Actions without a covering version are not attributed.
 pub fn resolve_action_instruments(
     actions: &[CorporateAction],
     versions: &[InstrumentVersion],
@@ -99,10 +101,17 @@ pub fn resolve_action_instruments(
     let resolve = |a: &CorporateAction| {
         let mine = || versions.iter().filter(|v| v.symbol == a.symbol);
         let prior = a.action_date - Duration::days(1);
-        let v = mine()
-            .find(|v| covers(v, prior))
-            .or_else(|| mine().find(|v| covers(v, a.action_date)));
-        Some((v?.instrument_id, a.clone()))
+        let prev = mine().find(|v| covers(v, prior));
+        let curr = mine().find(|v| covers(v, a.action_date));
+        let outgoing = matches!(
+            a.class(),
+            ActionClass::SymbolChange | ActionClass::Delisting
+        ) || a.new_symbol.as_ref().is_some_and(|n| *n != a.symbol);
+        let v = match (prev, curr) {
+            (Some(p), Some(c)) if p.instrument_id != c.instrument_id && !outgoing => c,
+            (p, c) => p.or(c)?,
+        };
+        Some((v.instrument_id, a.clone()))
     };
     actions.iter().filter_map(resolve).collect()
 }
