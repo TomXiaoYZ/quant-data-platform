@@ -771,7 +771,34 @@ async fn two_thousand_five_hundred_twenty_partitions_parallel_claim_crash_takeov
             }
         }
         let parallel_elapsed = parallel_start.elapsed();
-        let total_succeeded: usize = all_stats.iter().map(|s| s.snapshot().succeeded).sum();
+        // worker-0 is aborted at an arbitrary await point: its DB commit may land while the
+        // in-memory counter increment is cancelled, so take its count from the durable owner
+        // column; surviving workers 1..7 must match the DB exactly.
+        let sql = "SELECT lease_owner, COUNT(*) FROM qdp_scheduler_partitions \
+                   WHERE dag_id = 'nyse-backfill-10y' AND run_id = 'parallel-2520' AND status = 'SUCCEEDED' \
+                   GROUP BY lease_owner";
+        let by_owner: HashMap<String, i64> = qdp_catalog::with_backend!(store, |p| {
+            sqlx::query_as::<_, (String, i64)>(sql)
+                .fetch_all(p)
+                .await
+                .expect("owner counts")
+        })
+        .into_iter()
+        .collect();
+        let mut total_succeeded = 0usize;
+        for (idx, st) in all_stats.iter().enumerate() {
+            let (mem, db) = (
+                st.snapshot().succeeded,
+                by_owner.get(&format!("worker-{idx}")).copied().unwrap_or(0) as usize,
+            );
+            if idx == 0 {
+                assert!(mem <= db, "{backend}: aborted worker-0 counted {mem} > {db} durable");
+                total_succeeded += db;
+            } else {
+                assert_eq!(mem, db, "{backend}: worker-{idx} stats must match durable commits");
+                total_succeeded += mem;
+            }
+        }
 
         // Now crashed zombie worker wakes up with stale lease_epoch=1 and tries every write path.
         let mut zombie_write_successes = 0usize;

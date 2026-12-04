@@ -13,26 +13,33 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+arrow = { version = "58.4", default-features = false }
+arrow-flight = { version = "58.4", default-features = false, features = ["flight-sql-experimental"] }
+base64 = "0.22"
 chrono.workspace = true
+datafusion = { version = "54.2", default-features = false, features = ["parquet", "sql"] }
 ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std"] }
+futures = "0.3"
+object_store = { version = "0.13", default-features = false, features = ["fs"] }
 qdp-access = { path = "../qdp-access", version = "0.1.0" }
 qdp-api = { path = "../qdp-api", version = "0.1.0" }
 qdp-catalog.workspace = true
 qdp-core.workspace = true
+qdp-ingest = { path = "../qdp-ingest", version = "0.1.0" }
 qdp-lake = { path = "../qdp-lake", version = "0.1.0" }
+qdp-quality = { path = "../qdp-quality", version = "0.1.0" }
 qdp-query.workspace = true
+qdp-scheduler = { path = "../qdp-scheduler", version = "0.1.0" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
 sqlx.workspace = true
+tempfile = "3"
 thiserror.workspace = true
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = "0.7"
+tonic = { version = "0.14.1", default-features = false, features = ["transport"] }
 uuid.workspace = true
 
 [dev-dependencies]
-arrow = { version = "58.4", default-features = false }
-arrow-flight = { version = "58.4", default-features = false, features = ["flight-sql-experimental"] }
-futures = "0.3"
 qdp-catalog = { path = "../qdp-catalog", features = ["test-utils"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-serde_json.workspace = true
-tempfile = "3"
-tonic = { version = "0.14.1", default-features = false, features = ["transport"] }
