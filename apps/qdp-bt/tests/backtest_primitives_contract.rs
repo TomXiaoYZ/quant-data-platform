@@ -200,6 +200,15 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
             .await,
         Err(BacktestError::InvalidInput(_))
     ));
+    let mut unmatched_cf = mk_req(ok_env.clone(), base_ticks.clone());
+    unmatched_cf.cash_flows = vec![CashFlowEvent {
+        timestamp_us: BASE_TS + 1234,
+        amount: 50.0,
+    }];
+    assert!(matches!(
+        engine.run(&unmatched_cf, &ledger, ts_now).await,
+        Err(BacktestError::InvalidInput(_))
+    ));
     assert_eq!(ledger.list_entries(WS, FAM).await.expect("list").len(), 0);
 
     // --- Primitive 1 (Spot & Perp PnL) + Primitive 2 (8h MarkPrice Funding) + Primitive 6 (Netting) ---

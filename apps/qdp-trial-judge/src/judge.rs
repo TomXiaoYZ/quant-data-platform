@@ -236,6 +236,16 @@ impl TrialJudge {
         }
 
         let evals: Vec<&LedgerEntry> = existing.iter().filter(|e| e.kind == "evaluation").collect();
+        if existing.iter().any(|e| {
+            e.kind == "verdict"
+                && e.payload.get("candidate_id").and_then(Value::as_str)
+                    == Some(input.candidate_id.as_str())
+        }) {
+            return Err(JE::InvalidInput(format!(
+                "candidate `{}` already adjudicated in family `{}`",
+                input.candidate_id, input.family_id
+            )));
+        }
         let cand_evals: Vec<&LedgerEntry> = evals
             .iter()
             .copied()
@@ -260,29 +270,35 @@ impl TrialJudge {
                 "candidate_returns does not match recorded candidate returns_sha256".into(),
             ));
         }
-        if input.family_returns.len() < evals.len() {
+        // Enforce 1:1 family pool parity with recorded ledger evaluations (blocks both omission and padding).
+        if input.family_returns.len() != evals.len() {
             return Err(JE::InvalidInput(format!(
-                "family_returns omits recorded trials: supplied {}, ledger recorded {}",
+                "family_returns count ({}) must equal recorded family evaluations ({})",
                 input.family_returns.len(),
                 evals.len()
             )));
         }
-        let supplied_fps: Vec<String> = input
-            .family_returns
-            .iter()
-            .map(|s| series_sha256(s))
-            .collect();
-        if !supplied_fps.contains(&cand_fp) {
+        let mut supplied_counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for s in &input.family_returns {
+            *supplied_counts.entry(series_sha256(s)).or_insert(0) += 1;
+        }
+        if !supplied_counts.contains_key(&cand_fp) {
             return Err(JE::InvalidInput(
                 "candidate_returns must be included in family_returns".into(),
             ));
         }
+        let mut recorded_counts: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
         for e in &evals {
-            if let Some(fp) = e.payload.get("returns_sha256").and_then(Value::as_str)
-                && !supplied_fps.iter().any(|got| got == fp)
-            {
+            if let Some(fp) = e.payload.get("returns_sha256").and_then(Value::as_str) {
+                *recorded_counts.entry(fp).or_insert(0) += 1;
+            }
+        }
+        for (fp, need) in recorded_counts {
+            if supplied_counts.get(fp).copied().unwrap_or(0) < need {
                 return Err(JE::InvalidInput(format!(
-                    "family_returns missing recorded evaluation fingerprint `{fp}`"
+                    "family_returns missing recorded evaluation multiplicity for `{fp}`"
                 )));
             }
         }
@@ -558,11 +574,21 @@ pub fn verify_proof_bundle(
         .iter()
         .filter(|e| e.kind == "evaluation")
         .count();
+    let cand_verdicts = bundle
+        .ledger_chain
+        .iter()
+        .filter(|e| {
+            e.kind == "verdict"
+                && e.payload.get("candidate_id").and_then(Value::as_str)
+                    == Some(bundle.candidate_id.as_str())
+        })
+        .count();
     if tail.kind != "verdict"
         || tail.payload.get("verdict").and_then(Value::as_str) != Some(bundle.verdict.as_str())
         || tail.payload.get("candidate_id").and_then(Value::as_str)
             != Some(bundle.candidate_id.as_str())
-        || bundle.stats_summary.trials_in_family < eval_count
+        || bundle.stats_summary.trials_in_family != eval_count
+        || cand_verdicts != 1
         || !bundle.ledger_chain.iter().any(|e| {
             e.kind == "evaluation"
                 && e.payload.get("candidate_id").and_then(Value::as_str)
@@ -570,7 +596,7 @@ pub fn verify_proof_bundle(
         })
     {
         return Err(err(
-            "ledger chain missing candidate evaluation, trial pool, or verdict mismatch",
+            "ledger chain missing candidate evaluation, exact trial pool parity, or unique verdict",
         ));
     }
 

@@ -242,6 +242,19 @@ impl BacktestEngine {
         if !req.protective_stops.is_empty() && req.protective_stops.len() != req.ticks.len() {
             return Err(BE::InvalidInput("protective_stops length mismatch".into()));
         }
+        for cf in &req.cash_flows {
+            check_finite(cf.amount, "cash_flow.amount")?;
+            if req
+                .ticks
+                .binary_search_by_key(&cf.timestamp_us, |t| t.timestamp_us)
+                .is_err()
+            {
+                return Err(BE::InvalidInput(format!(
+                    "cash_flow timestamp {} does not match any market tick",
+                    cf.timestamp_us
+                )));
+            }
+        }
         verify_receipt_guard(
             &req.receipt,
             &self.gate_vk,

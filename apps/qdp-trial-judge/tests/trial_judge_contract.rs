@@ -373,12 +373,23 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
             recorded_at: Some(TimestampUs::from_micros(NOW_US + ts_off)),
         };
 
-        // Unrecorded candidate evaluation must be rejected fail-closed before verdict.
+        // Record 3rd evaluation (`cand-weak-noise`, seq=4) so family pool has exact 3 recorded trials.
+        judge
+            .record_external_evaluation(
+                (WS, family, "cand-weak-noise"),
+                &weak_noise,
+                &att,
+                false,
+                Some(TimestampUs::from_micros(NOW_US + 3)),
+            )
+            .await
+            .expect("record weak eval");
         let family_pool = vec![
             survivor_alpha.clone(),
+            collinear_clone.clone(),
             weak_noise.clone(),
-            incumbent.clone(),
         ];
+        // Unrecorded candidate, substituted returns, omitted pool, and padded pool must all fail closed.
         assert!(matches!(
             judge
                 .judge_candidate(mk_input(
@@ -386,13 +397,11 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
                     survivor_alpha.clone(),
                     family_pool.clone(),
                     vec![incumbent.clone()],
-                    3
+                    4
                 ))
                 .await,
             Err(JudgeError::ReceiptRejected(_))
         ));
-
-        // Substituting unrelated returns under a recorded candidate_id must fail closed.
         assert!(matches!(
             judge
                 .judge_candidate(mk_input(
@@ -400,7 +409,33 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
                     weak_noise.clone(),
                     family_pool.clone(),
                     vec![incumbent.clone()],
-                    3
+                    4
+                ))
+                .await,
+            Err(JudgeError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            judge
+                .judge_candidate(mk_input(
+                    "cand-external-py",
+                    survivor_alpha.clone(),
+                    vec![survivor_alpha.clone()],
+                    vec![incumbent.clone()],
+                    4
+                ))
+                .await,
+            Err(JudgeError::InvalidInput(_))
+        ));
+        let mut padded_pool = family_pool.clone();
+        padded_pool.push(survivor_alpha.clone());
+        assert!(matches!(
+            judge
+                .judge_candidate(mk_input(
+                    "cand-external-py",
+                    survivor_alpha.clone(),
+                    padded_pool,
+                    vec![incumbent.clone()],
+                    4
                 ))
                 .await,
             Err(JudgeError::InvalidInput(_))
@@ -413,7 +448,7 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
                 survivor_alpha.clone(),
                 family_pool.clone(),
                 vec![incumbent.clone()],
-                3,
+                4,
             ))
             .await
             .expect("judge survivor");
@@ -427,20 +462,23 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         )
         .expect("offline verify survivor bundle");
 
-        // 5. Judge near-collinear clone (recorded via qdp-bt seq=3) -> REDUNDANT_WITH_INCUMBENT.
-        // First confirm omitting recorded trials from family_returns fails closed (no N_eff cherry-picking).
+        // Replaying adjudication for an already-judged candidate must fail closed without advancing LORD++.
+        let lord_after_surv = judge.lord_state().clone();
         assert!(matches!(
             judge
                 .judge_candidate(mk_input(
-                    "cand-bt-native",
-                    collinear_clone.clone(),
-                    vec![collinear_clone.clone()],
+                    "cand-external-py",
+                    survivor_alpha.clone(),
+                    family_pool.clone(),
                     vec![incumbent.clone()],
-                    4
+                    5
                 ))
                 .await,
             Err(JudgeError::InvalidInput(_))
         ));
+        assert_eq!(judge.lord_state(), &lord_after_surv);
+
+        // 5. Judge near-collinear clone (recorded via qdp-bt seq=3) -> REDUNDANT_WITH_INCUMBENT.
         let duplicated_incumbents = vec![
             incumbent.clone(),
             incumbent.iter().map(|x| 2.0 * x).collect(),
@@ -449,9 +487,9 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
             .judge_candidate(mk_input(
                 "cand-bt-native",
                 collinear_clone.clone(),
-                vec![collinear_clone.clone(), survivor_alpha.clone()],
+                family_pool.clone(),
                 duplicated_incumbents,
-                4,
+                5,
             ))
             .await
             .expect("judge clone");
@@ -462,17 +500,7 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         assert!(ortho_res.max_crisis_corr > 0.75);
         assert!(ortho_res.orthogonal_sharpe_delta < 0.15);
 
-        // Register weak noise evaluation, verify failed adjudication does not mutate LORD++, then reject.
-        judge
-            .record_external_evaluation(
-                (WS, family, "cand-weak-noise"),
-                &weak_noise,
-                &att,
-                false,
-                Some(TimestampUs::from_micros(NOW_US + 5)),
-            )
-            .await
-            .expect("record weak eval");
+        // Verify failed adjudication does not mutate LORD++, then reject weak noise candidate.
         let lord_before = judge.lord_state().clone();
         assert!(
             judge
@@ -512,9 +540,9 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
                 "read_receipt",
                 "evaluation",
                 "evaluation",
-                "verdict",
-                "verdict",
                 "evaluation",
+                "verdict",
+                "verdict",
                 "verdict"
             ]
         );
@@ -601,7 +629,7 @@ async fn forward_watchdog_conservation_and_qdp_verify_cli_detects_single_bit_tam
     let (_lake_dir, gw, receipt) = setup_gateway_and_receipt(&store, &gate_key, family).await;
     let ledger: TrialLedger = gw.ledger();
 
-    let (incumbent, survivor_alpha, weak_noise, _) = synthetic_orthogonal_series(120);
+    let (incumbent, survivor_alpha, _, _) = synthetic_orthogonal_series(120);
     let mut judge = TrialJudge::new(
         ledger,
         gate_key.verifying_key(),
@@ -629,7 +657,7 @@ async fn forward_watchdog_conservation_and_qdp_verify_cli_detects_single_bit_tam
             family_id: family.into(),
             candidate_id: "cand-cli-ok".into(),
             candidate_returns: survivor_alpha.clone(),
-            family_returns: vec![survivor_alpha, weak_noise, incumbent.clone()],
+            family_returns: vec![survivor_alpha],
             incumbent_returns: vec![incumbent],
             crisis_mask: None,
             receipts: vec![cli_att],
