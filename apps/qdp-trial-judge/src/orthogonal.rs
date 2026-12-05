@@ -5,7 +5,11 @@ use num_rational::BigRational;
 use num_traits::{ToPrimitive, Zero};
 use serde::{Deserialize, Serialize};
 
-use crate::{JudgeError as JE, stats::pearson_corr, validate_finite_series};
+use crate::{
+    JudgeError as JE,
+    stats::{pearson_corr, pearson_corr_checked},
+    validate_finite_series,
+};
 
 const QUANTIZATION_SCALE: i128 = 1_000_000_000;
 const MAX_SCALED_ABS: f64 = 1e18;
@@ -216,13 +220,8 @@ pub fn evaluate_orthogonal_gate(
     let mut max_crisis_corr = f64::NEG_INFINITY;
     for inc in incumbents {
         let inc_crisis: Vec<f64> = crisis_idxs.iter().map(|&i| inc[i]).collect();
-        let c_crisis = pearson_corr(&cand_crisis, &inc_crisis);
-        let c_full = pearson_corr(candidate_returns, inc);
-        let c = if c_crisis == 0.0 && c_full.abs() > 0.0 {
-            c_full
-        } else {
-            c_crisis
-        };
+        let c = pearson_corr_checked(&cand_crisis, &inc_crisis)
+            .unwrap_or_else(|| pearson_corr(candidate_returns, inc));
         max_crisis_corr = max_crisis_corr.max(c);
     }
     if !max_crisis_corr.is_finite() {

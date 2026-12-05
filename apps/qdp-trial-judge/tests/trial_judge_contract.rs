@@ -24,8 +24,9 @@ use qdp_lake::{
 use qdp_query::{QueryEngine, QueryEngineConfig};
 use qdp_trial_judge::{
     CONSERVATION_EPS, CandidateEvaluationInput, EValueDriftMonitor, JudgeConfig, JudgeError,
-    LordPlusPlus, ReceiptAttestation, TelescopeSnapshot, TrialJudge, TrialVerdict,
-    compute_effective_trials, evaluate_telescope, verify_proof_bundle, verify_telescope_gates,
+    LordPlusPlus, OrthogonalGateConfig, ReceiptAttestation, TelescopeSnapshot, TrialJudge,
+    TrialVerdict, compute_effective_trials, evaluate_orthogonal_gate, evaluate_telescope,
+    verify_proof_bundle, verify_telescope_gates,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -241,6 +242,30 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
     }
     assert!(!lord_check.discovery_times().is_empty());
 
+    // Valid zero crisis correlation must NOT fall back to full-period correlation.
+    let zero_crisis = evaluate_orthogonal_gate(
+        &[
+            -2.0 / 128.0,
+            -3.0 / 128.0,
+            -2.0 / 128.0,
+            1.0 / 128.0,
+            2.0 / 128.0,
+            3.0 / 128.0,
+        ],
+        &[vec![
+            -3.0 / 128.0,
+            -2.0 / 128.0,
+            -1.0 / 128.0,
+            1.0 / 128.0,
+            2.0 / 128.0,
+            3.0 / 128.0,
+        ]],
+        Some(&[true, true, true, false, false, false]),
+        &OrthogonalGateConfig::default(),
+    )
+    .expect("zero crisis ortho");
+    assert!(zero_crisis.max_crisis_corr.abs() < 1e-12 && !zero_crisis.redundant);
+
     // Dual-backend (SQLite + PG16) shared SQL hash-chain end-to-end contract.
     on_every_backend("shared_ledger", async |store| {
         let gate_key = signing_key(21);
@@ -313,39 +338,29 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
                 expires_at_us: Some(NOW_US + DAY_US),
                 now_us: NOW_US,
             },
-            ticks: vec![
-                MarketTick {
-                    timestamp_us: BASE_US + DAY_US,
-                    trade_price: 100.0,
-                    trade_high: 101.0,
-                    trade_low: 99.0,
-                    mark_price: 100.0,
-                    mark_high: 101.0,
-                    mark_low: 99.0,
-                    funding_rate: 0.0001,
-                },
-                MarketTick {
-                    timestamp_us: BASE_US + 2 * DAY_US,
-                    trade_price: 104.0,
-                    trade_high: 105.0,
-                    trade_low: 100.0,
-                    mark_price: 104.0,
-                    mark_high: 105.0,
-                    mark_low: 100.0,
-                    funding_rate: 0.0001,
-                },
-            ],
+            ticks: [
+                (BASE_US + DAY_US, 100.0, 101.0, 99.0),
+                (BASE_US + 2 * DAY_US, 104.0, 105.0, 100.0),
+            ]
+            .into_iter()
+            .map(|(ts, p, hi, lo)| MarketTick {
+                timestamp_us: ts,
+                trade_price: p,
+                trade_high: hi,
+                trade_low: lo,
+                mark_price: p,
+                mark_high: hi,
+                mark_low: lo,
+                funding_rate: 0.0001,
+            })
+            .collect(),
             sleeve_targets: vec![
                 vec![SleeveTarget {
                     sleeve_id: "bt-s1".into(),
                     target_qty: 10.0,
                     is_maker: true,
-                }],
-                vec![SleeveTarget {
-                    sleeve_id: "bt-s1".into(),
-                    target_qty: 10.0,
-                    is_maker: true,
-                }],
+                }];
+                2
             ],
             protective_stops: vec![],
             cash_flows: vec![],
@@ -706,58 +721,43 @@ async fn forward_watchdog_conservation_and_qdp_verify_cli_detects_single_bit_tam
 
     // Tamper matrix: every single-character / single-bit mutation must exit non-zero.
     let base_val: Value = serde_json::from_str(&bundle_json).expect("parse val");
-    let mut cases: Vec<(&str, Value)> = Vec::new();
-
-    // (a) Single-bit tamper on ReadReceiptV2 Ed25519 signature.
-    let mut t1 = base_val.clone();
-    let old_sig = t1["receipts"][0]["receipt"]["signature_hex"]
-        .as_str()
-        .expect("sig")
-        .to_string();
-    t1["receipts"][0]["receipt"]["signature_hex"] = Value::String(flip_one_hex_char(&old_sig));
-    cases.push(("receipt_sig_bitflip", t1));
-
-    // (b) Single-char tamper on hash-chain entry_sha256.
-    let mut t2 = base_val.clone();
-    let old_hash = t2["ledger_chain"][0]["entry_sha256"]
-        .as_str()
-        .expect("hash")
-        .to_string();
-    t2["ledger_chain"][0]["entry_sha256"] = Value::String(flip_one_hex_char(&old_hash));
-    cases.push(("ledger_hash_tamper", t2));
-
-    // (c) Tamper holdout_rows_exposed from 0 to 1.
-    let mut t3 = base_val.clone();
-    t3["receipts"][0]["holdout_rows_exposed"] = serde_json::json!(1);
-    cases.push(("holdout_rows_exposed_tamper", t3));
-
-    // (d) Tamper verdict from SURVIVOR to REJECTED.
-    let mut t4 = base_val.clone();
-    t4["verdict"] = Value::String("REJECTED".into());
-    cases.push(("verdict_tamper", t4));
-
-    // (e) Single-bit tamper on judge_signature_hex.
-    let mut t5 = base_val.clone();
-    let old_jsig = t5["judge_signature_hex"]
-        .as_str()
-        .expect("jsig")
-        .to_string();
-    t5["judge_signature_hex"] = Value::String(flip_one_hex_char(&old_jsig));
-    cases.push(("judge_sig_bitflip", t5));
-
-    // (f) Inject forbidden sensitive leakage key.
-    let mut t6 = base_val.clone();
-    t6["ledger_chain"][0]["payload"]["strategy_source"] = Value::String("def alpha(): pass".into());
-    cases.push(("sensitive_leak_injection", t6));
-
-    for (name, mutated) in cases {
+    type Mutator = fn(&mut Value);
+    let tamper_fns: [(&str, Mutator); 6] = [
+        ("receipt_sig_bitflip", |v| {
+            let s = v["receipts"][0]["receipt"]["signature_hex"]
+                .as_str()
+                .expect("s")
+                .to_string();
+            v["receipts"][0]["receipt"]["signature_hex"] = Value::String(flip_one_hex_char(&s));
+        }),
+        ("ledger_hash_tamper", |v| {
+            let s = v["ledger_chain"][0]["entry_sha256"]
+                .as_str()
+                .expect("h")
+                .to_string();
+            v["ledger_chain"][0]["entry_sha256"] = Value::String(flip_one_hex_char(&s));
+        }),
+        ("holdout_rows_exposed_tamper", |v| {
+            v["receipts"][0]["holdout_rows_exposed"] = serde_json::json!(1);
+        }),
+        ("verdict_tamper", |v| {
+            v["verdict"] = Value::String("REJECTED".into());
+        }),
+        ("judge_sig_bitflip", |v| {
+            let s = v["judge_signature_hex"].as_str().expect("j").to_string();
+            v["judge_signature_hex"] = Value::String(flip_one_hex_char(&s));
+        }),
+        ("sensitive_leak_injection", |v| {
+            v["ledger_chain"][0]["payload"]["strategy_source"] = Value::String("secret".into());
+        }),
+    ];
+    for (name, mutate) in tamper_fns {
+        let mut mutated = base_val.clone();
+        mutate(&mut mutated);
         let p = tmp.path().join(format!("tamper_{name}.json"));
         std::fs::write(&p, serde_json::to_vec(&mutated).expect("ser")).expect("write");
         let res = run_qdp_verify(&["verify", p.to_str().expect("p")]);
-        assert!(
-            !res.status.success(),
-            "qdp-verify MUST reject tamper case `{name}` with non-zero exit code"
-        );
+        assert!(!res.status.success(), "qdp-verify must reject `{name}`");
     }
 
     store.close().await;

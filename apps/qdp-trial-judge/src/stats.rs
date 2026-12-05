@@ -99,10 +99,10 @@ pub fn symmetric_jacobi_eigenvalues(matrix: &[Vec<f64>]) -> Result<Vec<f64>, JE>
     Ok(eigs)
 }
 
-pub(crate) fn pearson_corr(x: &[f64], y: &[f64]) -> f64 {
+pub(crate) fn pearson_corr_checked(x: &[f64], y: &[f64]) -> Option<f64> {
     let n = x.len();
     if n < 2 || n != y.len() {
-        return 0.0;
+        return None;
     }
     let nf = n as f64;
     let mx = x.iter().sum::<f64>() / nf;
@@ -115,11 +115,11 @@ pub(crate) fn pearson_corr(x: &[f64], y: &[f64]) -> f64 {
         vy += dy * dy;
     }
     let denom = (vx * vy).sqrt();
-    if denom <= 1e-18 {
-        0.0
-    } else {
-        (num / denom).clamp(-1.0, 1.0)
-    }
+    (denom > 1e-18).then(|| (num / denom).clamp(-1.0, 1.0))
+}
+
+pub(crate) fn pearson_corr(x: &[f64], y: &[f64]) -> f64 {
+    pearson_corr_checked(x, y).unwrap_or(0.0)
 }
 
 /// Eigenvalue-based effective trial count `N_eff` (`1.0 <= N_eff <= M`).

@@ -236,11 +236,7 @@ impl TrialJudge {
         }
 
         let evals: Vec<&LedgerEntry> = existing.iter().filter(|e| e.kind == "evaluation").collect();
-        if existing.iter().any(|e| {
-            e.kind == "verdict"
-                && e.payload.get("candidate_id").and_then(Value::as_str)
-                    == Some(input.candidate_id.as_str())
-        }) {
+        if count_valid_verdicts(&existing, &input.candidate_id) > 0 {
             return Err(JE::InvalidInput(format!(
                 "candidate `{}` already adjudicated in family `{}`",
                 input.candidate_id, input.family_id
@@ -402,6 +398,21 @@ impl TrialJudge {
             proof_bundle,
         })
     }
+}
+
+fn count_valid_verdicts(chain: &[LedgerEntry], candidate_id: &str) -> usize {
+    let (mut eval_seen, mut valid) = (0usize, 0usize);
+    for e in chain {
+        if e.kind == "evaluation" {
+            eval_seen += 1;
+        } else if e.kind == "verdict"
+            && e.payload.get("candidate_id").and_then(Value::as_str) == Some(candidate_id)
+            && e.payload.get("trials_in_family").and_then(Value::as_u64) == Some(eval_seen as u64)
+        {
+            valid += 1;
+        }
+    }
+    valid
 }
 
 fn series_sha256(series: &[f64]) -> String {
@@ -574,15 +585,7 @@ pub fn verify_proof_bundle(
         .iter()
         .filter(|e| e.kind == "evaluation")
         .count();
-    let cand_verdicts = bundle
-        .ledger_chain
-        .iter()
-        .filter(|e| {
-            e.kind == "verdict"
-                && e.payload.get("candidate_id").and_then(Value::as_str)
-                    == Some(bundle.candidate_id.as_str())
-        })
-        .count();
+    let cand_verdicts = count_valid_verdicts(&bundle.ledger_chain, &bundle.candidate_id);
     if tail.kind != "verdict"
         || tail.payload.get("verdict").and_then(Value::as_str) != Some(bundle.verdict.as_str())
         || tail.payload.get("candidate_id").and_then(Value::as_str)
