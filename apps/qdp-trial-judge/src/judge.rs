@@ -179,6 +179,7 @@ impl TrialJudge {
             "candidate_id": candidate_id,
             "observations": returns.len(),
             "mean_return": mean,
+            "returns_sha256": series_sha256(returns),
             "holdout_rows_exposed": attestation.holdout_rows_exposed,
         });
         Ok(self
@@ -234,16 +235,36 @@ impl TrialJudge {
             }
         }
 
-        let has_eval = existing.iter().any(|e| {
-            e.kind == "evaluation"
-                && e.payload.get("candidate_id").and_then(Value::as_str)
-                    == Some(input.candidate_id.as_str())
-        });
-        if !has_eval {
+        let evals: Vec<&LedgerEntry> = existing.iter().filter(|e| e.kind == "evaluation").collect();
+        if !evals.iter().any(|e| {
+            e.payload.get("candidate_id").and_then(Value::as_str)
+                == Some(input.candidate_id.as_str())
+        }) {
             return Err(JE::ReceiptRejected(format!(
                 "missing recorded evaluation entry for candidate `{}`",
                 input.candidate_id
             )));
+        }
+        if input.family_returns.len() < evals.len() {
+            return Err(JE::InvalidInput(format!(
+                "family_returns omits recorded trials: supplied {}, ledger recorded {}",
+                input.family_returns.len(),
+                evals.len()
+            )));
+        }
+        let supplied_fps: Vec<String> = input
+            .family_returns
+            .iter()
+            .map(|s| series_sha256(s))
+            .collect();
+        for e in &evals {
+            if let Some(fp) = e.payload.get("returns_sha256").and_then(Value::as_str)
+                && !supplied_fps.iter().any(|got| got == fp)
+            {
+                return Err(JE::InvalidInput(format!(
+                    "family_returns missing recorded evaluation fingerprint `{fp}`"
+                )));
+            }
         }
 
         let stats = compute_psr_dsr(
@@ -343,6 +364,15 @@ impl TrialJudge {
             proof_bundle,
         })
     }
+}
+
+fn series_sha256(series: &[f64]) -> String {
+    let mut bytes = Vec::with_capacity(series.len() * 8);
+    for &v in series {
+        let norm = if v == 0.0 { 0.0_f64 } else { v };
+        bytes.extend_from_slice(&norm.to_bits().to_le_bytes());
+    }
+    sha256_hex(&bytes)
 }
 
 fn decide_verdict(dsr_passed: bool, lord_discovery: bool, redundant: bool) -> TrialVerdict {
@@ -501,10 +531,16 @@ pub fn verify_proof_bundle(
     {
         return Err(err("ledger head/tail digest mismatch"));
     }
+    let eval_count = bundle
+        .ledger_chain
+        .iter()
+        .filter(|e| e.kind == "evaluation")
+        .count();
     if tail.kind != "verdict"
         || tail.payload.get("verdict").and_then(Value::as_str) != Some(bundle.verdict.as_str())
         || tail.payload.get("candidate_id").and_then(Value::as_str)
             != Some(bundle.candidate_id.as_str())
+        || bundle.stats_summary.trials_in_family < eval_count
         || !bundle.ledger_chain.iter().any(|e| {
             e.kind == "evaluation"
                 && e.payload.get("candidate_id").and_then(Value::as_str)
@@ -512,7 +548,7 @@ pub fn verify_proof_bundle(
         })
     {
         return Err(err(
-            "ledger chain missing candidate evaluation or verdict mismatch",
+            "ledger chain missing candidate evaluation, trial pool, or verdict mismatch",
         ));
     }
 

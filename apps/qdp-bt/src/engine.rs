@@ -409,7 +409,7 @@ impl BacktestEngine {
                     }
                 }
 
-                // Primitives 3 & 4: intraday MarkPrice rail liquidation check with tiered MMR.
+                // Primitives 3 & 4: trigger liquidation on MarkPrice rail, realize fill on Trade track.
                 if !stop_step && req.instrument.mode == AssetMode::LinearPerp {
                     let worst_mark = if pos_qty > 0.0 {
                         tick.mark_low
@@ -424,8 +424,11 @@ impl BacktestEngine {
                     let notional = pos_qty.abs() * cs * worst_mark;
                     let mm = tiered_maintenance_margin(notional, &req.instrument.margin_tiers)?;
                     if worst_margin_eq < mm {
+                        let slip = (req.instrument.half_spread_bps + req.instrument.slippage_bps)
+                            / 10_000.0;
+                        let exec_px = tick.trade_price * (1.0 - pos_qty.signum() * slip);
                         let bfee = notional * req.instrument.bankruptcy_fee_rate;
-                        cash += worst_pnl - bfee;
+                        cash += pos_qty * cs * (exec_px - prev_mark) - bfee;
                         tot_bfee += bfee;
                         liquidations.push(LiquidationEvent {
                             timestamp_us: tick.timestamp_us,
@@ -516,8 +519,11 @@ impl BacktestEngine {
                 let notional = pos_qty.abs() * cs * tick.mark_price;
                 let mm = tiered_maintenance_margin(notional, &req.instrument.margin_tiers)?;
                 if post_margin_eq < mm {
+                    let slip =
+                        (req.instrument.half_spread_bps + req.instrument.slippage_bps) / 10_000.0;
+                    let exec_px = tick.trade_price * (1.0 - pos_qty.signum() * slip);
                     let bfee = notional * req.instrument.bankruptcy_fee_rate;
-                    cash -= bfee;
+                    cash += pos_qty * cs * (exec_px - tick.mark_price) - bfee;
                     tot_bfee += bfee;
                     liquidations.push(LiquidationEvent {
                         timestamp_us: tick.timestamp_us,

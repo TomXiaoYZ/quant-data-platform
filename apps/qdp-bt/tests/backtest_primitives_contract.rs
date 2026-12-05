@@ -138,64 +138,49 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
         cash_flows: vec![],
     };
 
+    let mk_env =
+        |receipt: ReadReceiptV2, exposed: u64, ceremony: bool, exp: Option<i64>| ReceiptEnvelope {
+            receipt,
+            holdout_rows_exposed: exposed,
+            allow_holdout_ceremony: ceremony,
+            expires_at_us: exp,
+            now_us: BASE_TS,
+        };
+    let slv = |id: &str, q: f64, m: bool| SleeveTarget {
+        sleeve_id: id.into(),
+        target_qty: q,
+        is_maker: m,
+    };
+
     // --- 0. Receipt Guard rejection matrix (fail-closed, zero ledger writes on reject) ---
     let bad_cases = vec![
-        // (a) Forged Ed25519 signature
-        ReceiptEnvelope {
-            receipt: sign_receipt(&wrong_key, Some(BASE_TS + 10 * DAY_US), false, true),
-            holdout_rows_exposed: 0,
-            allow_holdout_ceremony: false,
-            expires_at_us: None,
-            now_us: BASE_TS,
-        },
-        // (b) Unmetered receipt (missing ledger_entry_sha256 / seq=0)
-        ReceiptEnvelope {
-            receipt: sign_receipt(&gate_key, Some(BASE_TS + 10 * DAY_US), false, false),
-            holdout_rows_exposed: 0,
-            allow_holdout_ceremony: false,
-            expires_at_us: None,
-            now_us: BASE_TS,
-        },
-        // (c) Expired receipt
-        ReceiptEnvelope {
-            receipt: valid_receipt.clone(),
-            holdout_rows_exposed: 0,
-            allow_holdout_ceremony: false,
-            expires_at_us: Some(BASE_TS - 1),
-            now_us: BASE_TS,
-        },
-        // (d) Exposed holdout rows outside ceremony
-        ReceiptEnvelope {
-            receipt: valid_receipt.clone(),
-            holdout_rows_exposed: 1,
-            allow_holdout_ceremony: false,
-            expires_at_us: None,
-            now_us: BASE_TS,
-        },
-        // (e) holdout_unlocked without ceremony flag
-        ReceiptEnvelope {
-            receipt: sign_receipt(&gate_key, Some(BASE_TS + 10 * DAY_US), true, true),
-            holdout_rows_exposed: 0,
-            allow_holdout_ceremony: false,
-            expires_at_us: None,
-            now_us: BASE_TS,
-        },
-        // (f) Unsigned ceremony flag cannot bypass restricted receipt
-        ReceiptEnvelope {
-            receipt: valid_receipt.clone(),
-            holdout_rows_exposed: 0,
-            allow_holdout_ceremony: true,
-            expires_at_us: None,
-            now_us: BASE_TS,
-        },
-        // (g) Bar timestamp exceeds receipt effective_cutoff_us
-        ReceiptEnvelope {
-            receipt: sign_receipt(&gate_key, Some(BASE_TS + 10), false, true),
-            holdout_rows_exposed: 0,
-            allow_holdout_ceremony: false,
-            expires_at_us: None,
-            now_us: BASE_TS,
-        },
+        mk_env(
+            sign_receipt(&wrong_key, Some(BASE_TS + 10 * DAY_US), false, true),
+            0,
+            false,
+            None,
+        ),
+        mk_env(
+            sign_receipt(&gate_key, Some(BASE_TS + 10 * DAY_US), false, false),
+            0,
+            false,
+            None,
+        ),
+        mk_env(valid_receipt.clone(), 0, false, Some(BASE_TS - 1)),
+        mk_env(valid_receipt.clone(), 1, false, None),
+        mk_env(
+            sign_receipt(&gate_key, Some(BASE_TS + 10 * DAY_US), true, true),
+            0,
+            false,
+            None,
+        ),
+        mk_env(valid_receipt.clone(), 0, true, None),
+        mk_env(
+            sign_receipt(&gate_key, Some(BASE_TS + 10), false, true),
+            0,
+            false,
+            None,
+        ),
     ];
     for env in bad_cases {
         let err = engine
@@ -204,14 +189,7 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
             .expect_err("invalid receipt must fail closed");
         assert!(matches!(err, BacktestError::ReceiptGuard(_)));
     }
-    // Duplicate timestamps must also be rejected (prevents double funding/cashflow settlement).
-    let ok_env = ReceiptEnvelope {
-        receipt: valid_receipt.clone(),
-        holdout_rows_exposed: 0,
-        allow_holdout_ceremony: false,
-        expires_at_us: Some(BASE_TS + 20 * DAY_US),
-        now_us: BASE_TS,
-    };
+    let ok_env = mk_env(valid_receipt.clone(), 0, false, Some(BASE_TS + 20 * DAY_US));
     let dup_ticks = vec![
         tick(BASE_TS, 100.0, 100.0, 100.0, 100.0, 0.0),
         tick(BASE_TS, 101.0, 101.0, 101.0, 101.0, 0.0),
@@ -245,42 +223,9 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
             tick(BASE_TS + 8 * HOUR_US, 120.0, 110.0, 109.0, 109.0, 0.001),
         ],
         sleeve_targets: vec![
-            vec![
-                SleeveTarget {
-                    sleeve_id: "a".into(),
-                    target_qty: 5.0,
-                    is_maker: false,
-                },
-                SleeveTarget {
-                    sleeve_id: "b".into(),
-                    target_qty: -5.0,
-                    is_maker: false,
-                },
-            ],
-            vec![
-                SleeveTarget {
-                    sleeve_id: "a".into(),
-                    target_qty: 5.0,
-                    is_maker: true,
-                },
-                SleeveTarget {
-                    sleeve_id: "b".into(),
-                    target_qty: -2.0,
-                    is_maker: true,
-                },
-            ],
-            vec![
-                SleeveTarget {
-                    sleeve_id: "a".into(),
-                    target_qty: 5.0,
-                    is_maker: true,
-                },
-                SleeveTarget {
-                    sleeve_id: "b".into(),
-                    target_qty: -2.0,
-                    is_maker: true,
-                },
-            ],
+            vec![slv("a", 5.0, false), slv("b", -5.0, false)],
+            vec![slv("a", 5.0, true), slv("b", -2.0, true)],
+            vec![slv("a", 5.0, true), slv("b", -2.0, true)],
         ],
         protective_stops: vec![],
         cash_flows: vec![],
@@ -395,7 +340,7 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
         ticks: vec![
             tick(BASE_TS + HOUR_US, 1000.0, 1000.0, 1000.0, 1000.0, 0.0),
             tick(BASE_TS + 2 * HOUR_US, 990.0, 990.0, 980.0, 300.0, 0.0),
-            tick(BASE_TS + 3 * HOUR_US, 972.0, 972.0, 970.0, 970.0, 0.0),
+            tick(BASE_TS + 3 * HOUR_US, 970.0, 972.0, 970.0, 970.0, 0.0),
         ],
         sleeve_targets: vec![
             vec![SleeveTarget {
@@ -510,7 +455,9 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
         max_notional: f64::INFINITY,
         mmr: 0.05,
     }];
-    stop_req.ticks[1] = tick(BASE_TS + 2 * HOUR_US, 78.0, 78.0, 78.0, 78.0, 0.0);
+    stop_req.instrument.bankruptcy_fee_rate = 0.0;
+    // Mark low drops to 78 (crosses MM ~94.74 before stop at 80), while trade price stays 100 -> liquidates & fills on trade track (100)!
+    stop_req.ticks[1] = tick(BASE_TS + 2 * HOUR_US, 100.0, 90.0, 78.0, 100.0, 0.0);
     stop_req.sleeve_targets[0][0].target_qty = 10.0;
     stop_req.sleeve_targets[1][0].target_qty = 10.0;
     stop_req.protective_stops[1] = Some(ProtectiveStop {
@@ -527,6 +474,12 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
             rep_beyond.liquidations.len()
         ),
         (0, 1)
+    );
+    assert_close(
+        rep_beyond.final_equity,
+        100.0,
+        1e-9,
+        "liq fill on trade track",
     );
 
     // Post-trade maintenance margin enforcement: single-tick 25x over-levered open gets liquidated immediately.
