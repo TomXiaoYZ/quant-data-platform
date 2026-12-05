@@ -239,7 +239,9 @@ impl TrialJudge {
             &input.family_returns,
             self.config.dsr_threshold,
         )?;
-        let lord = self.lord.test(stats.p_value)?;
+        // Evaluate LORD++ on a staged clone and commit only after adjudication & ledger append succeed.
+        let mut staged_lord = self.lord.clone();
+        let lord = staged_lord.test(stats.p_value)?;
         let orthogonal = (!input.incumbent_returns.is_empty())
             .then(|| {
                 evaluate_orthogonal_gate(
@@ -278,15 +280,24 @@ impl TrialJudge {
             )
             .await?;
 
-        let full_chain = self
+        // Bound the exported prefix at `verdict_entry.seq` so concurrent appends never invalidate the tail anchor.
+        let full_chain: Vec<LedgerEntry> = self
             .ledger
             .verify_ledger_chain(input.workspace_id, &input.family_id)
-            .await?;
+            .await?
+            .into_iter()
+            .take_while(|e| e.seq <= verdict_entry.seq)
+            .collect();
         let head_sha = full_chain
             .first()
             .map(|e| e.entry_sha256.clone())
             .ok_or_else(|| JE::BundleVerification("empty ledger chain".into()))?;
         let tail_sha = verdict_entry.entry_sha256.clone();
+        if full_chain.last().map(|e| e.entry_sha256.as_str()) != Some(tail_sha.as_str()) {
+            return Err(JE::BundleVerification(
+                "verdict entry missing from bounded prefix".into(),
+            ));
+        }
 
         let mut proof_bundle = ProofBundle {
             schema: PROOF_BUNDLE_SCHEMA.into(),
@@ -309,6 +320,7 @@ impl TrialJudge {
         let sign_bytes = proof_bundle_signing_bytes(&proof_bundle)?;
         proof_bundle.judge_signature_hex =
             hex::encode(self.judge_signing_key.sign(&sign_bytes).to_bytes());
+        self.lord = staged_lord;
 
         Ok(JudgeOutcome {
             verdict,
@@ -353,7 +365,13 @@ fn validate_receipt_attestation(
             "receipt workspace_id or family_id mismatch".into(),
         ));
     }
-    if !allow_holdout_ceremony {
+    if allow_holdout_ceremony {
+        if !att.receipt.claim.holdout_unlocked {
+            return Err(JE::ReceiptRejected(
+                "ceremony mode requires gateway-signed holdout_unlocked=true receipt".into(),
+            ));
+        }
+    } else {
         if att.holdout_rows_exposed != 0 {
             return Err(JE::ReceiptRejected(format!(
                 "holdout_rows_exposed must be 0 outside ceremony (got {})",

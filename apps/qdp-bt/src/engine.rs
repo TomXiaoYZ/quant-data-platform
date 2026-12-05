@@ -1,5 +1,5 @@
-//! Mandatory `ReadReceiptV2` guard, deterministic 7-primitive accounting loop, Rayon batch runner,
-//! and shared `TrialLedger` recording.
+//! Mandatory `ReadReceiptV2` guard, pre-execution `TrialLedger` metering, deterministic
+//! 7-primitive accounting loop, and Rayon parallel batch execution.
 
 use std::collections::BTreeMap;
 
@@ -24,8 +24,8 @@ fn check_finite(val: f64, name: &str) -> Result<(), BE> {
         .ok_or_else(|| BE::InvalidInput(format!("non-finite `{name}`")))
 }
 
-/// Mandatory gatekeeper verifying `ReadReceiptV2` Ed25519 signature, expiration, holdout boundary,
-/// workspace/family binding, and bar timestamp coverage.
+/// Mandatory gatekeeper verifying `ReadReceiptV2` Ed25519 signature, ledger metering provenance,
+/// expiration, signed holdout authorization, workspace/family binding, and bar timestamp bounds.
 pub fn verify_receipt_guard(
     env: &ReceiptEnvelope,
     gate_vk: &VerifyingKey,
@@ -36,6 +36,11 @@ pub fn verify_receipt_guard(
     env.receipt
         .verify_offline(gate_vk)
         .map_err(|e| BE::ReceiptGuard(format!("invalid Ed25519 signature: {e}")))?;
+    if env.receipt.seq < 1 || env.receipt.ledger_entry_sha256.is_none() {
+        return Err(BE::ReceiptGuard(
+            "unmetered receipt rejected (requires seq >= 1 and ledger_entry_sha256)".into(),
+        ));
+    }
     if env.receipt.claim.workspace_id != workspace_id || env.receipt.claim.family_id != family_id {
         return Err(BE::ReceiptGuard(
             "receipt workspace_id or family_id mismatch".into(),
@@ -44,7 +49,14 @@ pub fn verify_receipt_guard(
     if env.expires_at_us.is_some_and(|exp| env.now_us > exp) {
         return Err(BE::ReceiptGuard("receipt expired".into()));
     }
-    if !env.allow_holdout_ceremony {
+    // Never let an unsigned caller flag bypass a gateway-signed holdout restriction.
+    if env.allow_holdout_ceremony {
+        if !env.receipt.claim.holdout_unlocked {
+            return Err(BE::ReceiptGuard(
+                "ceremony mode requires gateway-signed holdout_unlocked=true receipt".into(),
+            ));
+        }
+    } else {
         if env.holdout_rows_exposed != 0 {
             return Err(BE::ReceiptGuard(format!(
                 "holdout_rows_exposed must be 0 outside ceremony (got {})",
@@ -56,14 +68,15 @@ pub fn verify_receipt_guard(
                 "holdout_unlocked receipt rejected outside ceremony".into(),
             ));
         }
-        if let Some(cutoff) = env.receipt.claim.effective_cutoff_us
-            && let Some(bad) = ticks.iter().find(|t| t.timestamp_us > cutoff)
-        {
-            return Err(BE::ReceiptGuard(format!(
-                "bar timestamp {} exceeds receipt effective_cutoff_us {cutoff}",
-                bad.timestamp_us
-            )));
-        }
+    }
+    // Always enforce any gateway-signed cutoff regardless of caller flags.
+    if let Some(cutoff) = env.receipt.claim.effective_cutoff_us
+        && let Some(bad) = ticks.iter().find(|t| t.timestamp_us > cutoff)
+    {
+        return Err(BE::ReceiptGuard(format!(
+            "bar timestamp {} exceeds receipt effective_cutoff_us {cutoff}",
+            bad.timestamp_us
+        )));
     }
     let canonical = env
         .receipt
@@ -135,12 +148,14 @@ fn validate_ticks(ticks: &[MarketTick]) -> Result<(), BE> {
     if ticks.is_empty() {
         return Err(BE::InvalidInput("ticks must not be empty".into()));
     }
-    let mut prev_ts = i64::MIN;
+    let mut prev_ts: Option<i64> = None;
     for t in ticks {
-        if t.timestamp_us < prev_ts {
-            return Err(BE::InvalidInput("ticks must be non-decreasing".into()));
+        if prev_ts.is_some_and(|p| t.timestamp_us <= p) {
+            return Err(BE::InvalidInput(
+                "ticks must have strictly increasing timestamp_us".into(),
+            ));
         }
-        prev_ts = t.timestamp_us;
+        prev_ts = Some(t.timestamp_us);
         for (v, n) in [
             (t.trade_price, "trade_price"),
             (t.trade_high, "trade_high"),
@@ -170,7 +185,8 @@ fn compute_sharpe(returns: &[f64], periods_per_year: f64) -> f64 {
     }
 }
 
-/// Deterministic cross-asset backtest engine enforcing `ReadReceiptV2` verification.
+/// Deterministic cross-asset backtest engine enforcing `ReadReceiptV2` verification and
+/// pre-execution immutable logging in `TrialLedger`.
 #[derive(Debug, Clone)]
 pub struct BacktestEngine {
     gate_vk: VerifyingKey,
@@ -185,8 +201,37 @@ impl BacktestEngine {
         &self.gate_vk
     }
 
-    /// Execute a single deterministic backtest after validating the signed `ReadReceiptV2`.
-    pub fn run(&self, req: &BacktestRequest) -> Result<BacktestReport, BE> {
+    async fn pre_record_evaluation(
+        &self,
+        req: &BacktestRequest,
+        receipt_sha256: &str,
+        ledger: &TrialLedger,
+        recorded_at: Option<TimestampUs>,
+    ) -> Result<String, BE> {
+        let mut digests = vec![receipt_sha256.to_owned()];
+        if let Some(sha) = &req.receipt.receipt.ledger_entry_sha256 {
+            digests.push(sha.clone());
+        }
+        let payload = json!({
+            "source": "qdp-bt",
+            "phase": "pre_execution",
+            "candidate_id": req.config.candidate_id,
+            "symbol": req.instrument.symbol,
+            "steps": req.ticks.len(),
+            "holdout_rows_exposed": req.receipt.holdout_rows_exposed,
+        });
+        let entry = ledger
+            .append(
+                (req.config.workspace_id, &req.config.family_id, "evaluation"),
+                payload,
+                digests,
+                recorded_at,
+            )
+            .await?;
+        Ok(entry.entry_sha256)
+    }
+
+    fn validate_and_guard(&self, req: &BacktestRequest) -> Result<String, BE> {
         validate_instrument(&req.instrument)?;
         validate_ticks(&req.ticks)?;
         check_finite(req.config.initial_cash, "initial_cash")?;
@@ -197,15 +242,68 @@ impl BacktestEngine {
         if !req.protective_stops.is_empty() && req.protective_stops.len() != req.ticks.len() {
             return Err(BE::InvalidInput("protective_stops length mismatch".into()));
         }
-
-        let receipt_sha256 = verify_receipt_guard(
+        verify_receipt_guard(
             &req.receipt,
             &self.gate_vk,
             req.config.workspace_id,
             &req.config.family_id,
             &req.ticks,
-        )?;
+        )
+    }
 
+    /// Execute a single deterministic backtest after verifying `ReadReceiptV2` and durably
+    /// recording the evaluation entry in `TrialLedger` BEFORE running the accounting loop.
+    pub async fn run(
+        &self,
+        req: &BacktestRequest,
+        ledger: &TrialLedger,
+        recorded_at: Option<TimestampUs>,
+    ) -> Result<BacktestReport, BE> {
+        let receipt_sha256 = self.validate_and_guard(req)?;
+        let ledger_sha = self
+            .pre_record_evaluation(req, &receipt_sha256, ledger, recorded_at)
+            .await?;
+        self.execute_accounting(req, receipt_sha256, Some(ledger_sha))
+    }
+
+    /// Alias of [`Self::run`] emphasizing ledger recording before execution.
+    pub async fn run_and_record(
+        &self,
+        req: &BacktestRequest,
+        ledger: &TrialLedger,
+        recorded_at: Option<TimestampUs>,
+    ) -> Result<BacktestReport, BE> {
+        self.run(req, ledger, recorded_at).await
+    }
+
+    /// Guard and pre-record every evaluation in `TrialLedger` BEFORE running the parameter sweep
+    /// in parallel via `rayon` with deterministic output order.
+    pub async fn run_batch_parallel(
+        &self,
+        requests: &[BacktestRequest],
+        ledger: &TrialLedger,
+        recorded_at: Option<TimestampUs>,
+    ) -> Result<Vec<BacktestReport>, BE> {
+        let mut prepared = Vec::with_capacity(requests.len());
+        for req in requests {
+            let receipt_sha = self.validate_and_guard(req)?;
+            let ledger_sha = self
+                .pre_record_evaluation(req, &receipt_sha, ledger, recorded_at)
+                .await?;
+            prepared.push((req, receipt_sha, ledger_sha));
+        }
+        prepared
+            .par_iter()
+            .map(|(req, rsha, lsha)| self.execute_accounting(req, rsha.clone(), Some(lsha.clone())))
+            .collect()
+    }
+
+    fn execute_accounting(
+        &self,
+        req: &BacktestRequest,
+        receipt_sha256: String,
+        ledger_entry_sha256: Option<String>,
+    ) -> Result<BacktestReport, BE> {
         let mut collateral = req.config.collateral.clone();
         if let Some(c) = &collateral {
             for (v, n) in [
@@ -234,6 +332,7 @@ impl BacktestEngine {
             (init_equity, 1.0_f64, 1.0_f64, 0.0_f64);
         let (mut pos_qty, mut prev_mark) = (0.0_f64, req.ticks[0].mark_price);
         let mut prev_day = req.ticks[0].timestamp_us.div_euclid(US_PER_DAY);
+        let mut last_funding_ts: Option<i64> = None;
 
         let mut cf_by_ts: BTreeMap<i64, f64> = BTreeMap::new();
         for cf in &req.cash_flows {
@@ -270,7 +369,7 @@ impl BacktestEngine {
                 (false, false, 0.0, 0.0);
 
             if pos_qty.abs() > QTY_EPS {
-                // Primitive 3: server-side protective stop strictly bound to MarkPrice rails.
+                // Primitive 3: trigger on MarkPrice rails, price execution on Trade track (gap-aware).
                 if let Some(Some(stop)) = req.protective_stops.get(idx) {
                     let hit = (pos_qty > 0.0
                         && stop.is_long_stop_below
@@ -280,9 +379,14 @@ impl BacktestEngine {
                             && tick.mark_high >= stop.trigger_mark_price);
                     if hit {
                         let close_q = -pos_qty;
+                        let base_fill = if pos_qty > 0.0 {
+                            tick.trade_price.min(stop.trigger_mark_price)
+                        } else {
+                            tick.trade_price.max(stop.trigger_mark_price)
+                        };
                         let slip = (req.instrument.half_spread_bps + req.instrument.slippage_bps)
                             / 10_000.0;
-                        let exec_px = stop.trigger_mark_price * (1.0 + close_q.signum() * slip);
+                        let exec_px = base_fill * (1.0 + close_q.signum() * slip);
                         let fee = close_q.abs() * cs * exec_px * req.instrument.taker_fee_rate;
                         cash += pos_qty * cs * (exec_px - prev_mark) - fee;
                         fee_paid += fee;
@@ -294,7 +398,7 @@ impl BacktestEngine {
                     }
                 }
 
-                // Primitives 3 & 4: dual-track MarkPrice liquidation check with tiered MMR.
+                // Primitives 3 & 4: intraday MarkPrice rail liquidation check with tiered MMR.
                 if !stop_step && req.instrument.mode == AssetMode::LinearPerp {
                     let worst_mark = if pos_qty > 0.0 {
                         tick.mark_low
@@ -332,8 +436,8 @@ impl BacktestEngine {
                 }
             }
 
-            // Primitive 7: external cash flows adjust shares at current unit_nav (zero NAV jump).
-            if let Some(&cf) = cf_by_ts.get(&tick.timestamp_us)
+            // Primitive 7: external cash flows adjust shares at current unit_nav (consumed once).
+            if let Some(cf) = cf_by_ts.remove(&tick.timestamp_us)
                 && cf != 0.0
             {
                 let pre_eq = cash + collateral.as_ref().map_or(0.0, |c| c.balance);
@@ -378,16 +482,43 @@ impl BacktestEngine {
                 }
             }
 
-            // Primitive 2: discrete 1/2/4/8h top-of-hour funding settled strictly on MarkPrice.
+            // Primitive 2: discrete 1/2/4/8h top-of-hour funding settled once per boundary on MarkPrice.
             let mut funding_cf = 0.0;
             if req.instrument.mode == AssetMode::LinearPerp
                 && funding_step_us > 0
                 && tick.timestamp_us.rem_euclid(funding_step_us) == 0
+                && last_funding_ts != Some(tick.timestamp_us)
                 && pos_qty.abs() > QTY_EPS
             {
                 funding_cf = -pos_qty * cs * tick.mark_price * tick.funding_rate;
                 cash += funding_cf;
                 tot_funding += funding_cf;
+                last_funding_ts = Some(tick.timestamp_us);
+            }
+
+            // Primitive 4 (post-trade/withdrawal/funding): enforce maintenance margin on resulting position.
+            if req.instrument.mode == AssetMode::LinearPerp && pos_qty.abs() > QTY_EPS {
+                let eff_col = collateral
+                    .as_ref()
+                    .map_or(0.0, |c| c.effective_margin_value());
+                let post_margin_eq = cash + eff_col;
+                let notional = pos_qty.abs() * cs * tick.mark_price;
+                let mm = tiered_maintenance_margin(notional, &req.instrument.margin_tiers)?;
+                if post_margin_eq < mm {
+                    let bfee = notional * req.instrument.bankruptcy_fee_rate;
+                    cash -= bfee;
+                    tot_bfee += bfee;
+                    liquidations.push(LiquidationEvent {
+                        timestamp_us: tick.timestamp_us,
+                        closed_qty: pos_qty,
+                        mark_price: tick.mark_price,
+                        maintenance_margin: mm,
+                        effective_margin_equity: post_margin_eq,
+                        bankruptcy_fee: bfee,
+                    });
+                    net_traded -= pos_qty;
+                    pos_qty = 0.0;
+                }
             }
             prev_mark = tick.mark_price;
 
@@ -441,7 +572,7 @@ impl BacktestEngine {
             family_id: req.config.family_id.clone(),
             candidate_id: req.config.candidate_id.clone(),
             receipt_sha256,
-            ledger_entry_sha256: None,
+            ledger_entry_sha256,
             steps,
             unit_nav_series,
             returns,
@@ -458,51 +589,5 @@ impl BacktestEngine {
             liquidations,
             protective_stops_triggered: stops_hit,
         })
-    }
-
-    /// Execute a parameter sweep batch in parallel via `rayon` while preserving deterministic order.
-    pub fn run_batch_parallel(
-        &self,
-        requests: &[BacktestRequest],
-    ) -> Result<Vec<BacktestReport>, BE> {
-        requests.par_iter().map(|req| self.run(req)).collect()
-    }
-
-    /// Run backtest and atomically append its evaluation summary + receipt digest into the shared
-    /// `access_trial_ledger` hash chain.
-    pub async fn run_and_record(
-        &self,
-        req: &BacktestRequest,
-        ledger: &TrialLedger,
-        recorded_at: Option<TimestampUs>,
-    ) -> Result<BacktestReport, BE> {
-        let mut report = self.run(req)?;
-        let mut digests = vec![report.receipt_sha256.clone()];
-        if let Some(sha) = &req.receipt.receipt.ledger_entry_sha256 {
-            digests.push(sha.clone());
-        }
-        let payload = json!({
-            "source": "qdp-bt",
-            "candidate_id": report.candidate_id,
-            "symbol": req.instrument.symbol,
-            "steps": report.steps.len(),
-            "sharpe": report.sharpe,
-            "max_drawdown": report.max_drawdown,
-            "final_unit_nav": report.final_unit_nav,
-            "breached_25pct_dd": report.breached_25pct_dd,
-            "breached_35pct_dd": report.breached_35pct_dd,
-            "liquidations": report.liquidations.len(),
-            "holdout_rows_exposed": req.receipt.holdout_rows_exposed,
-        });
-        let entry = ledger
-            .append(
-                (req.config.workspace_id, &req.config.family_id, "evaluation"),
-                payload,
-                digests,
-                recorded_at,
-            )
-            .await?;
-        report.ledger_entry_sha256 = Some(entry.entry_sha256);
-        Ok(report)
     }
 }

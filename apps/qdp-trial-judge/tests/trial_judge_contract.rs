@@ -417,6 +417,31 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         assert!(ortho_res.max_crisis_corr > 0.75);
         assert!(ortho_res.orthogonal_sharpe_delta < 0.15);
 
+        // Failed adjudication (e.g. mismatched incumbent length) must NOT advance LORD++ state.
+        let lord_before = judge.lord_state().clone();
+        assert!(
+            judge
+                .judge_candidate(CandidateEvaluationInput {
+                    workspace_id: WS,
+                    family_id: family.into(),
+                    candidate_id: "cand-bad-inc".into(),
+                    candidate_returns: weak_noise.clone(),
+                    family_returns: family_pool.clone(),
+                    incumbent_returns: vec![vec![0.01, 0.02, 0.03]],
+                    crisis_mask: None,
+                    receipts: vec![att.clone()],
+                    allow_holdout_ceremony: false,
+                    recorded_at: Some(TimestampUs::from_micros(NOW_US + 5)),
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            judge.lord_state(),
+            &lord_before,
+            "LORD++ must remain unchanged on failed adjudication"
+        );
+
         // 6. Judge weak noise candidate -> REJECTED (seq=6).
         let out_rej = judge
             .judge_candidate(CandidateEvaluationInput {
