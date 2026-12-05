@@ -356,17 +356,36 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
             .expect("bt run_and_record");
         assert!(bt_rep.ledger_entry_sha256.is_some());
 
-        // 4. Judge independent strong alpha -> SURVIVOR (seq=4).
+        // Unrecorded candidate evaluation must be rejected fail-closed before verdict.
         let family_pool = vec![
             survivor_alpha.clone(),
             weak_noise.clone(),
             incumbent.clone(),
         ];
+        assert!(matches!(
+            judge
+                .judge_candidate(CandidateEvaluationInput {
+                    workspace_id: WS,
+                    family_id: family.into(),
+                    candidate_id: "cand-unrecorded".into(),
+                    candidate_returns: survivor_alpha.clone(),
+                    family_returns: family_pool.clone(),
+                    incumbent_returns: vec![incumbent.clone()],
+                    crisis_mask: None,
+                    receipts: vec![att.clone()],
+                    allow_holdout_ceremony: false,
+                    recorded_at: Some(TimestampUs::from_micros(NOW_US + 3)),
+                })
+                .await,
+            Err(JudgeError::ReceiptRejected(_))
+        ));
+
+        // 4. Judge independent strong alpha (recorded via external Flight eval seq=2) -> SURVIVOR.
         let out_survivor = judge
             .judge_candidate(CandidateEvaluationInput {
                 workspace_id: WS,
                 family_id: family.into(),
-                candidate_id: "cand-ortho-alpha".into(),
+                candidate_id: "cand-external-py".into(),
                 candidate_returns: survivor_alpha.clone(),
                 family_returns: family_pool.clone(),
                 incumbent_returns: vec![incumbent.clone()],
@@ -387,16 +406,16 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         )
         .expect("offline verify survivor bundle");
 
-        // 5. Judge near-collinear clone against ill-conditioned duplicate incumbents -> REDUNDANT_WITH_INCUMBENT (seq=5).
+        // 5. Judge near-collinear clone (recorded via qdp-bt seq=3) -> REDUNDANT_WITH_INCUMBENT.
         let duplicated_incumbents = vec![
             incumbent.clone(),
-            incumbent.iter().map(|x| 2.0 * x).collect(), // exact linear duplicate tests BigRational rank collapse
+            incumbent.iter().map(|x| 2.0 * x).collect(),
         ];
         let out_clone = judge
             .judge_candidate(CandidateEvaluationInput {
                 workspace_id: WS,
                 family_id: family.into(),
-                candidate_id: "cand-collinear-clone".into(),
+                candidate_id: "cand-bt-native".into(),
                 candidate_returns: collinear_clone.clone(),
                 family_returns: vec![collinear_clone.clone(), incumbent.clone()],
                 incumbent_returns: duplicated_incumbents,
@@ -410,39 +429,41 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         assert_eq!(out_clone.verdict, TrialVerdict::RedundantWithIncumbent);
         let ortho_res = out_clone.orthogonal.expect("orthogonal result");
         assert!(ortho_res.exact_orthogonality_verified);
-        assert_eq!(
-            ortho_res.basis_rank, 1,
-            "BigRational Gram-Schmidt collapses duplicate incumbent"
-        );
+        assert_eq!(ortho_res.basis_rank, 1);
         assert!(ortho_res.max_crisis_corr > 0.75);
         assert!(ortho_res.orthogonal_sharpe_delta < 0.15);
 
-        // Failed adjudication (e.g. mismatched incumbent length) must NOT advance LORD++ state.
+        // Register weak noise evaluation, verify failed adjudication does not mutate LORD++, then reject.
+        judge
+            .record_external_evaluation(
+                (WS, family, "cand-weak-noise"),
+                &weak_noise,
+                &att,
+                false,
+                Some(TimestampUs::from_micros(NOW_US + 5)),
+            )
+            .await
+            .expect("record weak eval");
         let lord_before = judge.lord_state().clone();
         assert!(
             judge
                 .judge_candidate(CandidateEvaluationInput {
                     workspace_id: WS,
                     family_id: family.into(),
-                    candidate_id: "cand-bad-inc".into(),
+                    candidate_id: "cand-weak-noise".into(),
                     candidate_returns: weak_noise.clone(),
                     family_returns: family_pool.clone(),
                     incumbent_returns: vec![vec![0.01, 0.02, 0.03]],
                     crisis_mask: None,
                     receipts: vec![att.clone()],
                     allow_holdout_ceremony: false,
-                    recorded_at: Some(TimestampUs::from_micros(NOW_US + 5)),
+                    recorded_at: Some(TimestampUs::from_micros(NOW_US + 6)),
                 })
                 .await
                 .is_err()
         );
-        assert_eq!(
-            judge.lord_state(),
-            &lord_before,
-            "LORD++ must remain unchanged on failed adjudication"
-        );
+        assert_eq!(judge.lord_state(), &lord_before);
 
-        // 6. Judge weak noise candidate -> REJECTED (seq=6).
         let out_rej = judge
             .judge_candidate(CandidateEvaluationInput {
                 workspace_id: WS,
@@ -454,25 +475,30 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
                 crisis_mask: None,
                 receipts: vec![att],
                 allow_holdout_ceremony: false,
-                recorded_at: Some(TimestampUs::from_micros(NOW_US + 5)),
+                recorded_at: Some(TimestampUs::from_micros(NOW_US + 6)),
             })
             .await
             .expect("judge weak");
         assert_eq!(out_rej.verdict, TrialVerdict::Rejected);
         assert!(judge.lord_state().wealth() >= 0.0);
 
-        // Verify the single shared SQL hash chain covers read_receipt + external eval + qdp-bt eval + 3 verdicts.
         let chain = ledger
             .verify_ledger_chain(WS, family)
             .await
             .expect("chain intact");
-        assert_eq!(chain.len(), 6);
-        assert_eq!(chain[0].kind, "read_receipt");
-        assert_eq!(chain[1].kind, "evaluation");
-        assert_eq!(chain[2].kind, "evaluation");
-        assert_eq!(chain[3].kind, "verdict");
-        assert_eq!(chain[4].kind, "verdict");
-        assert_eq!(chain[5].kind, "verdict");
+        assert_eq!(chain.len(), 7);
+        assert_eq!(
+            chain.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+            vec![
+                "read_receipt",
+                "evaluation",
+                "evaluation",
+                "verdict",
+                "verdict",
+                "evaluation",
+                "verdict"
+            ]
+        );
     })
     .await;
 }
@@ -564,6 +590,20 @@ async fn forward_watchdog_conservation_and_qdp_verify_cli_detects_single_bit_tam
         JudgeConfig::default(),
         LordPlusPlus::default(),
     );
+    let cli_att = ReceiptAttestation {
+        receipt,
+        holdout_rows_exposed: 0,
+    };
+    judge
+        .record_external_evaluation(
+            (WS, family, "cand-cli-ok"),
+            &survivor_alpha,
+            &cli_att,
+            false,
+            Some(TimestampUs::from_micros(NOW_US + 9)),
+        )
+        .await
+        .expect("record cli eval");
     let outcome = judge
         .judge_candidate(CandidateEvaluationInput {
             workspace_id: WS,
@@ -573,10 +613,7 @@ async fn forward_watchdog_conservation_and_qdp_verify_cli_detects_single_bit_tam
             family_returns: vec![survivor_alpha, weak_noise, incumbent.clone()],
             incumbent_returns: vec![incumbent],
             crisis_mask: None,
-            receipts: vec![ReceiptAttestation {
-                receipt,
-                holdout_rows_exposed: 0,
-            }],
+            receipts: vec![cli_att],
             allow_holdout_ceremony: false,
             recorded_at: Some(TimestampUs::from_micros(NOW_US + 10)),
         })

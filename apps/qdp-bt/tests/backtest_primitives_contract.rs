@@ -451,96 +451,92 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
     );
     assert!(rep_p34.breached_25pct_dd && rep_p34.breached_35pct_dd);
 
-    // Gap-aware trade-track stop fill: entered at 100, stop at 95, gap down trade=80 / mark=90 -> loss 20/unit.
+    // Gap-aware stop (fills on trade track at 80) + stop-beyond-liquidation (liquidates first).
     let mut gap_spec = perp_spec(vec![MarginTier {
         max_notional: f64::INFINITY,
         mmr: 0.01,
     }]);
-    gap_spec.contract_size = 1.0;
-    gap_spec.maker_fee_rate = 0.0;
-    gap_spec.taker_fee_rate = 0.0;
+    (
+        gap_spec.contract_size,
+        gap_spec.maker_fee_rate,
+        gap_spec.taker_fee_rate,
+    ) = (1.0, 0.0, 0.0);
+    let mut stop_req = BacktestRequest {
+        config: BacktestConfig {
+            workspace_id: WS,
+            family_id: FAM.into(),
+            candidate_id: "cand-gap-stop".into(),
+            initial_cash: 1_000.0,
+            collateral: None,
+            periods_per_year: 252.0,
+        },
+        instrument: gap_spec.clone(),
+        receipt: ok_env.clone(),
+        ticks: vec![
+            tick(BASE_TS + HOUR_US, 100.0, 100.0, 100.0, 100.0, 0.0),
+            tick(BASE_TS + 2 * HOUR_US, 80.0, 90.0, 88.0, 80.0, 0.0),
+        ],
+        sleeve_targets: vec![
+            vec![SleeveTarget {
+                sleeve_id: "s".into(),
+                target_qty: 1.0,
+                is_maker: true,
+            }],
+            vec![SleeveTarget {
+                sleeve_id: "s".into(),
+                target_qty: 1.0,
+                is_maker: true,
+            }],
+        ],
+        protective_stops: vec![
+            None,
+            Some(ProtectiveStop {
+                trigger_mark_price: 95.0,
+                is_long_stop_below: true,
+            }),
+        ],
+        cash_flows: vec![],
+    };
     let rep_gap = engine
-        .run(
-            &BacktestRequest {
-                config: BacktestConfig {
-                    workspace_id: WS,
-                    family_id: FAM.into(),
-                    candidate_id: "cand-gap-stop".into(),
-                    initial_cash: 1_000.0,
-                    collateral: None,
-                    periods_per_year: 252.0,
-                },
-                instrument: gap_spec.clone(),
-                receipt: ok_env.clone(),
-                ticks: vec![
-                    tick(BASE_TS + HOUR_US, 100.0, 100.0, 100.0, 100.0, 0.0),
-                    tick(BASE_TS + 2 * HOUR_US, 80.0, 90.0, 88.0, 80.0, 0.0),
-                ],
-                sleeve_targets: vec![
-                    vec![SleeveTarget {
-                        sleeve_id: "s".into(),
-                        target_qty: 1.0,
-                        is_maker: true,
-                    }],
-                    vec![SleeveTarget {
-                        sleeve_id: "s".into(),
-                        target_qty: 1.0,
-                        is_maker: true,
-                    }],
-                ],
-                protective_stops: vec![
-                    None,
-                    Some(ProtectiveStop {
-                        trigger_mark_price: 95.0,
-                        is_long_stop_below: true,
-                    }),
-                ],
-                cash_flows: vec![],
-            },
-            &ledger,
-            ts_now,
-        )
+        .run(&stop_req, &ledger, ts_now)
         .await
         .expect("gap stop");
     assert_eq!(rep_gap.protective_stops_triggered, 1);
-    assert_close(
-        rep_gap.final_equity,
-        980.0,
-        1e-9,
-        "gap stop fills on trade track (80)",
-    );
+    assert_close(rep_gap.final_equity, 980.0, 1e-9, "gap stop fills at 80");
 
-    // Post-trade maintenance margin enforcement: single-tick 25x over-levered open gets liquidated immediately.
-    let mut over_spec = gap_spec;
-    over_spec.margin_tiers = vec![MarginTier {
+    stop_req.config.candidate_id = "cand-stop-beyond-liq".into();
+    stop_req.config.initial_cash = 100.0;
+    stop_req.instrument.margin_tiers = vec![MarginTier {
         max_notional: f64::INFINITY,
         mmr: 0.05,
     }];
+    stop_req.ticks[1] = tick(BASE_TS + 2 * HOUR_US, 78.0, 78.0, 78.0, 78.0, 0.0);
+    stop_req.sleeve_targets[0][0].target_qty = 10.0;
+    stop_req.sleeve_targets[1][0].target_qty = 10.0;
+    stop_req.protective_stops[1] = Some(ProtectiveStop {
+        trigger_mark_price: 80.0,
+        is_long_stop_below: true,
+    });
+    let rep_beyond = engine
+        .run(&stop_req, &ledger, ts_now)
+        .await
+        .expect("beyond liq");
+    assert_eq!(
+        (
+            rep_beyond.protective_stops_triggered,
+            rep_beyond.liquidations.len()
+        ),
+        (0, 1)
+    );
+
+    // Post-trade maintenance margin enforcement: single-tick 25x over-levered open gets liquidated immediately.
+    stop_req.config.candidate_id = "cand-overlev".into();
+    stop_req.ticks.truncate(1);
+    stop_req.sleeve_targets.truncate(1);
+    stop_req.sleeve_targets[0][0].target_qty = 25.0;
+    stop_req.protective_stops.clear();
     let rep_over = engine
-        .run(
-            &BacktestRequest {
-                config: BacktestConfig {
-                    workspace_id: WS,
-                    family_id: FAM.into(),
-                    candidate_id: "cand-overlev".into(),
-                    initial_cash: 100.0,
-                    collateral: None,
-                    periods_per_year: 252.0,
-                },
-                instrument: over_spec,
-                receipt: ok_env.clone(),
-                ticks: vec![tick(BASE_TS + HOUR_US, 100.0, 100.0, 100.0, 100.0, 0.0)],
-                sleeve_targets: vec![vec![SleeveTarget {
-                    sleeve_id: "s".into(),
-                    target_qty: 25.0,
-                    is_maker: true,
-                }]],
-                protective_stops: vec![],
-                cash_flows: vec![],
-            },
-            &ledger,
-            ts_now,
-        )
+        .run(&stop_req, &ledger, ts_now)
         .await
         .expect("overlev");
     assert_eq!(rep_over.liquidations.len(), 1);
@@ -646,7 +642,7 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
         .verify_ledger_chain(WS, FAM)
         .await
         .expect("verify chain");
-    assert_eq!(chain.len(), 9);
+    assert_eq!(chain.len(), 10);
     assert!(chain.iter().all(|e| e.kind == "evaluation"));
     store.close().await;
 }

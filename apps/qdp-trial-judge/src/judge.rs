@@ -234,6 +234,18 @@ impl TrialJudge {
             }
         }
 
+        let has_eval = existing.iter().any(|e| {
+            e.kind == "evaluation"
+                && e.payload.get("candidate_id").and_then(Value::as_str)
+                    == Some(input.candidate_id.as_str())
+        });
+        if !has_eval {
+            return Err(JE::ReceiptRejected(format!(
+                "missing recorded evaluation entry for candidate `{}`",
+                input.candidate_id
+            )));
+        }
+
         let stats = compute_psr_dsr(
             &input.candidate_returns,
             &input.family_returns,
@@ -493,9 +505,14 @@ pub fn verify_proof_bundle(
         || tail.payload.get("verdict").and_then(Value::as_str) != Some(bundle.verdict.as_str())
         || tail.payload.get("candidate_id").and_then(Value::as_str)
             != Some(bundle.candidate_id.as_str())
+        || !bundle.ledger_chain.iter().any(|e| {
+            e.kind == "evaluation"
+                && e.payload.get("candidate_id").and_then(Value::as_str)
+                    == Some(bundle.candidate_id.as_str())
+        })
     {
         return Err(err(
-            "tail ledger entry disagrees with bundle verdict/candidate_id",
+            "ledger chain missing candidate evaluation or verdict mismatch",
         ));
     }
 

@@ -377,7 +377,18 @@ impl BacktestEngine {
                         || (pos_qty < 0.0
                             && !stop.is_long_stop_below
                             && tick.mark_high >= stop.trigger_mark_price);
-                    if hit {
+                    // Only execute stop if margin stays above maintenance at the stop trigger;
+                    // otherwise liquidation boundary was crossed first.
+                    let stop_beyond_liq = hit && req.instrument.mode == AssetMode::LinearPerp && {
+                        let spnl = pos_qty * cs * (stop.trigger_mark_price - prev_mark);
+                        let ecol = collateral
+                            .as_ref()
+                            .map_or(0.0, |c| c.effective_margin_value());
+                        let snot = pos_qty.abs() * cs * stop.trigger_mark_price;
+                        cash + ecol + spnl
+                            < tiered_maintenance_margin(snot, &req.instrument.margin_tiers)?
+                    };
+                    if hit && !stop_beyond_liq {
                         let close_q = -pos_qty;
                         let base_fill = if pos_qty > 0.0 {
                             tick.trade_price.min(stop.trigger_mark_price)
