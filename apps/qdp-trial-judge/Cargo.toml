@@ -4,5 +4,34 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+
+[[bin]]
+name = "qdp-verify"
+path = "src/bin/qdp_verify.rs"
+
+[dependencies]
+chrono.workspace = true
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+hex = "0.4"
+num-bigint = "0.4"
+num-rational = { version = "0.4", default-features = false, features = ["num-bigint", "std"] }
+num-traits = "0.2"
+qdp-access = { path = "../../crates/qdp-access", version = "0.1.0" }
+qdp-core.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+arrow = { version = "58.4", default-features = false }
+iceberg = "=0.11.0"
+qdp-bt = { path = "../qdp-bt", version = "0.1.0" }
+qdp-catalog = { path = "../../crates/qdp-catalog", version = "0.1.0", features = ["test-utils"] }
+qdp-lake = { path = "../../crates/qdp-lake", version = "0.1.0" }
+qdp-query.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
 [lints]
 workspace = true
