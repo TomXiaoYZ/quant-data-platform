@@ -392,6 +392,20 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
             Err(JudgeError::ReceiptRejected(_))
         ));
 
+        // Substituting unrelated returns under a recorded candidate_id must fail closed.
+        assert!(matches!(
+            judge
+                .judge_candidate(mk_input(
+                    "cand-external-py",
+                    weak_noise.clone(),
+                    family_pool.clone(),
+                    vec![incumbent.clone()],
+                    3
+                ))
+                .await,
+            Err(JudgeError::InvalidInput(_))
+        ));
+
         // 4. Judge independent strong alpha (recorded via external Flight eval seq=2) -> SURVIVOR.
         let out_survivor = judge
             .judge_candidate(mk_input(

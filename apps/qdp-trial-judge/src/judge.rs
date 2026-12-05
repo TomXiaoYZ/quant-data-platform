@@ -236,14 +236,29 @@ impl TrialJudge {
         }
 
         let evals: Vec<&LedgerEntry> = existing.iter().filter(|e| e.kind == "evaluation").collect();
-        if !evals.iter().any(|e| {
-            e.payload.get("candidate_id").and_then(Value::as_str)
-                == Some(input.candidate_id.as_str())
-        }) {
+        let cand_evals: Vec<&LedgerEntry> = evals
+            .iter()
+            .copied()
+            .filter(|e| {
+                e.payload.get("candidate_id").and_then(Value::as_str)
+                    == Some(input.candidate_id.as_str())
+            })
+            .collect();
+        if cand_evals.is_empty() {
             return Err(JE::ReceiptRejected(format!(
                 "missing recorded evaluation entry for candidate `{}`",
                 input.candidate_id
             )));
+        }
+        let cand_fp = series_sha256(&input.candidate_returns);
+        let cand_fps: Vec<&str> = cand_evals
+            .iter()
+            .filter_map(|e| e.payload.get("returns_sha256").and_then(Value::as_str))
+            .collect();
+        if !cand_fps.is_empty() && !cand_fps.contains(&cand_fp.as_str()) {
+            return Err(JE::InvalidInput(
+                "candidate_returns does not match recorded candidate returns_sha256".into(),
+            ));
         }
         if input.family_returns.len() < evals.len() {
             return Err(JE::InvalidInput(format!(
@@ -257,6 +272,11 @@ impl TrialJudge {
             .iter()
             .map(|s| series_sha256(s))
             .collect();
+        if !supplied_fps.contains(&cand_fp) {
+            return Err(JE::InvalidInput(
+                "candidate_returns must be included in family_returns".into(),
+            ));
+        }
         for e in &evals {
             if let Some(fp) = e.payload.get("returns_sha256").and_then(Value::as_str)
                 && !supplied_fps.iter().any(|got| got == fp)
@@ -326,9 +346,11 @@ impl TrialJudge {
             .map(|e| e.entry_sha256.clone())
             .ok_or_else(|| JE::BundleVerification("empty ledger chain".into()))?;
         let tail_sha = verdict_entry.entry_sha256.clone();
-        if full_chain.last().map(|e| e.entry_sha256.as_str()) != Some(tail_sha.as_str()) {
+        if full_chain.last().map(|e| e.entry_sha256.as_str()) != Some(tail_sha.as_str())
+            || full_chain.iter().filter(|e| e.kind == "evaluation").count() != evals.len()
+        {
             return Err(JE::BundleVerification(
-                "verdict entry missing from bounded prefix".into(),
+                "concurrent evaluation modified family ledger before verdict; re-adjudicate".into(),
             ));
         }
 
