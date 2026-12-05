@@ -1,0 +1,711 @@
+//! Contract tests for `qdp-causal-ir`:
+//! 1. Seven formal static causal type rules rejecting all six lookahead classes + arbitrary code.
+//! 2. Acyclic AST compilation to `qdp-indicators::Indicator` with 1,200-bar checkpoint equivalence.
+//! 3. Three-axis dynamic causal invariance auditor (`fast` < 150 ms & `full`) + poisoned L2 traps.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::{Datelike, Duration, NaiveDate, TimeZone, Utc};
+use qdp_catalog::{AccessClass, TableOwner};
+use qdp_causal_ir::{
+    AsOfDataset, AsOfTableMeta, AsOfTarget, AuditAxis, AuditMode, CausalCatalog, CompileLimits,
+    CrossSectionPanel, CrossSectionTarget, DiagnosticCode, FundamentalFact, PitUniverseMeta,
+    TemporalTarget, ThreeAxisAuditor, compile, compile_with_limits, synth_bars_on,
+};
+use qdp_core::{
+    ClosedBar, ClosedBarInput, InstrumentId, LicenseClass, TimestampUs, TradingCalendar,
+    XnysCalendar,
+};
+use qdp_indicators::{
+    AsOfSeries, CtxProvider, FieldKind, FieldValue, Indicator, IndicatorOutput, NoAsOf, Sma,
+    assert_checkpoint_equivalence, erase, random_split_pairs,
+};
+
+fn demo_catalog() -> CausalCatalog {
+    let mut cat = CausalCatalog::new();
+    cat.register_pit_universe(PitUniverseMeta::new("us_eq_pit"))
+        .expect("register us_eq_pit");
+    cat.register_pit_universe(PitUniverseMeta::new("crypto_pit"))
+        .expect("register crypto_pit");
+    cat.register_asof_table(
+        AsOfTableMeta::new("fundamentals", "available_at")
+            .with_field("eps", FieldKind::F64)
+            .with_field("revenue", FieldKind::F64),
+    )
+    .expect("register fundamentals");
+    cat.register_asof_table(
+        AsOfTableMeta::new("meta", "available_at").with_field("sector", FieldKind::Tag),
+    )
+    .expect("register meta");
+    // Unchecked misconfigured table owner with forbidden `period_end` column.
+    cat.register_table_owner_unchecked(&TableOwner {
+        table_fqn: "bad_fundamentals".to_owned(),
+        table_owner: "qdp-etl".to_owned(),
+        access_class: AccessClass::Metered,
+        pit_time_col: "period_end".to_owned(),
+        license_class: LicenseClass::SyntheticPublic,
+    });
+    cat
+}
+
+fn assert_rejected(src: &str, catalog: &CausalCatalog, expected_code: &str, label: &str) {
+    let err = compile("adversarial", src, catalog).expect_err(&format!(
+        "case `{label}` must be rejected with {expected_code}"
+    ));
+    assert_eq!(
+        err.code_str(),
+        expected_code,
+        "case `{label}` produced wrong code: {err}"
+    );
+    assert!(
+        err.span.start.line >= 1 && err.span.start.col >= 1,
+        "case `{label}` missing line/col span: {:?}",
+        err.span
+    );
+    assert!(
+        err.span.end_byte >= err.span.start_byte,
+        "case `{label}` invalid byte span: {:?}",
+        err.span
+    );
+}
+
+#[test]
+fn static_typechecker_blocks_all_six_lookahead_classes_with_exact_codes() {
+    let cat = demo_catalog();
+
+    // 1. T-Lag (negative lag, lead, zero diff/pct_change, non-constant lag)
+    let lag_cases = [
+        ("lead_call", "emit { x: lead(close, 1) };"),
+        ("negative_lag", "emit { x: lag(close, -1) };"),
+        ("zero_diff", "emit { x: diff(close, 0) };"),
+        ("negative_pct_change", "emit { x: pct_change(close, -2) };"),
+        (
+            "dynamic_lag_offset",
+            "let k = 3;\nemit { x: lag(close, k) };",
+        ),
+        ("shift_alias", "emit { x: shift(close, 1) };"),
+    ];
+    for (label, src) in lag_cases {
+        assert_rejected(src, &cat, "E_T_LAG", label);
+    }
+
+    // 2. T-NoGlobal (unbounded global stats & invalid rolling windows)
+    let global_cases = [
+        ("global_mean", "emit { x: mean(close) };"),
+        ("global_std", "emit { x: std(close) };"),
+        ("global_zscore", "emit { x: zscore(close) };"),
+        ("global_min", "emit { x: min(close) };"),
+        ("global_max", "emit { x: max(close) };"),
+        ("global_pca", "emit { x: pca(close) };"),
+        ("zero_window", "emit { x: rolling_mean(close, 0) };"),
+        ("std_window_1", "emit { x: rolling_std(close, 1) };"),
+        (
+            "dynamic_window",
+            "let w = 5;\nemit { x: rolling_mean(close, w) };",
+        ),
+    ];
+    for (label, src) in global_cases {
+        assert_rejected(src, &cat, "E_T_NO_GLOBAL", label);
+    }
+
+    // 3. T-CrossSection (static ticker arrays, unregistered PitUniverse, mismatched universes)
+    let cs_cases = [
+        (
+            "static_ticker_list",
+            "emit { x: cs_rank(close, [\"AAPL\", \"MSFT\", \"NVDA\"]) };",
+        ),
+        (
+            "unregistered_universe",
+            "emit { x: cs_zscore(close, \"sp500_unregistered\") };",
+        ),
+        (
+            "neutralize_static_list",
+            "emit { x: cs_neutralize(close, volume, [\"BTC\", \"ETH\"]) };",
+        ),
+        (
+            "mixed_pit_universes",
+            "let a = cs_rank(close, \"us_eq_pit\");\nlet b = cs_rank(close, \"crypto_pit\");\nemit { x: a + b };",
+        ),
+    ];
+    for (label, src) in cs_cases {
+        assert_rejected(src, &cat, "E_T_CROSS_SECTION", label);
+    }
+
+    // 4. T-Resample (bare resample / unclosed htf / invalid freq or calendar)
+    let resample_cases = [
+        ("bare_resample", "emit { x: resample(close, \"1W\") };"),
+        ("unclosed_htf", "emit { x: htf(close, \"1D\") };"),
+        (
+            "bad_freq",
+            "emit { x: resample_closed(close, \"7Q\", \"XNYS\") };",
+        ),
+        (
+            "bad_calendar",
+            "emit { x: resample_closed(close, \"1W\", \"MARS_EX\") };",
+        ),
+    ];
+    for (label, src) in resample_cases {
+        assert_rejected(src, &cat, "E_T_RESAMPLE", label);
+    }
+
+    // 5. T-AsOf (period_end join, misconfigured catalog table, unregistered source, bare join)
+    let asof_cases = [
+        (
+            "join_on_period_end_two_arg",
+            "emit { x: asof(\"fundamentals\", \"eps\", join_on = \"period_end\") };",
+        ),
+        (
+            "join_on_period_end_member",
+            "emit { x: asof(fundamentals.eps, join_on = \"period_end\") };",
+        ),
+        (
+            "catalog_table_with_period_end",
+            "emit { x: asof(bad_fundamentals.eps) };",
+        ),
+        (
+            "unregistered_asof_source",
+            "emit { x: asof(\"unknown_filings\", \"eps\") };",
+        ),
+        ("bare_join", "emit { x: join(fundamentals, close) };"),
+        ("unwrapped_member", "emit { x: fundamentals.eps };"),
+    ];
+    for (label, src) in asof_cases {
+        assert_rejected(src, &cat, "E_T_ASOF", label);
+    }
+    let reg_err = CausalCatalog::new()
+        .register_asof_table(AsOfTableMeta::new("sec_10q", "period_end"))
+        .expect_err("catalog must reject period_end at registration boundary");
+    assert_eq!(reg_err.code, DiagnosticCode::AsOf);
+
+    // 6. T-BarBoundary (unsealed/partial/future bar fields)
+    let boundary_cases = [
+        ("partial_close", "emit { x: partial_close };"),
+        ("unsealed_high", "emit { x: unsealed_high };"),
+        ("next_close", "emit { x: next_close };"),
+        ("future_open", "emit { x: future_open };"),
+        ("partial_bar_member", "emit { x: partial_bar.last_price };"),
+        ("intraday_last_price", "emit { x: last_price };"),
+    ];
+    for (label, src) in boundary_cases {
+        assert_rejected(src, &cat, "E_T_BAR_BOUNDARY", label);
+    }
+
+    // 7. T-NoArbitraryCode (dynamic script constructs at statement and expression levels)
+    let code_cases = [
+        ("eval_expr", "emit { x: eval(\"close + 1\") };"),
+        ("exec_expr", "let a = exec(\"import os\");\nemit { x: a };"),
+        (
+            "python_expr",
+            "emit { x: python(\"df['close'].shift(-1)\") };",
+        ),
+        ("sql_expr", "emit { x: sql(\"SELECT close FROM bars\") };"),
+        ("import_stmt", "import os;\nemit { x: close };"),
+        ("def_stmt", "def leak(x):\nemit { x: close };"),
+    ];
+    for (label, src) in code_cases {
+        assert_rejected(src, &cat, "E_T_NO_ARBITRARY_CODE", label);
+    }
+
+    // Acyclic & structural invariants (forward ref, self-cycle, duplicates, limits)
+    assert_rejected(
+        "let a = b + 1.0;\nlet b = close;\nemit { x: a };",
+        &cat,
+        "E_FORWARD_OR_CYCLE_REF",
+        "forward_ref",
+    );
+    assert_rejected(
+        "let a = a + 1.0;\nemit { x: a };",
+        &cat,
+        "E_FORWARD_OR_CYCLE_REF",
+        "self_cycle",
+    );
+    assert_rejected(
+        "let a = close;\nlet a = open;\nemit { x: a };",
+        &cat,
+        "E_DUPLICATE_BINDING",
+        "dup_let",
+    );
+    assert_rejected(
+        "emit { x: close, x: open };",
+        &cat,
+        "E_DUPLICATE_EMIT",
+        "dup_emit",
+    );
+    assert_rejected(
+        "emit { x: unknown_var };",
+        &cat,
+        "E_UNDECLARED_IDENT",
+        "undeclared",
+    );
+    let tiny = CompileLimits {
+        max_ast_nodes: 4,
+        ..CompileLimits::default()
+    };
+    let limit_err = compile_with_limits(
+        "too_many_nodes",
+        "emit { x: (close + open) * (high - low) + volume };",
+        &cat,
+        tiny,
+    )
+    .expect_err("must enforce max_ast_nodes");
+    assert_eq!(limit_err.code_str(), "E_LIMIT_EXCEEDED");
+}
+
+fn xnys_daily_bars(inst: InstrumentId, count: usize) -> Vec<ClosedBar> {
+    let cal = XnysCalendar;
+    let mut date = NaiveDate::from_ymd_opt(2020, 1, 2).expect("valid start date");
+    let mut bars = Vec::with_capacity(count);
+    let mut price = 100.0f64;
+    let mut i = 0usize;
+    while bars.len() < count {
+        if let Some((open_t, close_t, _)) = cal.session_bounds(date) {
+            let drift = ((i % 13) as f64 - 5.5) * 0.004;
+            price = (price * (1.0 + drift)).max(10.0);
+            let open = (price * 0.997).max(1.0);
+            let high = open.max(price) * 1.008;
+            let low = (open.min(price) * 0.992).max(1.0);
+            let avail = cal.daily_bar_available_at(date).unwrap_or(close_t);
+            let bar = ClosedBar::try_new(ClosedBarInput {
+                instrument_id: inst,
+                open_time: open_t,
+                close_time: close_t,
+                available_at: avail,
+                open,
+                high,
+                low,
+                close: price,
+                volume: 100_000.0 + (i as f64) * 25.0,
+                turnover: Some(price * 100_000.0),
+                mark_close: Some(price),
+                funding_rate: Some(0.0001),
+            })
+            .expect("valid XNYS bar");
+            bars.push(bar);
+            i += 1;
+        }
+        date += Duration::days(1);
+    }
+    bars
+}
+
+#[test]
+fn compiled_ast_executes_on_fold_kernel_and_passes_checkpoint_equivalence() {
+    let cat = demo_catalog();
+    let src = r#"
+        // Composite causal indicator covering lag, rolling, smoothing, expanding,
+        // calendar-sealed weekly resample, point-in-time AsOf fundamentals, and Tag bands.
+        let ret1 = pct_change(close, 1);
+        let sma20 = rolling_mean(close, 20);
+        let z20 = rolling_zscore(close, 20);
+        let ema12 = rolling_ema(close, 12);
+        let rma14 = rolling_rma(high - low, 14);
+        let exp_mu = expanding_mean(ret1);
+        let exp_sd = expanding_std(ret1);
+        let weekly_close = resample_closed(close, "1W", "XNYS");
+        let weekly_vol = resample_closed(volume, "1W", "XNYS", "sum");
+        let eps = asof(fundamentals.eps);
+        let pe = close / eps;
+        let zero_div_guard = close / (close - close);
+        let regime = if_else(
+            z20 > 1.25,
+            "upper_band",
+            if_else(z20 < -1.25, "lower_band", "neutral")
+        );
+        emit {
+            ret1: ret1,
+            sma20: sma20,
+            z20: z20,
+            ema12: ema12,
+            rma14: rma14,
+            exp_mu: exp_mu,
+            exp_sd: exp_sd,
+            weekly_close: weekly_close,
+            weekly_vol: weekly_vol,
+            pe: pe,
+            zero_div_guard: zero_div_guard,
+            regime: regime,
+            is_above_weekly: close > weekly_close,
+        };
+    "#;
+
+    let compiled = compile("composite_causal_v2", src, &cat).expect("valid Causal-IR v2 program");
+    assert_eq!(compiled.spec().warmup_bars(), 20);
+    assert_eq!(
+        compiled.spec().outputs().get("regime"),
+        Some(&FieldKind::Tag)
+    );
+    assert_eq!(
+        compiled.spec().outputs().get("is_above_weekly"),
+        Some(&FieldKind::Bool)
+    );
+
+    let inst = InstrumentId::from_canonical_key("XNYS:TEST");
+    let bars = xnys_daily_bars(inst, 1_200);
+    let mut asof = AsOfSeries::new();
+    for q in 0..20 {
+        let idx = (q * 60).min(bars.len() - 1);
+        asof.insert_f64(
+            "fundamentals",
+            "eps",
+            bars[idx].available_at,
+            2.0 + 0.25 * q as f64,
+        );
+    }
+
+    let dyn_ind = erase(compiled.clone());
+    let splits = random_split_pairs(bars.len(), 24, 0x2026_1205);
+    assert_checkpoint_equivalence(dyn_ind.as_ref(), &bars, &asof, &splits);
+
+    // Verify runtime semantics: zero-division -> Null, Tag outputs match z20 thresholds,
+    // and resample_closed never leaks mid-week before the week's final trading session closes.
+    let mut state = compiled.init_state();
+    let mut outputs = Vec::with_capacity(bars.len());
+    for bar in &bars {
+        let view = asof.ctx_for(bar);
+        outputs.push(compiled.update(&mut state, bar, view.as_ref()));
+    }
+    assert!(
+        outputs
+            .iter()
+            .all(|o| o.get("zero_div_guard") == Some(&FieldValue::Null)),
+        "division by zero must deterministically emit Null"
+    );
+    let tags: BTreeSet<String> = outputs
+        .iter()
+        .filter_map(|o| match o.get("regime") {
+            Some(FieldValue::Tag(t)) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(tags.contains("neutral"), "expected neutral regime tags");
+
+    // Check mid-week sealing invariant on ISO week 3 (2020-01-13 Mon .. 2020-01-17 Fri):
+    // Mon-Thu must retain week 2's Friday close; Friday close must seal week 3's close.
+    let w2_fri_idx = bars
+        .iter()
+        .position(|b| {
+            b.open_time.to_datetime_utc().map(|d| d.date_naive())
+                == NaiveDate::from_ymd_opt(2020, 1, 10)
+        })
+        .expect("2020-01-10 Friday bar present");
+    let w2_close = FieldValue::f64_or_null(bars[w2_fri_idx].close);
+    assert_eq!(outputs[w2_fri_idx].get("weekly_close"), Some(&w2_close));
+    for offset in 1..=4 {
+        // Mon 1/13 .. Thu 1/16 are mid-week: must still show prior sealed week 2 close!
+        assert_eq!(
+            outputs[w2_fri_idx + offset].get("weekly_close"),
+            Some(&w2_close),
+            "mid-week bar offset {offset} leaked unclosed weekly value"
+        );
+    }
+    let w3_fri_idx = w2_fri_idx + 5; // Fri 2020-01-17
+    assert_eq!(
+        outputs[w3_fri_idx].get("weekly_close"),
+        Some(&FieldValue::f64_or_null(bars[w3_fri_idx].close)),
+        "Friday session close must seal the week's resample_closed value"
+    );
+}
+
+/// Poisoned L2 indicator #1: peeks one bar into the future (`bars[i + 1].close`).
+struct PoisonedFuturePeekL2;
+
+impl TemporalTarget for PoisonedFuturePeekL2 {
+    fn name(&self) -> &str {
+        "poisoned_future_peek_l2"
+    }
+
+    fn evaluate_series(&self, bars: &[ClosedBar], _ctx: &dyn CtxProvider) -> Vec<IndicatorOutput> {
+        (0..bars.len())
+            .map(|i| {
+                let leak = bars
+                    .get(i + 1)
+                    .map(|b| (b.close - bars[i].close) / bars[i].close);
+                IndicatorOutput::new().with_f64("alpha", leak)
+            })
+            .collect()
+    }
+}
+
+/// Poisoned L2 indicator #2: static survivor-bias cross-section rank using instruments alive at t_end.
+struct PoisonedSurvivorshipL2;
+
+impl CrossSectionTarget for PoisonedSurvivorshipL2 {
+    fn name(&self) -> &str {
+        "poisoned_survivorship_l2"
+    }
+
+    fn evaluate_panel(
+        &self,
+        panel: &CrossSectionPanel,
+    ) -> BTreeMap<InstrumentId, BTreeMap<TimestampUs, IndicatorOutput>> {
+        let Some(&t_end) = panel.timestamps.last() else {
+            return BTreeMap::new();
+        };
+        // Lookahead bug: restricts historical cross-section to instruments surviving until t_end!
+        let final_survivors: BTreeSet<InstrumentId> = panel
+            .bars
+            .keys()
+            .copied()
+            .filter(|&inst| panel.is_member_at(inst, t_end))
+            .collect();
+        let mut out: BTreeMap<InstrumentId, BTreeMap<TimestampUs, IndicatorOutput>> =
+            BTreeMap::new();
+        for &ts in &panel.timestamps {
+            let mut vals: Vec<(InstrumentId, f64)> = final_survivors
+                .iter()
+                .filter_map(|&inst| panel.bars.get(&inst)?.get(&ts).map(|b| (inst, b.close)))
+                .collect();
+            vals.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let denom = vals.len().saturating_sub(1).max(1) as f64;
+            let ranks: BTreeMap<InstrumentId, f64> = vals
+                .iter()
+                .enumerate()
+                .map(|(r, (inst, _))| (*inst, r as f64 / denom))
+                .collect();
+            for (&inst, series) in &panel.bars {
+                if series.contains_key(&ts) {
+                    let v = ranks.get(&inst).copied();
+                    out.entry(inst)
+                        .or_default()
+                        .insert(ts, IndicatorOutput::new().with_f64("cs_sig", v));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Poisoned L2 indicator #3: aligns fundamentals on `period_end` instead of `available_at`.
+struct PoisonedPeriodEndAsOfL2;
+
+impl AsOfTarget for PoisonedPeriodEndAsOfL2 {
+    fn name(&self) -> &str {
+        "poisoned_period_end_asof_l2"
+    }
+
+    fn evaluate_asof(&self, dataset: &AsOfDataset) -> Vec<IndicatorOutput> {
+        dataset
+            .bars
+            .iter()
+            .map(|bar| {
+                // Lookahead bug: filters by `period_end <= bar.close_time` ignoring `available_at`!
+                let val = dataset
+                    .active_facts
+                    .iter()
+                    .filter(|f| {
+                        f.source == dataset.probe.source
+                            && f.field == dataset.probe.field
+                            && f.period_end <= bar.close_time
+                    })
+                    .max_by_key(|f| f.period_end)
+                    .and_then(|f| f.value.as_f64());
+                let ratio = val.map(|eps| bar.close / eps);
+                IndicatorOutput::new().with_f64("pe_ratio", ratio)
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn three_axis_invariance_auditor_catches_poisoned_l2_indicators_and_fast_mode_under_150ms() {
+    let cat = demo_catalog();
+    let src = r#"
+        let mom = pct_change(close, 5);
+        let z = rolling_zscore(close, 15);
+        let wk = resample_closed(close, "1W", "CRYPTO_24X7");
+        let eps = asof("fundamentals", "eps");
+        let sector = asof(meta.sector);
+        let rank_mom = cs_rank(mom, "us_eq_pit");
+        let neut_mom = cs_neutralize(mom, sector, "us_eq_pit");
+        let band = if_else(z > 1.0, "high", if_else(z < -1.0, "low", "mid"));
+        emit {
+            rank_mom: rank_mom,
+            neut_mom: neut_mom,
+            wk_spread: close - wk,
+            pe: close / eps,
+            band: band,
+        };
+    "#;
+    let compiled = compile("audited_composite", src, &cat).expect("compile audited composite");
+    let auditor = ThreeAxisAuditor::default();
+
+    // 1. Legal compiled indicator passes Fast mode strictly < 150 ms.
+    let fast_report = auditor
+        .audit_compiled(&compiled, AuditMode::Fast)
+        .expect("legal compiled IR must pass Fast 3-axis audit");
+    assert_eq!(fast_report.mode, AuditMode::Fast);
+    assert!(
+        fast_report.elapsed_ms < 150.0,
+        "Fast 3-axis audit exceeded 150 ms budget: {:.2} ms",
+        fast_report.elapsed_ms
+    );
+
+    // 2. Legal compiled indicator passes Full mode (K = 20 temporal cutpoints).
+    let full_report = auditor
+        .audit_compiled(&compiled, AuditMode::Full)
+        .expect("legal compiled IR must pass Full 3-axis audit");
+    assert_eq!(full_report.temporal_cutpoints_checked, 20);
+    assert!(full_report.survivorship_instruments_checked >= 10);
+    assert!(full_report.asof_window_bars_checked >= 35);
+
+    // 3. Legal handwritten L2 `Indicator` passes Axis 1 & Axis 3 directly via blanket impl.
+    const DAY_US: i64 = 86_400 * 1_000_000;
+    const BASE_US: i64 = 1_704_067_200 * 1_000_000;
+    let daily_ts = |n: usize| -> Vec<TimestampUs> {
+        (0..n)
+            .map(|i| TimestampUs(BASE_US + i as i64 * DAY_US))
+            .collect()
+    };
+    let sma = Sma::new(10).expect("valid SMA");
+    let bars = synth_bars_on(
+        InstrumentId::from_canonical_key("L2:SMA"),
+        &daily_ts(200),
+        42,
+    );
+    auditor
+        .audit_temporal(&sma, &bars, &NoAsOf, AuditMode::Full)
+        .expect("legal L2 SMA passes Axis 1");
+    let t0 = TimestampUs(BASE_US + 20 * DAY_US);
+    let prior = vec![FundamentalFact {
+        source: "fundamentals".into(),
+        field: "eps".into(),
+        period_end: TimestampUs(BASE_US - 90 * DAY_US),
+        available_at: TimestampUs(BASE_US),
+        value: FieldValue::f64_or_null(2.5),
+    }];
+    let ds = AsOfDataset {
+        bars: synth_bars_on(
+            InstrumentId::from_canonical_key("L2:ASOF"),
+            &daily_ts(90),
+            42,
+        ),
+        prior_facts: prior.clone(),
+        active_facts: prior,
+        probe: FundamentalFact {
+            source: "fundamentals".into(),
+            field: "eps".into(),
+            period_end: t0,
+            available_at: TimestampUs(t0.0 + 5 * DAY_US),
+            value: FieldValue::f64_or_null(9.75),
+        },
+        delayed_available_at: TimestampUs(t0.0 + 45 * DAY_US),
+    };
+    auditor
+        .audit_asof(&sma, &ds)
+        .expect("legal L2 SMA passes Axis 3");
+
+    // 4. Poisoned L2 #1 (future bar peek) -> caught by Axis 1 (E_AUDIT_TEMPORAL_LEAK).
+    let f1 = auditor
+        .audit_temporal(&PoisonedFuturePeekL2, &bars, &NoAsOf, AuditMode::Fast)
+        .expect_err("Axis 1 must catch future-peeking L2 indicator");
+    assert_eq!(f1.axis, AuditAxis::Temporal);
+    assert_eq!(f1.code, "E_AUDIT_TEMPORAL_LEAK");
+    assert_eq!(f1.field.as_ref(), "alpha");
+    assert_ne!(f1.expected, f1.actual);
+
+    // 5. Poisoned L2 #2 (static survivor universe) -> caught by Axis 2 (E_AUDIT_SURVIVORSHIP_LEAK).
+    let pts = daily_ts(40);
+    let mut panel = CrossSectionPanel::new("us_eq_pit", pts.clone());
+    for idx in 0..12 {
+        let inst = InstrumentId::from_canonical_key(&format!("L2:EQ:{idx:03}"));
+        panel.set_pit_member(inst, pts[0], true);
+        for bar in synth_bars_on(inst, &pts, 99 + idx as u64 * 17) {
+            panel.insert_bar(bar);
+        }
+    }
+    let f2 = auditor
+        .audit_survivorship(&PoisonedSurvivorshipL2, &panel)
+        .expect_err("Axis 2 must catch static survivor-bias L2 indicator");
+    assert_eq!(f2.axis, AuditAxis::Survivorship);
+    assert_eq!(f2.code, "E_AUDIT_SURVIVORSHIP_LEAK");
+    assert_eq!(f2.field.as_ref(), "cs_sig");
+
+    // 6. Poisoned L2 #3 (period_end alignment) -> caught by Axis 3 (E_AUDIT_ASOF_LEAK).
+    let f3 = auditor
+        .audit_asof(&PoisonedPeriodEndAsOfL2, &ds)
+        .expect_err("Axis 3 must catch period_end-peeking L2 indicator");
+    assert_eq!(f3.axis, AuditAxis::AsOf);
+    assert_eq!(f3.code, "E_AUDIT_ASOF_LEAK");
+    assert_eq!(f3.field.as_ref(), "pe_ratio");
+    assert_ne!(f3.expected, f3.actual);
+}
+
+#[test]
+fn cross_section_rank_zscore_and_neutralize_match_exact_pit_math() {
+    let cat = demo_catalog();
+    let src = r#"
+        let sector = asof(meta.sector);
+        emit {
+            r: cs_rank(close, "us_eq_pit"),
+            z: cs_zscore(close, "us_eq_pit"),
+            n_cat: cs_neutralize(close, sector, "us_eq_pit"),
+            n_num: cs_neutralize(close, volume, "us_eq_pit"),
+        };
+    "#;
+    let ind = compile("cs_math", src, &cat).expect("compile cs_math");
+    let t0 = TimestampUs(
+        Utc.with_ymd_and_hms(2024, 3, 1, 0, 0, 0)
+            .single()
+            .expect("ts")
+            .timestamp_micros(),
+    );
+    let mut panel = CrossSectionPanel::new("us_eq_pit", vec![t0]);
+    let specs = [
+        ("A", 10.0, 100.0, "tech", true),
+        ("B", 20.0, 200.0, "tech", true),
+        ("C", 30.0, 300.0, "fin", true),
+        ("D", 999.0, 50.0, "tech", false), // NOT in PIT universe at t0!
+    ];
+    for (sym, px, vol, sec, in_pit) in specs {
+        let id = InstrumentId::from_canonical_key(sym);
+        panel.set_pit_member(id, t0, in_pit);
+        panel.insert_asof_str(id, "meta", "sector", t0, sec);
+        panel.insert_bar(
+            ClosedBar::try_new(ClosedBarInput {
+                instrument_id: id,
+                open_time: t0,
+                close_time: TimestampUs(t0.0 + 3_600_000_000),
+                available_at: TimestampUs(t0.0 + 3_600_000_000),
+                open: px,
+                high: px,
+                low: px,
+                close: px,
+                volume: vol,
+                turnover: None,
+                mark_close: None,
+                funding_rate: None,
+            })
+            .expect("valid bar"),
+        );
+    }
+
+    let out = ind.evaluate_cross_section(&panel);
+    let a = &out[&InstrumentId::from_canonical_key("A")][&t0];
+    let b = &out[&InstrumentId::from_canonical_key("B")][&t0];
+    let c = &out[&InstrumentId::from_canonical_key("C")][&t0];
+    let d = &out[&InstrumentId::from_canonical_key("D")][&t0];
+
+    // D is excluded from PIT universe: must be Null and must NOT distort A/B/C ranks or means!
+    assert_eq!(d.get("r"), Some(&FieldValue::Null));
+    assert_eq!(d.get("z"), Some(&FieldValue::Null));
+    assert_eq!(a.get("r"), Some(&FieldValue::f64_or_null(0.0)));
+    assert_eq!(b.get("r"), Some(&FieldValue::f64_or_null(0.5)));
+    assert_eq!(c.get("r"), Some(&FieldValue::f64_or_null(1.0)));
+    // Tech group mean = (10 + 20) / 2 = 15 -> A = -5, B = +5; Fin mean = 30 -> C = 0.
+    assert_eq!(a.get("n_cat"), Some(&FieldValue::f64_or_null(-5.0)));
+    assert_eq!(b.get("n_cat"), Some(&FieldValue::f64_or_null(5.0)));
+    assert_eq!(c.get("n_cat"), Some(&FieldValue::f64_or_null(0.0)));
+    // Continuous neutralization: close = 0.1 * volume exactly -> OLS residual is 0.0!
+    assert!(
+        a.get("n_num")
+            .and_then(FieldValue::as_f64)
+            .is_some_and(|v| v.abs() < 1e-12)
+    );
+    assert!(
+        c.get("n_num")
+            .and_then(FieldValue::as_f64)
+            .is_some_and(|v| v.abs() < 1e-12)
+    );
+    // Keep unused import check satisfied if chrono::Datelike is not needed.
+    assert_eq!(t0.to_datetime_utc().expect("dt").month(), 3);
+}

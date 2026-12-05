@@ -3747,6 +3747,16 @@ dependencies = [
 [[package]]
 name = "qdp-causal-ir"
 version = "0.1.0"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "qdp-catalog",
+ "qdp-core",
+ "qdp-indicators",
+ "serde",
+ "sha2 0.10.9",
+ "thiserror",
+]
 
 [[package]]
 name = "qdp-control"
