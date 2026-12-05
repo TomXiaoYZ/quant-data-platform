@@ -1,5 +1,7 @@
 //! Single-binary multi-role QDP platform runtime (`qdp --roles ...`), zero `apps/*` deps.
 
+pub mod bench;
+
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
 use qdp_access::{AccessGateway, FlightServerHandle, GatewayConfig, spawn_flight_server};

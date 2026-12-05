@@ -2,7 +2,7 @@
 type: index
 owner: quant-data-platform
 author: antigravity/de-lab
-updated: 2026-12-01
+updated: 2026-12-04
 sources: []
 confidence: verified
 review_by: 2027-03-01
@@ -40,6 +40,12 @@ review_by: 2027-03-01
 | **M2 指标与仿真** | 单一 `Indicator::update` 内核、`Causal-IR v2` 语法与 7 条静态规则、3 轴动态不变性测试与双轨模拟盘 | [`specs/2026-12-01-m2-causal-ir-and-paper-trading.md`](./specs/2026-12-01-m2-causal-ir-and-paper-trading.md) |
 | **M3 批与实盘** | `qdp-scheduler` 日历 DAG、流式双序无损 RLE 与复权不变量、Typestate 质量门及 `qdp-exec` 零信任验签协议 | [`specs/2026-12-01-m3-batch-etl-and-zero-trust-exec.md`](./specs/2026-12-01-m3-batch-etl-and-zero-trust-exec.md) |
 | **M4 控制与云** | REST/SSE 与原生 MCP 工具 Schema、Web 五工作面、`qdp demo` 合成流随机过程及双云 Terraform 打包 | [`specs/2026-12-01-m4-web-mcp-and-cloud-packaging.md`](./specs/2026-12-01-m4-web-mcp-and-cloud-packaging.md) |
+
+## 实证与验收报告（Evidence）
+
+| 想知道什么 | 去哪看 |
+|---|---|
+| M2 收口 S1–S13 规模包络：`qdp bench` scale 档在真实引擎上的实测值、ADR-0002 D7 草案阈值对照、1–5 TB 外推与复现命令 | [M2-5 S1–S13 规模基准报告](./evidence/2026-12-04-m2-5-s1-s13-scale-benchmark-report.md)（原始数据：[JSON](./evidence/2026-12-04-m2-5-s1-s13-scale-benchmark.json)） |
 
 ## 工程制图级矢量架构蓝图（Blueprint Plates）
 
