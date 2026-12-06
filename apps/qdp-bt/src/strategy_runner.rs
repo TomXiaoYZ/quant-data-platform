@@ -220,6 +220,14 @@ impl FrozenBacktestBaseline {
         ok &= rp["strategy_spec_hash"] == *sh && rp["returns_sha256"] == b.returns_sha256;
         ok &= rp["attempt_entry_sha256"] == *as_ && rp["receipt_public_sha256"] == b.receipt_sha256;
         ok &= rp["timeline_sha256"] == tl && rp["target_trace_sha256"] == tr;
+        let out: StrategyBacktestOutput = serde_json::from_value(rp["strategy_output"].clone())?;
+        let (n, bf) = (b.step_funding_rates.len(), &b.step_funding_rates);
+        let bits = |&x: &f64| if x == 0.0 { 0.0 } else { x }.to_bits();
+        ok &= out.instrument_id == b.instrument_id && out.instrument == b.instrument;
+        ok &= out
+            .step_funding_rates
+            .get(..n)
+            .is_some_and(|s| s.iter().map(bits).eq(bf.iter().map(bits)));
         if !ok {
             return Err(BE::ReceiptGuard("bt_result mismatch".into()));
         }

@@ -3979,15 +3979,19 @@ dependencies = [
 name = "qdp-sim"
 version = "0.1.0"
 dependencies = [
+ "arrow",
  "async-trait",
  "chrono",
+ "datafusion",
  "ed25519-dalek",
+ "futures",
  "hex",
  "qdp-access",
  "qdp-bt",
  "qdp-catalog",
  "qdp-core",
  "qdp-indicators",
+ "qdp-query",
  "qdp-strategy",
  "qdp-trial-judge",
  "rayon",

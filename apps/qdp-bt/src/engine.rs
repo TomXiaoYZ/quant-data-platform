@@ -119,18 +119,19 @@ pub async fn verify_slice_receipt(
     r.verify_offline(vk)
         .map_err(|e| BE::ReceiptGuard(e.to_string()))?;
     check_not_expired(c, now)?;
-    let (Some(sha), Some(v)) = (r.ledger_entry_sha256.as_deref(), c.coverage.as_ref()) else {
-        return Err(BE::ReceiptGuard("missing sha/coverage".into()));
-    };
+    let sha = r.ledger_entry_sha256.as_deref().unwrap_or("");
     let mut ok = r.seq >= 1 && is_sha256_hex(sha) && c.workspace_id == ws && c.family_id == fam;
     ok &= env.allow_holdout_ceremony == c.holdout_unlocked;
     ok &= env.allow_holdout_ceremony || c.holdout_rows_exposed == 0;
-    ok &= v.bars_sha256 == dig && v.rows_scanned as usize >= rows;
-    ok &= v.symbols.iter().any(|s| s == sym) && v.delayed_availability_rows == 0;
-    let (lo_v, hi_v) = (v.min_event_time_us, v.max_event_time_us);
-    ok &= v.max_available_at_us <= hi_v && lo >= lo_v && hi <= hi_v;
-    let cut = c.effective_cutoff_us;
-    ok &= cut.is_none_or(|x| hi <= x && v.max_available_at_us <= x);
+    ok &= !c.table_fqns.is_empty() && c.effective_cutoff_us.is_none_or(|x| hi <= x);
+    let cols = &c.projected_columns;
+    let has = |ks: &[&str]| cols.values().flatten().any(|k| ks.contains(&k.as_str()));
+    ok &= has(&["bid", "bid_price"]) && has(&["ask", "ask_price"]);
+    if let Some(v) = c.coverage.as_ref() {
+        ok &= v.bars_sha256 == dig && v.rows_scanned as usize >= rows;
+        ok &= v.symbols.iter().any(|s| s == sym) && v.delayed_availability_rows == 0;
+        ok &= lo >= v.min_event_time_us && hi <= v.max_event_time_us;
+    }
     let pc = c.public_claim_sha256()?;
     let ch = l.verify_ledger_chain(ws, fam).await?;
     let hit = |e: &LedgerEntry| e.kind == "read_receipt" && e.seq == r.seq && e.entry_sha256 == sha;

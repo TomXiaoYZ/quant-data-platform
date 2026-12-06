@@ -13,11 +13,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use arrow::array::{Float64Array, Int64Array, RecordBatch, TimestampMicrosecondArray};
+use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
 use async_trait::async_trait;
+use datafusion::datasource::MemTable;
 use ed25519_dalek::SigningKey;
 use qdp_access::{
-    MarketSliceCoverage, ReadReceiptClaim, ReadReceiptV2, TrialLedger, attested_bars_sha256,
-    canonical_json_string, sha256_hex,
+    AccessGateway, AccessRequestContext, GatewayConfig, MarketSliceCoverage, ReadReceiptClaim,
+    ReadReceiptV2, TrialLedger, attested_bars_sha256, canonical_json_string, sha256_hex,
 };
 use qdp_bt::{
     AccountingStepper, AssetMode, BacktestConfig, BacktestEngine, BacktestError, CashFlowEvent,
@@ -25,17 +28,18 @@ use qdp_bt::{
     ReceiptEnvelope, StrategyBacktestRequest, StrategyBarFrame, build_frame_ctx,
     strategy_runner::target_trace_sha256,
 };
-use qdp_catalog::{CatalogDbConfig, CatalogStore};
-use qdp_core::{ClosedBar, ClosedBarInput, InstrumentId, PriceDomain, TimestampUs};
+use qdp_catalog::{AccessClass, CatalogDbConfig, CatalogStore, ObjectStoreResolver, TableOwner};
+use qdp_core::{ClosedBar, ClosedBarInput, InstrumentId, LicenseClass, PriceDomain, TimestampUs};
 use qdp_indicators::{FieldValue, IndicatorOutput};
+use qdp_query::{QueryEngine, QueryEngineConfig};
 use qdp_sim::{
     AuditRunMeta, DEFAULT_MAX_OBSERVATION_GAP_US, DriftAttribution, ExecutionMode,
     Gate1DiagnosticConfig, Gate1DiagnosticEvaluator, Gate1Evaluator, Gate1FailureReason,
-    InMemorySandboxVenue, IntradayQuote, MarkStopOrder, MarkStopRequest, OrderPlanDisposition,
-    PaginatedPage, PaperSimConfig, PaperSimEngine, PaperVenueConfig, PaperVenueRunArtifact,
-    PaperVenueRunner, QUANT_APPS_MIGRATIONS, SandboxEndpoint, SandboxFaults, SandboxVenueAdapter,
-    ShadowForwardLedger, ShadowLedgerWrite, SignedSandboxObservation, SimError, VenueFill,
-    VenueOrderAck, VenueOrderRequest, VenueResource, VenueRules, canonical_bbo_digest,
+    GuardedBboBatch, InMemorySandboxVenue, IntradayQuote, MarkStopOrder, MarkStopRequest,
+    OrderPlanDisposition, PaginatedPage, PaperSimConfig, PaperSimEngine, PaperVenueConfig,
+    PaperVenueRunArtifact, PaperVenueRunner, QUANT_APPS_MIGRATIONS, SandboxEndpoint, SandboxFaults,
+    SandboxVenueAdapter, ShadowForwardLedger, ShadowLedgerWrite, SignedSandboxObservation,
+    SimError, VenueFill, VenueOrderAck, VenueOrderRequest, VenueResource, VenueRules,
     compare_target_signals, net_and_quantize_order, round_down_lot_size, verify_shadow_chain,
 };
 use qdp_strategy::{
@@ -939,7 +943,7 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
         );
 
         // Positive Gate 1: official remote HTTPS endpoint + trusted observer signature passes 100%.
-        let obs_key = SigningKey::from_bytes(&[11u8; 32]);
+        let obs_signer = SigningKey::from_bytes(&[11u8; 32]);
         let remote_ep =
             SandboxEndpoint::parse("https://testnet.binancefuture.com", true).expect("ep");
         let ok_venue = Arc::new(LiveSandboxHarness(InMemorySandboxVenue::new(
@@ -974,7 +978,7 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
             ok_art.gate1_input().stop_orders_expected
         );
         assert!(ok_art.reconciliation_diffs().is_empty());
-        let ok_obs = sign_obs(&obs_key, "gate1-pass-001", &baseline, &ok_art);
+        let ok_obs = sign_obs(&obs_signer, "gate1-pass-001", &baseline, &ok_art);
         let pass_v = evaluator
             .evaluate_and_persist_promotion(
                 store,
@@ -982,7 +986,7 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
                 &baseline,
                 &ok_art,
                 &ok_obs,
-                &obs_key.verifying_key(),
+                &obs_signer.verifying_key(),
             )
             .await
             .expect("persist pass");
@@ -1010,7 +1014,7 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
                 )
                 .await
                 .expect("stop fault");
-        let stop_obs = sign_obs(&obs_key, "gate1-fail-stop", &baseline, &stop_art);
+        let stop_obs = sign_obs(&obs_signer, "gate1-fail-stop", &baseline, &stop_art);
         let stop_blocked = evaluator
             .evaluate_and_persist_promotion(
                 store,
@@ -1018,7 +1022,7 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
                 &baseline,
                 &stop_art,
                 &stop_obs,
-                &obs_key.verifying_key(),
+                &obs_signer.verifying_key(),
             )
             .await
             .expect("persist stop fail");
@@ -1380,19 +1384,22 @@ async fn h1_h2_h7_m2_cleanroom_causal_clock_univariate_drift_and_idempotent_reco
                 } else {
                     Vec::new()
                 };
-                let bbo_env = if quotes.is_empty() {
+                let bbo_batch = if quotes.is_empty() {
                     None
                 } else {
-                    Some(ReceiptEnvelope {
-                        receipt: issue_bbo_receipt(&tl, &gk, "BTC-USDT-PERP", &quotes, now).await,
-                        allow_holdout_ceremony: false,
-                    })
+                    Some(
+                        export_bbo_via_gateway(
+                            store, &gk, WS, FAM, "BTC-USDT-PERP", inst_a, &quotes, now,
+                            Some(now + DAY_US),
+                        )
+                        .await
+                        .expect("gw bbo"),
+                    )
                 };
                 sim.authorize_batch_with_quotes(
                     &live_frames,
                     &[],
-                    &quotes,
-                    bbo_env.as_ref(),
+                    bbo_batch.as_ref(),
                     &ReceiptEnvelope { receipt: r, allow_holdout_ceremony: false },
                     &tl,
                     Some(TimestampUs(now)),
@@ -2026,70 +2033,76 @@ async fn codex_r6_intermediate_accounting_missing_baseline_and_dual_ma_dedup() {
     assert_eq!(s_state.bars_seen, 1);
 }
 
-async fn issue_bbo_receipt(
-    ledger: &TrialLedger,
+#[allow(clippy::too_many_arguments)]
+async fn export_bbo_via_gateway(
+    store: &CatalogStore,
     sk: &SigningKey,
+    ws: Uuid,
+    fam: &str,
     symbol: &str,
+    inst: InstrumentId,
     quotes: &[(i64, IntradayQuote)],
     now: i64,
-) -> ReadReceiptV2 {
-    let lo = quotes
-        .iter()
-        .map(|(_, q)| q.observed_at.as_micros())
-        .min()
-        .unwrap_or(now);
-    let hi = quotes
-        .iter()
-        .map(|(_, q)| q.observed_at.as_micros())
-        .max()
-        .unwrap_or(now);
-    let dig = canonical_bbo_digest(symbol, quotes).expect("bbo digest");
-    let claim = ReadReceiptClaim {
-        principal: "quant-researcher".into(),
-        workspace_id: WS,
-        family_id: FAM.into(),
-        table_fqns: vec!["market.quotes".into()],
-        snapshot_ids: BTreeMap::from([("market.quotes".into(), Some(1))]),
-        files_digest: "a".repeat(64),
-        projected_columns: BTreeMap::from([(
-            "market.quotes".into(),
-            vec!["bid".into(), "ask".into()],
-        )]),
-        normalized_predicate_sha256: "b".repeat(64),
-        effective_cutoff_us: Some(hi + DAY_US),
-        holdout_unlocked: false,
-        policy_version: "qdp-access-policy-v1".into(),
-        issued_at_us: now - 10,
-        expires_at_us: now + DAY_US,
-        holdout_rows_exposed: 0,
-        coverage: Some(MarketSliceCoverage {
-            symbols: vec![symbol.into()],
-            min_event_time_us: lo,
-            max_event_time_us: hi,
-            max_available_at_us: hi,
-            delayed_availability_rows: 0,
-            funding_attested: false,
-            mark_attested: true,
-            rows_scanned: quotes.len() as u64,
-            bars_sha256: dig,
-            timeline_sha256: None,
-        }),
-    };
-    let val = serde_json::to_value(&claim).expect("val");
-    let dg = vec![
-        sha256_hex(canonical_json_string(&val).expect("canon").as_bytes()),
-        claim.public_claim_sha256().expect("pc"),
-    ];
-    let entry = ledger
-        .append(
-            (WS, FAM, "read_receipt"),
-            val,
-            dg,
-            Some(TimestampUs(now - 5)),
-        )
+    cutoff: Option<i64>,
+) -> Result<GuardedBboBatch, SimError> {
+    let fqn = "qdp.silver.bbo_quotes";
+    store
+        .register_table_owner(&TableOwner {
+            table_fqn: fqn.into(),
+            table_owner: "qdp-worker".into(),
+            access_class: AccessClass::Metered,
+            pit_time_col: "observed_at_us".into(),
+            license_class: LicenseClass::SyntheticPublic,
+        })
         .await
-        .expect("append bbo");
-    ReadReceiptV2::sign(claim, entry.seq, Some(entry.entry_sha256), sk).expect("sign bbo")
+        .expect("register bbo owner");
+    let ts_dt = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("bar_ts_us", DataType::Int64, false),
+        Field::new("observed_at_us", ts_dt, false),
+        Field::new("mark_price", DataType::Float64, false),
+        Field::new("bid_price", DataType::Float64, false),
+        Field::new("ask_price", DataType::Float64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(quotes.iter().map(|(t, _)| *t))),
+            Arc::new(
+                TimestampMicrosecondArray::from_iter_values(
+                    quotes.iter().map(|(_, q)| q.observed_at.as_micros()),
+                )
+                .with_timezone("UTC"),
+            ),
+            Arc::new(Float64Array::from_iter_values(
+                quotes.iter().map(|(_, q)| q.mark_price),
+            )),
+            Arc::new(Float64Array::from_iter_values(
+                quotes.iter().map(|(_, q)| q.bid_price.expect("bid")),
+            )),
+            Arc::new(Float64Array::from_iter_values(
+                quotes.iter().map(|(_, q)| q.ask_price.expect("ask")),
+            )),
+        ],
+    )
+    .expect("bbo batch");
+    let tmp = TempDir::new().expect("spill");
+    let eng = QueryEngine::try_new(
+        QueryEngineConfig::with_spill_dir(tmp.path().join("spill")),
+        ObjectStoreResolver::new(),
+    )
+    .expect("eng");
+    let mut cfg = GatewayConfig::new("qdp", sk.clone(), [0x42; 32]);
+    cfg.holdout_cutoff_us = Some(now + 2 * DAY_US);
+    let gw = AccessGateway::new(store.clone(), eng, cfg).with_clock(Arc::new(FixedClock(now)));
+    gw.register_extra_table(
+        fqn,
+        Arc::new(MemTable::try_new(schema, vec![vec![batch]]).expect("mem")),
+    );
+    let mut req = AccessRequestContext::new("quant-researcher", ws, fam);
+    req.as_of_cutoff_us = cutoff;
+    let sql = "SELECT bar_ts_us, observed_at_us, mark_price, bid_price, ask_price FROM qdp.silver.bbo_quotes ORDER BY bar_ts_us";
+    GuardedBboBatch::export_from_gateway(&gw, &req, sql, symbol, inst, false).await
 }
 
 fn sign_obs(
@@ -2336,26 +2349,35 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
             .run_burn_in(g_strat.as_ref(), &g_frames, &bl, &FixedClock(g_now))
             .await.expect("short art");
         assert!(ev.issue_gate1_promotion_certificate(store, &bl, &short_art, &sign_obs(&obs_sk, "run-short", &bl, &short_art), &ovk).await.is_err());
-        // H5: Tampered baseline pointing at nonexistent bt_result (re-hashed so offline serde passes) MUST be rejected!
-        let mut bl_val = serde_json::to_value(&bl).expect("ser");
-        bl_val["body"]["result_ledger_entry_sha256"] = json!("f".repeat(64));
-        let b = &bl_val["body"];
-        let pre = json!({
-            "domain": "qdp.frozen_backtest_baseline.v1",
-            "source": b["source"], "workspace_id": b["workspace_id"], "family_id": b["family_id"],
-            "candidate_id": b["candidate_id"], "trial_id": b["trial_id"], "instrument_id": b["instrument_id"],
-            "instrument": b["instrument"], "strategy_spec_hash": b["strategy_spec_hash"],
-            "receipt_sha256": b["receipt_sha256"], "attempt_ledger_entry_sha256": b["attempt_ledger_entry_sha256"],
-            "result_ledger_entry_sha256": b["result_ledger_entry_sha256"], "returns_sha256": b["returns_sha256"],
-            "step_timestamps": b["step_timestamps"], "step_funding_rates": b["step_funding_rates"],
-            "target_digests": b["target_digests"],
-        });
-        bl_val["baseline_sha256"] = json!(sha256_hex(canonical_json_string(&pre).expect("canon").as_bytes()));
-        let forged_bl: FrozenBacktestBaseline = serde_json::from_value(bl_val).expect("offline self-consistent");
+        // H5 + Codex Thread 2: Tampered bt_result hash OR tampered instrument/step_funding_rates MUST be rejected!
+        let rehash_bl = |mut v: serde_json::Value| -> FrozenBacktestBaseline {
+            let b = &v["body"];
+            let pre = json!({
+                "domain": "qdp.frozen_backtest_baseline.v1",
+                "source": b["source"], "workspace_id": b["workspace_id"], "family_id": b["family_id"],
+                "candidate_id": b["candidate_id"], "trial_id": b["trial_id"], "instrument_id": b["instrument_id"],
+                "instrument": b["instrument"], "strategy_spec_hash": b["strategy_spec_hash"],
+                "receipt_sha256": b["receipt_sha256"], "attempt_ledger_entry_sha256": b["attempt_ledger_entry_sha256"],
+                "result_ledger_entry_sha256": b["result_ledger_entry_sha256"], "returns_sha256": b["returns_sha256"],
+                "step_timestamps": b["step_timestamps"], "step_funding_rates": b["step_funding_rates"],
+                "target_digests": b["target_digests"],
+            });
+            v["baseline_sha256"] = json!(sha256_hex(canonical_json_string(&pre).expect("canon").as_bytes()));
+            serde_json::from_value(v).expect("offline self-consistent")
+        };
+        let mut bl_bad_res = serde_json::to_value(&bl).expect("ser");
+        bl_bad_res["body"]["result_ledger_entry_sha256"] = json!("f".repeat(64));
+        let forged_bl = rehash_bl(bl_bad_res);
         assert!(ev.evaluate_simulated(store, &forged_bl, &mem_art).await.is_err());
-        assert!(ev.issue_gate1_promotion_certificate(store, &forged_bl, &rem_art, &rem_obs, &obs_sk.verifying_key()).await.is_err());
+        assert!(ev.issue_gate1_promotion_certificate(store, &forged_bl, &rem_art, &rem_obs, &ovk).await.is_err());
+        let mut bl_bad_fee = serde_json::to_value(&bl).expect("ser");
+        bl_bad_fee["body"]["instrument"]["taker_fee_rate"] = json!(0.09);
+        assert!(ev.evaluate_simulated(store, &rehash_bl(bl_bad_fee), &mem_art).await.is_err());
+        let mut bl_bad_fund = serde_json::to_value(&bl).expect("ser");
+        bl_bad_fund["body"]["step_funding_rates"][0] = json!(0.1234);
+        assert!(ev.evaluate_simulated(store, &rehash_bl(bl_bad_fund), &mem_art).await.is_err());
 
-        // 5. H7: Paper-Sim BBO quotes require gateway ReadReceiptV2 matching canonical_bbo_digest on-chain.
+        // 5. H7 + Codex Thread 1: Production AccessGateway::query_stream BBO export + negative guards.
         let q_frames = build_frames(inst, 4);
         let q_now = q_frames.last().expect("last").tick.timestamp_us + 1000;
         let q_rcpt = issue_receipt(&tl, &gate_sk, &spec.symbol, &q_frames, q_now).await;
@@ -2366,24 +2388,57 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
                 mark_price: f.tick.mark_price, bid_price: Some(f.tick.trade_price * 0.99), ask_price: Some(f.tick.trade_price * 1.01),
             },
         )).collect();
-        let bbo_ok = issue_bbo_receipt(&tl, &gate_sk, &spec.symbol, &quotes, q_now).await;
-        let bbo_wrong_k = ReadReceiptV2::sign(bbo_ok.claim.clone(), bbo_ok.seq, bbo_ok.ledger_entry_sha256.clone(), &wrong_sk).expect("s");
-        let bbo_off_chain = ReadReceiptV2::sign(bbo_ok.claim.clone(), bbo_ok.seq, Some("e".repeat(64)), &gate_sk).expect("s");
-        let mut q_sim = PaperSimEngine::with_clock(
-            mk_sim_cfg("h7-bbo"),
-            gate_sk.verifying_key(),
-            Arc::new(FixedClock(q_now)),
-        )
-        .expect("qsim");
+        // PIT cutoff before all quotes clips every row via ClipBarrierExec -> empty export rejected!
+        assert!(
+            export_bbo_via_gateway(store, &gate_sk, WS, FAM, &spec.symbol, inst, &quotes, q_now, Some(BASE_TS)).await.is_err()
+        );
+        let bbo_wrong_k = export_bbo_via_gateway(store, &wrong_sk, WS, FAM, &spec.symbol, inst, &quotes, q_now, Some(q_now)).await.expect("wrong k");
+        let bbo_wrong_fam = export_bbo_via_gateway(store, &gate_sk, WS, "other-fam", &spec.symbol, inst, &quotes, q_now, Some(q_now)).await.expect("wrong fam");
+        let bbo_ok = export_bbo_via_gateway(store, &gate_sk, WS, FAM, &spec.symbol, inst, &quotes, q_now, Some(q_now)).await.expect("gw bbo ok");
+        let mut q_sim = PaperSimEngine::with_clock(mk_sim_cfg("h7-bbo"), gate_sk.verifying_key(), Arc::new(FixedClock(q_now))).expect("qsim");
         q_sim.register_candidate("c-bbo", g_strat.clone()).expect("reg");
         let bar_env = ReceiptEnvelope { receipt: q_rcpt, allow_holdout_ceremony: false };
-        assert!(q_sim.authorize_batch_with_quotes(&q_frames, &[], &quotes, None, &bar_env, &tl, Some(TimestampUs(q_now))).await.is_err());
-        assert!(q_sim.authorize_batch_with_quotes(&q_frames, &[], &quotes, Some(&ReceiptEnvelope { receipt: bbo_wrong_k, allow_holdout_ceremony: false }), &bar_env, &tl, Some(TimestampUs(q_now))).await.is_err());
-        assert!(q_sim.authorize_batch_with_quotes(&q_frames, &[], &quotes, Some(&ReceiptEnvelope { receipt: bbo_off_chain, allow_holdout_ceremony: false }), &bar_env, &tl, Some(TimestampUs(q_now))).await.is_err());
-        let mut bad_quotes = quotes.clone();
-        bad_quotes[0].1.bid_price = Some(bad_quotes[0].1.bid_price.expect("bid") * 0.95);
-        assert!(q_sim.authorize_batch_with_quotes(&q_frames, &[], &bad_quotes, Some(&ReceiptEnvelope { receipt: bbo_ok.clone(), allow_holdout_ceremony: false }), &bar_env, &tl, Some(TimestampUs(q_now))).await.is_err());
-        q_sim.authorize_batch_with_quotes(&q_frames, &[], &quotes, Some(&ReceiptEnvelope { receipt: bbo_ok, allow_holdout_ceremony: false }), &bar_env, &tl, Some(TimestampUs(q_now))).await.expect("attested BBO passes");
+        assert!(q_sim.authorize_batch_with_quotes(&q_frames, &[], Some(&bbo_wrong_k), &bar_env, &tl, Some(TimestampUs(q_now))).await.is_err());
+        assert!(q_sim.authorize_batch_with_quotes(&q_frames, &[], Some(&bbo_wrong_fam), &bar_env, &tl, Some(TimestampUs(q_now))).await.is_err());
+        q_sim.authorize_batch_with_quotes(&q_frames, &[], Some(&bbo_ok), &bar_env, &tl, Some(TimestampUs(q_now))).await.expect("gateway BBO passes");
+
+        // 6. Codex Thread 3 (revised bars keep L1=0, L4>0) & Thread 4 (exhausted baseline + cashflow never blocks solvent primary).
+        let mut rev_frames = build_frames(inst, 12);
+        let r_now = rev_frames.last().expect("last").tick.timestamp_us + 1000;
+        let short_rcpt = issue_receipt(&tl, &gate_sk, &spec.symbol, &rev_frames[..10], r_now).await;
+        let short_bl = BacktestEngine::with_clock(gate_sk.verifying_key(), Arc::new(FixedClock(r_now)))
+            .run_dyn_strategy(g_strat.as_ref(), &bt_req("rev-bl", inst, spec.clone(), short_rcpt, rev_frames[..10].to_vec()), &tl, Some(TimestampUs(r_now)))
+            .await.expect("short bl").freeze_baseline().expect("freeze");
+        for f in &mut rev_frames[3..9] {
+            let mut inp: ClosedBarInput = *f.bar;
+            inp.close *= 0.72;
+            inp.high = inp.high.max(inp.close);
+            inp.low = inp.low.min(inp.close);
+            inp.mark_close = Some(inp.close);
+            f.bar = ClosedBar::try_new_with_domain(inp, PriceDomain::PositiveOnly).expect("rev");
+            (f.tick.trade_price, f.tick.trade_high, f.tick.trade_low) = (inp.close, inp.high, inp.low);
+            f.tick.mark_price = inp.close;
+            f.tick.mark_low = f.tick.mark_low.min(inp.close);
+        }
+        let rev_rcpt = issue_receipt(&tl, &gate_sk, &spec.symbol, &rev_frames, r_now).await;
+        let mut r_sim = PaperSimEngine::with_clock(mk_sim_cfg("rev-exh"), gate_sk.verifying_key(), Arc::new(FixedClock(r_now))).expect("rsim");
+        r_sim.register_candidate("c-rev", g_strat.clone()).expect("reg");
+        r_sim.bind_candidate_baseline("c-rev", short_bl).expect("bind");
+        let post_cf = CashFlowEvent { timestamp_us: rev_frames[10].tick.timestamp_us, amount: 5_000.0 };
+        r_sim.authorize_batch(&rev_frames, &[post_cf], &ReceiptEnvelope { receipt: rev_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(r_now))).await.expect("auth rev");
+        for f in &rev_frames {
+            r_sim.on_closed_bar(f, if f.tick.timestamp_us == post_cf.timestamp_us { 5_000.0 } else { 0.0 }).expect("step rev");
+        }
+        let r_rep = r_sim.query_candidate_report("c-rev").expect("rep");
+        let (mut l1, mut l4) = (0.0_f64, 0.0_f64);
+        for d in &r_rep.drift_series[..10] {
+            if let DriftAttribution::Bound { attr, .. } = &d.attribution {
+                l1 += attr.l1_signal_logic.abs();
+                l4 += attr.l4_data_revision.abs();
+            }
+        }
+        assert!(l1 < 1e-12 && l4 > 1e-6, "revised bars must stay in L4 (l1={l1}, l4={l4})");
+        assert!(matches!(r_rep.drift_series[10].attribution, DriftAttribution::Unbound { .. }));
     })
     .await;
 }

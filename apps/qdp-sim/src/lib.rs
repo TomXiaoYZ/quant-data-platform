@@ -20,8 +20,8 @@ pub use ledger::{
 };
 pub use paper_sim::{
     CandidateSimReport, CandidateSummary, DriftAttribution, DriftBreakdown, DriftReturnSources,
-    IntradayQuote, PaperSimConfig, PaperSimEngine, SignalDriftSummary, SimAttemptCommitment,
-    UnitNavPoint, canonical_bbo_digest, compare_target_signals,
+    GuardedBboBatch, IntradayQuote, PaperSimConfig, PaperSimEngine, SignalDriftSummary,
+    SimAttemptCommitment, UnitNavPoint, canonical_bbo_digest, compare_target_signals,
 };
 pub use paper_venue::{
     DEFAULT_MAX_OBSERVATION_GAP_US, ExecutionMode, InMemorySandboxVenue, MarkStopOrder,

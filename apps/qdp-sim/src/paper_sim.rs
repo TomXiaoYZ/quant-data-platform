@@ -6,8 +6,13 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
+use arrow::array::{Array, Float64Array, Int64Array, RecordBatch, TimestampMicrosecondArray};
 use ed25519_dalek::VerifyingKey;
-use qdp_access::{TrialLedger, attested_bars_sha256, canonical_json_string, sha256_hex};
+use futures::TryStreamExt;
+use qdp_access::{
+    AccessGateway, AccessRequestContext, TrialLedger, attested_bars_sha256, canonical_json_string,
+    sha256_hex,
+};
 use qdp_bt::engine::verify_slice_receipt;
 use qdp_bt::{
     AccountingStepper, AssetMode, BacktestEngine, BacktestError, CashFlowEvent,
@@ -245,6 +250,78 @@ pub fn canonical_bbo_digest(sym: &str, qs: &[(i64, IntradayQuote)]) -> Result<St
     let v = json!({"domain": "qdp.attested_bbo_quotes.v1", "symbol": sym, "quotes": rows});
     Ok(sha256_hex(canonical_json_string(&v)?.as_bytes()))
 }
+fn col<'a>(b: &'a RecordBatch, ns: &[&str]) -> Result<&'a dyn Array, SimError> {
+    let e = || SimError::InvalidInput("bad BBO col".into());
+    let i = ns.iter().find_map(|n| b.schema().index_of(n).ok());
+    let a = b.column(i.ok_or_else(e)?).as_ref();
+    (a.null_count() == 0).then_some(a).ok_or_else(e)
+}
+fn i64s<'a>(b: &'a RecordBatch, ns: &[&str]) -> Result<&'a [i64], SimError> {
+    let a = col(b, ns)?;
+    if let Some(c) = a.as_any().downcast_ref::<Int64Array>() {
+        return Ok(c.values());
+    }
+    let c = a.as_any().downcast_ref::<TimestampMicrosecondArray>();
+    c.map(|x| x.values().as_ref())
+        .ok_or_else(|| SimError::InvalidInput("ts".into()))
+}
+fn f64s<'a>(b: &'a RecordBatch, ns: &[&str]) -> Result<&'a [f64], SimError> {
+    let c = col(b, ns)?.as_any().downcast_ref::<Float64Array>();
+    c.map(|x| x.values().as_ref())
+        .ok_or_else(|| SimError::InvalidInput("f64".into()))
+}
+type BboRows = Vec<(i64, IntradayQuote)>;
+#[derive(Debug, Clone)]
+pub struct GuardedBboBatch(String, InstrumentId, BboRows, ReceiptEnvelope, String);
+impl GuardedBboBatch {
+    pub async fn export_from_gateway(
+        gw: &AccessGateway,
+        req: &AccessRequestContext,
+        sql: &str,
+        symbol: impl Into<String>,
+        inst: InstrumentId,
+        ho: bool,
+    ) -> Result<Self, SimError> {
+        let (sym, (r, st)) = (symbol.into(), gw.query_stream(req, sql).await?);
+        let bs: Vec<RecordBatch> = st
+            .try_collect()
+            .await
+            .map_err(|e| SimError::ReceiptGuard(e.to_string()))?;
+        let mut qs = Vec::new();
+        for b in &bs {
+            let bt = i64s(b, &["bar_ts_us", "timestamp_us"])?;
+            let ob = i64s(b, &["observed_at_us", "available_at_us"])?;
+            let mk = f64s(b, &["mark_price"])?;
+            let bd = f64s(b, &["bid_price", "bid"])?;
+            let ak = f64s(b, &["ask_price", "ask"])?;
+            for i in 0..b.num_rows() {
+                let q = IntradayQuote {
+                    instrument_id: inst,
+                    observed_at: TimestampUs(ob[i]),
+                    mark_price: mk[i],
+                    bid_price: Some(bd[i]),
+                    ask_price: Some(ak[i]),
+                };
+                qs.push((bt[i], q));
+            }
+        }
+        if qs.is_empty() {
+            return Err(SimError::InvalidInput("empty BBO".into()));
+        }
+        let dig = canonical_bbo_digest(&sym, &qs)?;
+        let env = ReceiptEnvelope {
+            receipt: r,
+            allow_holdout_ceremony: ho,
+        };
+        Ok(Self(sym, inst, qs, env, dig))
+    }
+    pub fn quotes(&self) -> &[(i64, IntradayQuote)] {
+        &self.2
+    }
+    pub fn digest_sha256(&self) -> &str {
+        &self.4
+    }
+}
 fn next_stop(
     snap: &StepSnapshot,
     has_tgt: bool,
@@ -335,6 +412,7 @@ struct Slot {
     id: String,
     strat: Arc<dyn DynStrategy>,
     st: DynStrategyState,
+    obs_st: DynStrategyState,
     stp: Option<AccountingStepper>,
     stop: Option<ProtectiveStop>,
     baseline: Option<FrozenBacktestBaseline>,
@@ -434,6 +512,7 @@ impl PaperSimEngine {
         self.slots.push(Slot {
             id,
             st: strat.init_state(),
+            obs_st: strat.init_state(),
             strat,
             stp: None,
             stop: None,
@@ -481,16 +560,14 @@ impl PaperSimEngine {
         trial_ledger: &TrialLedger,
         at: Option<TimestampUs>,
     ) -> Result<SimAttemptCommitment, SimError> {
-        self.authorize_batch_with_quotes(frames, cash_flows, &[], None, receipt, trial_ledger, at)
+        self.authorize_batch_with_quotes(frames, cash_flows, None, receipt, trial_ledger, at)
             .await
     }
-    #[allow(clippy::too_many_arguments)]
     pub async fn authorize_batch_with_quotes(
         &mut self,
         frames: &[StrategyBarFrame],
         cash_flows: &[CashFlowEvent],
-        execution_quotes: &[(i64, IntradayQuote)],
-        bbo_receipt: Option<&ReceiptEnvelope>,
+        bbo: Option<&GuardedBboBatch>,
         receipt: &ReceiptEnvelope,
         trial_ledger: &TrialLedger,
         at: Option<TimestampUs>,
@@ -522,6 +599,7 @@ impl PaperSimEngine {
             let e = cf_by_ts.entry(cf.timestamp_us).or_insert(0.0);
             *e = norm_finite(*e + amt, "cash_flow")?;
         }
+        let execution_quotes = bbo.map_or(&[][..], |b| b.2.as_slice());
         let (mut bbo_by_ts, mut lo, mut hi) = (BTreeMap::new(), i64::MAX, i64::MIN);
         for &(bar_ts, q) in execution_quotes {
             let obs = q.observed_at.as_micros();
@@ -547,15 +625,20 @@ impl PaperSimEngine {
                 return Err(SimError::InvalidInput("invalid/dup BBO".into()));
             }
         }
-        let (bbo_r_sha, bbo_dig) = if execution_quotes.is_empty() {
-            (String::new(), String::new())
-        } else {
-            let env = bbo_receipt.ok_or_else(|| SimError::ReceiptGuard("no BBO rcpt".into()))?;
-            let (sym, n) = (self.cfg.instrument.symbol.as_str(), execution_quotes.len());
-            let dig = canonical_bbo_digest(sym, execution_quotes)?;
-            let a = (env, &self.gate_vk, self.clock.now_us(), trial_ledger);
+        let (bbo_r_sha, bbo_dig) = if let Some(b) = bbo {
+            let sym = self.cfg.instrument.symbol.as_str();
+            let dig = canonical_bbo_digest(sym, &b.2)?;
+            if b.0 != sym || b.1 != self.cfg.instrument_id || b.2.is_empty() || dig != b.4 {
+                return Err(SimError::ReceiptGuard("BBO batch mismatch".into()));
+            }
+            let a = (&b.3, &self.gate_vk, self.clock.now_us(), trial_ledger);
             let sc = (self.cfg.workspace_id, self.cfg.family_id.as_str(), sym);
-            (verify_slice_receipt(a, sc, (lo, hi, n, &dig)).await?, dig)
+            (
+                verify_slice_receipt(a, sc, (lo, hi, b.2.len(), &dig)).await?,
+                dig,
+            )
+        } else {
+            (String::new(), String::new())
         };
         let (mut per_bar_cfs, mut per_bar_bbos, mut cf_bits, mut q_bits) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -780,8 +863,9 @@ impl PaperSimEngine {
                             .into(),
                     ));
                 }
-                let (mut st, mut stp, mut mon) = (
+                let (mut st, mut obs_st, mut stp, mut mon) = (
                     s.strat.load_state(&s.strat.dump_state(&s.st)?)?,
+                    s.strat.load_state(&s.strat.dump_state(&s.obs_st)?)?,
                     base_stp.clone_head_without_history(),
                     s.mon.clone(),
                 );
@@ -833,7 +917,13 @@ impl PaperSimEngine {
                     primary: &stp,
                 };
                 let (staged_cf, attribution, e_val, e_trig) = match (&s.baseline, &s.cf_tracks) {
-                    (Some(bl), Some(tracks)) => {
+                    (Some(bl), Some(tracks))
+                        if bl
+                            .step_timestamps()
+                            .last()
+                            .is_some_and(|&e| f.tick.timestamp_us <= e)
+                            && !tracks.0.iter().any(|(t, _)| t.is_bankrupt()) =>
+                    {
                         let ts = f.tick.timestamp_us;
                         let (mut cf_t, bf) = (tracks.clone_heads(), bl.funding_at_ts(ts));
                         let bl_idx = bl.step_timestamps().binary_search(&ts).ok();
@@ -841,16 +931,33 @@ impl PaperSimEngine {
                             (idx.checked_sub(1).map(|i| bl.step_timestamps()[i]) == prev_tick_ts)
                                 .then(|| bl.returns()[idx])
                         });
-                        let bt_t = (bl_idx.is_some() && !due.is_empty() && !last_deg)
-                            .then(|| bl.target_at_decision_time(exec_dt))
-                            .flatten();
-                        let s1 = step_cf(
-                            &mut cf_t.0[0],
-                            &cfc,
-                            bt_t,
-                            bl_idx.is_some() && !due.is_empty() && last_deg,
-                            (None, None, bf),
-                        )?;
+                        let s1 = if s.strat.spec().spec_hash() == bl.strategy_spec_hash() {
+                            let (m, tr) = (f.tick.mark_price, &mut cf_t.0[0]);
+                            tr.0.arm_cf(&stp, &f.tick)?;
+                            let ob_pre = tr.0.portfolio_snapshot(inst, pre_as_of, m)?;
+                            let ob_open = tr.0.begin_bar(&f.tick, tr.1, cf)?;
+                            let mut ob_tgt = None;
+                            for &dt in &due {
+                                let mut pf = ob_pre.clone();
+                                if dt.as_micros() >= ts {
+                                    pf = tr.0.portfolio_snapshot(inst, dt, m)?;
+                                }
+                                let ctx = next_sched.build_ctx(dt, pf)?;
+                                ob_tgt = Some(s.strat.on_bar(&mut obs_st, &ctx)?);
+                            }
+                            let eq = tr.0.total_equity();
+                            let (sv, ht, ns) = target_to_sleeves(ob_tgt.as_ref(), inst, m, cs, eq)?;
+                            let s1 =
+                                tr.0.finish_bar_counterfactual(&f.tick, ob_open, &sv, None, bf)?;
+                            tr.1 = next_stop(&s1, ht, ns, tr.1);
+                            s1
+                        } else {
+                            let ok = bl_idx.is_some() && !due.is_empty();
+                            let bt_t = (ok && !last_deg)
+                                .then(|| bl.target_at_decision_time(exec_dt))
+                                .flatten();
+                            step_cf(&mut cf_t.0[0], &cfc, bt_t, ok && last_deg, (None, None, bf))?
+                        };
                         let s2 =
                             step_cf(&mut cf_t.0[1], &cfc, latest_tgt, false, (None, None, bf))?;
                         let s3 = step_cf(
@@ -917,6 +1024,7 @@ impl PaperSimEngine {
                     e_value: e_val,
                     e_value_triggered: e_trig,
                 };
+                let st = (st, obs_st);
                 Ok((
                     st, stp, staged_cf, mon, next_st, nav_pt, drift_pt, new_tgts, new_digs, exec_dt,
                 ))
@@ -933,7 +1041,7 @@ impl PaperSimEngine {
             (st, stp, staged_cf, mon, next_st, nav_pt, drift_pt, new_tgts, new_digs, exec_dt),
         ) in self.slots.iter_mut().zip(staged)
         {
-            s.st = st;
+            (s.st, s.obs_st) = st;
             if let Some(ref mut live_stp) = s.stp {
                 live_stp.apply_head_from(stp);
             }
