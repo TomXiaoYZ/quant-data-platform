@@ -2117,7 +2117,8 @@ fn axis1_prefix_cutoff_resists_late_disclosed_decoy_bar_metadata_leak() {
             let n = match self.0 {
                 0 => p.bars.len(),
                 1 => p.pit_membership.len(),
-                _ => p.asof.len(),
+                2 => p.asof.len(),
+                _ => p.timestamps.len(),
             } as f64;
             let row = |&ts: &TimestampUs| (ts, IndicatorOutput::new().with_f64("n", Some(n)));
             p.bars
@@ -2147,7 +2148,7 @@ fn axis1_prefix_cutoff_resists_late_disclosed_decoy_bar_metadata_leak() {
     panel.insert_bar(mk_bar(c, day_ts(0), day_ts(1), day_ts(60), 42.0, 10.0));
 
     let auditor = ThreeAxisAuditor::default();
-    for kind in [0u8, 1, 2] {
+    for kind in [0u8, 1, 2, 3] {
         for mode in [AuditMode::Fast, AuditMode::Full] {
             let err = auditor
                 .audit_temporal_panel(&MetaKeyLeak(kind), &panel, mode)
@@ -2168,5 +2169,77 @@ fn axis1_prefix_cutoff_resists_late_disclosed_decoy_bar_metadata_leak() {
         auditor
             .audit_temporal_panel(&honest, &panel, mode)
             .expect("honest causal indicator passes Axis 1 with late-disclosed decoy bar");
+    }
+}
+
+#[test]
+fn axis1_prefix_preserves_past_scheduled_timestamps_under_late_disclosure() {
+    struct PrevSchedClose(bool);
+    impl CrossSectionTarget for PrevSchedClose {
+        fn name(&self) -> &str {
+            if self.0 { "prev_cal" } else { "prev_day" }
+        }
+        fn evaluate_panel(&self, p: &CrossSectionPanel) -> PanelOut {
+            let mut out = PanelOut::new();
+            for (&id, s) in &p.bars {
+                let row = out.entry(id).or_default();
+                for (i, &t) in p.timestamps.iter().enumerate() {
+                    let Some(cur) = s.get(&t) else { continue };
+                    let prev_t = if self.0 {
+                        i.checked_sub(1).map(|j| p.timestamps[j])
+                    } else {
+                        Some(TimestampUs(t.0 - D_US))
+                    };
+                    let val = prev_t
+                        .and_then(|pt| s.get(&pt))
+                        .filter(|pb| {
+                            pb.close_time <= cur.close_time && pb.available_at <= cur.available_at
+                        })
+                        .map(|pb| pb.close);
+                    row.insert(t, IndicatorOutput::new().with_f64("prev_close", val));
+                }
+            }
+            out
+        }
+    }
+    let ts: Vec<_> = (0..50).map(day_ts).collect();
+    let id = InstrumentId::from_canonical_key("CAL:A");
+    let mut panel = CrossSectionPanel::new("us_eq_pit", ts.clone());
+    panel.set_pit_member(id, ts[0], true);
+    for i in 0..50i64 {
+        let close = day_ts(i + 1);
+        let avail = if i % 5 == 3 {
+            TimestampUs(close.0 + 4 * D_US)
+        } else {
+            close
+        };
+        panel.insert_bar(mk_bar(id, day_ts(i), close, avail, 100.0 + i as f64, 10.0));
+    }
+    let by_cal = PrevSchedClose(true);
+    let by_day = PrevSchedClose(false);
+    let full_cal = by_cal.evaluate_panel(&panel);
+    assert_eq!(full_cal, by_day.evaluate_panel(&panel));
+    assert_eq!(
+        full_cal[&id][&ts[4]].get("prev_close"),
+        Some(&FieldValue::Null)
+    );
+    assert_eq!(
+        full_cal[&id][&ts[2]].get("prev_close"),
+        Some(&FieldValue::F64(101.0))
+    );
+    let auditor = ThreeAxisAuditor::default();
+    for (mode, want) in [(AuditMode::Fast, 4), (AuditMode::Full, 20)] {
+        assert_eq!(
+            auditor
+                .audit_temporal_panel(&by_cal, &panel, mode)
+                .expect("calendar prev-day passes"),
+            want
+        );
+        assert_eq!(
+            auditor
+                .audit_temporal_panel(&by_day, &panel, mode)
+                .expect("natural-day prev-day passes"),
+            want
+        );
     }
 }

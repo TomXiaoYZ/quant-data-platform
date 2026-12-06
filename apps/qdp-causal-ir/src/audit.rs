@@ -314,8 +314,7 @@ impl ThreeAxisAuditor {
                 s.retain(|_, b| vis(b));
                 !s.is_empty()
             });
-            pre.timestamps
-                .retain(|x| pre.bars.values().any(|s| s.contains_key(x)));
+            pre.timestamps.retain(|&x| x <= tc);
             pre.pit_membership.retain(|_, l| {
                 l.retain(|r| r.available_at <= cut_obs_ts);
                 !l.is_empty()
@@ -395,7 +394,7 @@ impl ThreeAxisAuditor {
         let (t0, plan, fast) = (Instant::now(), ind.plan(), mode == AuditMode::Fast);
         let solo = plan.universes.is_empty();
         let (ni, b_ns, b_t0d) =
-            [(20, 72, 25), (8 - 6 * usize::from(solo), 36, 20)][usize::from(fast)];
+            [(20, 72, 25), (4 - 2 * usize::from(solo), 24, 16)][usize::from(fast)];
         let mo = usize::from(
             plan.nodes
                 .iter()
@@ -418,7 +417,7 @@ impl ThreeAxisAuditor {
         let s_cnt = self.audit_survivorship(ind, &self.build_panel(u, &wins[..ns], ni, &refs))?;
         let (win, n3) = (
             (disc[1], disc[2]),
-            [4 + 6 * usize::from(!fast), 1][usize::from(solo)],
+            [3 + 7 * usize::from(!fast), 1][usize::from(solo)],
         );
         let bp = self.build_panel(u, &wins[..a3_end], n3, &refs);
         let (t_cnt, o_p) = self.temporal_panel(ind, &bp, mode)?;
@@ -525,7 +524,7 @@ fn cmp_panel(
 fn cmp_one(fi: Fi<'_>, bar: usize, exp: Option<&Out>, act: Option<&Out>) -> Res<()> {
     let empty = Out::new();
     let (e, a) = (exp.unwrap_or(&empty), act.unwrap_or(&empty));
-    if e.canonical_bytes() == a.canonical_bytes() {
+    if e == a {
         return Ok(());
     }
     let (mut f, mut ev, mut av) = ("<out>".to_owned(), V::Null, V::Null);

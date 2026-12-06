@@ -138,6 +138,14 @@ impl CompiledIrIndicator {
         }
     }
     fn settle_up_to(&self, st: &mut CompiledIrState, open: TimestampUs) {
+        if !st.pending.is_empty()
+            && st.pending.iter().all(|p| p.bar.available_at <= open)
+            && let Some(h) = st.hot.take()
+        {
+            st.slots = h;
+            st.pending.clear();
+            return;
+        }
         while st
             .pending
             .front()
@@ -208,6 +216,26 @@ impl CompiledIrIndicator {
         if self.plan.universes.is_empty() {
             return cs;
         }
+        let mut need = vec![false; n];
+        for i in (0..n).rev() {
+            let op = &self.plan.nodes[i].op;
+            need[i] |= matches!(op, IrOp::CsStat(..) | IrOp::CsNeutralize(..));
+            if need[i] {
+                match *op {
+                    IrOp::Unary(_, a)
+                    | IrOp::Lag(_, a, ..)
+                    | IrOp::Rolling(_, a, ..)
+                    | IrOp::Expanding(_, a, _)
+                    | IrOp::ResampleClosed(a, ..)
+                    | IrOp::CsStat(_, a, _) => need[a] = true,
+                    IrOp::Binary(_, a, b) | IrOp::CsNeutralize(a, b, ..) => {
+                        (need[a], need[b]) = (true, true);
+                    }
+                    IrOp::IfElse(c, t, e) => (need[c], need[t], need[e]) = (true, true, true),
+                    IrOp::Literal(_) | IrOp::BarField(_) | IrOp::AsOf(..) => {}
+                }
+            }
+        }
         for ts in sorted_ts(&panel.timestamps) {
             if max_ev.is_some_and(|m| ts > m) {
                 break;
@@ -255,6 +283,9 @@ impl CompiledIrIndicator {
                     let mut wk: Vec<_> = sub.iter().map(|&i| mv(&mut work[i])).collect();
                     let mut regs = vec![vec![V::Null; n]; sub.len()];
                     for idx in 0..n {
+                        if !need[idx] {
+                            continue;
+                        }
                         let op = &self.plan.nodes[idx].op;
                         if matches!(op, IrOp::CsStat(..) | IrOp::CsNeutralize(..)) {
                             let k = (ts, cut, idx, kw_ov.is_some(), ev);
@@ -403,10 +434,12 @@ fn step_slot(op: &IrOp, slots: &mut [NodeState], bar: &ClosedBar, r: &[V]) -> Op
         (IrOp::Rolling(k, a, w, _), NodeState::Ring(buf)) => {
             let cur = as_f64(&r[*a]);
             push_ring(buf, cur, *w);
-            let vs: Vec<f64> =
-                (buf.len() >= *w).then(|| buf.iter().copied().collect::<Option<_>>())??;
+            if buf.len() < *w || buf.iter().any(Option::is_none) {
+                return None;
+            }
+            let it = buf.iter().flatten().copied();
             match k {
-                0..=2 => moments(vs).and_then(|m| match k {
+                0..=2 => moments(it).and_then(|m| match k {
                     0 => Some(m.mean),
                     1 if m.n >= 2 => Some((m.m2.max(0.0) / (m.n - 1) as f64).sqrt()),
                     2 if m.n >= 2 && m.m2 > 0.0 => {
@@ -414,9 +447,9 @@ fn step_slot(op: &IrOp, slots: &mut [NodeState], bar: &ClosedBar, r: &[V]) -> Op
                     }
                     _ => None,
                 }),
-                3 => vs.into_iter().reduce(f64::min),
-                4 => vs.into_iter().reduce(f64::max),
-                _ => Some(vs.into_iter().sum()),
+                3 => it.reduce(f64::min),
+                4 => it.reduce(f64::max),
+                _ => Some(it.sum()),
             }
         }
         (IrOp::Expanding(std, a, _), NodeState::Expanding(n, sh, mu, m2)) => {
