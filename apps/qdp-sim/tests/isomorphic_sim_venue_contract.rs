@@ -2893,15 +2893,39 @@ async fn apply_head_from_rejects_foreign_or_stale_primary_and_rebind_without_bas
             (stp_a.total_equity(), stp_a.position_qty(), stp_a.unit_nav()),
             snap0
         );
-        let mut st_ok1 = cl(&stp_a);
-        step1(&mut st_ok1, &ticks[1], 5_000_000.0);
-        stp_a.apply_head_from(st_ok1).expect("bankrupt tick 1");
+        // 2b) Receiver with active_tick (unfinished ticks[1]) MUST reject staged validate/apply with zero mutation.
+        let mut st_pre1 = cl(&stp_a);
+        step1(&mut st_pre1, &ticks[1], 1.5);
+        let open1 = stp_a.begin_bar(&ticks[1], None, 0.0).expect("begin 1");
+        let dbg_mid = format!("{stp_a:?}");
+        let (mut st_mid, mut st_mid_after) = (cl(&stp_a), cl(&stp_a));
+        step1(&mut st_mid, &ticks[2], 2.0);
+        step1(&mut st_mid_after, &ticks[2], 2.0);
+        rej(stp_a.validate_head_from(&st_pre1));
+        rej(stp_a.apply_head_from(st_pre1));
+        rej(stp_a.validate_head_from(&st_mid));
+        rej(stp_a.apply_head_from(st_mid));
+        assert_eq!(format!("{stp_a:?}"), dbg_mid);
+        let slv1 = qdp_bt::SleeveTarget {
+            sleeve_id: "s".into(),
+            target_qty: 1.5,
+            is_maker: false,
+        };
+        stp_a
+            .finish_bar(&ticks[1], open1, &[slv1])
+            .expect("finish 1");
+        rej(stp_a.validate_head_from(&st_mid_after));
+        rej(stp_a.apply_head_from(st_mid_after));
+        let mut st_ok2 = cl(&stp_a);
+        step1(&mut st_ok2, &ticks[2], 5_000_000.0);
+        stp_a.validate_head_from(&st_ok2).expect("valid tick 2");
+        stp_a.apply_head_from(st_ok2).expect("bankrupt tick 2");
         assert!(stp_a.is_bankrupt());
-        let (mut st_bk2, mut st_bk2_dup) = (cl(&stp_a), cl(&stp_a));
-        step1(&mut st_bk2, &ticks[2], 0.0);
-        step1(&mut st_bk2_dup, &ticks[2], 0.0);
-        stp_a.apply_head_from(st_bk2).expect("post-bankrupt tick 2");
-        rej(stp_a.apply_head_from(st_bk2_dup));
+        let (mut st_bk3, mut st_bk3_dup) = (cl(&stp_a), cl(&stp_a));
+        step1(&mut st_bk3, &ticks[3], 0.0);
+        step1(&mut st_bk3_dup, &ticks[3], 0.0);
+        stp_a.apply_head_from(st_bk3).expect("post-bankrupt tick 3");
+        rej(stp_a.apply_head_from(st_bk3_dup));
 
         // 3) MEDIUM H7: Bind cross-spec executable bl_strat (State = ()), then rebind WITHOUT bl_strat -> all Unbound.
         let bl_s = erase_strategy(CashAuditStrat {

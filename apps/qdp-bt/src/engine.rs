@@ -926,7 +926,7 @@ impl AccountingStepper {
             active_tick: None,
             cf_bind: self.cf_bind.clone(),
             stepper_id: NEXT_PRIMARY_ID.fetch_add(1, Ordering::Relaxed),
-            staged_from: Some(StagedMeta {
+            staged_from: self.active_tick.is_none().then(|| StagedMeta {
                 parent_id: self.stepper_id,
                 base_done: self.cf_bind.2.clone(),
                 base_steps: self.steps.len(),
@@ -936,6 +936,7 @@ impl AccountingStepper {
     }
     /// Validates that `staged` is a completed single-step head forked directly from `self`.
     pub fn validate_head_from(&self, staged: &Self) -> Result<(), BE> {
+        rej(self.active_tick.is_none(), "receiver has unfinished bar")?;
         let Some(ref m) = staged.staged_from else {
             return Err(BE::ReceiptGuard("staged stepper required".into()));
         };
