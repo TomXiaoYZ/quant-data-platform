@@ -226,8 +226,7 @@ pub fn evaluate_orthogonal_gate(
         (&pe / &ce).to_f64().unwrap_or(0.0).clamp(0.0, 1.0)
     };
     let tol = BigRational::new(BigInt::from(1 + basis.len()), BigInt::from(Q_SCALE));
-    let ortho_sr = if pe.is_zero() || pe <= BigRational::from_integer(BigInt::from(t)) * &tol * &tol
-    {
+    let ortho_sr = if pe.is_zero() || r_perp.iter().all(|r| r.abs() <= tol) {
         0.0
     } else {
         residual_annualized_sharpe(&r_perp, cfg.periods_per_year)?

@@ -1530,4 +1530,43 @@ fn orthogonal_gate_preserves_small_exact_residual_sharpe_while_rejecting_scaled_
             "clone case {i}: {g:?}"
         );
     }
+    // Sparse single-day 1e-7 orthogonal alpha across long windows (T=1024/4096/8192) must keep exact sqrt(252/T) Sharpe.
+    for len in [1024usize, 4096, 8192] {
+        let mut sparse_inc = vec![0.0_f64; len];
+        for (i, v) in sparse_inc.iter_mut().enumerate().skip(1) {
+            *v = if i % 2 == 1 { 0.75 } else { -0.75 };
+        }
+        let mut sparse_cand = sparse_inc.clone();
+        sparse_cand[0] += 1e-7;
+        let mask = vec![true; len];
+        let g = evaluate_orthogonal_gate(&sparse_cand, &[sparse_inc], Some(&mask), &cfg)
+            .expect("sparse");
+        let exp_sr = (252.0 / (len as f64)).sqrt();
+        assert!(
+            g.exact_orthogonality_verified && g.basis_rank == 1 && !g.redundant,
+            "len={len}: {g:?}"
+        );
+        assert!(
+            (g.orthogonal_sharpe_delta - exp_sr).abs() < 1e-7,
+            "len={len}: expected {exp_sr:.9}, got {:.9}",
+            g.orthogonal_sharpe_delta
+        );
+    }
+    // Long-window (T=4096) clones across original, 1e-10, and 1e308 scales (including non-grid-aligned values) stay redundant.
+    let long_inc: Vec<f64> = (0..4096)
+        .map(|i| ((i as f64) * 0.137).sin() * 0.8 + b[i % b.len()] * 0.1)
+        .collect();
+    let long_mask = vec![true; long_inc.len()];
+    for (c_scale, i_scale) in [(1.0, 1.0), (1e-10, 1.0), (1e308, 1e308)] {
+        let lc: Vec<f64> = long_inc
+            .iter()
+            .map(|x| x * std::f64::consts::SQRT_2 * c_scale)
+            .collect();
+        let li: Vec<f64> = long_inc.iter().map(|x| x * i_scale).collect();
+        let g = evaluate_orthogonal_gate(&lc, &[li], Some(&long_mask), &cfg).expect("long clone");
+        assert!(
+            g.redundant && g.orthogonal_sharpe_delta == 0.0,
+            "long clone ({c_scale:e}, {i_scale:e}): {g:?}"
+        );
+    }
 }
