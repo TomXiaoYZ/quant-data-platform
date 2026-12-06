@@ -232,6 +232,7 @@ pub struct PaperSimEngine {
     last_authorized_ts: Option<i64>,
     last_tick_ts: Option<i64>,
     batch_seq: u64,
+    last_batch_digest: Option<String>,
 }
 
 impl PaperSimEngine {
@@ -260,6 +261,7 @@ impl PaperSimEngine {
             last_authorized_ts: None,
             last_tick_ts: None,
             batch_seq: 0,
+            last_batch_digest: None,
         })
     }
     pub fn candidate_count(&self) -> usize {
@@ -384,13 +386,27 @@ impl PaperSimEngine {
             sha256_hex(canonical_json_string(&json!(frame_shas))?.as_bytes());
         let config_sha256 =
             sha256_hex(canonical_json_string(&serde_json::to_value(&self.cfg)?)?.as_bytes());
+        let prev_batch_digest = self.last_batch_digest.clone();
         let next_batch = self.batch_seq + 1;
+        let batch_digest = sha256_hex(
+            canonical_json_string(&json!([
+                prev_batch_digest,
+                next_batch,
+                config_sha256,
+                r_sha,
+                frames_inputs_sha256,
+                cash_flows_sha256,
+            ]))?
+            .as_bytes(),
+        );
         let mut candidate_attempt_sha256s = BTreeMap::new();
         for s in &self.slots {
             let tid_key = json!([
                 self.cfg.workspace_id,
                 self.cfg.family_id,
                 self.cfg.arena_id,
+                prev_batch_digest,
+                batch_digest,
                 config_sha256,
                 s.id,
                 s.strat.spec().spec_hash(),
@@ -415,6 +431,8 @@ impl PaperSimEngine {
                     "strategy_spec_hash": s.strat.spec().spec_hash(),
                     "arena_id": self.cfg.arena_id,
                     "config_sha256": config_sha256,
+                    "prev_batch_digest": prev_batch_digest,
+                    "batch_digest": batch_digest,
                     "instrument_symbol": self.cfg.instrument.symbol,
                     "receipt_entry_sha256": r_sha,
                     "receipt_public_sha256": r_pub,
@@ -462,6 +480,7 @@ impl PaperSimEngine {
             });
         }
         self.batch_seq = next_batch;
+        self.last_batch_digest = Some(batch_digest);
         self.last_authorized_ts = prev;
         Ok(SimAttemptCommitment {
             candidate_attempt_sha256s,

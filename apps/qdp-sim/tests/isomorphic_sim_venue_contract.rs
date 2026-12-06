@@ -467,6 +467,108 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
             Err(SimError::ReceiptGuard(_))
         ));
 
+        // Second identical batch authorized on two engines with different batch-1 histories gets distinct trial_ids.
+        let (mut chain_a, mut chain_b) = (
+            PaperSimEngine::with_clock(
+                PaperSimConfig {
+                    workspace_id: WS,
+                    family_id: FAM.into(),
+                    arena_id: "arena-chain-hist".into(),
+                    instrument_id: inst,
+                    instrument: spec.clone(),
+                    initial_cash: 100_000.0,
+                    collateral: None,
+                },
+                gate_key.verifying_key(),
+                Arc::new(FixedClock(now)),
+            )
+            .expect("ca"),
+            PaperSimEngine::with_clock(
+                PaperSimConfig {
+                    workspace_id: WS,
+                    family_id: FAM.into(),
+                    arena_id: "arena-chain-hist".into(),
+                    instrument_id: inst,
+                    instrument: spec.clone(),
+                    initial_cash: 100_000.0,
+                    collateral: None,
+                },
+                gate_key.verifying_key(),
+                Arc::new(FixedClock(now)),
+            )
+            .expect("cb"),
+        );
+        for eng in [&mut chain_a, &mut chain_b] {
+            eng.register_candidate(
+                "cand-00",
+                erase_strategy(DualMaFundingStrategy::try_new(champion_cfg.clone()).expect("s0")),
+            )
+            .expect("reg");
+        }
+        let b1_rcpt =
+            issue_receipt(&trial_ledger, &gate_key, &spec.symbol, &frames[..2], now).await;
+        let b2_rcpt =
+            issue_receipt(&trial_ledger, &gate_key, &spec.symbol, &frames[2..4], now).await;
+        let _ = chain_a
+            .authorize_batch(
+                &frames[..2],
+                &[],
+                &ReceiptEnvelope {
+                    receipt: b1_rcpt.clone(),
+                    allow_holdout_ceremony: false,
+                },
+                &trial_ledger,
+                Some(TimestampUs(now + 2)),
+            )
+            .await
+            .expect("a b1");
+        let _ = chain_b
+            .authorize_batch(
+                &frames[..2],
+                &[CashFlowEvent {
+                    timestamp_us: frames[0].tick.timestamp_us,
+                    amount: 1_000.0,
+                }],
+                &ReceiptEnvelope {
+                    receipt: b1_rcpt,
+                    allow_holdout_ceremony: false,
+                },
+                &trial_ledger,
+                Some(TimestampUs(now + 3)),
+            )
+            .await
+            .expect("b b1");
+        let a_b2 = chain_a
+            .authorize_batch(
+                &frames[2..4],
+                &[],
+                &ReceiptEnvelope {
+                    receipt: b2_rcpt.clone(),
+                    allow_holdout_ceremony: false,
+                },
+                &trial_ledger,
+                Some(TimestampUs(now + 4)),
+            )
+            .await
+            .expect("a b2");
+        let b_b2 = chain_b
+            .authorize_batch(
+                &frames[2..4],
+                &[],
+                &ReceiptEnvelope {
+                    receipt: b2_rcpt,
+                    allow_holdout_ceremony: false,
+                },
+                &trial_ledger,
+                Some(TimestampUs(now + 5)),
+            )
+            .await
+            .expect("b b2");
+        assert_ne!(
+            a_b2.candidate_attempt_sha256s["cand-00"],
+            b_b2.candidate_attempt_sha256s["cand-00"]
+        );
+
         // Paper-Sim commitments must remain 100% compatible with TrialJudge on the same family.
         let judge_key = SigningKey::from_bytes(&[11u8; 32]);
         let mut judge = TrialJudge::new(
@@ -835,6 +937,12 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
             SandboxEndpoint::parse("http://user:secret@127.0.0.1:8080", true),
             Err(SimError::LiveEndpointRejected(_))
         ));
+        assert!(
+            serde_json::from_str::<SandboxEndpoint>(
+                r#"{"url":"https://fapi.binance.com","is_sandbox":true}"#
+            )
+            .is_err()
+        );
         assert!(SandboxEndpoint::parse("https://testnet.binancefuture.com", true).is_ok());
 
         // 2. Exact lot_size downward truncation & min_notional filter + multi-sleeve netting.
@@ -1234,6 +1342,38 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
                 .failure_reasons
                 .iter()
                 .any(|r| matches!(r, Gate1FailureReason::UnreconciledDiscrepancies { .. }))
+        );
+
+        // 5b. Negative Case B2: Undercovered stop (1 full lot short) & fill content mismatch both block Gate 1.
+        let content_fault_venue = Arc::new(InMemorySandboxVenue::new(
+            "demo-sandbox",
+            SandboxEndpoint::parse("memory://sandbox/content-fault", true).expect("ep"),
+            venue_rules(),
+            SandboxFaults {
+                stop_qty_shortfall: venue_rules().lot_size,
+                fill_price_drift: 0.5,
+                ..SandboxFaults::default()
+            },
+        ));
+        let content_res = PaperVenueRunner::new(
+            PaperVenueConfig {
+                instrument_id: inst,
+                rules: venue_rules(),
+                initial_cash: 100_000.0,
+                page_size: 2,
+            },
+            content_fault_venue,
+        )
+        .expect("runner")
+        .run_replay(strat.as_ref(), &frames[..12], Some(&ok_res.targets[..12]))
+        .await
+        .expect("content fault replay");
+        assert_eq!(content_res.gate1_input.stop_orders_confirmed, 0);
+        assert!(
+            content_res
+                .reconciliation_diffs
+                .iter()
+                .any(|d| d.kind == "fill_content_mismatch")
         );
 
         // 6. Negative Case C: Unprotected open position (missing StopLossHint) counts against stop rate.

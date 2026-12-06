@@ -21,14 +21,30 @@ use url::Url;
 use crate::{Gate1Input, SimError, compare_target_signals, norm_finite};
 
 const QTY_EPS: f64 = 1e-12;
+const RECON_EPS: f64 = 1e-9;
 const US_PER_HOUR: i64 = 3_600_000_000;
 const MAX_PAGES: usize = 10_000;
 
-/// Validated sandbox-only endpoint: rejects live/production URLs, credentials, and `is_sandbox=false`.
+#[derive(Deserialize)]
+struct RawSandboxEndpoint {
+    url: String,
+    is_sandbox: bool,
+}
+
+/// Validated sandbox-only endpoint: rejects live/production URLs, credentials, and `is_sandbox=false`,
+/// including during Serde deserialization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawSandboxEndpoint")]
 pub struct SandboxEndpoint {
     url: String,
     is_sandbox: bool,
+}
+
+impl TryFrom<RawSandboxEndpoint> for SandboxEndpoint {
+    type Error = SimError;
+    fn try_from(raw: RawSandboxEndpoint) -> Result<Self, Self::Error> {
+        Self::parse(&raw.url, raw.is_sandbox)
+    }
 }
 
 impl SandboxEndpoint {
@@ -318,7 +334,9 @@ pub trait SandboxVenueAdapter: Send + Sync {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SandboxFaults {
     pub drop_stop_readback: bool,
+    pub stop_qty_shortfall: f64,
     pub position_drift_qty: f64,
+    pub fill_price_drift: f64,
     pub truncate_fills_page: bool,
 }
 
@@ -561,10 +579,15 @@ impl SandboxVenueAdapter for InMemorySandboxVenue {
         match res {
             VenueResource::OpenOrders => Self::page::<VenueFill>(&[], cur, lim, false),
             VenueResource::Fills => {
+                let fp_d = st.faults.fill_price_drift;
                 let xs: Vec<_> = st
                     .fills
                     .iter()
                     .filter(|f| sym.is_none_or(|s| f.symbol == s))
+                    .map(|f| VenueFill {
+                        fill_price: f.fill_price + fp_d,
+                        ..f.clone()
+                    })
                     .collect();
                 Self::page(&xs, cur, lim, st.faults.truncate_fills_page)
             }
@@ -581,10 +604,16 @@ impl SandboxVenueAdapter for InMemorySandboxVenue {
                 Self::page(&xs, cur, lim, false)
             }
             VenueResource::MarkStops => {
+                let sf = st.faults.stop_qty_shortfall;
                 let xs: Vec<_> = st
                     .stops
                     .iter()
                     .filter(|x| x.active && sym.is_none_or(|s| x.req.symbol == s))
+                    .map(|x| {
+                        let mut c = x.clone();
+                        c.req.qty = (c.req.qty - sf).max(0.0);
+                        c
+                    })
                     .collect();
                 Self::page(&xs, cur, lim, false)
             }
@@ -628,9 +657,8 @@ impl PaperVenueRunner {
         config: PaperVenueConfig,
         adapter: Arc<dyn SandboxVenueAdapter>,
     ) -> Result<Self, SimError> {
-        if !adapter.endpoint().is_sandbox() {
-            return Err(SimError::LiveEndpointRejected("not sandbox".into()));
-        }
+        let _ =
+            SandboxEndpoint::parse(adapter.endpoint().as_str(), adapter.endpoint().is_sandbox())?;
         let funding_ok = match config.rules.mode {
             AssetMode::Spot => config.rules.funding_interval_h == 0,
             AssetMode::LinearPerp => matches!(config.rules.funding_interval_h, 1 | 2 | 4 | 8),
@@ -697,7 +725,8 @@ impl PaperVenueRunner {
         let mut last_fund: Option<i64> = None;
         let mut bankrupt = false;
         let mut active_stop: Option<(f64, StopLossHint)> = None;
-        let (mut fills, mut s_exp, mut s_ok) = (0usize, 0usize, 0usize);
+        let mut acked_fills: Vec<VenueFill> = Vec::new();
+        let (mut s_exp, mut s_ok) = (0usize, 0usize);
         let (mut s_fails, mut diffs, mut targets, mut digests) = (
             Vec::new(),
             Vec::new(),
@@ -725,14 +754,14 @@ impl PaperVenueRunner {
                     )
                     .await?;
                 if !stop_fills.is_empty() {
-                    for sf in &stop_fills {
+                    for sf in stop_fills {
                         cash = norm_finite(
                             cash + (-sf.signed_qty) * r.contract_size * (sf.fill_price - pm)
                                 - sf.fee_paid,
                             "cash",
                         )?;
                         pos = norm_finite(pos + sf.signed_qty, "pos")?;
-                        fills += 1;
+                        acked_fills.push(sf);
                     }
                     if pos.abs() <= QTY_EPS {
                         active_stop = None;
@@ -763,7 +792,7 @@ impl PaperVenueRunner {
                             "cash",
                         )?;
                         pos = norm_finite(pos + lf.signed_qty, "pos")?;
-                        fills += 1;
+                        acked_fills.push(lf);
                         if pos.abs() <= QTY_EPS {
                             active_stop = None;
                         }
@@ -829,7 +858,8 @@ impl PaperVenueRunner {
                 cash += ack.signed_qty * r.contract_size * (f.tick.mark_price - ack.fill_price)
                     - ack.fee_paid;
                 pos = norm_finite(pos + ack.signed_qty, "pos")?;
-                (fills, changed) = (fills + 1, true);
+                acked_fills.push(ack);
+                changed = true;
             }
             if !bankrupt
                 && chk_fund
@@ -862,7 +892,7 @@ impl PaperVenueRunner {
                     "cash",
                 )?;
                 pos = norm_finite(pos + lf.signed_qty, "pos")?;
-                fills += 1;
+                acked_fills.push(lf);
                 if pos.abs() <= QTY_EPS {
                     active_stop = None;
                 }
@@ -891,7 +921,7 @@ impl PaperVenueRunner {
                     }
                 } else {
                     let stop_changed = active_stop.as_ref().is_none_or(|(aq, asl)| {
-                        (*aq - pos.abs()).abs() > r.lot_size.max(1e-9) || desired != Some(*asl)
+                        (*aq - pos.abs()).abs() > RECON_EPS || desired != Some(*asl)
                     });
                     if changed || stop_changed {
                         let _ = self.adapter.cancel_mark_stops(sym).await?;
@@ -917,22 +947,24 @@ impl PaperVenueRunner {
                                     ps,
                                 )
                                 .await?;
-                                let ok = active.iter().any(|s| {
+                                let matched = active.iter().find(|s| {
                                     s.stop_id == p.stop_id
                                         && s.active
                                         && s.trigger_type == "MARK_PRICE"
                                         && s.req.reduce_only == sl.reduce_only
                                         && s.req.is_long_stop_below == sl.is_long_stop_below
                                         && (s.req.trigger_mark_price - sl.trigger_mark_price).abs()
-                                            <= r.tick_size.max(1e-9)
-                                        && (s.req.qty - pos.abs()).abs() <= r.lot_size.max(1e-9)
+                                            <= (r.tick_size * 0.5).max(RECON_EPS)
+                                        && (s.req.qty - pos.abs()).abs() <= RECON_EPS
                                 });
-                                if ok {
+                                if let Some(verified) = matched {
                                     s_ok += 1;
-                                    active_stop = Some((pos.abs(), sl));
+                                    active_stop = Some((verified.req.qty, sl));
                                 } else {
-                                    s_fails
-                                        .push(format!("bar {idx}: stop `{}` missing", p.stop_id));
+                                    s_fails.push(format!(
+                                        "bar {idx}: stop `{}` missing or undercovered",
+                                        p.stop_id
+                                    ));
                                 }
                             }
                             None => {
@@ -962,7 +994,7 @@ impl PaperVenueRunner {
                     .iter()
                     .find(|p| p.symbol == *sym)
                     .map_or(0.0, |p| p.signed_qty);
-                if (vq - pos).abs() > 1e-9 {
+                if (vq - pos).abs() > RECON_EPS {
                     diffs.push(ReconciliationDiff {
                         timestamp_us: f.tick.timestamp_us,
                         kind: "position_mismatch".into(),
@@ -970,17 +1002,36 @@ impl PaperVenueRunner {
                     });
                 }
                 match fr {
-                    Ok(xs) if xs.len() != fills => diffs.push(ReconciliationDiff {
+                    Ok(xs) if xs.len() != acked_fills.len() => diffs.push(ReconciliationDiff {
                         timestamp_us: f.tick.timestamp_us,
                         kind: "fills_count_mismatch".into(),
-                        detail: format!("{fills} != {}", xs.len()),
+                        detail: format!("{} != {}", acked_fills.len(), xs.len()),
                     }),
+                    Ok(xs) => {
+                        for (exp, act) in acked_fills.iter().zip(&xs) {
+                            let same = act.order_id == exp.order_id
+                                && act.symbol == exp.symbol
+                                && (act.signed_qty - exp.signed_qty).abs() <= RECON_EPS
+                                && (act.fill_price - exp.fill_price).abs() <= RECON_EPS
+                                && (act.fee_paid - exp.fee_paid).abs() <= RECON_EPS
+                                && act.timestamp_us == exp.timestamp_us;
+                            if !same {
+                                diffs.push(ReconciliationDiff {
+                                    timestamp_us: f.tick.timestamp_us,
+                                    kind: "fill_content_mismatch".into(),
+                                    detail: format!(
+                                        "order `{}` mismatch: expected {:?}, got {:?}",
+                                        exp.order_id, exp, act
+                                    ),
+                                });
+                            }
+                        }
+                    }
                     Err(e) => diffs.push(ReconciliationDiff {
                         timestamp_us: f.tick.timestamp_us,
                         kind: "pagination_failure".into(),
                         detail: e.to_string(),
                     }),
-                    Ok(_) => {}
                 }
             }
             pm = f.tick.mark_price;
@@ -1004,7 +1055,7 @@ impl PaperVenueRunner {
             (ended_at.as_micros() - started_at.as_micros()) as f64 / 86_400_000_000.0;
         let gate1_input = Gate1Input {
             elapsed_days,
-            rebalance_count: fills,
+            rebalance_count: acked_fills.len(),
             l1_bars_compared,
             max_abs_l1_drift,
             l1_digest_mismatches,
