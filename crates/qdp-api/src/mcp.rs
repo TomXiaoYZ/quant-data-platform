@@ -448,13 +448,16 @@ fn tokenize_sql(sql: &str) -> Result<Vec<SqlTok>, PreviewSqlError> {
                 }
                 out.push(SqlTok::P(0));
             }
-            b'"' => {
+            q @ (b'"' | b'`') => {
                 let end =
-                    scan_quoted(b, i + 1, b'"', false).ok_or_else(|| err("unterminated ident"))?;
-                out.push(SqlTok::Ident(
-                    sql[i + 1..end - 1].replace("\"\"", "\""),
-                    true,
-                ));
+                    scan_quoted(b, i + 1, q, false).ok_or_else(|| err("unterminated ident"))?;
+                let raw = &sql[i + 1..end - 1];
+                let unq = if q == b'"' {
+                    raw.replace("\"\"", "\"")
+                } else {
+                    raw.replace("``", "`")
+                };
+                out.push(SqlTok::Ident(unq, true));
                 i = end;
             }
             c @ (b'(' | b')' | b',' | b'.' | b';') => {
@@ -536,14 +539,15 @@ pub fn validate_preview_sql<'a>(
                         let mut parts = vec![first.as_str()];
                         j += 1;
                         while toks.get(j) == Some(&SqlTok::P(b'.')) && let Some(SqlTok::Ident(p, _)) = toks.get(j + 1) { parts.push(p.as_str()); j += 2; }
-                        if toks.get(j) == Some(&SqlTok::P(b'(')) { j = skip_parens(&toks, j); }
-                        else if !(parts.len() == 1 && ctes.contains(&parts[0].to_ascii_lowercase())) { tables.push(parts.join(".")); }
-                    } else { break; }
+                        if toks.get(j) == Some(&SqlTok::P(b'(')) { return Err(PreviewSqlError::InvalidSql("table functions not permitted".into())); }
+                        if !(parts.len() == 1 && ctes.contains(&parts[0].to_ascii_lowercase())) { tables.push(parts.join(".")); }
+                    } else { return Err(PreviewSqlError::InvalidSql("unsupported table reference".into())); }
                     if is_kw(toks.get(j), "AS") { j += 1 + usize::from(matches!(toks.get(j + 1), Some(SqlTok::Ident(..)))); }
                     else if matches!(toks.get(j), Some(SqlTok::Ident(..))) && !is_clause_end(&toks[j]) { j += 1; }
                     j = skip_parens(&toks, j);
                     if !is_join && toks.get(j) == Some(&SqlTok::P(b',')) { j += 1; } else { break; }
                 }
+                if nfac == 0 { return Err(PreviewSqlError::InvalidSql("empty FROM/JOIN clause".into())); }
                 has_multi |= !is_join && nfac > 1;
             }
             _ => {}

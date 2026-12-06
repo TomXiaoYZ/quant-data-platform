@@ -190,17 +190,14 @@ fn nf(m: impl Into<String>) -> LabError {
 fn conf(m: impl Into<String>) -> LabError {
     LabError::Conflict(m.into())
 }
-fn chk(ok: bool, e: impl FnOnce() -> LabError) -> Res<()> {
-    if ok { Ok(()) } else { Err(e()) }
-}
 fn chk_bad(ok: bool, m: &str) -> Res<()> {
-    chk(ok, || bad(m))
+    if ok { Ok(()) } else { Err(bad(m)) }
 }
 fn chk_fob(ok: bool, m: &str) -> Res<()> {
-    chk(ok, || fob(m))
+    if ok { Ok(()) } else { Err(fob(m)) }
 }
 fn chk_conf(ok: bool, m: &str) -> Res<()> {
-    chk(ok, || conf(m))
+    if ok { Ok(()) } else { Err(conf(m)) }
 }
 fn cov_err(missing_fields: Vec<String>, ctx: &str) -> LabError {
     let message = format!("missing {ctx} fields: {}", missing_fields.join(", "));
@@ -720,7 +717,7 @@ struct CandlesQuery {
     as_of_cutoff_us: Option<i64>,
 }
 
-const FIELD_NAMES: [&str; 7] = [
+const FIELD_NAMES: [&str; 8] = [
     "open",
     "high",
     "low",
@@ -728,25 +725,30 @@ const FIELD_NAMES: [&str; 7] = [
     "volume",
     "mark_close",
     "funding_rate",
+    "open_time",
 ];
 
 #[derive(Clone, Copy, Default)]
-struct BarFieldSet([bool; 7]);
+struct BarFieldSet([bool; 8]);
 
 impl BarFieldSet {
     fn from_indicator(ind: &CompiledIrIndicator) -> (Self, Vec<String>) {
         let (mut fs, mut ext) = (Self::default(), Vec::new());
-        let mut push = |t: String| {
-            if !ext.contains(&t) {
-                ext.push(t);
-            }
-        };
         for node in &ind.plan().nodes {
             match &node.op {
                 IrOp::BarField(i @ 0..=6) => fs.0[*i as usize] = true,
-                IrOp::AsOf(s, f, _) => push(format!("asof({s}.{f})")),
+                IrOp::ResampleClosed(..) => fs.0[7] = true,
+                IrOp::AsOf(s, f, _) => {
+                    let t = format!("asof({s}.{f})");
+                    if !ext.contains(&t) {
+                        ext.push(t);
+                    }
+                }
                 IrOp::CsStat(_, _, u) | IrOp::CsNeutralize(_, _, _, u) => {
-                    push(format!("cross_section({u})"));
+                    let t = format!("cross_section({u})");
+                    if !ext.contains(&t) {
+                        ext.push(t);
+                    }
                 }
                 _ => {}
             }
@@ -755,30 +757,35 @@ impl BarFieldSet {
     }
     fn from_preset(p: &str) -> Self {
         let f = p == "funding_carry";
-        Self([false, false, false, true, false, f, f])
+        Self([false, false, false, true, false, f, f, false])
     }
     fn from_rows(rows: &[RawBarRow]) -> Self {
         if rows.is_empty() {
             return Self::default();
         }
         Self(std::array::from_fn(|i| {
-            rows.iter().all(|r| r.f[i].is_some())
+            if i == 7 {
+                rows.iter().all(|r| r.open_ts.is_some_and(|o| o < r.ts))
+            } else {
+                rows.iter().all(|r| r.f[i].is_some())
+            }
         }))
     }
     fn missing_from(&self, avail: &Self) -> Vec<String> {
-        (0..7)
+        (0..8)
             .filter(|&i| self.0[i] && !avail.0[i])
             .map(|i| FIELD_NAMES[i].to_owned())
             .collect()
     }
     fn to_json(self) -> Value {
-        json!({ "open": self.0[0], "high": self.0[1], "low": self.0[2], "close": self.0[3], "volume": self.0[4], "mark_close": self.0[5], "funding_rate": self.0[6] })
+        json!({ "open": self.0[0], "high": self.0[1], "low": self.0[2], "close": self.0[3], "volume": self.0[4], "mark_close": self.0[5], "funding_rate": self.0[6], "open_time": self.0[7] })
     }
 }
 
 struct RawBarRow {
     ts: i64,
     av: i64,
+    open_ts: Option<i64>,
     f: [Option<f64>; 7],
 }
 impl RawBarRow {
@@ -859,6 +866,7 @@ fn row_from_batch(b: &RecordBatch, pit: &str, r: usize) -> Option<RawBarRow> {
     Some(RawBarRow {
         ts,
         av: col_ts(b, &[pit, "available_at"], r).unwrap_or(ts),
+        open_ts: col_ts(b, &["open_time_us", "open_time"], r),
         f,
     })
 }
@@ -1011,8 +1019,11 @@ async fn indicator_nl_draft(State(st): St, h: HeaderMap, Json(b): Json<DraftReq>
     let inst = InstrumentId::from_canonical_key(&format!("QDP:{}", b.symbol.trim()));
     let mut bars = Vec::with_capacity(w.rows.len());
     for r in &w.rows {
-        let bar = r.to_closed_bar(inst, r.ts.saturating_sub(w.step_us));
-        bars.push(bar.ok_or_else(|| bad(format!("invalid bar {}", r.ts)))?);
+        let ot = r.open_ts.unwrap_or_else(|| r.ts.saturating_sub(w.step_us));
+        bars.push(
+            r.to_closed_bar(inst, ot)
+                .ok_or_else(|| bad(format!("invalid bar {}", r.ts)))?,
+        );
     }
     let (f0, mut ir_st) = (Instant::now(), ind.init_state());
     let mut pts: Vec<Value> = bars.iter().map(|bar| {
@@ -1403,9 +1414,11 @@ fn build_targets(
                 .checked_sub(1)
                 .map_or(b.timestamp_us - 3_600_000_000, |j| bars[j].timestamp_us);
             let ex = pinned.and_then(|p| p.get(i));
+            let ot = ex.and_then(|r| r.open_ts).unwrap_or(prev);
             let row = RawBarRow {
                 ts: b.timestamp_us,
                 av: b.timestamp_us,
+                open_ts: Some(ot),
                 f: [
                     ex.and_then(|r| r.f[0]),
                     ex.and_then(|r| r.f[1]).or(Some(b.trade_high)),
@@ -1417,7 +1430,7 @@ fn build_targets(
                 ],
             };
             let bar = row
-                .to_closed_bar(inst, prev)
+                .to_closed_bar(inst, ot)
                 .ok_or_else(|| bad(format!("bad bar {i}")))?;
             let out = comp.update(&mut st, &bar, NoAsOf.ctx_for(&bar).as_ref());
             let sig = out.fields.values().find_map(|v| match v {
@@ -1677,6 +1690,7 @@ pub(crate) async fn evaluate_backtest_trial(
         pinned.as_ref().is_some_and(|(_, c)| c.0[4]),
         cov.mark_attested,
         cov.funding_attested,
+        pinned.as_ref().is_some_and(|(_, c)| c.0[7]),
     ]);
     let missing = req_fields.missing_from(&avail);
     if !missing.is_empty() {
@@ -2075,24 +2089,22 @@ pub(crate) struct VerifyProofReq {
     pub judge_verifying_key_hex: Option<String>,
 }
 
-fn validate_and_extract_vk(raw: Option<&str>, lbl: &str, fb: VerifyingKey) -> Res<VerifyingKey> {
+fn extract_vk(raw: Option<&str>, lbl: &str, fb: VerifyingKey) -> Res<VerifyingKey> {
     let Some(s) = raw else { return Ok(fb) };
-    let b = hex::decode(s.trim()).map_err(|_| bad(format!("invalid `{lbl}` hex")))?;
-    let a: [u8; 32] = b
-        .try_into()
-        .map_err(|_| bad(format!("`{lbl}` must be 32 bytes")))?;
-    VerifyingKey::from_bytes(&a).map_err(|_| bad(format!("invalid `{lbl}` key")))
+    let b = hex::decode(s.trim()).map_err(|_| bad(format!("invalid `{lbl}`")))?;
+    let a: [u8; 32] = b.try_into().map_err(|_| bad(format!("`{lbl}` len")))?;
+    VerifyingKey::from_bytes(&a).map_err(|_| bad(format!("invalid `{lbl}`")))
 }
 
 pub(crate) fn verify_proof_payload(st: &QuantLabState, body: VerifyProofReq) -> Res<Value> {
-    let gvk = validate_and_extract_vk(
+    let gvk = extract_vk(
         body.gate_verifying_key_hex.as_deref(),
-        "gate_verifying_key_hex",
+        "gate_vk",
         st.gate_verifying_key(),
     )?;
-    let jvk = validate_and_extract_vk(
+    let jvk = extract_vk(
         body.judge_verifying_key_hex.as_deref(),
-        "judge_verifying_key_hex",
+        "judge_vk",
         st.judge_verifying_key(),
     )?;
     let b = &body.proof_bundle;

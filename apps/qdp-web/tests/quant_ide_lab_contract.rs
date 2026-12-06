@@ -421,6 +421,8 @@ async fn draft_holdout_auth_and_sql_preview_guard_parity() {
         // Both REST and MCP block aggregates / window / GROUP BY / subquery / JOIN on metered & protected tables
         for bad_sql in [
             "SELECT AVG(close) FROM qdp.market.bars_m3",
+            "SELECT AVG(close) FROM `qdp`.`market`.`bars_m3`",
+            "SELECT `AVG`(close) FROM qdp.market.bars_m3",
             "SELECT approx_percentile_cont_with_weight(close, volume, 0.5) FROM qdp.market.bars_m3",
             "SELECT \"ABS\"(close) FROM qdp.market.bars_m3",
             "SELECT SUM(close) FROM qdp.secret.alpha_bars GROUP BY symbol",
@@ -643,6 +645,11 @@ async fn provenance_coverage_causal_lag_and_supplied_receipt_contracts() {
             assert!(jb["error"]["missing_fields"].to_string().contains(field), "{jb}");
         }
         assert_eq!(cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&json!({"candidate_id":"spot-fc","table_fqn":"qdp.market.spot_close_only","symbol":"SPOT-BTC","asset_mode":"spot","strategy_preset":"funding_carry"})).send().await.expect("fc").status(), StatusCode::UNPROCESSABLE_ENTITY);
+        // resample_closed requires authoritative open_time (rejects tables lacking open_time with 422 InsufficientCoverage)
+        let r_res = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&json!({"candidate_id":"no-open-ts","table_fqn":"qdp.market.bars_m3","symbol":"BTC-PERP","dsl_source":"emit { s: close - resample_closed(close, \"1D\", \"XNYS\") };"})).send().await.expect("rs");
+        assert_eq!(r_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let j_res: Value = r_res.json().await.expect("j");
+        assert!(j_res["error"]["missing_fields"].to_string().contains("open_time"), "{j_res}");
         assert_eq!(cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&json!({"candidate_id":"spot-ok","table_fqn":"qdp.market.spot_close_only","symbol":"SPOT-BTC","asset_mode":"spot","dsl_source":"emit { m: ema(close, 5) };"})).send().await.expect("ok").status(), StatusCode::OK);
 
         // 3. HIGH 5: Strict 1-bar causal lag: tampering ONLY bar 24 funding_rate leaves bars 0..24 bit-identical & bar 24 pos reacts to bar 23 (long -> loses on +0.05 funding)

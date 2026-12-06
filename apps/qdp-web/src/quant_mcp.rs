@@ -57,6 +57,10 @@ fn map_err(e: LabError) -> McpToolError {
     }
 }
 
+fn parse_args<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, McpToolError> {
+    serde_json::from_value(v).map_err(|e| McpToolError::InvalidParams(format!("invalid args: {e}")))
+}
+
 #[async_trait]
 impl McpToolExtension for QuantMcpExtension {
     fn name(&self) -> &str {
@@ -71,71 +75,49 @@ impl McpToolExtension for QuantMcpExtension {
         principal: Option<&str>,
         arguments: Value,
     ) -> Option<Result<Value, McpToolError>> {
-        let bad = |e: serde_json::Error| McpToolError::InvalidParams(format!("invalid args: {e}"));
-        match tool_name {
-            "indicator.compile_and_audit" => {
-                let a: CompileAuditArgs = match serde_json::from_value(arguments) {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(bad(e))),
-                };
-                if a.register {
-                    if principal.is_none() {
-                        return Some(Err(McpToolError::ToolError(
-                            "Authentication required".into(),
-                        )));
-                    }
-                    if a.nl_session_id
-                        .as_deref()
-                        .map(str::trim)
-                        .unwrap_or("")
-                        .is_empty()
-                    {
-                        return Some(Err(McpToolError::InvalidParams(
-                            "`nl_session_id` UUID required when `register` is true".into(),
-                        )));
-                    }
+        let auth =
+            || principal.ok_or_else(|| McpToolError::ToolError("Authentication required".into()));
+        let res = match tool_name {
+            "indicator.compile_and_audit" => match parse_args::<CompileAuditArgs>(arguments) {
+                Err(e) => Err(e),
+                Ok(a) if a.register && principal.is_none() => auth().map(|_| Value::Null),
+                Ok(a)
+                    if a.register
+                        && a.nl_session_id
+                            .as_deref()
+                            .is_none_or(|s| s.trim().is_empty()) =>
+                {
+                    Err(McpToolError::InvalidParams(
+                        "`nl_session_id` UUID required when `register` is true".into(),
+                    ))
                 }
-                let req = RegisterIndicatorReq {
-                    indicator_id: a.indicator_id.unwrap_or_else(|| "mcp_indicator".into()),
-                    dsl_source: a.dsl_source,
-                    nl_session_id: a
-                        .nl_session_id
-                        .unwrap_or_else(|| Uuid::new_v4().to_string()),
-                    nl_prompt_raw: a.nl_prompt_raw,
-                    family_id: a.family_id,
-                    workspace_id: a.workspace_id,
-                    audit_mode: a.audit_mode,
-                };
-                Some(
+                Ok(a) => {
+                    let req = RegisterIndicatorReq {
+                        indicator_id: a.indicator_id.unwrap_or_else(|| "mcp_indicator".into()),
+                        dsl_source: a.dsl_source,
+                        nl_session_id: a
+                            .nl_session_id
+                            .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                        nl_prompt_raw: a.nl_prompt_raw,
+                        family_id: a.family_id,
+                        workspace_id: a.workspace_id,
+                        audit_mode: a.audit_mode,
+                    };
                     compile_audit_and_maybe_register(&self.state, req, a.register)
                         .await
-                        .map_err(map_err),
-                )
-            }
-            "backtest.evaluate_trial" => {
-                let Some(who) = principal else {
-                    return Some(Err(McpToolError::ToolError(
-                        "Authentication required".into(),
-                    )));
-                };
-                let req: BacktestRunReq = match serde_json::from_value(arguments) {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(bad(e))),
-                };
-                Some(
-                    evaluate_backtest_trial(&self.state, who, true, req)
-                        .await
-                        .map_err(map_err),
-                )
-            }
-            "cleanroom.verify_proof" => {
-                let req: VerifyProofReq = match serde_json::from_value(arguments) {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(bad(e))),
-                };
-                Some(verify_proof_payload(&self.state, req).map_err(map_err))
-            }
-            _ => None,
-        }
+                        .map_err(map_err)
+                }
+            },
+            "backtest.evaluate_trial" => match (auth(), parse_args::<BacktestRunReq>(arguments)) {
+                (Err(e), _) | (_, Err(e)) => Err(e),
+                (Ok(who), Ok(req)) => evaluate_backtest_trial(&self.state, who, true, req)
+                    .await
+                    .map_err(map_err),
+            },
+            "cleanroom.verify_proof" => parse_args::<VerifyProofReq>(arguments)
+                .and_then(|req| verify_proof_payload(&self.state, req).map_err(map_err)),
+            _ => return None,
+        };
+        Some(res)
     }
 }
