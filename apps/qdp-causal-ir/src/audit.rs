@@ -468,19 +468,52 @@ impl ThreeAxisAuditor {
         win: Win,
     ) -> Res<usize> {
         let ids: Vec<_> = bp.bars.keys().copied().collect();
-        let arm = |t: TimestampUs| {
-            let mut p = bp.clone();
+        let put = |p: &mut Panel, ti: usize, t: TimestampUs| {
+            let (s, f, k) = &refs[ti];
             for (i, &id) in ids.iter().enumerate() {
-                for (ti, (s, f, k)) in refs.iter().enumerate() {
-                    p.insert_asof_val(id, s, f, t, typed_val(*k, ti, i, ids.len(), true));
-                }
+                p.insert_asof_val(id, s, f, t, typed_val(*k, ti, i, ids.len(), true));
             }
-            ind.evaluate_panel(&p)
         };
-        let (o_e, o_d) = (arm(win.0), arm(win.1));
-        let arms = [o_p, &o_e, &o_d];
+        // Each ref is probed alone; multi-ref plans also probe it after all others disclosed early.
+        let n = refs.len();
+        let tasks = (0..n).flat_map(|k| [(k, false), (k, true)]);
+        let tasks: Vec<_> = tasks.filter(|t| !t.1 || n > 1).collect();
+        let probe = |&(k, staggered): &(usize, bool)| -> Res<usize> {
+            let mut c = bp.clone();
+            for j in (0..n).filter(|&j| staggered && j != k) {
+                put(&mut c, j, win.0);
+            }
+            let arm = |t| {
+                let mut p = c.clone();
+                put(&mut p, k, t);
+                ind.evaluate_panel(&p)
+            };
+            let o_c = staggered.then(|| ind.evaluate_panel(&c));
+            self.asof_cmp(
+                ind,
+                bp,
+                &ids,
+                [o_c.as_ref().unwrap_or(o_p), &arm(win.0), &arm(win.1)],
+                win,
+            )
+        };
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = tasks.iter().map(|t| sc.spawn(|| probe(t))).collect();
+            let rs = hs.into_iter().map(|h| h.join().expect("axis 3 probe"));
+            rs.collect::<Res<Vec<_>>>()
+                .map(|v| v.into_iter().min().unwrap_or(0))
+        })
+    }
+    fn asof_cmp(
+        &self,
+        ind: &dyn CrossSectionTarget,
+        bp: &Panel,
+        ids: &[InstrumentId],
+        arms: [&PanelOut; 3],
+        win: Win,
+    ) -> Res<usize> {
         let (mut acc, mut win_ts) = (AsOfAcc::default(), BTreeSet::new());
-        for &id in &ids {
+        for &id in ids {
             for (bi, &ts) in bp.timestamps.iter().enumerate() {
                 let Some(bar) = bp.bars.get(&id).and_then(|m| m.get(&ts)) else {
                     continue;

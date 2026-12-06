@@ -2313,3 +2313,92 @@ fn fast_mode_covers_interior_quartile_asof_branches_under_budget() {
         );
     }
 }
+
+/// Poison: evaluates the legal plan after replacing the named `earnings` fields with their
+/// last-written record from the first disclosure on (ignores disclosure time).
+struct PeekLastEarnings(CompiledIrIndicator, &'static [&'static str]);
+impl CrossSectionTarget for PeekLastEarnings {
+    fn name(&self) -> &str {
+        "peek_last_earnings"
+    }
+    fn evaluate_panel(&self, p: &CrossSectionPanel) -> PanelOut {
+        let mut q = p.clone();
+        for ((_, s, f), l) in &mut q.asof {
+            if s == "earnings" && self.1.contains(&f.as_str()) {
+                *l = vec![(l[0].0, l[l.len() - 1].1.clone())];
+            }
+        }
+        self.0.evaluate_cross_section(&q)
+    }
+}
+
+#[test]
+fn multi_asof_staggered_probes_catch_gated_second_field_and_canceling_leaks() {
+    let (mut cat, auditor) = (demo_catalog(), ThreeAxisAuditor::default());
+    cat.register_asof_table(
+        AsOfTableMeta::new("earnings", "available_at")
+            .with_field("estimate", FieldKind::F64)
+            .with_field("reported", FieldKind::F64),
+    )
+    .expect("register earnings");
+    let gate = |op: &str| {
+        format!(
+            "emit {{ x: if_else(asof(earnings.estimate) {op} 5, asof(earnings.reported), 0) }};"
+        )
+    };
+    let cases: [(&str, String, &'static [&'static str]); 3] = [
+        ("gate_gt", gate(">"), &["reported"]),
+        ("gate_lt", gate("<"), &["reported"]),
+        (
+            "cmp",
+            "emit { x: asof(earnings.reported) > asof(earnings.estimate) };".into(),
+            &["reported", "estimate"],
+        ),
+    ];
+    for (nm, src, peek) in &cases {
+        let ind = compile(nm, src, &cat).expect(nm);
+        let poison = PeekLastEarnings(compile(nm, src, &cat).expect(nm), peek);
+        for mode in [AuditMode::Fast, AuditMode::Full] {
+            let rep = auditor
+                .audit_compiled(&ind, mode)
+                .unwrap_or_else(|e| panic!("{nm} {mode:?}: legal multi-AsOf must pass: {e}"));
+            assert!(rep.asof_window_bars_checked > 0, "{nm} {mode:?}");
+            let err = auditor
+                .audit_planned((&poison, ind.plan()), mode)
+                .expect_err("staggered per-ref probes must catch the peek");
+            assert_eq!(
+                (err.axis, err.code),
+                (AuditAxis::AsOf, "E_AUDIT_ASOF_LEAK"),
+                "{nm} {mode:?}: {err}"
+            );
+        }
+    }
+    let composite = r#"
+        let mom = pct_change(close, 5);
+        let z = rolling_zscore(close, 15);
+        let wk = resample_closed(close, "1W", "CRYPTO_24X7");
+        let sector = asof(meta.sector);
+        emit {
+            rank_mom: cs_rank(mom, "us_eq_pit"),
+            neut_mom: cs_neutralize(mom, sector, "us_eq_pit"),
+            wk_spread: close - wk,
+            pe: close / asof("fundamentals", "eps"),
+            band: if_else(z > 1.0, "high", if_else(z < -1.0, "low", "mid")),
+        };
+    "#;
+    let timed = [
+        ("composite", composite),
+        ("rm252", "emit { m: rolling_mean(close, 252) };"),
+    ];
+    for (nm, src) in timed {
+        let ind = compile(nm, src, &cat).expect(nm);
+        for _ in 0..3 {
+            let ms = auditor
+                .audit_compiled(&ind, AuditMode::Fast)
+                .expect(nm)
+                .elapsed_ms;
+            println!("{nm} Fast {ms:.2} ms");
+            assert!(ms < 150.0, "{nm} Fast took {ms:.2} ms");
+        }
+    }
+}
