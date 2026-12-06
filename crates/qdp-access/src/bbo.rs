@@ -176,7 +176,7 @@ pub(crate) fn extract_attested_input_rows(
     rg: Option<(i64, i64)>,
     pit: &str,
     ho: Option<i64>,
-    dom: Option<PriceDomain>,
+    (dom, src_has_pd, cat_doms): (Option<PriceDomain>, bool, &BTreeMap<i64, PriceDomain>),
 ) -> Res<(Vec<AttestedInputRow>, MarketSliceCoverage, u64)> {
     chk(rg.is_none_or(|(a, z)| a <= z), "range")?;
     let (mut out, mut syms, mut ts) = (Vec::new(), BTreeSet::new(), Vec::new());
@@ -211,16 +211,22 @@ pub(crate) fn extract_attested_input_rows(
                 let ohlcv = [f("open")?, f("high")?, f("low")?, f("close")?, f("volume")?];
                 let opt = [of("turnover")?, of("mark_close")?, of("funding_rate")?];
                 let rd = if b.schema().index_of("price_domain").is_ok() {
-                    let pd = match sa("price_domain")?.as_str() {
+                    match sa("price_domain")?.as_str() {
                         "positive_only" => PriceDomain::PositiveOnly,
                         "signed" => PriceDomain::Signed,
                         _ => return Err(AE::InvalidArgument("price_domain".into())),
-                    };
-                    chk(dom.is_none_or(|d| d == pd), "price_domain")?;
-                    pd
+                    }
                 } else {
-                    dom.unwrap_or(PriceDomain::PositiveOnly)
+                    chk(!src_has_pd, "price_domain projection required")?;
+                    cat_doms
+                        .get(&iid)
+                        .copied()
+                        .or(dom)
+                        .unwrap_or(PriceDomain::PositiveOnly)
                 };
+                let ok_d =
+                    dom.is_none_or(|d| d == rd) && cat_doms.get(&iid).is_none_or(|&c| c == rd);
+                chk(ok_d, "price_domain")?;
                 fm = [fm[0] && opt[2].is_some(), fm[1] && opt[1].is_some()];
                 (ct, AttestedInputRow::Bar(iid, [ot, ct, av], ohlcv, opt, rd))
             };

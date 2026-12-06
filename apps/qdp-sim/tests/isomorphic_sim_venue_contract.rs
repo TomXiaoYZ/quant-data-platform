@@ -31,7 +31,9 @@ use qdp_bt::{
     build_frame_ctx, closed_bar_to_attested, strategy_runner::target_trace_sha256,
     timed_indicator_to_attested,
 };
-use qdp_catalog::{AccessClass, CatalogDbConfig, CatalogStore, ObjectStoreResolver, TableOwner};
+use qdp_catalog::{
+    AccessClass, CatalogDbConfig, CatalogStore, InstrumentVersion, ObjectStoreResolver, TableOwner,
+};
 use qdp_core::{ClosedBar, ClosedBarInput, InstrumentId, LicenseClass, PriceDomain, TimestampUs};
 use qdp_indicators::{FieldValue, IndicatorOutput};
 use qdp_query::{QueryEngine, QueryEngineConfig};
@@ -3357,7 +3359,7 @@ async fn multi_input_receipts_aggregate_holdout_count_as_single_trial_bind_price
         let isc = flds(&[
             ("symbol", DataType::Utf8, false), ("instrument_id", DataType::Int64, false),
             ("spec_hash", DataType::Utf8, false), ("as_of_time_us", ts_dt.clone(), false),
-            ("available_at_us", ts_dt, false), ("output_sha256", DataType::Utf8, false),
+            ("available_at_us", ts_dt.clone(), false), ("output_sha256", DataType::Utf8, false),
         ]);
         let pri_bs: Vec<_> = rich.iter().map(|f| f.bar).collect();
         let neg_bar = ClosedBar::try_new_with_domain(ClosedBarInput { open: -5.0, high: -4.0, low: -6.0, close: -5.0, mark_close: Some(-5.0), ..aux_in }, PriceDomain::Signed).expect("neg");
@@ -3425,7 +3427,44 @@ async fn multi_input_receipts_aggregate_holdout_count_as_single_trial_bind_price
         let (ar_ho, _) = gw.export_attested_input_rows(&g_ho, &format!("{b_sel} qdp.silver.m41d_aux"), None).await.expect("ar ho");
         let (ar_sig, _) = gw.export_attested_input_rows_with_domain(&g_ho, &format!("{b_sel} qdp.silver.m41d_aux_sig"), None, PriceDomain::Signed).await.expect("ar sig");
         let (ir_ho, _) = gw.export_attested_input_rows(&g_ho, &format!("{i_sel} qdp.silver.m41d_ind"), None).await.expect("ir ho");
+        // M4-1d R2 MEDIUM 2: omitting `price_domain` on a source table that has `price_domain` MUST fail (never sign as PositiveOnly)!
+        let b_sel_no_pd = "SELECT symbol, instrument_id, open_time_us, close_time_us, available_at_us, open, high, low, close, volume, turnover, mark_close, funding_rate FROM";
+        assert!(gw.export_attested_input_rows(&g_ho, &format!("{b_sel_no_pd} qdp.silver.m41d_aux_sig"), None).await.is_err());
         assert!(gw.export_attested_input_rows_with_domain(&g_ho, &format!("{b_sel} qdp.silver.m41d_neg"), None, PriceDomain::PositiveOnly).await.is_err());
+        // Source table without `price_domain` column whose instrument is registered as `macro_rate` in CatalogStore MUST inherit Signed domain!
+        let rate_id = InstrumentId(99);
+        store.upsert_instrument_version(&InstrumentVersion {
+            workspace_id: WS, instrument_id: rate_id, venue: "fred".into(), asset_class: "macro_rate".into(),
+            symbol: "SOFR-3M".into(), base_asset: None, quote_asset: "USD".into(), settle_asset: "USD".into(),
+            calendar_id: "US".into(), contract_size: rust_decimal::Decimal::ONE, tick_size: rust_decimal::Decimal::ONE,
+            qty_step: rust_decimal::Decimal::ONE, min_order_qty: rust_decimal::Decimal::ONE,
+            min_notional_usd: rust_decimal::Decimal::ONE, max_leverage: rust_decimal::Decimal::ONE,
+            funding_interval_h: None, copy_trading_eligible: None, margin_tiers_json: json!([]),
+            fee_tiers_json: json!({}), status: "active".into(), license_class: LicenseClass::SyntheticPublic,
+            listed_at: None, delisted_at: None, effective_from: TimestampUs(BASE_TS), effective_to: None,
+            available_at: TimestampUs(BASE_TS), source_batch: "m41d".into(),
+        }).await.expect("upsert macro_rate");
+        let rate_bar = ClosedBar::try_new_with_domain(ClosedBarInput { instrument_id: rate_id, turnover: None, mark_close: None, funding_rate: None, ..*rich[0].bar }, PriceDomain::Signed).expect("rate");
+        let r_sc = flds(&[
+            ("symbol", DataType::Utf8, false), ("instrument_id", DataType::Int64, false),
+            ("open_time_us", ts_dt.clone(), false), ("close_time_us", ts_dt.clone(), false),
+            ("available_at_us", ts_dt.clone(), false), ("open", DataType::Float64, false),
+            ("high", DataType::Float64, false), ("low", DataType::Float64, false),
+            ("close", DataType::Float64, false), ("volume", DataType::Float64, false),
+        ]);
+        let r_rb = RecordBatch::try_new(r_sc.clone(), vec![
+            Arc::new(StringArray::from(vec!["SOFR-3M"])), Arc::new(Int64Array::from_iter_values([rate_id.0])),
+            mk_ts(vec![rate_bar.open_time.0]), mk_ts(vec![rate_bar.close_time.0]), mk_ts(vec![rate_bar.available_at.0]),
+            Arc::new(Float64Array::from_iter_values([rate_bar.open])), Arc::new(Float64Array::from_iter_values([rate_bar.high])),
+            Arc::new(Float64Array::from_iter_values([rate_bar.low])), Arc::new(Float64Array::from_iter_values([rate_bar.close])),
+            Arc::new(Float64Array::from_iter_values([rate_bar.volume])),
+        ]).expect("rate rb");
+        store.register_table_owner(&TableOwner { table_fqn: "qdp.silver.m41d_rate".into(), table_owner: "qdp-worker".into(), access_class: AccessClass::Metered, pit_time_col: "available_at_us".into(), license_class: LicenseClass::SyntheticPublic }).await.expect("own rate");
+        gw.register_extra_table("qdp.silver.m41d_rate", Arc::new(MemTable::try_new(r_sc, vec![vec![r_rb]]).expect("mt rate")));
+        let r_sql = "SELECT symbol, instrument_id, open_time_us, close_time_us, available_at_us, open, high, low, close, volume FROM qdp.silver.m41d_rate";
+        let (rr_sig, _) = gw.export_attested_input_rows(&g_ho, r_sql, None).await.expect("catalog Signed");
+        assert_eq!(rr_sig.claim.coverage.as_ref().expect("cov").bars_sha256, attested_input_rows_sha256(&[closed_bar_to_attested(&rate_bar)]).expect("d"));
+        assert!(gw.export_attested_input_rows_with_domain(&g_ho, r_sql, None, PriceDomain::PositiveOnly).await.is_err());
         assert_eq!((pr_ho.claim.holdout_rows_exposed, ar_ho.claim.holdout_rows_exposed, ir_ho.claim.holdout_rows_exposed), (0, 1, 1));
         let tick_no_ho = mk_tick_r(fam_ho, false).await;
         let tick_ho = mk_tick_r(fam_ho, true).await;
@@ -3448,19 +3487,37 @@ async fn multi_input_receipts_aggregate_holdout_count_as_single_trial_bind_price
         assert!(matches!(eng.run_dyn_strategy(spy_s.as_ref(), &mk_req(fam_ho, "dom-bad", tick_ho.clone(), true, ins_ho_pos.clone(), rich_sig.clone()), &tl, Some(TimestampUs(now))).await, Err(BacktestError::ReceiptGuard(_))));
         assert!(matches!(sim_ho.authorize_batch_with_inputs(&rich_sig, &[], None, &ins_ho_pos, &ReceiptEnvelope { receipt: tick_ho.clone(), allow_holdout_ceremony: true }, &tl, Some(TimestampUs(now))).await, Err(SimError::ReceiptGuard(_))));
         assert!(spy_log.lock().expect("log").is_empty());
-        // Positive holdout ceremony with Signed aux bar matching Signed receipt succeeds; bt_attempt.holdout_rows_exposed == 2 (0 + 0 + 1 + 1)!
+        // Positive holdout ceremony (M4-1d R2 MEDIUM 1): ordinary 0-exposure primary tick receipt (holdout_unlocked=false) + unlocked aux/ind receipts succeeds on BT, Paper-Sim, & TrialJudge!
         let ins_ho_sig = mk_in(true, &ar_sig);
-        let ho_out = eng.run_dyn_strategy(act_s.as_ref(), &mk_req(fam_ho, "ho-ok", tick_ho.clone(), true, ins_ho_sig, rich_sig), &tl, Some(TimestampUs(now))).await.expect("ho ok");
+        let ho_out = eng.run_dyn_strategy(act_s.as_ref(), &mk_req(fam_ho, "ho-ok", tick_no_ho.clone(), true, ins_ho_sig.clone(), rich_sig.clone()), &tl, Some(TimestampUs(now))).await.expect("ho ok with ordinary primary tick");
+        sim_ho.authorize_batch_with_inputs(&rich_sig, &[], None, &ins_ho_sig, &ReceiptEnvelope { receipt: tick_no_ho.clone(), allow_holdout_ceremony: true }, &tl, Some(TimestampUs(now))).await.expect("sim ho ok with ordinary primary tick");
         let ch_ho = tl.verify_ledger_chain(WS, fam_ho).await.expect("ch ho");
         let att_ho = ch_ho.iter().find(|e| e.kind == "evaluation" && e.payload.get("phase").and_then(|v| v.as_str()) == Some("bt_attempt") && e.payload.get("candidate_id").and_then(|v| v.as_str()) == Some("ho-ok")).expect("att ho");
         assert_eq!(att_ho.payload.get("holdout_rows_exposed").and_then(|v| v.as_u64()), Some(2));
         // TrialJudge rejects holdout-exposed trial when allow_holdout_ceremony = false, and accepts with ceremony = true!
         let mut judge = TrialJudge::new(tl.clone(), gate_sk.verifying_key(), judge_sk.clone(), JudgeConfig::default(), LordPlusPlus::new(0.025, 0.05).expect("lord"));
-        let ho_rcpts = vec![ReceiptAttestation::from(tick_ho.clone()), ReceiptAttestation::from(pr_ho), ReceiptAttestation::from(ar_sig), ReceiptAttestation::from(ir_ho)];
+        let ho_rcpts = vec![ReceiptAttestation::from(tick_no_ho.clone()), ReceiptAttestation::from(pr_ho.clone()), ReceiptAttestation::from(ar_sig), ReceiptAttestation::from(ir_ho.clone())];
         assert!(matches!(judge.judge_candidate(CandidateEvaluationInput { workspace_id: WS, family_id: fam_ho.into(), candidate_id: "ho-ok".into(), trial_id: Some(ho_out.report.trial_id.clone()), candidate_returns: ho_out.report.returns.clone(), family_returns: vec![ho_out.report.returns.clone()], incumbent_returns: vec![], crisis_mask: None, receipts: ho_rcpts.clone(), allow_holdout_ceremony: false, recorded_at: Some(TimestampUs(now + 1)) }).await, Err(JudgeError::ReceiptRejected(_))));
         let j_ho = judge.judge_candidate(CandidateEvaluationInput { workspace_id: WS, family_id: fam_ho.into(), candidate_id: "ho-ok".into(), trial_id: Some(ho_out.report.trial_id.clone()), candidate_returns: ho_out.report.returns.clone(), family_returns: vec![ho_out.report.returns.clone()], incumbent_returns: vec![], crisis_mask: None, receipts: ho_rcpts, allow_holdout_ceremony: true, recorded_at: Some(TimestampUs(now + 2)) }).await.expect("judge ho ok");
         assert!(j_ho.proof_bundle.allow_holdout_ceremony);
         verify_proof_bundle(&j_ho.proof_bundle, &gate_sk.verifying_key(), &judge.judge_verifying_key()).expect("verify ho bundle");
+        // M4-1d R2 HIGH: authorize_forward_attempt_with_inputs idempotency MUST compare canonical deduplicated extra receipt set & holdout_rows_exposed!
+        let ho_ticks: Vec<_> = rich.iter().map(|f| f.tick.clone()).collect();
+        let ho_cd = accounting_config_digest_sha256(&spec, 100_000.0, None).expect("cd");
+        let ho_bd = sha256_hex(b"m41d-idem-bd");
+        let (t_ho_e, ar_e, ir_e, pr_e) = (
+            ReceiptEnvelope { receipt: tick_no_ho.clone(), allow_holdout_ceremony: true },
+            ReceiptEnvelope { receipt: ar_ho.clone(), allow_holdout_ceremony: true },
+            ReceiptEnvelope { receipt: ir_ho.clone(), allow_holdout_ceremony: true },
+            ReceiptEnvelope { receipt: pr_ho.clone(), allow_holdout_ceremony: true },
+        );
+        let a_id1 = eng.authorize_forward_attempt_with_inputs((WS, fam_ho, "c-idem", "t-idem-ex"), ((&spec.symbol, spec.mode), &ho_ticks), (&t_ho_e, &[&ar_e, &ir_e, &ar_e]), (&ho_cd, &ho_bd), &tl, Some(TimestampUs(now + 3))).await.expect("idem first");
+        let a_id2 = eng.authorize_forward_attempt_with_inputs((WS, fam_ho, "c-idem", "t-idem-ex"), ((&spec.symbol, spec.mode), &ho_ticks), (&t_ho_e, &[&ir_e, &ar_e]), (&ho_cd, &ho_bd), &tl, Some(TimestampUs(now + 3))).await.expect("idem reordered reuse");
+        assert_eq!(a_id1.attempt_ledger_entry_sha256(), a_id2.attempt_ledger_entry_sha256());
+        for bad_ex in [&[&ar_e][..], &[&ir_e][..], &[&ar_e, &ir_e, &pr_e][..]] {
+            assert!(matches!(eng.authorize_forward_attempt_with_inputs((WS, fam_ho, "c-idem", "t-idem-ex"), ((&spec.symbol, spec.mode), &ho_ticks), (&t_ho_e, bad_ex), (&ho_cd, &ho_bd), &tl, Some(TimestampUs(now + 3))).await, Err(BacktestError::IdempotencyConflict(_))));
+        }
+        assert!(matches!(eng.authorize_forward_attempt_with_inputs((WS, fam_ho, "c-idem", "t-idem-ex"), ((&spec.symbol, spec.mode), &ho_ticks), (&t_ho_e, &[]), (&ho_cd, &ho_bd), &tl, Some(TimestampUs(now + 3))).await, Err(BacktestError::ReceiptGuard(_))));
 
         // (2) MEDIUM 1 #47: 1 backtest using 4 receipts -> trials_in_family == 1; + 1 stray unreferenced 5th receipt -> trials_in_family == 2!
         let mut gw_no_ho_cfg = GatewayConfig::new("qdp", gate_sk.clone(), [42u8; 32]);
@@ -3486,7 +3543,14 @@ async fn multi_input_receipts_aggregate_holdout_count_as_single_trial_bind_price
                 auxiliary_bars: Some(ReceiptEnvelope { receipt: r_a.clone(), allow_holdout_ceremony: false }),
                 indicators: Some(ReceiptEnvelope { receipt: r_i.clone(), allow_holdout_ceremony: false }),
             };
-            let out_c = eng.run_dyn_strategy(act_s.as_ref(), &mk_req(fam_c, "cand-1", r_t.clone(), false, ins_c, rich.clone()), &tl, Some(TimestampUs(now))).await.expect("bt c");
+            let out_c = eng.run_dyn_strategy(act_s.as_ref(), &mk_req(fam_c, "cand-1", r_t.clone(), false, ins_c.clone(), rich.clone()), &tl, Some(TimestampUs(now))).await.expect("bt c");
+            // Fake ceremony (allow_holdout_ceremony=true with ZERO unlocked receipts across primary & extras) MUST reject!
+            let ins_fake_cer = StrategyInputReceipts {
+                primary_bars: Some(ReceiptEnvelope { receipt: r_p.clone(), allow_holdout_ceremony: true }),
+                auxiliary_bars: Some(ReceiptEnvelope { receipt: r_a.clone(), allow_holdout_ceremony: true }),
+                indicators: Some(ReceiptEnvelope { receipt: r_i.clone(), allow_holdout_ceremony: true }),
+            };
+            assert!(matches!(eng.run_dyn_strategy(spy_s.as_ref(), &mk_req(fam_c, "cand-fake-cer", r_t.clone(), true, ins_fake_cer, rich.clone()), &tl, Some(TimestampUs(now))).await, Err(BacktestError::ReceiptGuard(_))));
             let j_c = judge.judge_candidate(CandidateEvaluationInput { workspace_id: WS, family_id: fam_c.into(), candidate_id: "cand-1".into(), trial_id: Some(out_c.report.trial_id.clone()), candidate_returns: out_c.report.returns.clone(), family_returns: vec![out_c.report.returns.clone()], incumbent_returns: vec![], crisis_mask: None, receipts: vec![ReceiptAttestation::from(r_t), ReceiptAttestation::from(r_p), ReceiptAttestation::from(r_a), ReceiptAttestation::from(r_i)], allow_holdout_ceremony: false, recorded_at: Some(TimestampUs(now + 10)) }).await.expect("judge c");
             assert_eq!(j_c.stats.trials_in_family, exp_trials);
             verify_proof_bundle(&j_c.proof_bundle, &gate_sk.verifying_key(), &judge.judge_verifying_key()).expect("verify c");

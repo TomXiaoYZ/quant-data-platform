@@ -59,7 +59,7 @@ pub fn verify_receipt_guard(
     ticks: &[MarketTick],
     now: i64,
 ) -> Result<(String, String), BE> {
-    verify_receipt_core(env, gate_vk, ws, fam, sm, ticks, Some(now))
+    verify_receipt_core(env, gate_vk, ws, fam, sm, ticks, (Some(now), true))
 }
 pub(crate) fn verify_receipt_core(
     env: &ReceiptEnvelope,
@@ -68,7 +68,7 @@ pub(crate) fn verify_receipt_core(
     fam: &str,
     (sym, mode): (&str, AssetMode),
     ticks: &[MarketTick],
-    now: Option<i64>,
+    (now, req_unl): (Option<i64>, bool),
 ) -> Result<(String, String), BE> {
     let re = |e: qdp_access::AccessError| BE::ReceiptGuard(e.to_string());
     let (r, c) = (&env.receipt, &env.receipt.claim);
@@ -79,7 +79,7 @@ pub(crate) fn verify_receipt_core(
         check_not_expired(c, now_us)?;
     }
     let ho_ok = if env.allow_holdout_ceremony {
-        c.holdout_unlocked
+        c.holdout_unlocked || (!req_unl && c.holdout_rows_exposed == 0)
     } else {
         c.holdout_rows_exposed == 0 && !c.holdout_unlocked
     };
@@ -153,14 +153,40 @@ pub(crate) fn verify_slice_on_chain(
     rej(ok, "slice receipt unverified")?;
     Ok(sha.to_owned())
 }
-pub(crate) fn aggregate_holdout_rows_exposed(p: &ReceiptEnvelope, ex: &[&ReceiptEnvelope]) -> u64 {
-    let mut m = BTreeMap::new();
-    for r in std::iter::once(p).chain(ex.iter().copied()) {
-        if let Some(s) = r.receipt.ledger_entry_sha256.as_deref() {
-            m.entry(s).or_insert(r.receipt.claim.holdout_rows_exposed);
-        }
-    }
-    m.values().copied().fold(0u64, u64::saturating_add)
+pub(crate) fn aggregate_holdout_rows_exposed(
+    p: &ReceiptEnvelope,
+    ex: &[&ReceiptEnvelope],
+) -> Result<u64, BE> {
+    let all = || std::iter::once(p).chain(ex.iter().copied());
+    let has_u = all().any(|e| e.receipt.claim.holdout_unlocked);
+    rej(
+        !p.allow_holdout_ceremony || has_u,
+        "ceremony without unlock",
+    )?;
+    let m: BTreeMap<_, _> = all()
+        .filter_map(|r| {
+            let s = r.receipt.ledger_entry_sha256.as_deref()?;
+            Some((s, r.receipt.claim.holdout_rows_exposed))
+        })
+        .collect();
+    Ok(m.values().copied().fold(0u64, u64::saturating_add))
+}
+fn canonical_input_shas(v: Option<&Value>) -> Option<Vec<String>> {
+    let f = |a: &Value| {
+        a.as_array()?
+            .iter()
+            .map(|x| x.as_str().map(str::to_owned))
+            .collect()
+    };
+    let xs: Vec<_> = v.map_or(Some(Vec::new()), f)?;
+    let set: std::collections::BTreeSet<_> = xs.into_iter().filter(|s| !s.is_empty()).collect();
+    Some(set.into_iter().collect())
+}
+fn same_attempt_inputs(a: &Value, b: &Value) -> bool {
+    let shas = |v: &Value| canonical_input_shas(v.get("input_receipt_entry_sha256s"));
+    shas(a).is_some()
+        && shas(a) == shas(b)
+        && a.get("holdout_rows_exposed") == b.get("holdout_rows_exposed")
 }
 pub async fn verify_slice_receipt(
     (env, vk, now, l): (&ReceiptEnvelope, &VerifyingKey, i64, &TrialLedger),
@@ -373,7 +399,9 @@ impl BacktestEngine {
                     exp()?;
                     return Ok((Some(w), None));
                 };
-                if a.payload.get("request_sha256").and_then(Value::as_str) != Some(req_sha) {
+                let same_req =
+                    a.payload.get("request_sha256").and_then(Value::as_str) == Some(req_sha);
+                if !same_req || !same_attempt_inputs(&a.payload, &w.payload) {
                     return Err(BE::IdempotencyConflict(tid.into()));
                 }
                 if let Some(res) = find_phase(ch, "bt_result", tid) {
@@ -434,7 +462,7 @@ impl BacktestEngine {
             &c.family_id,
             (&req.instrument.symbol, req.instrument.mode),
             &req.ticks,
-            None,
+            (None, true),
         )?;
         let r_sha = Self::receipt_entry_sha(req)?;
         let mut rv = serde_json::to_value(req)?;
@@ -556,8 +584,15 @@ impl BacktestEngine {
         ok &= is_sha256_hex(config_digest_sha256) && is_sha256_hex(batch_digest);
         bad(ok, "bad attempt args")?;
         let now = self.clock.now_us();
-        let (r_pub, b_sha) =
-            verify_receipt_core(receipt, &self.gate_vk, ws, family_id, sm, ticks, Some(now))?;
+        let (r_pub, b_sha) = verify_receipt_core(
+            receipt,
+            &self.gate_vk,
+            ws,
+            family_id,
+            sm,
+            ticks,
+            (Some(now), false),
+        )?;
         let r_sha = receipt
             .receipt
             .ledger_entry_sha256
@@ -566,8 +601,8 @@ impl BacktestEngine {
         let (mut ex_chk, ho) = (Vec::with_capacity(ex.len()), receipt.allow_holdout_ceremony);
         for e in ex {
             let (er, ec) = (&e.receipt, &e.receipt.claim);
-            let ve = |x: qdp_access::AccessError| BE::ReceiptGuard(x.to_string());
-            er.verify_offline(&self.gate_vk).map_err(ve)?;
+            er.verify_offline(&self.gate_vk)
+                .map_err(|x| BE::ReceiptGuard(x.to_string()))?;
             check_not_expired(ec, now)?;
             let s = er.ledger_entry_sha256.as_deref().unwrap_or("");
             let ho_ok = (ho && ec.holdout_unlocked)
@@ -582,8 +617,10 @@ impl BacktestEngine {
             )?;
             ex_chk.push((er.seq, s.to_owned(), ec.public_claim_sha256()?));
         }
-        let in_shas: Vec<_> = ex_chk.iter().map(|(_, s, _)| s.clone()).collect();
-        let ho_exp = aggregate_holdout_rows_exposed(receipt, ex);
+        let in_set: std::collections::BTreeSet<_> =
+            ex_chk.iter().map(|(_, s, _)| s.clone()).collect();
+        let in_shas: Vec<_> = in_set.into_iter().collect();
+        let ho_exp = aggregate_holdout_rows_exposed(receipt, ex)?;
         let (r_seq, pc_sha) = (
             receipt.receipt.seq,
             receipt.receipt.claim.public_claim_sha256()?,
@@ -614,6 +651,7 @@ impl BacktestEngine {
                         || g("receipt_entry_sha256") != Some(r_sha.as_str())
                         || g("receipt_public_sha256") != Some(r_pub.as_str())
                         || g("bars_sha256") != Some(b_sha.as_str())
+                        || !same_attempt_inputs(&a.payload, &w.payload)
                     {
                         return Err(BE::IdempotencyConflict(trial_id.to_owned()));
                     }

@@ -624,7 +624,7 @@ impl BacktestEngine {
             &c.family_id,
             sm,
             &ticks,
-            None,
+            (None, false),
         )?;
         let vk_ctx = (&self.gate_vk, None, ledger);
         let scope = (
@@ -684,7 +684,7 @@ impl BacktestEngine {
                 ex.push(e);
             }
         }
-        ap["holdout_rows_exposed"] = json!(aggregate_holdout_rows_exposed(&req.receipt, &ex));
+        ap["holdout_rows_exposed"] = json!(aggregate_holdout_rows_exposed(&req.receipt, &ex)?);
         let rc = (&req.receipt, ex.as_slice());
         let (a_sha, prior_res) = self
             .commit_attempt_raw(c, rc, (&tid, &req_sha, &r_pub), ap, ledger, at)

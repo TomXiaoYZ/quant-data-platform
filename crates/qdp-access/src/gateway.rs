@@ -288,30 +288,87 @@ impl AccessGateway {
         &self,
         req: &Req,
         sql: &str,
-        ext: impl FnOnce(&[RecordBatch], &str, Option<i64>) -> Res<(T, MarketSliceCoverage, u64)>,
+        ext: impl FnOnce(
+            &[RecordBatch],
+            &str,
+            Option<i64>,
+            (bool, &BTreeMap<i64, qdp_core::PriceDomain>),
+        ) -> Res<(T, MarketSliceCoverage, u64)>,
     ) -> Res<(ReadReceiptV2, T)> {
+        use arrow::array::{Array as _, Int64Array, StringArray};
+        use datafusion::logical_expr::LogicalPlan::TableScan;
         use futures::TryStreamExt as _;
+        use qdp_core::{InstrumentId, PriceDomain};
         validate_sql(sql)?;
         validate_attested_bar_sql(sql)?;
         let now = self.5.now_us();
-        let l0 = AuditLog {
+        let audit = Arc::new(Mutex::new(AuditLog {
             cut: req.as_of_cutoff_us,
             ..Default::default()
-        };
-        let audit = Arc::new(Mutex::new(l0));
+        }));
         let ctx = self.guarded(req, now, BTreeMap::new(), Arc::clone(&audit));
-        let p = self.plan_sql(&ctx, sql, now).await?;
+        let (lp, p) = self
+            .timed(async {
+                let mut st = ctx.state();
+                st.execution_props_mut().query_execution_start_time =
+                    TimestampUs::from_micros(now).to_datetime_utc();
+                let lp = st.create_logical_plan(sql).await.map_err(AE::from_df)?;
+                let p = st.create_physical_plan(&lp).await.map_err(AE::from_df)?;
+                Ok((lp, p))
+            })
+            .await?;
+        let mut src_pd = false;
+        let _ = lp.apply(|n| {
+            src_pd |=
+                matches!(n, TableScan(t) if t.source.schema().index_of("price_domain").is_ok());
+            Ok(TreeNodeRecursion::Continue)
+        });
         let st = self.1.execute_plan(&ctx, p, None)?;
         let bs: Vec<RecordBatch> = self
             .timed(async { st.try_collect().await.map_err(AE::from_df) })
             .await?;
+        fn i64c<'a>(b: &'a RecordBatch, n: &str) -> Option<&'a Int64Array> {
+            b.column_by_name(n)?.as_any().downcast_ref()
+        }
+        let (mut cds, mut ids) = (BTreeMap::new(), Vec::new());
+        for b in &bs {
+            if b.column_by_name("spec_hash").is_none()
+                && let Some(a) = i64c(b, "instrument_id")
+            {
+                let it = (0..a.len()).filter(|&r| !a.is_null(r));
+                ids.extend(it.map(|r| InstrumentId(a.value(r))));
+            }
+        }
+        if !ids.is_empty() {
+            let as_of = TimestampUs(req.as_of_cutoff_us.unwrap_or(now));
+            let f = self
+                .0
+                .get_instruments_as_of_batch(req.workspace_id, &ids, as_of);
+            let ib = self.timed(async { f.await.map_err(AE::from) }).await?;
+            let aa = ib
+                .column_by_name("asset_class")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            if let (Some(ia), Some(aa)) = (i64c(&ib, "instrument_id"), aa) {
+                for r in 0..ib.num_rows() {
+                    let s = aa.value(r) == "macro_rate";
+                    cds.insert(
+                        ia.value(r),
+                        if s {
+                            PriceDomain::Signed
+                        } else {
+                            PriceDomain::PositiveOnly
+                        },
+                    );
+                }
+            }
+        }
         let mut log = audit.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let pit = (log.pit_cols.len() == 1)
             .then(|| log.pit_cols.iter().next().cloned())
             .flatten();
         let pit = pit.ok_or_else(|| AE::InvalidArgument("single PIT col required".into()))?;
         log.met = true;
-        let (rows, cov, exp) = ext(&bs, &pit, self.2.holdout_cutoff_us)?;
+        let (rows, cov, exp) = ext(&bs, &pit, self.2.holdout_cutoff_us, (src_pd, &cds))?;
         let pred = normalize_predicate_sha256(sql);
         let r = self.record(req, log, pred, now, exp, Some(cov)).await?;
         Ok((r, rows))
@@ -323,7 +380,7 @@ impl AccessGateway {
         sym: &str,
         r: Option<(i64, i64)>,
     ) -> Res<(ReadReceiptV2, Vec<crate::AttestedBboQuote>)> {
-        let f = |b: &[RecordBatch], p: &str, h| {
+        let f = |b: &[RecordBatch], p: &str, h, _: (bool, &BTreeMap<_, _>)| {
             crate::bbo::extract_attested_bbo_quotes(b, sym, r, p, h)
         };
         self.export_slice(req, sql, f).await
@@ -334,7 +391,9 @@ impl AccessGateway {
         sql: &str,
         r: Option<(i64, i64)>,
     ) -> Res<(ReadReceiptV2, Vec<crate::AttestedInputRow>)> {
-        let f = |b: &[_], p: &str, h| crate::bbo::extract_attested_input_rows(b, r, p, h, None);
+        let f = |b: &[_], p: &str, h, (sp, cd): (bool, &BTreeMap<_, _>)| {
+            crate::bbo::extract_attested_input_rows(b, r, p, h, (None, sp, cd))
+        };
         self.export_slice(req, sql, f).await
     }
     pub async fn export_attested_input_rows_with_domain(
@@ -344,7 +403,9 @@ impl AccessGateway {
         r: Option<(i64, i64)>,
         d: qdp_core::PriceDomain,
     ) -> Res<(ReadReceiptV2, Vec<crate::AttestedInputRow>)> {
-        let f = |b: &[_], p: &str, h| crate::bbo::extract_attested_input_rows(b, r, p, h, Some(d));
+        let f = |b: &[_], p: &str, h, (sp, cd): (bool, &BTreeMap<_, _>)| {
+            crate::bbo::extract_attested_input_rows(b, r, p, h, (Some(d), sp, cd))
+        };
         self.export_slice(req, sql, f).await
     }
     pub fn authenticate_bearer(&self, tok: &str) -> Res<String> {
