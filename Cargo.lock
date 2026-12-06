@@ -3727,6 +3727,8 @@ dependencies = [
  "qdp-access",
  "qdp-catalog",
  "qdp-core",
+ "qdp-indicators",
+ "qdp-strategy",
  "rayon",
  "serde",
  "serde_json",
@@ -3976,10 +3978,47 @@ dependencies = [
 [[package]]
 name = "qdp-sim"
 version = "0.1.0"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "chrono",
+ "datafusion",
+ "ed25519-dalek",
+ "futures",
+ "hex",
+ "qdp-access",
+ "qdp-bt",
+ "qdp-catalog",
+ "qdp-core",
+ "qdp-indicators",
+ "qdp-query",
+ "qdp-strategy",
+ "qdp-trial-judge",
+ "rayon",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "url",
+ "uuid",
+]
 
 [[package]]
 name = "qdp-strategy"
 version = "0.1.0"
+dependencies = [
+ "ciborium",
+ "hex",
+ "qdp-core",
+ "qdp-indicators",
+ "serde",
+ "sha2 0.10.9",
+ "thiserror",
+]
 
 [[package]]
 name = "qdp-trial-judge"

@@ -4,5 +4,15 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+
+[dependencies]
+ciborium = "0.2"
+hex = "0.4"
+qdp-core.workspace = true
+qdp-indicators = { path = "../qdp-indicators", version = "0.1.0" }
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
 [lints]
 workspace = true

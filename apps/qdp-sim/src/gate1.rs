@@ -1,0 +1,490 @@
+//! Hard, non-relaxable `Gate 1` promotion evaluator bound to a ledger-committed
+//! [`FrozenBacktestBaseline`] and sealed [`PaperVenueRunArtifact`], plus a strictly separate
+//! non-promotion diagnostic evaluator.
+
+use chrono::Utc;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use qdp_access::{TrialLedger, canonical_json_string, sha256_hex};
+use qdp_bt::{FrozenBacktestBaseline, strategy_runner::target_trace_sha256};
+use qdp_catalog::CatalogStore;
+use qdp_core::TimestampUs;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::{
+    ExecutionMode, PaperVenueAuditRecord, PaperVenueRunArtifact, SandboxEndpoint,
+    ShadowForwardLedger, SimError, compare_target_signals, norm_finite,
+};
+
+pub const GATE1_MIN_ELAPSED_DAYS: f64 = 14.0;
+pub const GATE1_MIN_ACTIVE_REBALANCES: usize = 20;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Gate1Input {
+    pub execution_mode: ExecutionMode,
+    pub elapsed_days: f64,
+    pub observation_count: usize,
+    pub max_observation_gap_us: i64,
+    pub max_allowed_gap_us: i64,
+    pub active_rebalance_count: usize,
+    pub protective_stop_fills: usize,
+    pub liquidation_fills: usize,
+    pub l1_bars_compared: usize,
+    pub max_abs_l1_drift: f64,
+    pub l1_digest_mismatches: usize,
+    pub stop_orders_expected: usize,
+    pub stop_orders_confirmed: usize,
+    pub reconciliation_discrepancies: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum Gate1FailureReason {
+    ReplayOnlyNotLiveBurnIn,
+    BaselineMismatch {
+        detail: String,
+    },
+    InsufficientDuration {
+        elapsed_days: f64,
+        required_days: f64,
+    },
+    ObservationGapExceeded {
+        max_gap_us: i64,
+        max_allowed_gap_us: i64,
+    },
+    InsufficientRebalances {
+        count: usize,
+        required: usize,
+    },
+    MissingL1SignalComparison,
+    NonZeroL1SignalDrift {
+        max_abs_l1_drift: f64,
+        digest_mismatches: usize,
+    },
+    MissingProtectiveStops {
+        rebalance_count: usize,
+    },
+    IncompleteStopReadback {
+        confirmed: usize,
+        expected: usize,
+        rate: f64,
+        required_rate: f64,
+    },
+    UnreconciledDiscrepancies {
+        count: usize,
+        max_allowed: usize,
+    },
+}
+
+/// Sealed official `Gate 1` promotion certificate minted exclusively by
+/// [`Gate1Evaluator::evaluate_gate1_promotion`] when all hard invariants hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gate1PromotionCertificate {
+    workspace_id: Uuid,
+    candidate_id: String,
+    strategy_spec_hash: String,
+    baseline_sha256: String,
+    artifact_sha256: String,
+    certificate_sha256: String,
+}
+
+macro_rules! cert_get {
+    ($s:ident; $($n:ident : $t:ty => $e:expr),* $(,)?) => { $( pub fn $n(&$s) -> $t { $e } )* };
+}
+
+impl Gate1PromotionCertificate {
+    cert_get!(self;
+        workspace_id: Uuid => self.workspace_id,
+        candidate_id: &str => &self.candidate_id,
+        strategy_spec_hash: &str => &self.strategy_spec_hash,
+        baseline_sha256: &str => &self.baseline_sha256,
+        artifact_sha256: &str => &self.artifact_sha256,
+        certificate_sha256: &str => &self.certificate_sha256,
+    );
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Gate1Verdict {
+    pub passed: bool,
+    pub stop_readback_rate: f64,
+    pub failure_reasons: Vec<Gate1FailureReason>,
+    pub promotion_certificate: Option<Gate1PromotionCertificate>,
+    #[serde(flatten)]
+    pub input: Gate1Input,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditRunMeta {
+    pub run_id: String,
+    pub workspace_id: Uuid,
+    pub candidate_id: String,
+    pub strategy_spec_hash: String,
+    pub venue_name: String,
+    pub sandbox_endpoint: String,
+    pub started_at: TimestampUs,
+    pub ended_at: TimestampUs,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignedSandboxObservation {
+    pub meta: AuditRunMeta,
+    pub gate1_input: Gate1Input,
+    pub target_trace_sha256: String,
+    pub artifact_sha256: String,
+    pub signature_hex: String,
+}
+impl SignedSandboxObservation {
+    fn bytes(&self) -> Result<Vec<u8>, SimError> {
+        let mut v = serde_json::to_value(self)?;
+        v.as_object_mut().map(|o| o.remove("signature_hex"));
+        let p = canonical_json_string(&v)?;
+        Ok([b"qdp.sandbox_observation.v1:".as_slice(), p.as_bytes()].concat())
+    }
+    pub fn sign(mut self, sk: &SigningKey) -> Result<Self, SimError> {
+        self.signature_hex = hex::encode(sk.sign(&self.bytes()?).to_bytes());
+        Ok(self)
+    }
+    pub fn verify(&self, vk: &VerifyingKey) -> Result<String, SimError> {
+        let e = || SimError::ReceiptGuard("bad obs sig".into());
+        let raw = hex::decode(&self.signature_hex).map_err(|_| e())?;
+        let arr: [u8; 64] = raw.try_into().map_err(|_| e())?;
+        let b = self.bytes()?;
+        vk.verify_strict(&b, &Signature::from_bytes(&arr))
+            .map_err(|_| e())?;
+        Ok(sha256_hex(&b))
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimulatedGate1Pass {
+    pub simulated_passed: bool,
+    pub is_promotion_eligible: bool,
+    pub stop_readback_rate: f64,
+    pub failure_reasons: Vec<Gate1FailureReason>,
+    #[serde(flatten)]
+    pub input: Gate1Input,
+}
+
+/// Hard, non-configurable official `Gate 1` promotion evaluator.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Gate1Evaluator;
+
+impl Gate1Evaluator {
+    pub fn strict() -> Self {
+        Self
+    }
+
+    async fn eval_core(
+        &self,
+        db: &CatalogStore,
+        baseline: &FrozenBacktestBaseline,
+        artifact: &PaperVenueRunArtifact,
+        mut inp: Gate1Input,
+    ) -> Result<(Vec<Gate1FailureReason>, Gate1Input, f64), SimError> {
+        use Gate1FailureReason as F;
+        baseline
+            .verify_against_ledger(&TrialLedger::new(db.clone()))
+            .await?;
+        let mut fails = Vec::new();
+        if artifact.execution_mode() != ExecutionMode::LiveSandboxBurnIn
+            || !artifact.adapter_is_live_sandbox()
+        {
+            fails.push(F::ReplayOnlyNotLiveBurnIn);
+        }
+        if baseline.strategy_spec_hash() != artifact.strategy_spec_hash()
+            || baseline.instrument_id() != artifact.instrument_id()
+            || artifact.baseline_sha256() != Some(baseline.baseline_sha256())
+        {
+            fails.push(F::BaselineMismatch {
+                detail: "artifact strategy/instrument/baseline_sha256 mismatch".into(),
+            });
+        }
+        let days = norm_finite(inp.elapsed_days, "elapsed_days")?;
+        if days < GATE1_MIN_ELAPSED_DAYS {
+            fails.push(F::InsufficientDuration {
+                elapsed_days: days,
+                required_days: GATE1_MIN_ELAPSED_DAYS,
+            });
+        }
+        if inp.observation_count < 2 || inp.max_observation_gap_us > inp.max_allowed_gap_us {
+            fails.push(F::ObservationGapExceeded {
+                max_gap_us: inp.max_observation_gap_us,
+                max_allowed_gap_us: inp.max_allowed_gap_us,
+            });
+        }
+        if inp.active_rebalance_count < GATE1_MIN_ACTIVE_REBALANCES {
+            fails.push(F::InsufficientRebalances {
+                count: inp.active_rebalance_count,
+                required: GATE1_MIN_ACTIVE_REBALANCES,
+            });
+        }
+        if baseline.targets().is_empty() || baseline.targets().len() != artifact.targets().len() {
+            inp.l1_bars_compared = 0;
+            fails.push(F::MissingL1SignalComparison);
+        } else {
+            let cmp = compare_target_signals(
+                baseline.targets(),
+                artifact.targets(),
+                artifact.instrument_id(),
+                artifact.decision_marks(),
+                artifact.contract_size(),
+                artifact.decision_equities(),
+            )?;
+            (
+                inp.l1_bars_compared,
+                inp.max_abs_l1_drift,
+                inp.l1_digest_mismatches,
+            ) = (
+                cmp.bars_compared,
+                cmp.max_abs_qty_diff,
+                cmp.digest_mismatches,
+            );
+            if !cmp.l1_zero {
+                fails.push(F::NonZeroL1SignalDrift {
+                    max_abs_l1_drift: cmp.max_abs_qty_diff,
+                    digest_mismatches: cmp.digest_mismatches,
+                });
+            }
+        }
+        let rate = match (inp.stop_orders_expected, inp.active_rebalance_count) {
+            (0, r) if r > 0 => {
+                fails.push(F::MissingProtectiveStops { rebalance_count: r });
+                0.0
+            }
+            (0, _) => 1.0,
+            (exp, _) => inp.stop_orders_confirmed as f64 / exp as f64,
+        };
+        if (inp.stop_orders_expected > 0 && inp.stop_orders_confirmed != inp.stop_orders_expected)
+            || !artifact.stop_readback_failures().is_empty()
+        {
+            fails.push(F::IncompleteStopReadback {
+                confirmed: inp.stop_orders_confirmed,
+                expected: inp.stop_orders_expected,
+                rate,
+                required_rate: 1.0,
+            });
+        }
+        let disc = inp
+            .reconciliation_discrepancies
+            .max(artifact.reconciliation_diffs().len());
+        inp.reconciliation_discrepancies = disc;
+        if disc > 0 {
+            fails.push(F::UnreconciledDiscrepancies {
+                count: disc,
+                max_allowed: 0,
+            });
+        }
+        Ok((fails, inp, rate))
+    }
+
+    pub async fn evaluate_simulated(
+        &self,
+        db: &CatalogStore,
+        bl: &FrozenBacktestBaseline,
+        art: &PaperVenueRunArtifact,
+    ) -> Result<SimulatedGate1Pass, SimError> {
+        let (f, input, r) = self
+            .eval_core(db, bl, art, art.gate1_input().clone())
+            .await?;
+        Ok(SimulatedGate1Pass {
+            simulated_passed: f.is_empty(),
+            is_promotion_eligible: false,
+            stop_readback_rate: r,
+            failure_reasons: f,
+            input,
+        })
+    }
+
+    pub async fn evaluate_gate1_promotion(
+        &self,
+        db: &CatalogStore,
+        baseline: &FrozenBacktestBaseline,
+        artifact: &PaperVenueRunArtifact,
+        obs: &SignedSandboxObservation,
+        observer_vk: &VerifyingKey,
+    ) -> Result<Gate1Verdict, SimError> {
+        let wall_now = TimestampUs::from_datetime_utc(Utc::now());
+        let (obs_sha, m) = (obs.verify(observer_vk)?, &obs.meta);
+        let ep = SandboxEndpoint::parse(&m.sandbox_endpoint, true)?;
+        let a_ep = SandboxEndpoint::parse(artifact.sandbox_endpoint(), true)?;
+        if !ep.is_remote_official_sandbox() || ep != a_ep {
+            return Err(SimError::LiveEndpointRejected("remote sandbox".into()));
+        }
+        let (b, a, sh) = (baseline, artifact, &m.strategy_spec_hash);
+        let at = target_trace_sha256(a.target_digests())?;
+        let mut ok = !m.run_id.trim().is_empty() && m.workspace_id == b.workspace_id();
+        ok &= m.candidate_id == b.candidate_id() && m.venue_name == a.venue_name();
+        ok &= sh == b.strategy_spec_hash() && sh == a.strategy_spec_hash();
+        ok &= obs.artifact_sha256 == a.artifact_sha256() && obs.target_trace_sha256 == at;
+        ok &= obs.gate1_input == *a.gate1_input() && m.started_at == a.started_at();
+        ok &= m.ended_at == a.ended_at() && m.started_at <= m.ended_at && m.ended_at <= wall_now;
+        if !ok {
+            return Err(SimError::ReceiptGuard("obs/clock mismatch".into()));
+        }
+        let mut inp = a.gate1_input().clone();
+        let span = (m.ended_at.as_micros() - m.started_at.as_micros()) as f64 / 86_400_000_000.0;
+        inp.elapsed_days = norm_finite(inp.elapsed_days, "elapsed_days")?.min(span);
+        let (fails, inp, rate) = self.eval_core(db, b, a, inp).await?;
+        let passed = fails.is_empty();
+        let promotion_certificate = if passed {
+            let pre = json!({
+                "domain": "qdp.gate1_promotion_certificate.v2",
+                "workspace_id": baseline.workspace_id(), "candidate_id": baseline.candidate_id(),
+                "strategy_spec_hash": baseline.strategy_spec_hash(),
+                "baseline_sha256": baseline.baseline_sha256(),
+                "artifact_sha256": artifact.artifact_sha256(),
+                "observation_sha256": obs_sha, "issued_at_us": wall_now.as_micros(),
+            });
+            Some(Gate1PromotionCertificate {
+                workspace_id: baseline.workspace_id(),
+                candidate_id: baseline.candidate_id().to_owned(),
+                strategy_spec_hash: baseline.strategy_spec_hash().to_owned(),
+                baseline_sha256: baseline.baseline_sha256().to_owned(),
+                artifact_sha256: artifact.artifact_sha256().to_owned(),
+                certificate_sha256: sha256_hex(canonical_json_string(&pre)?.as_bytes()),
+            })
+        } else {
+            None
+        };
+        Ok(Gate1Verdict {
+            passed,
+            stop_readback_rate: rate,
+            failure_reasons: fails,
+            promotion_certificate,
+            input: inp,
+        })
+    }
+
+    pub async fn issue_gate1_promotion_certificate(
+        &self,
+        db: &CatalogStore,
+        bl: &FrozenBacktestBaseline,
+        art: &PaperVenueRunArtifact,
+        obs: &SignedSandboxObservation,
+        vk: &VerifyingKey,
+    ) -> Result<Gate1PromotionCertificate, SimError> {
+        let v = self.evaluate_gate1_promotion(db, bl, art, obs, vk).await?;
+        v.promotion_certificate
+            .ok_or_else(|| SimError::ReceiptGuard(format!("{:?}", v.failure_reasons)))
+    }
+
+    pub async fn evaluate_and_persist_promotion(
+        &self,
+        db: &CatalogStore,
+        ledger: &ShadowForwardLedger,
+        baseline: &FrozenBacktestBaseline,
+        artifact: &PaperVenueRunArtifact,
+        obs: &SignedSandboxObservation,
+        vk: &VerifyingKey,
+    ) -> Result<Gate1Verdict, SimError> {
+        let (b, a) = (baseline, artifact);
+        let verdict = self.evaluate_gate1_promotion(db, b, a, obs, vk).await?;
+        let rec = PaperVenueAuditRecord {
+            meta: obs.meta.clone(),
+            verdict: verdict.clone(),
+            recorded_at: TimestampUs::from_datetime_utc(Utc::now()),
+        };
+        ledger.record_audit_run(&rec).await?;
+        Ok(verdict)
+    }
+}
+
+/// Non-promotion diagnostic thresholds; cannot mint [`Gate1PromotionCertificate`] or [`Gate1Verdict`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Gate1DiagnosticConfig {
+    pub min_elapsed_days: f64,
+    pub min_active_rebalance_count: usize,
+    pub check_zero_l1_drift: bool,
+    pub target_stop_readback_rate: f64,
+    pub max_reconciliation_discrepancies: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Gate1DiagnosticReport {
+    pub is_promotion_eligible: bool,
+    pub diagnostic_passed: bool,
+    pub stop_readback_rate: f64,
+    pub notes: Vec<Gate1FailureReason>,
+}
+
+pub struct Gate1DiagnosticEvaluator(Gate1DiagnosticConfig);
+
+impl Gate1DiagnosticEvaluator {
+    pub fn new(cfg: Gate1DiagnosticConfig) -> Result<Self, SimError> {
+        let r = norm_finite(cfg.target_stop_readback_rate, "rate")?;
+        if norm_finite(cfg.min_elapsed_days, "days")? < 0.0 || !(0.0..=1.0).contains(&r) {
+            return Err(SimError::InvalidInput("invalid diagnostic config".into()));
+        }
+        Ok(Self(cfg))
+    }
+
+    pub fn diagnose(&self, i: &Gate1Input) -> Result<Gate1DiagnosticReport, SimError> {
+        use Gate1FailureReason as F;
+        let (days, l1) = (
+            norm_finite(i.elapsed_days, "elapsed_days")?,
+            norm_finite(i.max_abs_l1_drift, "max_abs_l1_drift")?,
+        );
+        if days < 0.0 || l1 < 0.0 || i.stop_orders_confirmed > i.stop_orders_expected {
+            return Err(SimError::InvalidInput("invalid Gate1Input".into()));
+        }
+        let (c, mut notes) = (&self.0, Vec::new());
+        let mut push_if = |cond: bool, f: F| {
+            if cond {
+                notes.push(f);
+            }
+        };
+        push_if(
+            days < c.min_elapsed_days,
+            F::InsufficientDuration {
+                elapsed_days: days,
+                required_days: c.min_elapsed_days,
+            },
+        );
+        push_if(
+            i.active_rebalance_count < c.min_active_rebalance_count,
+            F::InsufficientRebalances {
+                count: i.active_rebalance_count,
+                required: c.min_active_rebalance_count,
+            },
+        );
+        push_if(
+            c.check_zero_l1_drift
+                && (i.l1_bars_compared == 0 || l1 != 0.0 || i.l1_digest_mismatches > 0),
+            if i.l1_bars_compared == 0 {
+                F::MissingL1SignalComparison
+            } else {
+                F::NonZeroL1SignalDrift {
+                    max_abs_l1_drift: l1,
+                    digest_mismatches: i.l1_digest_mismatches,
+                }
+            },
+        );
+        let rate = if i.stop_orders_expected == 0 {
+            1.0
+        } else {
+            i.stop_orders_confirmed as f64 / i.stop_orders_expected as f64
+        };
+        push_if(
+            i.stop_orders_expected > 0 && rate < c.target_stop_readback_rate,
+            F::IncompleteStopReadback {
+                confirmed: i.stop_orders_confirmed,
+                expected: i.stop_orders_expected,
+                rate,
+                required_rate: c.target_stop_readback_rate,
+            },
+        );
+        push_if(
+            i.reconciliation_discrepancies > c.max_reconciliation_discrepancies,
+            F::UnreconciledDiscrepancies {
+                count: i.reconciliation_discrepancies,
+                max_allowed: c.max_reconciliation_discrepancies,
+            },
+        );
+        Ok(Gate1DiagnosticReport {
+            is_promotion_eligible: false,
+            diagnostic_passed: notes.is_empty(),
+            stop_readback_rate: rate,
+            notes,
+        })
+    }
+}

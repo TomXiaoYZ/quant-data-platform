@@ -11,8 +11,12 @@ pub enum AssetMode {
     Spot,
     LinearPerp,
 }
+fn de_opt_inf<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or(f64::INFINITY))
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MarginTier {
+    #[serde(deserialize_with = "de_opt_inf")]
     pub max_notional: f64,
     pub mmr: f64,
 }
