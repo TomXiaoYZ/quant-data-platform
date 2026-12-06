@@ -202,17 +202,16 @@ pub fn evaluate_orthogonal_gate(
     };
 
     let perp_f64: Vec<f64> = r_perp.iter().map(|r| r.to_f64().unwrap_or(0.0)).collect();
-    let cand_mean = candidate_returns.iter().sum::<f64>() / (t as f64);
-    let cand_var = candidate_returns
+    let perp_mean = perp_f64.iter().sum::<f64>() / (t as f64);
+    let perp_var = perp_f64
         .iter()
-        .map(|r| (r - cand_mean).powi(2))
+        .map(|r| (r - perp_mean).powi(2))
         .sum::<f64>()
         / ((t - 1) as f64);
-    let perp_mean = perp_f64.iter().sum::<f64>() / (t as f64);
-    let orthogonal_sharpe_delta = if perp_energy.is_zero() || cand_var <= 1e-24 {
+    let orthogonal_sharpe_delta = if perp_energy.is_zero() || perp_var <= 1e-24 {
         0.0
     } else {
-        (perp_mean / cand_var.sqrt()) * cfg.periods_per_year.sqrt()
+        (perp_mean / perp_var.sqrt()) * cfg.periods_per_year.sqrt()
     };
 
     let crisis_idxs = select_crisis_indices(incumbents, crisis_mask, cfg.crisis_quantile)?;
