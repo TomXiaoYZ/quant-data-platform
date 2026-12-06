@@ -375,10 +375,13 @@ struct CounterfactualTracks([(AccountingStepper, Option<ProtectiveStop>); 3]);
 
 impl CounterfactualTracks {
     fn fork(stp: &AccountingStepper, spec: &InstrumentSpec) -> Result<Self, SimError> {
+        let mut fill_spec = spec.clone();
+        fill_spec.half_spread_bps = stp.spec().half_spread_bps;
+        fill_spec.slippage_bps = stp.spec().slippage_bps;
         Ok(Self([
             (stp.fork_counterfactual(spec.clone())?, None),
             (stp.fork_counterfactual(spec.clone())?, None),
-            (stp.fork_counterfactual(spec.clone())?, None),
+            (stp.fork_counterfactual(fill_spec)?, None),
         ]))
     }
     fn clone_heads(&self) -> Self {
@@ -1068,6 +1071,11 @@ impl PaperSimEngine {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
+        for (s, item) in self.slots.iter().zip(&staged) {
+            if let Some(ref live_stp) = s.stp {
+                live_stp.validate_head_from(&item.1)?;
+            }
+        }
         let done = self.authorized.pop_front();
         if let Some(&last_dt) = due.last() {
             next_sched.compact_through(last_dt);

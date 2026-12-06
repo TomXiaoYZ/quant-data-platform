@@ -715,7 +715,7 @@ struct CfPrimaryId(Uuid, String, String, String, String, String, u64);
 struct StagedMeta {
     parent_id: u64,
     base_done: Option<(i64, String)>,
-    base_len: usize,
+    base_steps: usize,
     exp_tick: Option<(i64, String)>,
 }
 
@@ -929,20 +929,23 @@ impl AccountingStepper {
             staged_from: Some(StagedMeta {
                 parent_id: self.stepper_id,
                 base_done: self.cf_bind.2.clone(),
-                base_len: self.returns.len(),
+                base_steps: self.steps.len(),
                 exp_tick,
             }),
         }
     }
-    /// O(1) transactional commit of a staged step created via [`Self::clone_head_without_history`].
-    pub fn apply_head_from(&mut self, staged: Self) -> Result<(), BE> {
+    /// Validates that `staged` is a completed single-step head forked directly from `self`.
+    pub fn validate_head_from(&self, staged: &Self) -> Result<(), BE> {
         let Some(ref m) = staged.staged_from else {
             return Err(BE::ReceiptGuard("staged stepper required".into()));
         };
         let mut ok = (self.cf_bind.0, staged.cf_bind.0) == (0, 0) && self.cf_bind.1.is_some();
         ok &= self.cf_bind.1 == staged.cf_bind.1 && m.parent_id == self.stepper_id;
-        ok &= m.base_done == self.cf_bind.2 && m.base_len == self.returns.len();
-        ok &= self.spec == staged.spec && staged.active_tick.is_none() && staged.returns.len() == 1;
+        ok &= m.base_done == self.cf_bind.2 && m.base_steps == self.steps.len();
+        ok &= self.spec == staged.spec && staged.active_tick.is_none();
+        ok &= staged.steps.len() == 1
+            && staged.navs.len() == 1
+            && staged.returns.len() == usize::from(!self.bankrupt);
         let front = self.authorized_ticks.as_ref().and_then(VecDeque::front);
         ok &=
             m.exp_tick.is_some() && front == m.exp_tick.as_ref() && staged.cf_bind.2 == m.exp_tick;
@@ -950,7 +953,11 @@ impl AccountingStepper {
             .authorized_ticks
             .as_ref()
             .is_some_and(VecDeque::is_empty);
-        rej(ok, "staged head mismatch")?;
+        rej(ok, "staged head mismatch")
+    }
+    /// O(1) transactional commit of a staged step created via [`Self::clone_head_without_history`].
+    pub fn apply_head_from(&mut self, staged: Self) -> Result<(), BE> {
+        self.validate_head_from(&staged)?;
         if let Some(q) = &mut self.authorized_ticks {
             let _ = q.pop_front();
         }

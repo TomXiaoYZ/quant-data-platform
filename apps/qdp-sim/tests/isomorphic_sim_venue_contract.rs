@@ -1526,6 +1526,10 @@ async fn h1_h2_h7_m2_cleanroom_causal_clock_univariate_drift_and_idempotent_reco
         let strat_alt = erase_strategy(DualMaFundingStrategy::try_new(alt_cfg).expect("ok"));
         let sig_s = run_h7("h7-sig", spec.clone(), strat_alt, false, None).await;
         assert!(sig_s[0] > 1e-6 && sig_s[1] == 0.0 && sig_s[2] == 0.0 && sig_s[3] == 0.0, "{sig_s:?}");
+        // 5) Univariate live half-spread/slippage -> ONLY L2 > 0!
+        let hi_slip = InstrumentSpec { half_spread_bps: 25.0, slippage_bps: 50.0, ..spec.clone() };
+        let slip_s = run_h7("h7-slip", hi_slip, strat_main.clone(), false, None).await;
+        assert!(slip_s[1] > 1e-6 && slip_s[0] == 0.0 && slip_s[2] == 0.0 && slip_s[3] == 0.0, "{slip_s:?}");
 
         // M2: Multi-candidate mid-batch failure on candidate #2 + full-batch retry recovers
         // idempotently with EXACTLY 1 event per candidate in both TrialLedger and ShadowForwardLedger!
@@ -2816,7 +2820,7 @@ async fn apply_head_from_rejects_foreign_or_stale_primary_and_rebind_without_bas
         let inst = InstrumentId::from_canonical_key("sandbox:BTC-USDT-PERP");
         let (spec, tl) = (perp_spec(), TrialLedger::new(store.clone()));
         let gate_sk = SigningKey::from_bytes(&[17u8; 32]);
-        let frames = build_frames(inst, 4);
+        let frames = build_frames(inst, 5);
         let now = frames.last().expect("last").tick.timestamp_us + 1000;
         let ticks: Vec<MarketTick> = frames.iter().map(|f| f.tick.clone()).collect();
         let rcpt = issue_receipt(&tl, &gate_sk, &spec.symbol, &frames, now).await;
@@ -2866,27 +2870,21 @@ async fn apply_head_from_rejects_foreign_or_stale_primary_and_rebind_without_bas
         }
         let (mut stp_a, stp_a_dup, stp_b) = (stps.remove(0), stps.remove(0), stps.remove(0));
         // 1) Cross-trial, same-trial 2nd instance, counterfactual, and unstaged primary -> rejected with zero mutation.
-        let (mut st_b, mut st_a2) = (
-            stp_b.clone_head_without_history(),
-            stp_a_dup.clone_head_without_history(),
-        );
+        let cl = |s: &AccountingStepper| s.clone_head_without_history();
+        let (mut st_b, mut st_a2) = (cl(&stp_b), cl(&stp_a_dup));
         step1(&mut st_b, &ticks[0], 2.0);
         step1(&mut st_a2, &ticks[0], 3.0);
         let mut cf_a = stp_a.fork_counterfactual(spec.clone()).expect("cf");
-        rej(stp_a.apply_head_from(st_b));
-        rej(stp_a.apply_head_from(st_a2));
-        rej(stp_a.apply_head_from(cf_a.clone_head_without_history()));
-        rej(stp_a.apply_head_from(stp_b));
+        for bad_h in [st_b, st_a2, cl(&cf_a), stp_b] {
+            rej(stp_a.apply_head_from(bad_h));
+        }
         assert_eq!(stp_a.position_qty(), 0.0);
         assert!((stp_a.total_equity() - 100_000.0).abs() < 1e-9);
-        // 2) Valid tick 0 commit succeeds; duplicate/stale tick 0 & cf receiver rejected; tick 1 still succeeds.
-        let (mut st_ok0, mut st_dup0) = (
-            stp_a.clone_head_without_history(),
-            stp_a.clone_head_without_history(),
-        );
+        // 2) Valid tick 0 commit succeeds; duplicate/stale tick 0 & cf receiver rejected; bankrupt continuation succeeds.
+        let (mut st_ok0, mut st_dup0) = (cl(&stp_a), cl(&stp_a));
         step1(&mut st_ok0, &ticks[0], 1.5);
         step1(&mut st_dup0, &ticks[0], 4.0);
-        rej(cf_a.apply_head_from(st_dup0.clone_head_without_history()));
+        rej(cf_a.apply_head_from(cl(&st_dup0)));
         stp_a.apply_head_from(st_ok0).expect("valid tick 0");
         let snap0 = (stp_a.total_equity(), stp_a.position_qty(), stp_a.unit_nav());
         assert_eq!(snap0.1, 1.5);
@@ -2895,9 +2893,15 @@ async fn apply_head_from_rejects_foreign_or_stale_primary_and_rebind_without_bas
             (stp_a.total_equity(), stp_a.position_qty(), stp_a.unit_nav()),
             snap0
         );
-        let mut st_ok1 = stp_a.clone_head_without_history();
-        step1(&mut st_ok1, &ticks[1], 1.5);
-        stp_a.apply_head_from(st_ok1).expect("valid tick 1");
+        let mut st_ok1 = cl(&stp_a);
+        step1(&mut st_ok1, &ticks[1], 5_000_000.0);
+        stp_a.apply_head_from(st_ok1).expect("bankrupt tick 1");
+        assert!(stp_a.is_bankrupt());
+        let (mut st_bk2, mut st_bk2_dup) = (cl(&stp_a), cl(&stp_a));
+        step1(&mut st_bk2, &ticks[2], 0.0);
+        step1(&mut st_bk2_dup, &ticks[2], 0.0);
+        stp_a.apply_head_from(st_bk2).expect("post-bankrupt tick 2");
+        rej(stp_a.apply_head_from(st_bk2_dup));
 
         // 3) MEDIUM H7: Bind cross-spec executable bl_strat (State = ()), then rebind WITHOUT bl_strat -> all Unbound.
         let bl_s = erase_strategy(CashAuditStrat {
@@ -2929,6 +2933,10 @@ async fn apply_head_from_rejects_foreign_or_stale_primary_and_rebind_without_bas
             PaperSimEngine::with_clock(cfg, gate_sk.verifying_key(), Arc::new(FixedClock(now)))
                 .expect("sim");
         sim.register_candidate("c-rebind", dm).expect("reg");
+        let mut bk_cfg = base_strategy_cfg(inst, "bk-cand", 2, 3);
+        bk_cfg.trend_qty = 5_000_000.0;
+        let bk_s = erase_strategy(DualMaFundingStrategy::try_new(bk_cfg).expect("bk"));
+        sim.register_candidate("c-bk", bk_s).expect("reg bk");
         sim.bind_candidate_baseline_with_strategy("c-rebind", bl.clone(), Some(bl_s), &tl)
             .await
             .expect("bind 1");
@@ -2942,6 +2950,8 @@ async fn apply_head_from_rejects_foreign_or_stale_primary_and_rebind_without_bas
             sim.on_closed_bar(f, 0.0).expect("no StateMismatch");
         }
         let rep = sim.query_candidate_report("c-rebind").expect("rep");
+        let bk_rep = sim.query_candidate_report("c-bk").expect("bk rep");
+        assert!(bk_rep.summary.bankrupt && bk_rep.summary.bars_processed == frames.len());
         assert_eq!(rep.summary.bars_processed, frames.len());
         assert!(
             rep.drift_series
