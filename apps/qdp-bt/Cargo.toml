@@ -16,7 +16,7 @@ thiserror.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-qdp-catalog = { path = "../../crates/qdp-catalog", version = "0.1.0" }
+qdp-catalog = { path = "../../crates/qdp-catalog", version = "0.1.0", features = ["test-utils"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 

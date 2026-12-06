@@ -300,7 +300,7 @@ impl AccessGateway {
         log = audit.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let (mut pins, met) = (log.pins.clone(), log.met);
         let receipt = self
-            .record(req, log, normalize_predicate_sha256(sql), now)
+            .record(req, log, normalize_predicate_sha256(sql), now, 0, None)
             .await?;
         let rdig = Some(receipt.claim.files_digest.clone());
         pins.insert("$qdp_replay".into(), (rdig, Some(now)));
@@ -452,7 +452,7 @@ impl AccessGateway {
         // JSON array keeps predicate boundaries unambiguous (raw text may contain `|` or comments).
         let pk = serde_json::to_string(&(fqn.as_str(), preds))?;
         let pred = sha256_hex(format!("scan_task:{pk}").as_bytes());
-        let receipt = self.record(req, log, pred, now).await?;
+        let receipt = self.record(req, log, pred, now, 0, None).await?;
         let protected = own.access_class == AccessClass::Protected && !unl;
         let shard = ShardScan {
             table_fqn: fqn,
@@ -586,6 +586,41 @@ impl AccessGateway {
             .await?;
         Ok((p.receipt, st))
     }
+    /// Execute a guarded read-only SQL query and return the materialized [`AttestedBar`] slice
+    /// paired with a gateway-signed [`ReadReceiptV2`] whose `claim.coverage` commits to the exact
+    /// symbols, event/available time bounds, holdout exposure count, and `bars_sha256`.
+    pub async fn export_attested_bars(
+        &self,
+        req: &Req,
+        sql: &str,
+    ) -> Res<(ReadReceiptV2, Vec<AttestedBar>)> {
+        use futures::TryStreamExt as _;
+        validate_sql(sql)?;
+        let now = req.now_us.unwrap_or_else(now_us);
+        let audit = Arc::new(Mutex::new(AuditLog {
+            cut: req.as_of_cutoff_us,
+            ..Default::default()
+        }));
+        let ctx = self.guarded(req, now, BTreeMap::new(), Arc::clone(&audit));
+        let plan = self.plan_sql(&ctx, sql, now).await?;
+        let st = self.1.execute_plan(&ctx, plan, None)?;
+        let batches: Vec<RecordBatch> = self
+            .timed(async { st.try_collect().await.map_err(AE::from_df) })
+            .await?;
+        let log = audit.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let (bars, cov, exposed) = extract_attested_bars(&batches, self.2.holdout_cutoff_us)?;
+        let receipt = self
+            .record(
+                req,
+                log,
+                normalize_predicate_sha256(sql),
+                now,
+                exposed,
+                Some(cov),
+            )
+            .await?;
+        Ok((receipt, bars))
+    }
     pub(crate) async fn build_meta_batch(&self, kind: &MetaKind) -> Res<RecordBatch> {
         let cat = &self.2.catalog_name;
         Ok(match kind {
@@ -620,13 +655,27 @@ impl AccessGateway {
             }
         })
     }
-    async fn record(&self, req: &Req, log: AuditLog, pred: String, now: i64) -> Res<ReadReceiptV2> {
+    async fn record(
+        &self,
+        req: &Req,
+        log: AuditLog,
+        pred: String,
+        now: i64,
+        holdout_rows_exposed: u64,
+        coverage: Option<MarketSliceCoverage>,
+    ) -> Res<ReadReceiptV2> {
         let fdig = files_digest(&log.files)?;
         let cols = log
             .cols
             .into_iter()
             .map(|(k, v)| (k, v.into_iter().collect()))
             .collect();
+        let ttl = i64::try_from(self.2.ticket_ttl.as_micros()).unwrap_or(300_000_000);
+        let base_exp = now.saturating_add(ttl);
+        let expires_at_us = req
+            .unlock_token
+            .as_ref()
+            .map_or(base_exp, |u| base_exp.min(u.expires_at_us));
         let claim = ReadReceiptClaim {
             principal: req.principal.clone(),
             workspace_id: req.workspace_id,
@@ -639,10 +688,17 @@ impl AccessGateway {
             effective_cutoff_us: log.cut,
             holdout_unlocked: log.unl,
             policy_version: self.2.policy_version.clone(),
+            issued_at_us: now,
+            expires_at_us,
+            holdout_rows_exposed,
+            coverage,
         };
         let (seq, sha) = if log.met {
             let v = serde_json::to_value(&claim)?;
-            let dg = vec![sha256_hex(canonical_json_string(&v)?.as_bytes())];
+            let dg = vec![
+                sha256_hex(canonical_json_string(&v)?.as_bytes()),
+                claim.public_claim_sha256()?,
+            ];
             let sc = (claim.workspace_id, claim.family_id.as_str(), "read_receipt");
             let e = self
                 .ledger()
@@ -1219,4 +1275,117 @@ fn parse_table(cat: &str, fqn: &str) -> Res<(String, String)> {
     let b = &ps[usize::from(ps.len() >= 3 && ps[0] == cat)..];
     let (n, ns) = b.split_last().ok_or_else(bad)?;
     Ok((ns.join("."), (*n).into()))
+}
+fn col_str(b: &RecordBatch, name: &str, r: usize) -> Res<String> {
+    use arrow::array::*;
+    let a = b.column(b.schema().index_of(name).map_err(|_| bad_col(name))?);
+    if a.is_null(r) {
+        return Err(AE::InvalidArgument(format!("null `{name}`")));
+    }
+    let any = a.as_any();
+    if let Some(s) = any.downcast_ref::<StringArray>() {
+        Ok(s.value(r).into())
+    } else if let Some(s) = any.downcast_ref::<LargeStringArray>() {
+        Ok(s.value(r).into())
+    } else if let Some(s) = any.downcast_ref::<StringViewArray>() {
+        Ok(s.value(r).into())
+    } else {
+        Err(AE::InvalidArgument(format!("`{name}` not string")))
+    }
+}
+fn col_ts_us(b: &RecordBatch, name: &str, r: usize) -> Res<i64> {
+    use arrow::array::*;
+    let a = b.column(b.schema().index_of(name).map_err(|_| bad_col(name))?);
+    if a.is_null(r) {
+        return Err(AE::InvalidArgument(format!("null `{name}`")));
+    }
+    let any = a.as_any();
+    if let Some(t) = any.downcast_ref::<TimestampMicrosecondArray>() {
+        Ok(t.value(r))
+    } else if let Some(t) = any.downcast_ref::<TimestampNanosecondArray>() {
+        Ok(t.value(r).div_euclid(1_000))
+    } else if let Some(t) = any.downcast_ref::<TimestampMillisecondArray>() {
+        Ok(t.value(r).saturating_mul(1_000))
+    } else if let Some(t) = any.downcast_ref::<TimestampSecondArray>() {
+        Ok(t.value(r).saturating_mul(1_000_000))
+    } else if let Some(t) = any.downcast_ref::<Int64Array>() {
+        Ok(t.value(r))
+    } else {
+        Err(AE::InvalidArgument(format!("`{name}` not ts/i64")))
+    }
+}
+fn col_f64(b: &RecordBatch, name: &str, r: usize) -> Res<Option<f64>> {
+    use arrow::array::{Array as _, Float64Array};
+    let Ok(i) = b.schema().index_of(name) else {
+        return Ok(None);
+    };
+    let a = b.column(i);
+    if a.is_null(r) {
+        return Ok(None);
+    }
+    let v = a
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .ok_or_else(|| AE::InvalidArgument(format!("`{name}` not f64")))?
+        .value(r);
+    v.is_finite()
+        .then_some(Some(v))
+        .ok_or_else(|| AE::InvalidArgument(format!("non-finite `{name}`")))
+}
+fn extract_attested_bars(
+    batches: &[RecordBatch],
+    holdout_cutoff_us: Option<i64>,
+) -> Res<(Vec<AttestedBar>, MarketSliceCoverage, u64)> {
+    let (mut bars, mut syms, mut exp) = (Vec::new(), BTreeSet::new(), 0u64);
+    let (mut min_ev, mut max_ev, mut max_av) = (i64::MAX, i64::MIN, i64::MIN);
+    for b in batches {
+        let sc = b.schema();
+        let ev_c = if sc.index_of("timestamp_us").is_ok() {
+            "timestamp_us"
+        } else {
+            "available_at"
+        };
+        let av_c = if sc.index_of("available_at").is_ok() {
+            "available_at"
+        } else {
+            ev_c
+        };
+        for r in 0..b.num_rows() {
+            let (sym, ev, av) = (
+                col_str(b, "symbol", r)?,
+                col_ts_us(b, ev_c, r)?,
+                col_ts_us(b, av_c, r)?,
+            );
+            let tp = col_f64(b, "trade_price", r)?
+                .or(col_f64(b, "close", r)?)
+                .ok_or_else(|| AE::InvalidArgument("missing trade_price/close".into()))?;
+            let mp = col_f64(b, "mark_price", r)?.unwrap_or(tp);
+            syms.insert(sym.clone());
+            (min_ev, max_ev, max_av) = (min_ev.min(ev), max_ev.max(ev), max_av.max(av));
+            exp += u64::from(holdout_cutoff_us.is_some_and(|c| av > c));
+            bars.push(AttestedBar {
+                symbol: sym,
+                timestamp_us: ev,
+                trade_price: tp,
+                trade_high: col_f64(b, "trade_high", r)?.unwrap_or(tp),
+                trade_low: col_f64(b, "trade_low", r)?.unwrap_or(tp),
+                mark_price: mp,
+                mark_high: col_f64(b, "mark_high", r)?.unwrap_or(mp),
+                mark_low: col_f64(b, "mark_low", r)?.unwrap_or(mp),
+                funding_rate: col_f64(b, "funding_rate", r)?.unwrap_or(0.0),
+            });
+        }
+    }
+    if bars.is_empty() {
+        return Err(AE::InvalidArgument("attested bar slice is empty".into()));
+    }
+    let cov = MarketSliceCoverage {
+        symbols: syms.into_iter().collect(),
+        min_event_time_us: min_ev,
+        max_event_time_us: max_ev,
+        max_available_at_us: max_av,
+        rows_scanned: bars.len() as u64,
+        bars_sha256: attested_bars_sha256(&bars),
+    };
+    Ok((bars, cov, exp))
 }

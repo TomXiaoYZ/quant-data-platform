@@ -29,6 +29,61 @@ pub fn format_ts_us(ts: TimestampUs) -> Res<String> {
 pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
+pub fn returns_series_sha256(series: &[f64]) -> String {
+    let mut b = Vec::with_capacity(series.len() * 8 + 8);
+    b.extend_from_slice(&(series.len() as u64).to_le_bytes());
+    for &v in series {
+        let norm = if v == 0.0 { 0.0_f64 } else { v };
+        b.extend_from_slice(&norm.to_bits().to_le_bytes());
+    }
+    sha256_hex(&b)
+}
+pub fn trial_commitment_sha256(
+    trial_id: &str,
+    candidate_id: &str,
+    returns_len: usize,
+    returns_sha256: &str,
+) -> String {
+    sha256_hex(
+        format!("qdp.trial_commit.v1:{trial_id}:{candidate_id}:{returns_len}:{returns_sha256}")
+            .as_bytes(),
+    )
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttestedBar {
+    pub symbol: String,
+    pub timestamp_us: i64,
+    pub trade_price: f64,
+    pub trade_high: f64,
+    pub trade_low: f64,
+    pub mark_price: f64,
+    pub mark_high: f64,
+    pub mark_low: f64,
+    pub funding_rate: f64,
+}
+pub fn attested_bars_sha256(bars: &[AttestedBar]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"qdp.attested_bars.v1:");
+    h.update((bars.len() as u64).to_le_bytes());
+    for bar in bars {
+        h.update((bar.symbol.len() as u64).to_le_bytes());
+        h.update(bar.symbol.as_bytes());
+        h.update(bar.timestamp_us.to_le_bytes());
+        for v in [
+            bar.trade_price,
+            bar.trade_high,
+            bar.trade_low,
+            bar.mark_price,
+            bar.mark_high,
+            bar.mark_low,
+            bar.funding_rate,
+        ] {
+            let n = if v == 0.0 { 0.0_f64 } else { v };
+            h.update(n.to_bits().to_le_bytes());
+        }
+    }
+    hex::encode(h.finalize())
+}
 pub fn normalize_predicate_sha256(sql: &str) -> String {
     let Ok(ts) = Tokenizer::new(&GenericDialect {}, sql).tokenize() else {
         return sha256_hex(sql.trim().as_bytes());
@@ -196,6 +251,16 @@ impl HoldoutUnlockToken {
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarketSliceCoverage {
+    pub symbols: Vec<String>,
+    pub min_event_time_us: i64,
+    pub max_event_time_us: i64,
+    pub max_available_at_us: i64,
+    pub rows_scanned: u64,
+    pub bars_sha256: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadReceiptClaim {
     pub principal: String,
     pub workspace_id: Uuid,
@@ -208,6 +273,71 @@ pub struct ReadReceiptClaim {
     pub effective_cutoff_us: Option<i64>,
     pub holdout_unlocked: bool,
     pub policy_version: String,
+    #[serde(default)]
+    pub issued_at_us: i64,
+    #[serde(default)]
+    pub expires_at_us: i64,
+    #[serde(default)]
+    pub holdout_rows_exposed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<MarketSliceCoverage>,
+}
+impl ReadReceiptClaim {
+    pub fn scope_sha256(&self) -> Res<String> {
+        let s = serde_json::json!({
+            "principal": self.principal,
+            "table_fqns": self.table_fqns,
+            "snapshot_ids": self.snapshot_ids,
+            "files_digest": self.files_digest,
+            "projected_columns": self.projected_columns,
+            "normalized_predicate_sha256": self.normalized_predicate_sha256,
+            "coverage": self.coverage,
+        });
+        Ok(sha256_hex(canonical_json_string(&s)?.as_bytes()))
+    }
+    pub fn public_claim_sha256(&self) -> Res<String> {
+        let v = serde_json::json!({
+            "workspace_id": self.workspace_id, "family_id": self.family_id, "scope_sha256": self.scope_sha256()?,
+            "effective_cutoff_us": self.effective_cutoff_us, "holdout_unlocked": self.holdout_unlocked,
+            "holdout_rows_exposed": self.holdout_rows_exposed, "issued_at_us": self.issued_at_us,
+            "expires_at_us": self.expires_at_us, "policy_version": self.policy_version,
+        });
+        Ok(sha256_hex(canonical_json_string(&v)?.as_bytes()))
+    }
+}
+/// Zero-leakage public projection of `ReadReceiptV2` verifiable directly against gateway `VerifyingKey`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicReadReceipt {
+    pub workspace_id: Uuid,
+    pub family_id: String,
+    pub scope_sha256: String,
+    pub effective_cutoff_us: Option<i64>,
+    pub holdout_unlocked: bool,
+    pub holdout_rows_exposed: u64,
+    pub issued_at_us: i64,
+    pub expires_at_us: i64,
+    pub policy_version: String,
+    pub seq: i64,
+    pub ledger_entry_sha256: OStr,
+    pub signature_hex: String,
+}
+impl PublicReadReceipt {
+    pub fn verify_offline(&self, vk: &VerifyingKey) -> Res<()> {
+        verify_ed25519(R_DOM, self, &self.signature_hex, vk)
+    }
+    pub fn public_claim_sha256(&self) -> Res<String> {
+        let mut v = serde_json::to_value(self)?;
+        if let Some(o) = v.as_object_mut() {
+            for k in ["seq", "ledger_entry_sha256", "signature_hex"] {
+                o.remove(k);
+            }
+        }
+        Ok(sha256_hex(canonical_json_string(&v)?.as_bytes()))
+    }
+    pub fn canonical_sha256(&self) -> Res<String> {
+        Ok(sha256_hex(to_canon(self)?.as_bytes()))
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadReceiptV2 {
@@ -218,6 +348,22 @@ pub struct ReadReceiptV2 {
     pub signature_hex: String,
 }
 impl ReadReceiptV2 {
+    pub fn to_public_receipt(&self) -> Res<PublicReadReceipt> {
+        Ok(PublicReadReceipt {
+            workspace_id: self.claim.workspace_id,
+            family_id: self.claim.family_id.clone(),
+            scope_sha256: self.claim.scope_sha256()?,
+            effective_cutoff_us: self.claim.effective_cutoff_us,
+            holdout_unlocked: self.claim.holdout_unlocked,
+            holdout_rows_exposed: self.claim.holdout_rows_exposed,
+            issued_at_us: self.claim.issued_at_us,
+            expires_at_us: self.claim.expires_at_us,
+            policy_version: self.claim.policy_version.clone(),
+            seq: self.seq,
+            ledger_entry_sha256: self.ledger_entry_sha256.clone(),
+            signature_hex: self.signature_hex.clone(),
+        })
+    }
     pub fn sign(claim: ReadReceiptClaim, seq: i64, sha: OStr, key: &SigningKey) -> Res<Self> {
         let mut r = Self {
             claim,
@@ -225,11 +371,12 @@ impl ReadReceiptV2 {
             ledger_entry_sha256: sha,
             signature_hex: String::new(),
         };
-        r.signature_hex = hex::encode(key.sign(&dom_bytes(R_DOM, &r)?).to_bytes());
+        let pub_r = r.to_public_receipt()?;
+        r.signature_hex = hex::encode(key.sign(&dom_bytes(R_DOM, &pub_r)?).to_bytes());
         Ok(r)
     }
     pub fn verify_offline(&self, vk: &VerifyingKey) -> Res<()> {
-        verify_ed25519(R_DOM, self, &self.signature_hex, vk)
+        self.to_public_receipt()?.verify_offline(vk)
     }
     pub fn to_canonical_json(&self) -> Res<String> {
         to_canon(self)

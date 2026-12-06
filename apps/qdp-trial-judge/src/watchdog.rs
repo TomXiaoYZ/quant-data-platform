@@ -1,12 +1,9 @@
 //! Forward causal drift watchdog (`forward_watchdog`): 4-level telescoping conservation
 //! (`L4`, `L1`, `L2`, `L3`) with hard `|L1| == 0` gate and anytime-valid `EValueDriftMonitor`.
 
+use crate::JudgeError as JE;
 use serde::{Deserialize, Serialize};
-
-use crate::JudgeError;
-
 pub const CONSERVATION_EPS: f64 = 1e-8;
-
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TelescopeSnapshot {
     pub r_l0: f64,
@@ -15,7 +12,6 @@ pub struct TelescopeSnapshot {
     pub r_real_fill_theo_carry: f64,
     pub r_live: f64,
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TelescopeAttribution {
     pub l4_data_revision: f64,
@@ -27,56 +23,58 @@ pub struct TelescopeAttribution {
     pub conservation_passed: bool,
     pub l1_gate_passed: bool,
 }
-
-pub fn evaluate_telescope(s: TelescopeSnapshot) -> Result<TelescopeAttribution, JudgeError> {
-    for (v, name) in [
-        (s.r_l0, "r_l0"),
-        (s.r_obs_bt, "r_obs_bt"),
-        (s.r_live_wt_theo, "r_live_wt_theo"),
-        (s.r_real_fill_theo_carry, "r_real_fill_theo_carry"),
-        (s.r_live, "r_live"),
-    ] {
-        if !v.is_finite() {
-            return Err(JudgeError::InvalidInput(format!("non-finite `{name}`")));
-        }
+pub fn evaluate_telescope(s: TelescopeSnapshot) -> Result<TelescopeAttribution, JE> {
+    if ![
+        s.r_l0,
+        s.r_obs_bt,
+        s.r_live_wt_theo,
+        s.r_real_fill_theo_carry,
+        s.r_live,
+    ]
+    .into_iter()
+    .all(f64::is_finite)
+    {
+        return Err(JE::InvalidInput("non-finite telescope snapshot".into()));
     }
-    let l4_data_revision = s.r_obs_bt - s.r_l0;
-    let l1_signal_logic = s.r_live_wt_theo - s.r_obs_bt;
-    let l2_execution_slippage = s.r_real_fill_theo_carry - s.r_live_wt_theo;
-    let l3_funding_and_carry = s.r_live - s.r_real_fill_theo_carry;
-    let total_drift = s.r_live - s.r_l0;
-    let conservation_residual = (total_drift
-        - (l1_signal_logic + l2_execution_slippage + l3_funding_and_carry + l4_data_revision))
-        .abs();
+    let (l4, l1) = (s.r_obs_bt - s.r_l0, s.r_live_wt_theo - s.r_obs_bt);
+    let (l2, l3) = (
+        s.r_real_fill_theo_carry - s.r_live_wt_theo,
+        s.r_live - s.r_real_fill_theo_carry,
+    );
+    let total = s.r_live - s.r_l0;
+    let res = (total - (l1 + l2 + l3 + l4)).abs();
+    if ![l4, l1, l2, l3, total, res].into_iter().all(f64::is_finite) {
+        return Err(JE::InvalidInput(
+            "non-finite telescoping attribution".into(),
+        ));
+    }
     Ok(TelescopeAttribution {
-        l4_data_revision,
-        l1_signal_logic,
-        l2_execution_slippage,
-        l3_funding_and_carry,
-        total_drift,
-        conservation_residual,
-        conservation_passed: conservation_residual <= CONSERVATION_EPS,
-        l1_gate_passed: l1_signal_logic == 0.0,
+        l4_data_revision: l4,
+        l1_signal_logic: l1,
+        l2_execution_slippage: l2,
+        l3_funding_and_carry: l3,
+        total_drift: total,
+        conservation_residual: res,
+        conservation_passed: res <= CONSERVATION_EPS,
+        l1_gate_passed: l1 == 0.0,
     })
 }
-
-pub fn verify_telescope_gates(s: TelescopeSnapshot) -> Result<TelescopeAttribution, JudgeError> {
-    let attr = evaluate_telescope(s)?;
-    if !attr.conservation_passed {
-        return Err(JudgeError::WatchdogViolation(format!(
-            "conservation residual {} > {CONSERVATION_EPS}",
-            attr.conservation_residual
+pub fn verify_telescope_gates(s: TelescopeSnapshot) -> Result<TelescopeAttribution, JE> {
+    let a = evaluate_telescope(s)?;
+    if !a.conservation_passed {
+        return Err(JE::WatchdogViolation(format!(
+            "residual {} > {CONSERVATION_EPS}",
+            a.conservation_residual
         )));
     }
-    if !attr.l1_gate_passed {
-        return Err(JudgeError::WatchdogViolation(format!(
-            "signal logic drift L1 must be 0.0 (got {})",
-            attr.l1_signal_logic
+    if !a.l1_gate_passed {
+        return Err(JE::WatchdogViolation(format!(
+            "L1 must be 0.0 (got {})",
+            a.l1_signal_logic
         )));
     }
-    Ok(attr)
+    Ok(a)
 }
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EValueDriftMonitor {
     lambda: f64,
@@ -85,20 +83,26 @@ pub struct EValueDriftMonitor {
     log_e_value: f64,
     steps: usize,
 }
-
 impl EValueDriftMonitor {
-    pub fn new(lambda: f64, sigma: f64, alpha: f64) -> Result<Self, JudgeError> {
-        if !(lambda.is_finite()
-            && sigma.is_finite()
-            && alpha.is_finite()
+    pub fn new(lambda: f64, sigma: f64, alpha: f64) -> Result<Self, JE> {
+        let ls = lambda * sigma;
+        let ok = [
+            lambda,
+            sigma,
+            alpha,
+            ls,
+            0.5 * ls * ls,
+            -alpha.ln(),
+            1.0 / alpha,
+        ]
+        .into_iter()
+        .all(f64::is_finite)
             && lambda != 0.0
             && sigma > 0.0
             && alpha > 0.0
-            && alpha < 1.0)
-        {
-            return Err(JudgeError::InvalidInput(
-                "invalid EValueDriftMonitor params".into(),
-            ));
+            && alpha < 1.0;
+        if !ok {
+            return Err(JE::InvalidInput("invalid monitor params".into()));
         }
         Ok(Self {
             lambda,
@@ -108,24 +112,29 @@ impl EValueDriftMonitor {
             steps: 0,
         })
     }
-
-    pub fn observe(&mut self, x: f64) -> Result<bool, JudgeError> {
-        if !x.is_finite() {
-            return Err(JudgeError::InvalidInput(
-                "non-finite slippage observation".into(),
-            ));
+    pub fn observe(&mut self, x: f64) -> Result<bool, JE> {
+        let (lin, ls) = (self.lambda * x, self.lambda * self.sigma);
+        let delta = lin - 0.5 * ls * ls;
+        if !(x.is_finite() && lin.is_finite() && delta.is_finite()) {
+            return Err(JE::InvalidInput("non-finite drift observation".into()));
         }
-        self.log_e_value +=
-            self.lambda * x - 0.5 * self.lambda * self.lambda * self.sigma * self.sigma;
+        let next = self.log_e_value + delta;
+        if next.is_nan() {
+            return Err(JE::InvalidInput("monitor log_e_value NaN".into()));
+        }
+        self.log_e_value = next.clamp(-f64::MAX, f64::MAX);
         self.steps += 1;
         Ok(self.is_triggered())
     }
-
     pub fn log_e_value(&self) -> f64 {
         self.log_e_value
     }
     pub fn e_value(&self) -> f64 {
-        self.log_e_value.exp()
+        match self.log_e_value.exp() {
+            e if e.is_finite() => e,
+            _ if self.log_e_value > 0.0 => f64::MAX,
+            _ => 0.0,
+        }
     }
     pub fn alert_threshold(&self) -> f64 {
         1.0 / self.alpha

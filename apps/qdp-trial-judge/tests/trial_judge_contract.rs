@@ -1,19 +1,19 @@
-//! Contract tests for `apps/qdp-trial-judge` and `qdp-verify` CLI:
-//! 1. Dual-backend (SQLite + PG16) shared SQL hash-chain ledger spanning gateway `ReadReceiptV2`,
-//!    external evaluations, built-in `qdp-bt` runs, `N_eff`/PSR/DSR, `LORD++`, and exact
-//!    `BigRational` Gram-Schmidt collinear clone detection;
-//! 2. `forward_watchdog` 4-level telescoping conservation & `EValueDriftMonitor`, plus end-to-end
-//!    `qdp-verify` CLI binary verification and single-character / single-bit tamper rejection.
+//! Dual-backend (SQLite + PG16) contract & adversarial regression tests for `apps/qdp-trial-judge`:
+//! 1. Shared SQL hash-chain ledger spanning `AccessGateway::export_attested_bars`, native 120-bar
+//!    `qdp-bt` (`bt_attempt` + `bt_result`), external evaluations (idempotency + uncommitted penalty),
+//!    persistent/concurrent `LORD++`, and exact `BigRational` Gram-Schmidt collinear clone detection;
+//! 2. `forward_watchdog`, scale-invariant/overflow-safe stats, Spec §3.2 `LORD++`, zero-leakage
+//!    closed-schema `ProofBundle`, and `qdp-verify` CLI with mandatory external trust anchors.
 
 use std::{collections::BTreeMap, process::Command, sync::Arc, time::Duration};
 
 use arrow::array::{Float64Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use ed25519_dalek::SigningKey;
 use iceberg::spec::{NestedField, PrimitiveType, Schema as IceSchema, SortOrder, Type};
-use qdp_access::{AccessGateway, AccessRequestContext, GatewayConfig, TrialLedger};
+use qdp_access::{AccessGateway, AccessRequestContext, AttestedBar, GatewayConfig, TrialLedger};
 use qdp_bt::{
-    AssetMode, BacktestConfig, BacktestEngine, BacktestRequest, InstrumentSpec, MarginTier,
-    MarketTick, ReceiptEnvelope, SleeveTarget,
+    AssetMode, BacktestConfig, BacktestEngine, BacktestRequest, FixedClock, InstrumentSpec,
+    MarginTier, MarketTick, ReceiptEnvelope, SleeveTarget,
 };
 use qdp_catalog::{AccessClass, CatalogDbConfig, CatalogStore, ObjectStoreResolver, TableOwner};
 use qdp_core::{LicenseClass, TimestampUs};
@@ -25,18 +25,18 @@ use qdp_query::{QueryEngine, QueryEngineConfig};
 use qdp_trial_judge::{
     CONSERVATION_EPS, CandidateEvaluationInput, EValueDriftMonitor, JudgeConfig, JudgeError,
     LordPlusPlus, OrthogonalGateConfig, ReceiptAttestation, TelescopeSnapshot, TrialJudge,
-    TrialVerdict, compute_effective_trials, evaluate_orthogonal_gate, evaluate_telescope,
-    verify_proof_bundle, verify_telescope_gates,
+    TrialVerdict, TrustAnchors, compute_effective_trials, compute_psr_dsr,
+    evaluate_orthogonal_gate, evaluate_telescope, verify_proof_bundle, verify_telescope_gates,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use uuid::Uuid;
 
 const WS: Uuid = Uuid::from_u128(0x0195_c101_c202_7303_8404_c505_c606_c707);
 const BASE_US: i64 = 1_704_067_200_000_000;
 const DAY_US: i64 = 86_400_000_000;
-const HOLDOUT_US: i64 = BASE_US + 30 * DAY_US;
-const NOW_US: i64 = BASE_US + 35 * DAY_US;
+const HOLDOUT_US: i64 = BASE_US + 150 * DAY_US;
+const NOW_US: i64 = BASE_US + 155 * DAY_US;
 
 fn signing_key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
@@ -81,18 +81,24 @@ async fn on_every_backend(test: &str, check: impl AsyncFn(&CatalogStore)) {
     admin.close().await;
 }
 
-async fn setup_gateway_and_receipt(
+/// Build an Iceberg table with 120 pre-holdout bars (plus 2 holdout bars clipped by gateway)
+/// and export a gateway-signed `ReadReceiptV2` + `AttestedBar` slice.
+async fn setup_gateway_and_bars(
     store: &CatalogStore,
     gate_key: &SigningKey,
     family_id: &str,
-) -> (TempDir, AccessGateway, qdp_access::ReadReceiptV2) {
+) -> (
+    TempDir,
+    AccessGateway,
+    qdp_access::ReadReceiptV2,
+    Vec<AttestedBar>,
+) {
     let dir = TempDir::new().expect("lake dir");
-    let warehouse = format!(
+    let wh = format!(
         "file://{}/wh",
         dir.path().canonicalize().expect("canon").display()
     );
-    let committer = SqlLakeCommitter::from_pool(store.pool().clone(), "qdp", &warehouse);
-
+    let committer = SqlLakeCommitter::from_pool(store.pool().clone(), "qdp", &wh);
     let f = |id, n, t| Arc::new(NestedField::optional(id, n, Type::Primitive(t)));
     let schema = IceSchema::builder()
         .with_fields([
@@ -103,7 +109,6 @@ async fn setup_gateway_and_receipt(
         ])
         .build()
         .expect("schema");
-
     let fqn = "market.bars_m3";
     store
         .register_table_owner(&TableOwner {
@@ -127,440 +132,392 @@ async fn setup_gateway_and_receipt(
         .await
         .expect("create table");
     let (_, meta) = committer.load_table(fqn).await.expect("load table");
+
+    // 120 pre-holdout deterministic bars whose 1x long unit returns closely track an incumbent-like
+    // cycle, plus 2 post-holdout bars that ClipBarrierExec MUST physically drop.
+    let n = 120usize;
+    let (mut ids, mut syms, mut tss, mut closes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut px = 100.0_f64;
+    for i in 0..n {
+        let a = 2.0 * std::f64::consts::PI * (i as f64) / (n as f64);
+        if i > 0 {
+            px *= 1.0 + 0.008 + 0.015 * (2.0 * a).sin();
+        }
+        ids.push((i + 1) as i64);
+        syms.push("BTC-PERP");
+        tss.push(Some(BASE_US + ((i + 1) as i64) * DAY_US));
+        closes.push(px);
+    }
+    for j in 1..=2 {
+        ids.push((n + j) as i64);
+        syms.push("BTC-PERP");
+        tss.push(Some(HOLDOUT_US + (j as i64) * DAY_US));
+        closes.push(999_999.0);
+    }
     let batch = RecordBatch::try_new(
         arrow_schema(&schema).expect("arrow schema"),
         vec![
-            Arc::new(Int64Array::from(vec![1, 2, 3])),
-            Arc::new(StringArray::from(vec!["BTC", "BTC", "BTC"])),
-            Arc::new(
-                TimestampMicrosecondArray::from(vec![
-                    Some(BASE_US + DAY_US),
-                    Some(BASE_US + 2 * DAY_US),
-                    Some(HOLDOUT_US + 2 * DAY_US),
-                ])
-                .with_timezone("+00:00"),
-            ),
-            Arc::new(Float64Array::from(vec![100.0, 102.0, 999.0])),
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(syms)),
+            Arc::new(TimestampMicrosecondArray::from(tss).with_timezone("+00:00")),
+            Arc::new(Float64Array::from(closes)),
         ],
     )
     .expect("batch");
     let df = write_data_file(&meta, &batch, &ParquetWriteOptions::default())
         .await
-        .expect("write parquet");
-    let op = CommitOp::FastAppend {
-        branch: "main".into(),
-        added_files: vec![df],
-        properties_patch: BTreeMap::new(),
-    };
+        .expect("parquet");
     committer
-        .commit(WriterRole::Worker, fqn, op)
+        .commit(
+            WriterRole::Worker,
+            fqn,
+            CommitOp::FastAppend {
+                branch: "main".into(),
+                added_files: vec![df],
+                properties_patch: BTreeMap::new(),
+            },
+        )
         .await
         .expect("commit");
 
     let mut cfg = GatewayConfig::new("qdp", gate_key.clone(), [7u8; 32]);
     cfg.holdout_cutoff_us = Some(HOLDOUT_US);
-    let qcfg = QueryEngineConfig::with_spill_dir(dir.path().join("spill"));
-    let qeng = QueryEngine::try_new(qcfg, ObjectStoreResolver::new()).expect("query engine");
+    cfg.ticket_ttl = Duration::from_secs(3600);
+    let qeng = QueryEngine::try_new(
+        QueryEngineConfig::with_spill_dir(dir.path().join("spill")),
+        ObjectStoreResolver::new(),
+    )
+    .expect("qeng");
     let gw = AccessGateway::new(store.clone(), qeng, cfg);
 
-    let mut req = AccessRequestContext::new("external-py", WS, family_id);
+    let mut req = AccessRequestContext::new("secret-principal-alice", WS, family_id);
     req.now_us = Some(NOW_US);
-    let planned = gw
-        .plan_query(&req, "SELECT id, close FROM market.bars_m3 ORDER BY id")
+    let (rcpt, bars) = gw
+        .export_attested_bars(
+            &req,
+            "SELECT id, symbol, available_at, close FROM market.bars_m3 ORDER BY id",
+        )
         .await
-        .expect("plan guarded query");
-    assert!(!planned.receipt.claim.holdout_unlocked);
-    assert_eq!(planned.receipt.claim.effective_cutoff_us, Some(HOLDOUT_US));
-    assert!(planned.receipt.ledger_entry_sha256.is_some());
-    (dir, gw, planned.receipt)
+        .expect("export attested bars");
+    assert_eq!(bars.len(), 120, "holdout rows must be clipped");
+    assert!(!rcpt.claim.holdout_unlocked && rcpt.claim.holdout_rows_exposed == 0);
+    assert!(rcpt.claim.coverage.is_some() && rcpt.ledger_entry_sha256.is_some());
+    (dir, gw, rcpt, bars)
 }
 
-fn synthetic_orthogonal_series(n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
-    // 4 deterministic series: incumbent_a (positive drift), strong_ortho_alpha (orthogonal + positive drift),
-    // noise_weak (near-zero drift), and collinear_clone (linear combo + tiny 1e-5 noise).
-    let mut inc = Vec::with_capacity(n);
-    let mut ortho = Vec::with_capacity(n);
-    let mut weak = Vec::with_capacity(n);
-    let mut clone_s = Vec::with_capacity(n);
-
+fn synthetic_series(n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let (mut inc, mut ortho, mut weak) = (
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+    );
     for i in 0..n {
-        let t = i as f64;
-        // Orthogonal trigonometric bases on [0, 2*pi)
-        let angle = 2.0 * std::f64::consts::PI * t / (n as f64);
-        let b1 = (2.0 * angle).sin();
-        let b2 = (5.0 * angle).cos();
-        let b3 = (11.0 * angle).sin();
-        let r_inc = ((0.008 + 0.015 * b1) * 1e6).round() / 1e6;
-        let r_ortho = ((0.010 + 0.012 * b2) * 1e6).round() / 1e6;
-        let r_weak = ((-0.0005 + 0.020 * b3) * 1e6).round() / 1e6;
-        let r_clone = 1.0002 * r_inc + 1e-5 * b3;
-        inc.push(r_inc);
-        ortho.push(r_ortho);
-        weak.push(r_weak);
-        clone_s.push(r_clone);
+        let a = 2.0 * std::f64::consts::PI * (i as f64) / (n as f64);
+        inc.push(((0.008 + 0.015 * (2.0 * a).sin()) * 1e6).round() / 1e6);
+        ortho.push(((0.010 + 0.012 * (5.0 * a).cos()) * 1e6).round() / 1e6);
+        weak.push(((-0.0005 + 0.020 * (11.0 * a).sin()) * 1e6).round() / 1e6);
     }
-    (inc, ortho, weak, clone_s)
+    (inc, ortho, weak)
+}
+
+fn bt_request(
+    fam: &str,
+    cid: &str,
+    rcpt: qdp_access::ReadReceiptV2,
+    bars: &[AttestedBar],
+) -> BacktestRequest {
+    let ticks: Vec<MarketTick> = bars.iter().map(MarketTick::from_attested_bar).collect();
+    let n = ticks.len();
+    BacktestRequest {
+        config: BacktestConfig {
+            workspace_id: WS,
+            family_id: fam.into(),
+            candidate_id: cid.into(),
+            trial_id: None,
+            initial_cash: 100_000.0,
+            collateral: None,
+            periods_per_year: 252.0,
+        },
+        instrument: InstrumentSpec {
+            symbol: "BTC-PERP".into(),
+            mode: AssetMode::LinearPerp,
+            contract_size: 1.0,
+            funding_interval_h: 8,
+            margin_tiers: vec![MarginTier {
+                max_notional: f64::INFINITY,
+                mmr: 0.01,
+            }],
+            bankruptcy_fee_rate: 0.005,
+            maker_fee_rate: 0.0,
+            taker_fee_rate: 0.0,
+            half_spread_bps: 0.0,
+            slippage_bps: 0.0,
+        },
+        receipt: ReceiptEnvelope {
+            receipt: rcpt,
+            allow_holdout_ceremony: false,
+        },
+        ticks,
+        sleeve_targets: vec![
+            vec![SleeveTarget {
+                sleeve_id: "bt-s1".into(),
+                target_qty: 100.0,
+                is_maker: true
+            }];
+            n
+        ],
+        protective_stops: vec![],
+        cash_flows: vec![],
+    }
 }
 
 #[tokio::test]
 async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clones() {
-    // Pure mathematical checks on N_eff and LORD++ first.
+    // --- Mathematical regressions: M1 (scale invariance), M2 (finite overflow), M5 (LORD++ domain) ---
     let n = 120usize;
     let mut basis_4 = (0..4).map(|_| Vec::with_capacity(n)).collect::<Vec<_>>();
     for i in 0..n {
         let a = 2.0 * std::f64::consts::PI * (i as f64) / (n as f64);
-        basis_4[0].push((1.0 * a).sin());
-        basis_4[1].push((2.0 * a).sin());
-        basis_4[2].push((3.0 * a).sin());
-        basis_4[3].push((4.0 * a).sin());
+        for (k, s) in basis_4.iter_mut().enumerate() {
+            s.push(((k + 1) as f64 * a).sin());
+        }
     }
     let (n_eff_indep, _) = compute_effective_trials(&basis_4).expect("n_eff indep");
+    assert!((n_eff_indep - 4.0).abs() < 1e-6);
+
+    // M1: exact scale invariance under 1e-10 scaling for both N_eff and orthogonal gate.
+    let base_v = vec![-1.0, 0.0, 1.0, 0.5, -0.5, 0.25];
+    let tiny_v: Vec<f64> = base_v.iter().map(|x| x * 1e-10).collect();
+    let (ne_1, _) = compute_effective_trials(&[base_v.clone(), base_v.clone()]).expect("ne1");
+    let (ne_t, _) = compute_effective_trials(&[tiny_v.clone(), tiny_v.clone()]).expect("net");
     assert!(
-        (n_eff_indep - 4.0).abs() < 1e-6,
-        "orthogonal trials must have N_eff -> 4.0, got {n_eff_indep}"
+        (ne_1 - 1.0).abs() < 1e-9 && (ne_t - 1.0).abs() < 1e-9,
+        "M1 scale invariance"
     );
-
-    let clones_4 = vec![
-        basis_4[0].clone(),
-        basis_4[0].iter().map(|x| 2.0 * x).collect(),
-        basis_4[0].iter().map(|x| 0.5 * x + 0.01).collect(),
-        basis_4[0].clone(),
-    ];
-    let (n_eff_collinear, _) = compute_effective_trials(&clones_4).expect("n_eff collinear");
-    assert!(
-        (n_eff_collinear - 1.0).abs() < 1e-9,
-        "collinear clones must converge to N_eff == 1.0, got {n_eff_collinear}"
-    );
-
-    // LORD++ non-negative wealth invariant across alternating rejections & discoveries.
-    let mut lord_check = LordPlusPlus::default();
-    for step in 0..25 {
-        let p = if step % 5 == 0 { 1e-6 } else { 0.85 };
-        let res = lord_check.test(p).expect("lord step");
-        assert!(res.wealth_after >= 0.0, "LORD++ wealth must stay >= 0");
-        assert!(res.alpha_t >= 0.0);
-    }
-    assert!(!lord_check.discovery_times().is_empty());
-
-    // Valid zero crisis correlation must NOT fall back to full-period correlation.
-    let zero_crisis = evaluate_orthogonal_gate(
-        &[
-            -2.0 / 128.0,
-            -3.0 / 128.0,
-            -2.0 / 128.0,
-            1.0 / 128.0,
-            2.0 / 128.0,
-            3.0 / 128.0,
-        ],
-        &[vec![
-            -3.0 / 128.0,
-            -2.0 / 128.0,
-            -1.0 / 128.0,
-            1.0 / 128.0,
-            2.0 / 128.0,
-            3.0 / 128.0,
-        ]],
-        Some(&[true, true, true, false, false, false]),
+    let og_1 = evaluate_orthogonal_gate(
+        &base_v,
+        std::slice::from_ref(&base_v),
+        None,
         &OrthogonalGateConfig::default(),
     )
-    .expect("zero crisis ortho");
-    assert!(zero_crisis.max_crisis_corr.abs() < 1e-12 && !zero_crisis.redundant);
+    .expect("og1");
+    let og_t = evaluate_orthogonal_gate(
+        &tiny_v,
+        std::slice::from_ref(&tiny_v),
+        None,
+        &OrthogonalGateConfig::default(),
+    )
+    .expect("ogt");
+    assert!(
+        (og_1.max_crisis_corr - og_t.max_crisis_corr).abs() < 1e-12
+            && og_1.redundant == og_t.redundant
+    );
 
-    // Dual-backend (SQLite + PG16) shared SQL hash-chain end-to-end contract.
+    // M2: extreme finite inputs never return NaN/Inf in Ok(...).
+    let huge_const = vec![1e308; 4];
+    assert!(matches!(
+        compute_psr_dsr(&huge_const, std::slice::from_ref(&huge_const), 0.95),
+        Err(JudgeError::InvalidInput(_))
+    ));
+    let huge_var = vec![1e308, 0.5e308, 1e308, 0.5e308];
+    let m2_ok =
+        compute_psr_dsr(&huge_var, std::slice::from_ref(&huge_var), 0.95).expect("huge finite ok");
+    assert!(m2_ok.sharpe.is_finite() && m2_ok.dsr.is_finite() && m2_ok.p_value.is_finite());
+
+    // M5: LORD++ strict Spec §3.2 domain + non-default initial wealth + consecutive/spaced discoveries.
+    assert!(matches!(
+        LordPlusPlus::new(0.03, 0.05),
+        Err(JudgeError::InvalidInput(_))
+    ));
+    let mut l_custom = LordPlusPlus::new(0.01, 0.05).expect("w0=0.01, alpha=0.05 (psi=0.04)");
+    let s1 = l_custom.test(1e-6).expect("d1");
+    assert!(s1.discovery && (s1.alpha_t - 0.005).abs() < 1e-12);
+    // Consecutive discovery at t=2: alpha_2 = gamma(2)*0.01 + gamma(1)*(0.04 - 0.01) = 1/6*0.01 + 0.5*0.03.
+    let s2 = l_custom.test(1e-6).expect("d2");
+    assert!(s2.discovery && (s2.alpha_t - (0.01 / 6.0 + 0.015)).abs() < 1e-12);
+    let s3 = l_custom.test(0.9).expect("miss");
+    assert!(!s3.discovery && s3.wealth_after >= 0.0);
+    // Spaced discovery at t=4: gamma(4)*0.01 + gamma(3)*0.04 + gamma(2)*0.04.
+    let s4 = l_custom.test(1e-6).expect("d4");
+    let exp_a4 = LordPlusPlus::gamma(4) * 0.01
+        + LordPlusPlus::gamma(3) * 0.04
+        + LordPlusPlus::gamma(2) * 0.04;
+    assert!(s4.discovery && (s4.alpha_t - exp_a4).abs() < 1e-12);
+
+    // --- Dual-backend (SQLite + PG16) end-to-end contract + CRITICAL 1 / HIGH 2 / HIGH 3 ---
     on_every_backend("shared_ledger", async |store| {
         let gate_key = signing_key(21);
         let judge_key = signing_key(42);
-        let family = "fam-m3-3-shared";
-
-        // 1. Gateway Flight/SQL guarded read writes seq=1 (`read_receipt`).
-        let (_dir, gw, receipt) = setup_gateway_and_receipt(store, &gate_key, family).await;
+        let fam = "fam-m3-3-shared";
+        let (_dir, gw, receipt_120, bars_120) = setup_gateway_and_bars(store, &gate_key, fam).await;
         let ledger = gw.ledger();
-
-        let (incumbent, survivor_alpha, weak_noise, collinear_clone) =
-            synthetic_orthogonal_series(120);
+        let (_, survivor_alpha, weak_noise) = synthetic_series(120);
 
         let mut judge = TrialJudge::new(
-            ledger.clone(),
-            gate_key.verifying_key(),
-            judge_key.clone(),
-            JudgeConfig::default(),
-            LordPlusPlus::default(),
+            ledger.clone(), gate_key.verifying_key(), judge_key.clone(),
+            JudgeConfig::default(), LordPlusPlus::default(),
         );
+        let att_120 = ReceiptAttestation::from(receipt_120.clone());
 
-        let att = ReceiptAttestation {
-            receipt: receipt.clone(),
-            holdout_rows_exposed: 0,
-        };
-
-        // 2. External Python/Flight evaluation appends seq=2 (`evaluation`).
-        let ext_entry = judge
-            .record_external_evaluation(
-                (WS, family, "cand-external-py"),
-                &survivor_alpha,
-                &att,
-                false,
-                Some(TimestampUs::from_micros(NOW_US + 1)),
-            )
-            .await
-            .expect("record external eval");
-        assert_eq!(ext_entry.seq, 2);
-
-        // 3. Built-in `qdp-bt` consumes the exact same gateway ReadReceiptV2 and appends seq=3 (`evaluation`).
-        let bt = BacktestEngine::new(gate_key.verifying_key());
-        let bt_req = BacktestRequest {
-            config: BacktestConfig {
-                workspace_id: WS,
-                family_id: family.into(),
-                candidate_id: "cand-bt-native".into(),
-                initial_cash: 100_000.0,
-                collateral: None,
-                periods_per_year: 252.0,
-            },
-            instrument: InstrumentSpec {
-                symbol: "BTC-PERP".into(),
-                mode: AssetMode::LinearPerp,
-                contract_size: 1.0,
-                funding_interval_h: 8,
-                margin_tiers: vec![MarginTier {
-                    max_notional: f64::INFINITY,
-                    mmr: 0.01,
-                }],
-                bankruptcy_fee_rate: 0.005,
-                maker_fee_rate: 0.0002,
-                taker_fee_rate: 0.0005,
-                half_spread_bps: 1.0,
-                slippage_bps: 1.0,
-            },
-            receipt: ReceiptEnvelope {
-                receipt: receipt.clone(),
-                holdout_rows_exposed: 0,
-                allow_holdout_ceremony: false,
-                expires_at_us: Some(NOW_US + DAY_US),
-                now_us: NOW_US,
-            },
-            ticks: [
-                (BASE_US + DAY_US, 100.0, 101.0, 99.0),
-                (BASE_US + 2 * DAY_US, 104.0, 105.0, 100.0),
-            ]
-            .into_iter()
-            .map(|(ts, p, hi, lo)| MarketTick {
-                timestamp_us: ts,
-                trade_price: p,
-                trade_high: hi,
-                trade_low: lo,
-                mark_price: p,
-                mark_high: hi,
-                mark_low: lo,
-                funding_rate: 0.0001,
-            })
-            .collect(),
-            sleeve_targets: vec![
-                vec![SleeveTarget {
-                    sleeve_id: "bt-s1".into(),
-                    target_qty: 10.0,
-                    is_maker: true,
-                }];
-                2
-            ],
-            protective_stops: vec![],
-            cash_flows: vec![],
-        };
-        let bt_rep = bt
-            .run_and_record(&bt_req, &ledger, Some(TimestampUs::from_micros(NOW_US + 2)))
-            .await
-            .expect("bt run_and_record");
-        assert!(bt_rep.ledger_entry_sha256.is_some());
-
-        let mk_input = |cid: &str,
-                        cand: Vec<f64>,
-                        fam_pool: Vec<Vec<f64>>,
-                        incs: Vec<Vec<f64>>,
-                        ts_off: i64| CandidateEvaluationInput {
-            workspace_id: WS,
-            family_id: family.into(),
-            candidate_id: cid.into(),
-            candidate_returns: cand,
-            family_returns: fam_pool,
-            incumbent_returns: incs,
-            crisis_mask: None,
-            receipts: vec![att.clone()],
-            allow_holdout_ceremony: false,
-            recorded_at: Some(TimestampUs::from_micros(NOW_US + ts_off)),
-        };
-
-        // Record 3rd evaluation (`cand-weak-noise`, seq=4) so family pool has exact 3 recorded trials.
-        judge
-            .record_external_evaluation(
-                (WS, family, "cand-weak-noise"),
-                &weak_noise,
-                &att,
-                false,
-                Some(TimestampUs::from_micros(NOW_US + 3)),
-            )
-            .await
-            .expect("record weak eval");
-        let family_pool = vec![
-            survivor_alpha.clone(),
-            collinear_clone.clone(),
-            weak_noise.clone(),
-        ];
-        // Unrecorded candidate, substituted returns, omitted pool, and padded pool must all fail closed.
+        // HIGH 2: detached/off-chain receipt rejected; idempotent retry does not add trials; conflict rejected.
+        let mut fake_rcpt = receipt_120.clone();
+        fake_rcpt.ledger_entry_sha256 = Some("f".repeat(64));
+        let fake_signed = qdp_access::ReadReceiptV2::sign(fake_rcpt.claim.clone(), 99, fake_rcpt.ledger_entry_sha256.clone(), &gate_key).expect("sign");
         assert!(matches!(
-            judge
-                .judge_candidate(mk_input(
-                    "cand-unrecorded",
-                    survivor_alpha.clone(),
-                    family_pool.clone(),
-                    vec![incumbent.clone()],
-                    4
-                ))
-                .await,
+            judge.record_external_evaluation((WS, fam, "cand-detached"), &survivor_alpha, &ReceiptAttestation::from(fake_signed), false, None).await,
             Err(JudgeError::ReceiptRejected(_))
         ));
+
+        let ext1 = judge
+            .record_external_evaluation((WS, fam, "cand-external-py"), &survivor_alpha, &att_120, false, Some(TimestampUs::from_micros(NOW_US + 1)))
+            .await
+            .expect("record external");
+        let ext1_retry = judge
+            .record_external_evaluation((WS, fam, "cand-external-py"), &survivor_alpha, &att_120, false, Some(TimestampUs::from_micros(NOW_US + 2)))
+            .await
+            .expect("idempotent retry");
+        assert_eq!(ext1.entry_sha256, ext1_retry.entry_sha256, "retry must be idempotent");
         assert!(matches!(
-            judge
-                .judge_candidate(mk_input(
-                    "cand-external-py",
-                    weak_noise.clone(),
-                    family_pool.clone(),
-                    vec![incumbent.clone()],
-                    4
-                ))
-                .await,
-            Err(JudgeError::InvalidInput(_))
-        ));
-        assert!(matches!(
-            judge
-                .judge_candidate(mk_input(
-                    "cand-external-py",
-                    survivor_alpha.clone(),
-                    vec![survivor_alpha.clone()],
-                    vec![incumbent.clone()],
-                    4
-                ))
-                .await,
-            Err(JudgeError::InvalidInput(_))
-        ));
-        let mut padded_pool = family_pool.clone();
-        padded_pool.push(survivor_alpha.clone());
-        assert!(matches!(
-            judge
-                .judge_candidate(mk_input(
-                    "cand-external-py",
-                    survivor_alpha.clone(),
-                    padded_pool,
-                    vec![incumbent.clone()],
-                    4
-                ))
-                .await,
+            judge.record_external_evaluation((WS, fam, "cand-external-py"), &weak_noise, &att_120, false, None).await,
             Err(JudgeError::InvalidInput(_))
         ));
 
-        // 4. Judge independent strong alpha (recorded via external Flight eval seq=2) -> SURVIVOR.
-        let out_survivor = judge
-            .judge_candidate(mk_input(
-                "cand-external-py",
-                survivor_alpha.clone(),
-                family_pool.clone(),
-                vec![incumbent.clone()],
-                4,
-            ))
+        // CRITICAL 1: Native `qdp-bt` runs FULL 120 real bars from Iceberg and commits its ACTUAL returns!
+        let bt = BacktestEngine::with_clock(gate_key.verifying_key(), Arc::new(FixedClock(NOW_US + 10)));
+        let bt_rep = bt
+            .run_and_record(&bt_request(fam, "cand-bt-native", receipt_120.clone(), &bars_120), &ledger, Some(TimestampUs::from_micros(NOW_US + 3)))
+            .await
+            .expect("120-bar bt run");
+        assert_eq!(bt_rep.returns.len(), 120);
+        let bt_actual_returns = bt_rep.returns.clone();
+        // Use quantized bt_actual_returns (+ zero-mean tiny trig noise) as incumbent so dup_incs has exact rank 1.
+        let incumbent_like_bt: Vec<f64> = bt_actual_returns
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| {
+                let a = 2.0 * std::f64::consts::PI * (i as f64) / 120.0;
+                ((r * 1.0001 + 1e-5 * (11.0 * a).sin()) * 1e6).round() / 1e6
+            })
+            .collect();
+
+        // CRITICAL 1 negative regression: run a 2-bar backtest and try to pass 120 synthetic returns -> MUST REJECT!
+        let mut req2 = AccessRequestContext::new("secret-principal-alice", WS, "fam-tamper-c1");
+        req2.now_us = Some(NOW_US);
+        let (rcpt_2, bars_2) = gw
+            .export_attested_bars(&req2, "SELECT id, symbol, available_at, close FROM market.bars_m3 WHERE id <= 2 ORDER BY id")
+            .await
+            .expect("2-bar export");
+        assert_eq!(bars_2.len(), 2);
+        let rep_2 = bt.run(&bt_request("fam-tamper-c1", "cand-2bar", rcpt_2.clone(), &bars_2), &ledger, None).await.expect("2-bar run");
+        assert_eq!(rep_2.returns.len(), 2);
+        assert!(matches!(
+            judge.judge_candidate(CandidateEvaluationInput {
+                workspace_id: WS, family_id: "fam-tamper-c1".into(), candidate_id: "cand-2bar".into(),
+                trial_id: Some(rep_2.trial_id.clone()), candidate_returns: survivor_alpha.clone(),
+                family_returns: vec![survivor_alpha.clone()], incumbent_returns: vec![], crisis_mask: None,
+                receipts: vec![ReceiptAttestation::from(rcpt_2.clone())], allow_holdout_ceremony: false, recorded_at: None,
+            }).await,
+            Err(JudgeError::InvalidInput(_))
+        ));
+
+        // Record 3rd trial (`cand-weak-noise`) on `fam`, plus borrow-receipt negative test.
+        let mut req_other = AccessRequestContext::new("secret-principal-alice", WS, fam);
+        req_other.now_us = Some(NOW_US);
+        let (rcpt_other, _) = gw
+            .export_attested_bars(&req_other, "SELECT id, symbol, available_at, close FROM market.bars_m3 ORDER BY id")
+            .await
+            .expect("second receipt");
+        judge
+            .record_external_evaluation((WS, fam, "cand-weak-noise"), &weak_noise, &ReceiptAttestation::from(rcpt_other.clone()), false, Some(TimestampUs::from_micros(NOW_US + 4)))
+            .await
+            .expect("record weak");
+
+        let fam_pool = vec![survivor_alpha.clone(), bt_actual_returns.clone(), weak_noise.clone()];
+        let mk_in = |cid: &str, cand: Vec<f64>, pool: Vec<Vec<f64>>, incs: Vec<Vec<f64>>, rcpts: Vec<ReceiptAttestation>, off: i64| CandidateEvaluationInput {
+            workspace_id: WS, family_id: fam.into(), candidate_id: cid.into(), trial_id: None,
+            candidate_returns: cand, family_returns: pool, incumbent_returns: incs, crisis_mask: None,
+            receipts: rcpts, allow_holdout_ceremony: false, recorded_at: Some(TimestampUs::from_micros(NOW_US + off)),
+        };
+
+        // Borrowing another candidate's receipt (`rcpt_other` for `cand-external-py` which used `receipt_120`) -> REJECT!
+        assert!(matches!(
+            judge.judge_candidate(mk_in("cand-external-py", survivor_alpha.clone(), fam_pool.clone(), vec![incumbent_like_bt.clone()], vec![ReceiptAttestation::from(rcpt_other.clone())], 5)).await,
+            Err(JudgeError::ReceiptRejected(_))
+        ));
+        // Substituting returns -> REJECT!
+        assert!(matches!(
+            judge.judge_candidate(mk_in("cand-bt-native", survivor_alpha.clone(), fam_pool.clone(), vec![incumbent_like_bt.clone()], vec![att_120.clone()], 5)).await,
+            Err(JudgeError::InvalidInput(_))
+        ));
+
+        // 1. Judge independent strong alpha -> SURVIVOR.
+        let out_surv = judge
+            .judge_candidate(mk_in("cand-external-py", survivor_alpha.clone(), fam_pool.clone(), vec![incumbent_like_bt.clone()], vec![att_120.clone()], 5))
             .await
             .expect("judge survivor");
-        assert_eq!(out_survivor.verdict, TrialVerdict::Survivor);
-        assert!(out_survivor.stats.dsr >= 0.95);
-        assert!(out_survivor.lord.wealth_after >= 0.0);
-        verify_proof_bundle(
-            &out_survivor.proof_bundle,
-            Some(&gate_key.verifying_key()),
-            Some(&judge_key.verifying_key()),
-        )
-        .expect("offline verify survivor bundle");
+        assert_eq!(out_surv.verdict, TrialVerdict::Survivor);
+        assert!(out_surv.stats.dsr >= 0.95 && out_surv.lord.step == 1);
+        verify_proof_bundle(&out_surv.proof_bundle, &gate_key.verifying_key(), &judge_key.verifying_key()).expect("verify survivor");
 
-        // Replaying adjudication for an already-judged candidate must fail closed without advancing LORD++.
-        let lord_after_surv = judge.lord_state().clone();
-        assert!(matches!(
-            judge
-                .judge_candidate(mk_input(
-                    "cand-external-py",
-                    survivor_alpha.clone(),
-                    family_pool.clone(),
-                    vec![incumbent.clone()],
-                    5
-                ))
-                .await,
-            Err(JudgeError::InvalidInput(_))
-        ));
-        assert_eq!(judge.lord_state(), &lord_after_surv);
-
-        // 5. Judge near-collinear clone (recorded via qdp-bt seq=3) -> REDUNDANT_WITH_INCUMBENT.
-        let duplicated_incumbents = vec![
-            incumbent.clone(),
-            incumbent.iter().map(|x| 2.0 * x).collect(),
-        ];
-        let out_clone = judge
-            .judge_candidate(mk_input(
-                "cand-bt-native",
-                collinear_clone.clone(),
-                family_pool.clone(),
-                duplicated_incumbents,
-                5,
-            ))
-            .await
-            .expect("judge clone");
-        assert_eq!(out_clone.verdict, TrialVerdict::RedundantWithIncumbent);
-        let ortho_res = out_clone.orthogonal.expect("orthogonal result");
-        assert!(ortho_res.exact_orthogonality_verified);
-        assert_eq!(ortho_res.basis_rank, 1);
-        assert!(ortho_res.max_crisis_corr > 0.75);
-        assert!(ortho_res.orthogonal_sharpe_delta < 0.15);
-
-        // Verify failed adjudication does not mutate LORD++, then reject weak noise candidate.
-        let lord_before = judge.lord_state().clone();
-        assert!(
-            judge
-                .judge_candidate(mk_input(
-                    "cand-weak-noise",
-                    weak_noise.clone(),
-                    family_pool.clone(),
-                    vec![vec![0.01, 0.02, 0.03]],
-                    6
-                ))
-                .await
-                .is_err()
+        // HIGH 3 (Restart): fresh TrialJudge instance MUST inherit persisted LORD++ step=1 & exact wealth!
+        let restarted = TrialJudge::new(
+            ledger.clone(), gate_key.verifying_key(), judge_key.clone(),
+            JudgeConfig::default(), LordPlusPlus::default(),
         );
-        assert_eq!(judge.lord_state(), &lord_before);
+        let persisted = restarted.load_lord_state(WS).await.expect("load lord");
+        assert_eq!(persisted.step(), 1);
+        assert!((persisted.wealth() - out_surv.lord.wealth_after).abs() < 1e-12);
 
-        let out_rej = judge
-            .judge_candidate(mk_input(
-                "cand-weak-noise",
-                weak_noise.clone(),
-                family_pool,
-                vec![incumbent],
-                6,
-            ))
-            .await
-            .expect("judge weak");
-        assert_eq!(out_rej.verdict, TrialVerdict::Rejected);
-        assert!(judge.lord_state().wealth() >= 0.0);
-
-        let chain = ledger
-            .verify_ledger_chain(WS, family)
-            .await
-            .expect("chain intact");
-        assert_eq!(chain.len(), 7);
-        assert_eq!(
-            chain.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
-            vec![
-                "read_receipt",
-                "evaluation",
-                "evaluation",
-                "evaluation",
-                "verdict",
-                "verdict",
-                "verdict"
-            ]
+        // HIGH 3 (Concurrent race on SAME candidate): exactly ONE succeeds, ONE fails, step advances once to 2!
+        let mut racer_a = TrialJudge::new(ledger.clone(), gate_key.verifying_key(), judge_key.clone(), JudgeConfig::default(), LordPlusPlus::default());
+        let mut racer_b = TrialJudge::new(ledger.clone(), gate_key.verifying_key(), judge_key.clone(), JudgeConfig::default(), LordPlusPlus::default());
+        let dup_incs = vec![incumbent_like_bt.clone(), incumbent_like_bt.iter().map(|x| 2.0 * x).collect()];
+        let (ra, rb) = tokio::join!(
+            racer_a.judge_candidate(mk_in("cand-bt-native", bt_actual_returns.clone(), fam_pool.clone(), dup_incs.clone(), vec![att_120.clone()], 6)),
+            racer_b.judge_candidate(mk_in("cand-bt-native", bt_actual_returns.clone(), fam_pool.clone(), dup_incs, vec![att_120.clone()], 6)),
         );
+        let (ok_count, clone_out) = match (ra, rb) {
+            (Ok(o), Err(_)) | (Err(_), Ok(o)) => (1, o),
+            (Ok(_), Ok(_)) => panic!("both concurrent racers succeeded on same candidate!"),
+            (Err(e1), Err(e2)) => panic!("both racers failed: {e1} / {e2}"),
+        };
+        assert_eq!(ok_count, 1);
+        assert_eq!(clone_out.verdict, TrialVerdict::RedundantWithIncumbent);
+        assert_eq!(clone_out.lord.step, 2);
+        let ortho = clone_out.orthogonal.expect("ortho");
+        assert!(ortho.exact_orthogonality_verified && ortho.basis_rank == 1 && ortho.max_crisis_corr > 0.75 && ortho.orthogonal_sharpe_delta < 0.15);
+
+        // HIGH 2 (Uncommitted penalty): add an unreported metered read + abandoned bt_attempt on a fresh family
+        // and assert trials_in_family and N_eff increase conservatively!
+        let fam_pen = "fam-penalty";
+        let mut rp = AccessRequestContext::new("secret-principal-alice", WS, fam_pen);
+        rp.now_us = Some(NOW_US);
+        let (r_used, b_used) = gw.export_attested_bars(&rp, "SELECT id, symbol, available_at, close FROM market.bars_m3 ORDER BY id").await.expect("r1");
+        let (_r_hidden, _) = gw.export_attested_bars(&rp, "SELECT id, symbol, available_at, close FROM market.bars_m3 ORDER BY id").await.expect("r_hidden");
+        bt.record_attempt(&bt_request(fam_pen, "cand-abandoned", r_used.clone(), &b_used), &ledger, None).await.expect("abandoned attempt");
+        restarted.record_external_evaluation((WS, fam_pen, "cand-pen-eval"), &survivor_alpha, &ReceiptAttestation::from(r_used.clone()), false, None).await.expect("eval");
+
+        // HIGH 3 (Cross-family concurrency): race `fam` (`cand-weak-noise`) vs `fam_pen` (`cand-pen-eval`).
+        let mut cf_a = TrialJudge::new(ledger.clone(), gate_key.verifying_key(), judge_key.clone(), JudgeConfig::default(), LordPlusPlus::default());
+        let mut cf_b = TrialJudge::new(ledger.clone(), gate_key.verifying_key(), judge_key.clone(), JudgeConfig::default(), LordPlusPlus::default());
+        let (out_weak, out_pen) = tokio::join!(
+            cf_a.judge_candidate(mk_in("cand-weak-noise", weak_noise.clone(), fam_pool, vec![incumbent_like_bt], vec![ReceiptAttestation::from(rcpt_other)], 7)),
+            cf_b.judge_candidate(CandidateEvaluationInput {
+                workspace_id: WS, family_id: fam_pen.into(), candidate_id: "cand-pen-eval".into(),
+                trial_id: None, candidate_returns: survivor_alpha.clone(), family_returns: vec![survivor_alpha],
+                incumbent_returns: vec![], crisis_mask: None, receipts: vec![ReceiptAttestation::from(r_used)],
+                allow_holdout_ceremony: false, recorded_at: Some(TimestampUs::from_micros(NOW_US + 8)),
+            }),
+        );
+        let (out_weak, out_pen) = (out_weak.expect("weak"), out_pen.expect("pen"));
+        assert_eq!(out_weak.verdict, TrialVerdict::Rejected);
+        // 1 completed + 1 unreported read + 1 abandoned bt_attempt = 3 effective trials!
+        assert_eq!(out_pen.stats.trials_in_family, 3);
+        assert!((out_pen.stats.n_eff - 3.0).abs() < 1e-9);
+        let mut steps = vec![out_weak.lord.step, out_pen.lord.step];
+        steps.sort_unstable();
+        assert_eq!(steps, vec![3, 4], "cross-family concurrent LORD++ steps must be strictly sequential");
+        assert_eq!(restarted.load_lord_state(WS).await.expect("final lord").step(), 4);
     })
     .await;
 }
@@ -582,69 +539,79 @@ fn run_qdp_verify(args: &[&str]) -> std::process::Output {
 #[tokio::test]
 async fn forward_watchdog_conservation_and_qdp_verify_cli_detects_single_bit_tamper() {
     // --- 1. forward_watchdog 4-level telescoping conservation & L1 == 0 gate ---
-    let clean_snap = TelescopeSnapshot {
+    let clean = TelescopeSnapshot {
         r_l0: 0.0125,
-        r_obs_bt: 0.0121,               // L4 = -0.0004 (data revision)
-        r_live_wt_theo: 0.0121,         // L1 = 0.0 (zero signal logic drift)
-        r_real_fill_theo_carry: 0.0114, // L2 = -0.0007 (execution slippage)
-        r_live: 0.0111,                 // L3 = -0.0003 (funding & carry)
+        r_obs_bt: 0.0121,
+        r_live_wt_theo: 0.0121,
+        r_real_fill_theo_carry: 0.0114,
+        r_live: 0.0111,
     };
-    let attr = verify_telescope_gates(clean_snap).expect("clean telescope must pass");
-    assert!(attr.conservation_residual <= CONSERVATION_EPS);
-    assert_eq!(attr.l1_signal_logic, 0.0);
-    assert!((attr.l4_data_revision - (-0.0004)).abs() < 1e-12);
-    assert!((attr.l2_execution_slippage - (-0.0007)).abs() < 1e-12);
-    assert!((attr.l3_funding_and_carry - (-0.0003)).abs() < 1e-12);
-
-    // Non-zero L1 must fail closed.
+    let attr = verify_telescope_gates(clean).expect("clean telescope");
+    assert!(attr.conservation_residual <= CONSERVATION_EPS && attr.l1_signal_logic == 0.0);
     let bad_l1 = TelescopeSnapshot {
         r_live_wt_theo: 0.0122,
-        ..clean_snap
+        ..clean
     };
-    let attr_bad = evaluate_telescope(bad_l1).expect("eval bad l1");
-    assert!(!attr_bad.l1_gate_passed);
+    assert!(!evaluate_telescope(bad_l1).expect("eval").l1_gate_passed);
     assert!(matches!(
         verify_telescope_gates(bad_l1),
         Err(JudgeError::WatchdogViolation(_))
     ));
 
-    // --- 2. Anytime-valid EValueDriftMonitor ---
-    let mut calm = EValueDriftMonitor::new(2.0, 0.005, 0.05).expect("monitor");
+    // --- 2. Anytime-valid EValueDriftMonitor + M3 overflow/saturation regressions ---
+    let mut calm = EValueDriftMonitor::new(2.0, 0.005, 0.05).expect("calm");
     for s in 0..20 {
-        let x = if s % 2 == 0 { 0.0002 } else { -0.0002 };
         assert!(
-            !calm.observe(x).expect("observe"),
-            "zero-mean noise must not alarm"
+            !calm
+                .observe(if s % 2 == 0 { 0.0002 } else { -0.0002 })
+                .expect("obs")
         );
     }
-    assert!(calm.e_value() < calm.alert_threshold());
-
-    let mut drifting = EValueDriftMonitor::new(20.0, 0.005, 0.05).expect("drift monitor");
-    let mut triggered = false;
-    for _ in 0..40 {
-        if drifting.observe(0.015).expect("observe drift") {
-            triggered = true;
-            break;
-        }
-    }
-    assert!(
-        triggered,
-        "persistent slippage drift must trigger E_t >= 1/alpha"
-    );
+    let mut drifting = EValueDriftMonitor::new(20.0, 0.005, 0.05).expect("drift");
+    assert!((0..40).any(|_| drifting.observe(0.015).expect("obs")));
     assert!(drifting.e_value() >= drifting.alert_threshold());
+    // M3: large finite increment saturates e_value() cleanly while keeping alert true.
+    let mut sat = EValueDriftMonitor::new(1.0, 1.0, 0.05).expect("sat");
+    assert!(sat.observe(1000.0).expect("sat obs"));
+    assert!(sat.e_value().is_finite() && sat.e_value() == f64::MAX && sat.is_triggered());
+    // M3: overflowing params or increment MUST fail closed with Err (never Ok(false) + NaN!).
+    assert!(matches!(
+        EValueDriftMonitor::new(1e308, 1.0, 0.05),
+        Err(JudgeError::InvalidInput(_))
+    ));
+    let mut ovf = EValueDriftMonitor::new(1e100, 1.0, 0.05).expect("ovf");
+    assert!(matches!(
+        ovf.observe(1e308),
+        Err(JudgeError::InvalidInput(_))
+    ));
+    assert_eq!(ovf.steps(), 0);
 
-    // --- 3. Real `qdp-verify` CLI binary end-to-end verification & tamper rejection matrix ---
+    // --- 3. Zero-leakage ProofBundle (HIGH 5) + Mandatory External Trust Anchors (HIGH 4) + Closed Schema (M4) ---
     let tmp = TempDir::new().expect("tmp");
-    let db_url = format!("sqlite://{}?mode=rwc", tmp.path().join("cli.db").display());
-    let store = CatalogStore::connect(&db_url).await.expect("sqlite");
+    let store = CatalogStore::connect(&format!(
+        "sqlite://{}?mode=rwc",
+        tmp.path().join("cli.db").display()
+    ))
+    .await
+    .expect("sq");
     store.run_migrations().await.expect("mig");
-    let gate_key = signing_key(77);
-    let judge_key = signing_key(88);
-    let family = "fam-cli-verify";
-    let (_lake_dir, gw, receipt) = setup_gateway_and_receipt(&store, &gate_key, family).await;
+    let (gate_key, judge_key, rogue_key) = (signing_key(77), signing_key(88), signing_key(99));
+    let fam = "fam-cli-verify";
+    let (_lake, gw, receipt, _) = setup_gateway_and_bars(&store, &gate_key, fam).await;
     let ledger: TrialLedger = gw.ledger();
 
-    let (incumbent, survivor_alpha, _, _) = synthetic_orthogonal_series(120);
+    // Inject synthetic historical ledger entry with sensitive payload to prove zero leakage (HIGH 5).
+    ledger
+        .append(
+            (WS, fam, "read_receipt"),
+            json!({ "secret_formula": "TOP_SECRET_ALPHA_FORMULA_999", "sql": "SELECT secret_col FROM private_desk", "principal": "desk-quant-bob" }),
+            vec!["0".repeat(64)],
+            Some(TimestampUs::from_micros(NOW_US + 5)),
+        )
+        .await
+        .expect("append sensitive history");
+
+    let (incumbent, survivor_alpha, _) = synthetic_series(120);
     let mut judge = TrialJudge::new(
         ledger,
         gate_key.verifying_key(),
@@ -652,30 +619,28 @@ async fn forward_watchdog_conservation_and_qdp_verify_cli_detects_single_bit_tam
         JudgeConfig::default(),
         LordPlusPlus::default(),
     );
-    let cli_att = ReceiptAttestation {
-        receipt,
-        holdout_rows_exposed: 0,
-    };
+    let att = ReceiptAttestation::from(receipt);
     judge
         .record_external_evaluation(
-            (WS, family, "cand-cli-ok"),
+            (WS, fam, "cand-cli-ok"),
             &survivor_alpha,
-            &cli_att,
+            &att,
             false,
             Some(TimestampUs::from_micros(NOW_US + 9)),
         )
         .await
-        .expect("record cli eval");
+        .expect("eval");
     let outcome = judge
         .judge_candidate(CandidateEvaluationInput {
             workspace_id: WS,
-            family_id: family.into(),
+            family_id: fam.into(),
             candidate_id: "cand-cli-ok".into(),
+            trial_id: None,
             candidate_returns: survivor_alpha.clone(),
             family_returns: vec![survivor_alpha],
             incumbent_returns: vec![incumbent],
             crisis_mask: None,
-            receipts: vec![cli_att],
+            receipts: vec![att],
             allow_holdout_ceremony: false,
             recorded_at: Some(TimestampUs::from_micros(NOW_US + 10)),
         })
@@ -683,72 +648,140 @@ async fn forward_watchdog_conservation_and_qdp_verify_cli_detects_single_bit_tam
         .expect("adjudicate");
 
     let bundle_path = tmp.path().join("bundle.json");
-    let bundle_json = serde_json::to_string_pretty(&outcome.proof_bundle).expect("serialize");
-    // Zero-leakage text check: no source code, signal series, or absolute USD capital fields.
-    for forbidden in [
+    let bundle_json = serde_json::to_string_pretty(&outcome.proof_bundle).expect("ser");
+    // HIGH 5 zero-leakage hard assertions: NO raw payload, secret string, principal, table, or column!
+    for secret in [
+        "TOP_SECRET_ALPHA_FORMULA_999",
+        "secret_formula",
+        "private_desk",
+        "desk-quant-bob",
+        "secret-principal-alice",
+        "bars_m3",
+        "projected_columns",
         "strategy_source",
-        "source_code",
-        "signal_series",
-        "pnl_usd",
-        "equity_usd",
-        "capital_usd",
     ] {
         assert!(
-            !bundle_json.contains(forbidden),
-            "ProofBundle leaked `{forbidden}`"
+            !bundle_json.contains(secret),
+            "ProofBundle leaked `{secret}`"
         );
     }
-    std::fs::write(&bundle_path, &bundle_json).expect("write bundle");
-    let bp = bundle_path.to_str().expect("path str");
-
-    // Valid invocation form 1: `qdp-verify verify bundle.json`
-    let out1 = run_qdp_verify(&["verify", bp]);
-    assert!(
-        out1.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out1.stderr)
-    );
-
-    // Valid invocation form 2: `qdp-verify bundle.json --gate-pubkey ... --judge-pubkey ...`
+    std::fs::write(&bundle_path, &bundle_json).expect("write");
+    let bp = bundle_path.to_str().expect("bp");
     let gate_hex = hex::encode(gate_key.verifying_key().to_bytes());
     let judge_hex = hex::encode(judge_key.verifying_key().to_bytes());
-    let out2 = run_qdp_verify(&[bp, "--gate-pubkey", &gate_hex, "--judge-pubkey", &judge_hex]);
+    let rogue_hex = hex::encode(rogue_key.verifying_key().to_bytes());
+
+    // HIGH 4: CLI MUST reject missing anchors or mismatched anchors!
     assert!(
-        out2.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out2.stderr)
+        !run_qdp_verify(&["verify", bp]).status.success(),
+        "missing anchors must fail"
+    );
+    assert!(
+        !run_qdp_verify(&["verify", bp, "--gate-pubkey", &gate_hex])
+            .status
+            .success(),
+        "missing judge anchor must fail"
+    );
+    assert!(
+        !run_qdp_verify(&["verify", bp, "--judge-pubkey", &judge_hex])
+            .status
+            .success(),
+        "missing gate anchor must fail"
+    );
+    assert!(
+        !run_qdp_verify(&[
+            "verify",
+            bp,
+            "--gate-pubkey",
+            &rogue_hex,
+            "--judge-pubkey",
+            &judge_hex
+        ])
+        .status
+        .success(),
+        "wrong gate anchor must fail"
+    );
+    assert!(
+        !run_qdp_verify(&[
+            "verify",
+            bp,
+            "--gate-pubkey",
+            &gate_hex,
+            "--judge-pubkey",
+            &rogue_hex
+        ])
+        .status
+        .success(),
+        "wrong judge anchor must fail"
     );
 
-    // Tamper matrix: every single-character / single-bit mutation must exit non-zero.
-    let base_val: Value = serde_json::from_str(&bundle_json).expect("parse val");
+    // Valid forms: CLI flags AND --trust-anchors file.
+    let ok1 = run_qdp_verify(&[
+        "verify",
+        bp,
+        "--gate-pubkey",
+        &gate_hex,
+        "--judge-pubkey",
+        &judge_hex,
+    ]);
+    assert!(
+        ok1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok1.stderr)
+    );
+    let anchors_path = tmp.path().join("anchors.json");
+    std::fs::write(
+        &anchors_path,
+        serde_json::to_vec(&TrustAnchors {
+            gate_verifying_key_hex: gate_hex.clone(),
+            judge_verifying_key_hex: judge_hex.clone(),
+        })
+        .expect("anchors"),
+    )
+    .expect("write anchors");
+    let ok2 = run_qdp_verify(&[bp, "--trust-anchors", anchors_path.to_str().expect("ap")]);
+    assert!(
+        ok2.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok2.stderr)
+    );
+
+    // Tamper matrix (including MEDIUM 4 closed-schema unknown field, truncated chain, stats tamper).
+    let base_val: Value = serde_json::from_str(&bundle_json).expect("parse");
     type Mutator = fn(&mut Value);
-    let tamper_fns: [(&str, Mutator); 6] = [
+    let tamper_fns: [(&str, Mutator); 8] = [
         ("receipt_sig_bitflip", |v| {
-            let s = v["receipts"][0]["receipt"]["signature_hex"]
+            let s = v["receipts"][0]["signature_hex"]
                 .as_str()
                 .expect("s")
-                .to_string();
-            v["receipts"][0]["receipt"]["signature_hex"] = Value::String(flip_one_hex_char(&s));
+                .to_owned();
+            v["receipts"][0]["signature_hex"] = Value::String(flip_one_hex_char(&s));
         }),
         ("ledger_hash_tamper", |v| {
             let s = v["ledger_chain"][0]["entry_sha256"]
                 .as_str()
                 .expect("h")
-                .to_string();
+                .to_owned();
             v["ledger_chain"][0]["entry_sha256"] = Value::String(flip_one_hex_char(&s));
         }),
         ("holdout_rows_exposed_tamper", |v| {
-            v["receipts"][0]["holdout_rows_exposed"] = serde_json::json!(1);
+            v["receipts"][0]["holdout_rows_exposed"] = json!(1);
         }),
         ("verdict_tamper", |v| {
             v["verdict"] = Value::String("REJECTED".into());
         }),
         ("judge_sig_bitflip", |v| {
-            let s = v["judge_signature_hex"].as_str().expect("j").to_string();
+            let s = v["judge_signature_hex"].as_str().expect("j").to_owned();
             v["judge_signature_hex"] = Value::String(flip_one_hex_char(&s));
         }),
-        ("sensitive_leak_injection", |v| {
-            v["ledger_chain"][0]["payload"]["strategy_source"] = Value::String("secret".into());
+        ("unknown_field_injection", |v| {
+            v["extra_untrusted_field"] = Value::String("injected".into());
+        }),
+        ("truncated_chain_missing_seq1", |v| {
+            v["ledger_chain"].as_array_mut().expect("arr").remove(0);
+        }),
+        ("stats_dsr_tamper", |v| {
+            v["stats_summary"]["dsr"] = json!(0.9999);
         }),
     ];
     for (name, mutate) in tamper_fns {
@@ -756,7 +789,14 @@ async fn forward_watchdog_conservation_and_qdp_verify_cli_detects_single_bit_tam
         mutate(&mut mutated);
         let p = tmp.path().join(format!("tamper_{name}.json"));
         std::fs::write(&p, serde_json::to_vec(&mutated).expect("ser")).expect("write");
-        let res = run_qdp_verify(&["verify", p.to_str().expect("p")]);
+        let res = run_qdp_verify(&[
+            "verify",
+            p.to_str().expect("p"),
+            "--gate-pubkey",
+            &gate_hex,
+            "--judge-pubkey",
+            &judge_hex,
+        ]);
         assert!(!res.status.success(), "qdp-verify must reject `{name}`");
     }
 

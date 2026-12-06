@@ -703,6 +703,8 @@ for idx, raw in enumerate(lines, 1):
     obj = json.loads(raw)
     assert raw == json.dumps(obj, sort_keys=True, separators=(",", ":"))
     assert obj["seq"] == idx and obj["prev_sha256"] == prev
+    payload = obj.pop("payload")
+    obj["payload_sha256"] = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     eh = obj.pop("entry_sha256")
     assert hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()).hexdigest() == eh
     prev = eh
