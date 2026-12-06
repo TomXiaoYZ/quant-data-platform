@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use arrow::array::{Float64Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use ed25519_dalek::SigningKey;
-use qdp_access::{AccessGateway, AccessRequestContext, GatewayConfig};
+use qdp_access::{AccessError, AccessGateway, AccessRequestContext, GatewayConfig};
 use qdp_api::{PlatformApiBuilder, PlatformApiConfig, RuntimeHealth, spawn_platform_server};
 use qdp_bt::{
     AssetMode, BacktestConfig, BacktestEngine, BacktestRequest, InstrumentSpec, MarginTier,
@@ -1093,31 +1093,82 @@ async fn single_gateway_scan_blocks_nullable_high_low_and_cte_shadow_preview_and
             assert!(!anon_s.contains(leak), "anon catalog leaked `{leak}`: {anon_s}");
         }
 
-        // 4. MEDIUM 1: Committed verdict missing trial_provenance recovers idempotently (200, 0 LORD++ double-spend) and freezes cleanly
-        let fam_rec = format!("fam-rec-{}", Uuid::new_v4());
+        // 4. HIGH 1 (Round 2): Pre-verdict immutable trial_intent + idempotent recovery across active portfolio change + 409 on identity tamper
+        let sid_rec = Uuid::new_v4().to_string();
+        let fam_rec = format!("nl-session-{sid_rec}");
+        let reg_rec: Value = cli.post(format!("{base}/ext/quant-lab/indicators/register")).bearer_auth(TOKEN).json(&json!({"indicator_id":"rec_ind","dsl_source":VALID_DSL,"nl_session_id":&sid_rec})).send().await.expect("rrg").json().await.expect("j");
+        let sh_rec = reg_rec["spec_hash"].as_str().expect("shr").to_owned();
         let mut rctx = AccessRequestContext::new("researcher", WS, &fam_rec);
         rctx.as_of_cutoff_us = Some(HOLDOUT_US);
         let (rcpt_r, bars_r) = gw.export_attested_bars(&rctx, "SELECT * FROM qdp.market.bars_m3 WHERE symbol = 'BTC-PERP' ORDER BY available_at ASC").await.expect("er");
         let ticks_r: Vec<MarketTick> = bars_r.iter().map(MarketTick::from_attested_bar).collect();
-        let rec_body = json!({"family_id":&fam_rec,"candidate_id":"rec-cand","strategy_id":"rec-strat","trial_id":"rec-trial-1","table_fqn":"qdp.market.bars_m3","symbol":"BTC-PERP","strategy_preset":"buy_and_hold","receipt":&rcpt_r,"ticks":&ticks_r});
+        let rec_body = json!({"nl_session_id":&sid_rec,"candidate_id":"rec-cand","strategy_id":"rec-strat","trial_id":"rec-trial-1","table_fqn":"qdp.market.bars_m3","symbol":"BTC-PERP","strategy_preset":"buy_and_hold","receipt":&rcpt_r,"ticks":&ticks_r});
         let first: Value = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&rec_body).send().await.expect("f1").json().await.expect("j");
         assert_eq!(first["verdict"], "SURVIVOR");
+        // Run a second trial BEFORE any active package is frozen (original basis: bootstrap_empty_active_portfolio)
+        let fam_rec2 = format!("fam-rec2-{}", Uuid::new_v4());
+        let mut rctx2 = AccessRequestContext::new("researcher", WS, &fam_rec2);
+        rctx2.as_of_cutoff_us = Some(HOLDOUT_US);
+        let (rcpt_r2, bars_r2) = gw.export_attested_bars(&rctx2, "SELECT * FROM qdp.market.bars_m3 WHERE symbol = 'BTC-PERP' ORDER BY available_at ASC").await.expect("er2");
+        let ticks_r2: Vec<MarketTick> = bars_r2.iter().map(MarketTick::from_attested_bar).collect();
+        let rec_body2 = json!({"family_id":&fam_rec2,"candidate_id":"rec-cand-2","strategy_id":"rec-strat-2","trial_id":"rec-trial-2","table_fqn":"qdp.market.bars_m3","symbol":"BTC-PERP","strategy_preset":"buy_and_hold","receipt":&rcpt_r2,"ticks":&ticks_r2});
+        let first2: Value = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&rec_body2).send().await.expect("f2").json().await.expect("j");
+        assert_eq!(first2["verdict"], "SURVIVOR");
+        assert_eq!(first2["orthogonal_basis"]["basis_mode"], "bootstrap_empty_active_portfolio");
         let ctrl_before = store.query_i64("SELECT COUNT(*) FROM access_trial_ledger WHERE family_id = '__qdp_lord_controller__'").await.expect("cb");
         let vsha = first["verdict_entry_sha256"].as_str().expect("vsha");
-        store.execute_sql(&format!("DELETE FROM lineage_edges WHERE relation = 'trial_provenance' AND src_id = '{vsha}'")).await.expect("del prov");
+        let vsha2 = first2["verdict_entry_sha256"].as_str().expect("vsha2");
+        store.execute_sql(&format!("DELETE FROM lineage_edges WHERE relation = 'trial_provenance' AND src_id IN ('{vsha}', '{vsha2}')")).await.expect("del prov");
         assert_eq!(cli.post(format!("{base}/ext/quant-lab/promotions/freeze")).bearer_auth(TOKEN).json(&json!({"strategy_id":"rec-strat","indicator_spec_hashes":[],"proof_bundle":first["proof_bundle"]})).send().await.expect("f409").status(), StatusCode::CONFLICT);
+        // Same trial_id + same BacktestRequest with tampered strategy_id, signal_threshold (config_sha256), or indicator_spec_hash MUST return 409 Conflict
+        let mut tamp_strat = rec_body.clone();
+        tamp_strat["strategy_id"] = json!("hijacked-strat");
+        assert_eq!(cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&tamp_strat).send().await.expect("ts").status(), StatusCode::CONFLICT);
+        let mut tamp_cfg = rec_body.clone();
+        tamp_cfg["signal_threshold"] = json!(0.0001);
+        assert_eq!(cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&tamp_cfg).send().await.expect("tc").status(), StatusCode::CONFLICT);
+        let mut tamp_ind = rec_body.clone();
+        tamp_ind["indicator_spec_hash"] = json!(&sh_rec);
+        assert_eq!(cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&tamp_ind).send().await.expect("ti").status(), StatusCode::CONFLICT);
+        // Recover rec-trial-1 and freeze it, changing workspace active portfolio from [] -> [pkg_rec1]
         let rec_resp = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&rec_body).send().await.expect("rr");
         assert_eq!(rec_resp.status(), StatusCode::OK, "recovery must return 200");
         let rec_j: Value = rec_resp.json().await.expect("rj");
         assert_eq!(rec_j["verdict_entry_sha256"], first["verdict_entry_sha256"]);
         assert_eq!(rec_j["lord"]["step"], first["lord"]["step"]);
         assert_eq!(rec_j["lord"]["wealth_after"], first["lord"]["wealth_after"]);
-        let ctrl_after = store.query_i64("SELECT COUNT(*) FROM access_trial_ledger WHERE family_id = '__qdp_lord_controller__'").await.expect("ca");
-        assert_eq!(ctrl_before, ctrl_after, "LORD++ controller must not double-spend on recovery");
         let frz_rec = cli.post(format!("{base}/ext/quant-lab/promotions/freeze")).bearer_auth(TOKEN).json(&json!({"strategy_id":"rec-strat","indicator_spec_hashes":[],"strategy_code_sha256":rec_j["strategy_code_sha256"],"config_sha256":rec_j["config_sha256"],"proof_bundle":rec_j["proof_bundle"]})).send().await.expect("frz");
         assert_eq!(frz_rec.status(), StatusCode::OK);
-        // Once provenance is restored, re-submitting the completed trial_id still returns 409 Conflict
+        // Now recover rec-trial-2 AFTER active portfolio changed: MUST return 200 with original proof_bundle & original basis ([]), 0 LORD++ spend
+        let rec2_resp = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&rec_body2).send().await.expect("rr2");
+        assert_eq!(rec2_resp.status(), StatusCode::OK, "recovery after portfolio change must return 200");
+        let rec2_j: Value = rec2_resp.json().await.expect("rj2");
+        assert_eq!(rec2_j["verdict_entry_sha256"], first2["verdict_entry_sha256"]);
+        assert_eq!(rec2_j["proof_bundle"], first2["proof_bundle"]);
+        assert_eq!(rec2_j["orthogonal_basis"], first2["orthogonal_basis"]);
+        assert!(rec2_j["orthogonal"].is_null());
+        let ctrl_after = store.query_i64("SELECT COUNT(*) FROM access_trial_ledger WHERE family_id = '__qdp_lord_controller__'").await.expect("ca");
+        assert_eq!(ctrl_before, ctrl_after, "LORD++ controller must not double-spend on recovery");
+        // Recovered provenance faithfully kept basis [], so freezing rec-trial-2 against the newer active portfolio is properly rejected (409)
+        assert_eq!(cli.post(format!("{base}/ext/quant-lab/promotions/freeze")).bearer_auth(TOKEN).json(&json!({"strategy_id":"rec-strat-2","indicator_spec_hashes":[],"strategy_code_sha256":rec2_j["strategy_code_sha256"],"config_sha256":rec2_j["config_sha256"],"proof_bundle":rec2_j["proof_bundle"]})).send().await.expect("frz2").status(), StatusCode::CONFLICT);
+        // Once provenance is restored, re-submitting either completed trial_id returns 409 Conflict
         assert_eq!(cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&rec_body).send().await.expect("d409").status(), StatusCode::CONFLICT);
+        assert_eq!(cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&rec_body2).send().await.expect("d409_2").status(), StatusCode::CONFLICT);
+
+        // 5. MEDIUM 1 (Round 2): Tightening open_bars -> metered is immediately enforced on the exact same plan in query_preview_stream, REST, and MCP
+        let fam_pv = format!("fam-pv-{}", Uuid::new_v4());
+        let mut pctx = AccessRequestContext::new("researcher", WS, &fam_pv);
+        pctx.as_of_cutoff_us = Some(HOLDOUT_US);
+        let agg_sql = "SELECT AVG(close) AS a FROM qdp.public.open_bars";
+        assert!(gw.query_preview_stream(&pctx, agg_sql).await.is_ok(), "open table agg allowed before tightening");
+        store.register_table_owner(&TableOwner { table_fqn: "qdp.public.open_bars".into(), table_owner: "qdp-ingest".into(), access_class: AccessClass::Metered, pit_time_col: "available_at".into(), license_class: LicenseClass::SyntheticPublic }).await.expect("tighten");
+        assert!(matches!(gw.query_preview_stream(&pctx, agg_sql).await, Err(AccessError::PermissionDenied(_))), "query_preview_stream must block agg immediately after open -> metered");
+        assert_eq!(cli.post(format!("{base}/ext/quant-lab/sql/execute")).bearer_auth(TOKEN).json(&json!({"sql": agg_sql, "family_id": &fam_pv})).send().await.expect("pv_r").status(), StatusCode::FORBIDDEN);
+        let pv_m: Value = cli.post(format!("{base}/mcp")).bearer_auth(TOKEN).json(&json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"preview_query","arguments":{"sql":agg_sql,"family_id":&fam_pv}}})).send().await.expect("pv_m").json().await.expect("j");
+        assert_eq!(pv_m["result"]["isError"], true);
+        assert!(gw.ledger().verify_ledger_chain(WS, &fam_pv).await.expect("ch_pv").is_empty(), "blocked preview queries must not append read_receipt");
+        let (pv_rcpt, _) = gw.query_preview_stream(&pctx, "SELECT symbol, available_at, close FROM qdp.public.open_bars ORDER BY available_at DESC LIMIT 3").await.expect("raw ok");
+        assert!(pv_rcpt.seq >= 1 && pv_rcpt.ledger_entry_sha256.is_some());
 
         srv.shutdown().await;
     })

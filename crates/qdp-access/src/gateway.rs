@@ -49,6 +49,10 @@ type CatProv = Arc<dyn CatalogProvider>;
 type ExtraMap = Arc<RwLock<HashMap<String, (u64, TProv)>>>;
 static EXTRA_GEN: AtomicU64 = AtomicU64::new(1);
 type AuditRef = Arc<Mutex<AuditLog>>;
+type SeenMap = BTreeMap<String, AccessClass>;
+type PvAcc = (Vec<String>, bool, Option<String>);
+type Pv<'a> = Option<&'a AuditRef>;
+type QueryStream = (ReadReceiptV2, BatchStream);
 type PinMap = BTreeMap<String, (Option<String>, Option<i64>)>;
 type Req = AccessRequestContext;
 /// Pin suffix binding a stream table's replay to the exact WAL tail (`seq <= N`) it was planned on.
@@ -249,7 +253,7 @@ struct AuditLog {
     pit_cols: BTreeSet<String>,
     req_cols: BTreeSet<String>,
     non_null: Option<Vec<String>>,
-    inspect: Option<(bool, BTreeMap<String, AccessClass>)>,
+    preview: Option<BTreeMap<String, AccessClass>>,
 }
 const BAR_COLS: &str = "timestamp_us close_time_us trade_price trade_high trade_low high low mark_price mark_close mark_high mark_low funding_rate";
 #[derive(Debug, Clone)]
@@ -308,12 +312,35 @@ impl AccessGateway {
             .await
             .map_err(|_| AE::Query(qdp_query::QueryError::Timeout))?
     }
-    async fn plan_sql(&self, ctx: &SessionContext, sql: &str, q_now: i64) -> Res<Plan> {
+    async fn plan_sql(&self, c: &SessionContext, sql: &str, t: i64, pv: Pv<'_>) -> Res<Plan> {
         self.timed(async {
-            let mut st = ctx.state();
-            st.execution_props_mut().query_execution_start_time =
-                TimestampUs::from_micros(q_now).to_datetime_utc();
-            let lp = st.create_logical_plan(sql).await.map_err(AE::from_df)?;
+            let mut st = c.state();
+            let dt = TimestampUs::from_micros(t).to_datetime_utc();
+            st.execution_props_mut().query_execution_start_time = dt;
+            let lp = match st.create_logical_plan(sql).await.map_err(AE::from_df) {
+                Ok(p) => p,
+                Err(AE::DataFusion(e)) if pv.is_some() => {
+                    let m = e.to_string();
+                    let g = pv.map(|x| x.lock().unwrap_or_else(PoisonError::into_inner));
+                    let s = g.as_ref().and_then(|x| x.preview.as_ref());
+                    let h = s.is_some_and(|x| x.values().any(|k| *k != AccessClass::Open));
+                    if h && m.contains("Invalid function") {
+                        return Err(AE::PermissionDenied(format!("Preview SQL: {m}")));
+                    }
+                    return Err(AE::InvalidArgument(m));
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(a) = pv
+                && let Some(seen) = &a.lock().unwrap_or_else(PoisonError::into_inner).preview
+            {
+                let mut acc = (Vec::new(), false, None);
+                walk_preview_plan(&lp, (&self.2.catalog_name, seen), &mut acc)?;
+                if acc.1 && (acc.0.len() > 1 || acc.2.is_some()) {
+                    let w = acc.2.as_deref().unwrap_or("multi-table");
+                    return Err(AE::PermissionDenied(format!("Preview SQL blocked: {w}")));
+                }
+            }
             st.create_physical_plan(&lp).await.map_err(AE::from_df)
         })
         .await
@@ -328,7 +355,7 @@ impl AccessGateway {
         };
         let audit = Arc::new(Mutex::new(log));
         let ctx = self.guarded(req, now, BTreeMap::new(), Arc::clone(&audit));
-        let schema = self.plan_sql(&ctx, sql, now).await?.schema();
+        let schema = self.plan_sql(&ctx, sql, now, None).await?.schema();
         log = audit.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let (mut pins, met) = (log.pins.clone(), log.met);
         let receipt = self
@@ -531,7 +558,7 @@ impl AccessGateway {
                     ..AuditLog::default()
                 }));
                 let ctx = self.guarded(&req, now, pins.clone(), Arc::clone(&audit));
-                let plan = self.plan_sql(&ctx, &sql, q_now).await?;
+                let plan = self.plan_sql(&ctx, &sql, q_now, None).await?;
                 let log = audit.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 let fdig = files_digest(&log.files)?;
                 let exp_f = replay.as_ref().and_then(|(d, _)| d.as_deref());
@@ -637,7 +664,7 @@ impl AccessGateway {
             ..Default::default()
         }));
         let ctx = self.guarded(req, now, BTreeMap::new(), Arc::clone(&audit));
-        let plan = self.plan_sql(&ctx, sql, now).await?;
+        let plan = self.plan_sql(&ctx, sql, now, None).await?;
         let st = self.1.execute_plan(&ctx, plan, None)?;
         let batches: Vec<RecordBatch> = self
             .timed(async { st.try_collect().await.map_err(AE::from_df) })
@@ -664,38 +691,18 @@ impl AccessGateway {
         let receipt = self.record(req, log, pred, now, exposed, Some(cov)).await?;
         Ok((receipt, bars))
     }
-    /// Plan-level preview SQL guard via DataFusion `LogicalPlan`.
-    pub async fn validate_preview_sql(&self, sql: &str, auth: bool) -> Res<Vec<String>> {
+    /// Atomic guarded preview: audits the live `LogicalPlan` + `access_class` before physical execution.
+    pub async fn query_preview_stream(&self, req: &Req, sql: &str) -> Res<QueryStream> {
         validate_sql(sql)?;
-        let aud = Arc::new(Mutex::new(AuditLog {
-            inspect: Some((auth, BTreeMap::new())),
-            ..Default::default()
-        }));
-        let ctx = self.guarded(&Req::default(), 0, BTreeMap::new(), Arc::clone(&aud));
-        let st = ctx.state();
-        let fut = async { st.create_logical_plan(sql).await.map_err(AE::from_df) };
-        let res = self.timed(fut).await;
-        let mut g = aud.lock().unwrap_or_else(PoisonError::into_inner);
-        let seen = g.inspect.take().map_or_else(BTreeMap::new, |x| x.1);
-        let lp = match res {
-            Ok(p) => p,
-            Err(AE::DataFusion(e)) => {
-                let h = seen.values().any(|c| *c != AccessClass::Open);
-                let m = e.to_string();
-                if h && m.contains("Invalid function") {
-                    return Err(AE::PermissionDenied(format!("Preview SQL: {m}")));
-                }
-                return Err(AE::InvalidArgument(m));
-            }
-            Err(e) => return Err(e),
-        };
-        let mut acc = (Vec::new(), false, None);
-        walk_preview_plan(&lp, (&self.2.catalog_name, &seen), &mut acc)?;
-        if acc.1 && (acc.0.len() > 1 || acc.2.is_some()) {
-            let w = acc.2.as_deref().unwrap_or("multi-table");
-            return Err(AE::PermissionDenied(format!("Preview SQL blocked: {w}")));
-        }
-        Ok(acc.0)
+        let (now, mut a) = (self.5.now_us(), AuditLog::default());
+        (a.cut, a.preview) = (req.as_of_cutoff_us, Some(BTreeMap::new()));
+        let aud = Arc::new(Mutex::new(a));
+        let ctx = self.guarded(req, now, BTreeMap::new(), Arc::clone(&aud));
+        let plan = self.plan_sql(&ctx, sql, now, Some(&aud)).await?;
+        let log = aud.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let pred = normalize_predicate_sha256(sql);
+        let rcpt = self.record(req, log, pred, now, 0, None).await?;
+        Ok((rcpt, self.1.execute_plan(&ctx, plan, None)?))
     }
     pub(crate) async fn build_meta_batch(&self, kind: &MetaKind) -> Res<RecordBatch> {
         let cat = &self.2.catalog_name;
@@ -1015,14 +1022,10 @@ impl SchemaProvider for GuardedSchema {
                 g.get(&fqn).or_else(|| g.get(&short)).cloned()
             };
             let Some((ver, p)) = extra else {
-                let ins = ctx
-                    .4
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .inspect
-                    .is_some();
-                return if ins {
-                    Err(ext(AE::PermissionDenied(format!("Table `{fqn}` denied"))))
+                let g = ctx.4.lock().unwrap_or_else(PoisonError::into_inner);
+                let deny = || ext(AE::PermissionDenied(format!("Table `{fqn}` denied")));
+                return if g.preview.is_some() {
+                    Err(deny())
                 } else {
                     Ok(None)
                 };
@@ -1031,14 +1034,8 @@ impl SchemaProvider for GuardedSchema {
             let own = mo.ok_or_else(|| ext(AE::UnownedTable(fqn.clone())))?;
             (None, Some(format!("registered://{fqn}@{ver}")), p, own)
         };
-        if let Some((auth, seen)) =
-            &mut ctx.4.lock().unwrap_or_else(PoisonError::into_inner).inspect
-        {
-            if own.access_class == AccessClass::Protected && !*auth {
-                return Err(ext(AE::PermissionDenied(format!("Table `{fqn}` denied"))));
-            }
-            seen.insert(fqn, own.access_class);
-            return Ok(Some(inner));
+        if let Some(seen) = &mut ctx.4.lock().unwrap_or_else(PoisonError::into_inner).preview {
+            seen.insert(fqn.clone(), own.access_class);
         }
         let sc = inner.schema();
         let pol =
@@ -1521,17 +1518,12 @@ fn extract_attested_bars(
             let f2 = |c1, c2| -> Res<Option<f64>> { Ok(col_f64(b, c1, r)?.or(col_f64(b, c2, r)?)) };
             let tp = f2("trade_price", "close")?
                 .ok_or_else(|| AE::InvalidArgument("missing trade_price/close".into()))?;
-            let (op, hi, lo) = (
-                col_f64(b, "open", r)?,
-                f2("trade_high", "high")?,
-                f2("trade_low", "low")?,
-            );
+            let op = col_f64(b, "open", r)?;
+            let (hi, lo) = (f2("trade_high", "high")?, f2("trade_low", "low")?);
             let vol = col_f64(b, "volume", r)?.filter(|v| *v >= 0.0);
-            let ot = ot_c
-                .and_then(|c| {
-                    (!b.column(sc.index_of(c).ok()?).is_null(r)).then(|| col_ts_us(b, c, r))
-                })
-                .transpose()?;
+            let get_ot =
+                |c| (!b.column(sc.index_of(c).ok()?).is_null(r)).then(|| col_ts_us(b, c, r));
+            let ot = ot_c.and_then(get_ot).transpose()?;
             let mc = f2("mark_price", "mark_close")?;
             let (mh, ml) = (col_f64(b, "mark_high", r)?, col_f64(b, "mark_low", r)?);
             // Mark is attested only from independent, non-null, ordered mark columns (never trade close).
@@ -1558,12 +1550,8 @@ fn extract_attested_bars(
                 funding_rate: fr.unwrap_or(0.0),
             };
             bars.push(bar.clone());
-            rows.push(AttestedOhlcvBar(
-                bar,
-                av,
-                ot,
-                [op, hi, lo, Some(tp), vol, mc, fr],
-            ));
+            let f = [op, hi, lo, Some(tp), vol, mc, fr];
+            rows.push(AttestedOhlcvBar(bar, av, ot, f));
         }
     }
     if bars.is_empty() {
@@ -1582,20 +1570,16 @@ fn extract_attested_bars(
         bars_sha256: attested_bars_sha256(&bars),
         timeline_sha256: Some(timeline_sha256(&ts_list)),
     };
-    let flags = [true, op_ok, hl_ok, hl_ok, vol_ok, mark_ok, fund_ok, ot_ok];
-    let it = flags
-        .into_iter()
-        .zip("close open high low volume mark_close funding_rate open_time".split(' '));
-    let nn = it.filter(|(k, _)| *k).map(|(_, n)| n.into()).collect();
+    let fs = [true, op_ok, hl_ok, hl_ok, vol_ok, mark_ok, fund_ok, ot_ok];
+    let ns = "close open high low volume mark_close funding_rate open_time".split(' ');
+    let it = fs.into_iter().zip(ns);
+    let nn = it.filter(|&(k, _)| k).map(|(_, n)| n.into()).collect();
     Ok((rows, cov, exp, nn))
 }
 const SCALARS: &str = "abs round floor ceil ceiling coalesce nullif lower upper trim btrim ltrim rtrim length char_length character_length substr substring date_part extract date_trunc to_timestamp to_timestamp_micros to_timestamp_millis to_timestamp_seconds arrow_cast";
-fn walk_preview_plan(
-    plan: &LogicalPlan,
-    (cat, seen): (&str, &BTreeMap<String, AccessClass>),
-    acc: &mut (Vec<String>, bool, Option<String>),
-) -> Res<()> {
+fn walk_preview_plan(plan: &LogicalPlan, ctx: (&str, &SeenMap), acc: &mut PvAcc) -> Res<()> {
     use {Expr as E, LogicalPlan as LP};
+    let (cat, seen) = ctx;
     if let LP::TableScan(ts) = plan {
         let r = &ts.table_name;
         let (c, s) = (r.catalog().unwrap_or(cat), r.schema().unwrap_or("public"));
@@ -1625,7 +1609,7 @@ fn walk_preview_plan(
             };
             if let Some(sp) = sub {
                 acc.2.get_or_insert_with(|| "subquery".into());
-                if let Err(e) = walk_preview_plan(sp, (cat, seen), acc) {
+                if let Err(e) = walk_preview_plan(sp, ctx, acc) {
                     err = Some(e);
                     return Ok(TreeNodeRecursion::Stop);
                 }
@@ -1649,7 +1633,7 @@ fn walk_preview_plan(
         }
     }
     for ch in plan.inputs() {
-        walk_preview_plan(ch, (cat, seen), acc)?;
+        walk_preview_plan(ch, ctx, acc)?;
     }
     Ok(())
 }

@@ -1,5 +1,5 @@
 //! Native MCP JSON-RPC 2.0 governance tool service (`POST /mcp`).
-//! Security invariant: `preview_query` ALWAYS executes through `AccessGateway::query_stream`.
+//! Security invariant: `preview_query` ALWAYS executes through `AccessGateway::query_preview_stream`.
 
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use axum::Json;
@@ -8,7 +8,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::TryStreamExt;
-use qdp_access::{AccessError, AccessGateway, AccessRequestContext, HoldoutUnlockToken};
+use qdp_access::{AccessError, AccessRequestContext, HoldoutUnlockToken};
 use qdp_core::LicenseClass;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -241,9 +241,6 @@ async fn run_preview(
         return Ok(tool_err("Authentication required"));
     };
     let sql = ot("sql", &a.sql)?.ok_or_else(|| McpErr::Params("missing `sql`".into()))?;
-    if let Err(e) = validate_preview_sql(&st.gateway, sql, true).await {
-        return Ok(tool_err(e.to_string()));
-    }
     let ws = match ot("workspace_id", &a.workspace_id)? {
         Some(s) => Uuid::parse_str(s).map_err(|_| McpErr::Params("invalid workspace_id".into()))?,
         None => st.config.default_workspace_id,
@@ -270,7 +267,7 @@ async fn run_preview(
         }
         req.allowed_licenses = Some(lics);
     }
-    let (receipt, stream) = match st.gateway.query_stream(&req, sql).await {
+    let (receipt, stream) = match st.gateway.query_preview_stream(&req, sql).await {
         Ok(r) => r,
         Err(e) => return Ok(tool_err(e.to_grpc_status().message())),
     };
@@ -329,32 +326,4 @@ pub async fn collect_preview_rows<E>(
         }
     }
     Ok((rows, trunc))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum PreviewSqlError {
-    #[error("{0}")]
-    InvalidSql(String),
-    #[error("{0}")]
-    ForbiddenTable(String),
-    #[error("{0}")]
-    AnalyticsNotAllowed(String),
-}
-
-/// Shared research preview SQL guard: delegates to DataFusion `LogicalPlan` auditing in [`AccessGateway`].
-pub async fn validate_preview_sql(
-    gw: &AccessGateway,
-    sql: &str,
-    auth: bool,
-) -> Result<Vec<String>, PreviewSqlError> {
-    use PreviewSqlError as P;
-    gw.validate_preview_sql(sql, auth)
-        .await
-        .map_err(|e| match e {
-            AccessError::PermissionDenied(m) if m.contains("Preview SQL") => {
-                P::AnalyticsNotAllowed(m)
-            }
-            AccessError::PermissionDenied(m) | AccessError::UnownedTable(m) => P::ForbiddenTable(m),
-            o => P::InvalidSql(o.to_string()),
-        })
 }

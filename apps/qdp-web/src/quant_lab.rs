@@ -22,10 +22,7 @@ use qdp_access::{
     HoldoutUnlockToken, LedgerEntry, ReadReceiptV2, canonical_json_string, is_sha256_hex,
     sha256_hex, timeline_sha256,
 };
-use qdp_api::{
-    ExtensionHealth, PreviewSqlError, RouteExtension, collect_preview_rows, merge_holdout_cutoff,
-    validate_preview_sql,
-};
+use qdp_api::{ExtensionHealth, RouteExtension, collect_preview_rows, merge_holdout_cutoff};
 use qdp_bt::{
     AssetMode, BacktestConfig, BacktestEngine, BacktestError, BacktestRequest, InstrumentSpec,
     MarginTier, MarketTick, ReceiptEnvelope, SleeveTarget,
@@ -44,9 +41,9 @@ use qdp_indicators::{
     check_checkpoint_equivalence, erase, random_split_pairs,
 };
 use qdp_trial_judge::{
-    CandidateEvaluationInput, DsrMetrics, JudgeConfig, JudgeError, JudgeOutcome,
-    LORD_CONTROLLER_FAMILY_ID, LordPlusPlus, LordSummary, ProofBundle, ReceiptAttestation,
-    TrialJudge, TrialVerdict, evaluate_orthogonal_gate, verify_proof_bundle,
+    CandidateEvaluationInput, JudgeConfig, JudgeError, JudgeOutcome, LORD_CONTROLLER_FAMILY_ID,
+    LordPlusPlus, OrthogonalGateResult, ProofBundle, ReceiptAttestation, TrialJudge, TrialVerdict,
+    evaluate_orthogonal_gate, verify_proof_bundle,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -641,13 +638,11 @@ async fn ide_catalog(State(st): St, h: HeaderMap) -> JRes {
         });
         tables.push(json!({ "table_fqn": format!("{}.{ns}.{name}", st.config.catalog_name), "namespace": ns, "table_name": name, "access_class": o.access_class.as_str(), "license_class": o.license_class.as_str(), "pit_time_col": o.pit_time_col, "current_snapshot_id": snap, "schema": schema }));
     }
-    let inds = if auth {
-        query_indicator_rows(&st, st.config.workspace_id).await?
-    } else {
-        return ok_json(
-            json!({ "catalog_name": st.config.catalog_name, "authenticated": false, "tables": tables }),
-        );
-    };
+    if !auth {
+        let j = json!({ "catalog_name": st.config.catalog_name, "authenticated": false, "tables": tables });
+        return ok_json(j);
+    }
+    let inds = query_indicator_rows(&st, st.config.workspace_id).await?;
     ok_json(
         json!({ "catalog_name": st.config.catalog_name, "workspace_id": st.config.workspace_id, "authenticated": true, "holdout_cutoff_us": st.config.holdout_cutoff_us, "tables": tables, "indicators": inds }),
     )
@@ -670,18 +665,13 @@ async fn sql_execute(State(st): St, h: HeaderMap, Json(b): Json<SqlExecReq>) -> 
     let sql = vcode("sql", &b.sql, MAX_SQL_BYTES)?;
     let lim = vlimit(b.limit, 100)?;
     let ws = parse_ws(b.workspace_id.as_deref(), st.config.workspace_id)?;
-    let vr = validate_preview_sql(&st.gateway, sql, true).await;
-    vr.map_err(|e| match e {
-        PreviewSqlError::InvalidSql(m) => bad(m),
-        PreviewSqlError::ForbiddenTable(m) | PreviewSqlError::AnalyticsNotAllowed(m) => fob(m),
-    })?;
     let (nl_sid, fam) = resolve_session_family(b.nl_session_id.as_deref(), b.family_id.as_deref())?;
     let mut ctx = AccessRequestContext::new(who, ws, &fam);
     ctx.as_of_cutoff_us = st.cutoff(b.as_of_cutoff_us);
     if let Some(tok) = trim_opt(&b.unlock_token) {
         ctx.unlock_token = Some(HoldoutUnlockToken::from_b64(tok).acc()?);
     }
-    let (rcpt, stream) = st.gateway.query_stream(&ctx, sql).await.acc()?;
+    let (rcpt, stream) = st.gateway.query_preview_stream(&ctx, sql).await.acc()?;
     let cols: Vec<String> = stream
         .schema()
         .fields()
@@ -1332,61 +1322,105 @@ pub(crate) struct BacktestRunReq {
     pub ticks: Option<Vec<MarketTick>>,
 }
 
-async fn ledger_nn(st: &QuantLabState, r: &ReadReceiptV2) -> Res<BarFieldSet> {
+async fn ledger_nn(st: &QSt, r: &ReadReceiptV2) -> Res<BarFieldSet> {
     let sha = r.ledger_entry_sha256.as_deref();
     let sha = sha.ok_or_else(|| fob("missing sha"))?;
     let psha = r.claim.public_claim_sha256().acc()?;
     let ch = chain_of(st, r.claim.workspace_id, &r.claim.family_id).await?;
-    let e = ch.iter().find(|x| {
+    let ok = |x: &&LedgerEntry| {
         x.kind == "read_receipt"
             && x.seq == r.seq
             && x.entry_sha256 == sha
             && x.receipt_digests.contains(&psha)
-    });
-    let p = &e.ok_or_else(|| fob("receipt missing"))?.payload;
-    let nn = jstr_vec(p, "non_null_bar_fields");
-    Ok(BarFieldSet(std::array::from_fn(|i| {
-        i == 3 || nn.iter().any(|x| x == FIELD_NAMES[i])
-    })))
+    };
+    let e = ch.iter().find(ok).ok_or_else(|| fob("receipt missing"))?;
+    let nn = jstr_vec(&e.payload, "non_null_bar_fields");
+    let has = |i: usize| i == 3 || nn.iter().any(|x| x == FIELD_NAMES[i]);
+    Ok(BarFieldSet(std::array::from_fn(has)))
 }
 
-fn recover_verdict(
-    st: &QuantLabState,
-    ch: &[LedgerEntry],
-    vi: usize,
-    (rcpt, rep, inc): (&ReadReceiptV2, &qdp_bt::BacktestReport, &[Vec<f64>]),
-) -> Res<JudgeOutcome> {
-    let (ve, p, cfg) = (&ch[vi], &ch[vi].payload, &st.config.judge_config.orthogonal);
+type JRow = (SqlJson<Value>,);
+type BtRep = qdp_bt::BacktestReport;
+type RecIn<'a> = (&'a ReadReceiptV2, &'a BtRep, &'a str, &'a str);
+type RecOut = (JudgeOutcome, String, Vec<String>);
+type QSt = QuantLabState;
+const EDGE_Q: &str = "SELECT metadata_json FROM lineage_edges WHERE workspace_id=$1 AND src_kind='trial' AND src_id=$2 AND dst_kind='trial' AND dst_id=$3 AND relation=$4";
+fn jdec<T: serde::de::DeserializeOwned>(v: &Value, k: &str) -> Res<T> {
+    serde_json::from_value(v[k].clone()).int()
+}
+
+async fn save_intent(st: &QSt, ws: Uuid, k: [&str; 5], it: &Value) -> Res<bool> {
+    let ([fam, cand, bsha, tid, id], lk) = (k, format!("qdp.intent:{ws}:{}", k[0]));
+    let pg = matches!(st.store.pool(), CatalogPool::Postgres(_));
+    let vq = "SELECT payload_json FROM access_trial_ledger WHERE workspace_id=$1 AND family_id=$2 AND kind='verdict' AND candidate_id=$3";
+    let iq = "INSERT INTO lineage_edges (workspace_id,src_kind,src_id,dst_kind,dst_id,relation,run_id,metadata_json) VALUES ($1,'trial',$2,'trial',$3,'trial_intent',$4,$5) ON CONFLICT (workspace_id,src_kind,src_id,dst_kind,dst_id,relation) DO UPDATE SET metadata_json=EXCLUDED.metadata_json";
+    let res: Result<Res<bool>, sqlx::Error> = with_backend!(&st.store, |p, c| {
+        async {
+            let mut tx = p.begin_with(c::BEGIN_WRITE).await?;
+            if pg {
+                tx_exec!(tx, "SELECT pg_advisory_xact_lock(hashtext($1))", &lk);
+            }
+            let q = sqlx::query_as(vq).bind(c::uid(ws)).bind(fam).bind(cand);
+            let vs: Vec<JRow> = q.fetch_all(&mut *tx).await?;
+            let has_v = |r: &JRow| jstr(&r.0.0, "candidate_trial_id") == Some(tid);
+            if vs.iter().any(has_v) {
+                tx.commit().await?;
+                return Ok(Ok(false));
+            }
+            let ex: Option<JRow> = tx_opt!(tx, EDGE_Q, c::uid(ws), bsha, tid, "trial_intent");
+            if ex.is_some_and(|(SqlJson(v),)| jstr(&v, "intent_id_sha256") != Some(id)) {
+                tx.commit().await?;
+                return Ok(Err(conf("trial intent mismatch")));
+            }
+            tx_exec!(tx, iq, c::uid(ws), bsha, tid, tid, SqlJson(it));
+            tx.commit().await?;
+            Ok(Ok(true))
+        }
+        .await
+    });
+    res.int()?
+}
+
+async fn recover_verdict(st: &QSt, ch: &[LedgerEntry], i: usize, x: RecIn<'_>) -> Res<RecOut> {
+    let ((rcpt, rep, bsha, id_sha), s) = (x, &st.store);
+    let (ve, p, w, tid) = (&ch[i], &ch[i].payload, ch[i].workspace_id, &rep.trial_id);
+    let has: Option<JRow> = ws_opt!(s, EDGE_Q, w, &ve.entry_sha256, tid, "trial_provenance");
+    chk_conf(has.is_none(), "candidate already adjudicated")?;
+    let irow: Option<JRow> = ws_opt!(s, EDGE_Q, w, bsha, tid, "trial_intent");
+    let (SqlJson(it),) = irow.ok_or_else(|| conf("verdict missing trial intent"))?;
+    verify_provenance(&st.judge_verifying_key(), &it)?;
+    let ok_id = jstr(&it, "intent_id_sha256") == Some(id_sha);
+    chk_conf(ok_id, "trial intent mismatch")?;
+    let bm = jstr(&it, "basis_mode").ok_or_else(|| conf("missing basis_mode"))?;
+    let ip = jstr_vec(&it, "incumbent_package_shas");
+    let ortho: Option<OrthogonalGateResult> = jdec(&it, "orthogonal_summary")?;
     let rlen = p["candidate_returns_len"].as_u64() == Some(rep.returns.len() as u64);
     let rsha = jstr(p, "candidate_returns_sha256") == Some(&rep.returns_sha256);
     chk_conf(rlen && rsha, "verdict mismatch")?;
-    let verdict: TrialVerdict = serde_json::from_value(p["verdict"].clone()).int()?;
-    let stats: DsrMetrics = serde_json::from_value(p["stats"].clone()).int()?;
-    let lord: LordSummary = serde_json::from_value(p["lord"].clone()).int()?;
+    let (verdict, stats, lord) = (jdec(p, "verdict")?, jdec(p, "stats")?, jdec(p, "lord")?);
     let red = p["orthogonal_redundant"].as_bool().unwrap_or(false);
     let cer = p["allow_holdout_ceremony"].as_bool().unwrap_or(false);
-    let ev_o = || evaluate_orthogonal_gate(&rep.returns, inc, None, cfg).int();
-    let ortho = (!inc.is_empty()).then(ev_o).transpose()?;
     let ok_o = ortho.as_ref().is_some_and(|o| o.redundant) == red;
     chk_conf(ok_o, "orthogonal diverged")?;
-    let it = ch[..=vi].iter().map(LedgerEntry::to_public_proof);
-    let pch: Vec<_> = it.collect::<Result<_, _>>().acc()?;
+    let it_p = ch[..=i].iter().map(LedgerEntry::to_public_proof);
+    let pch: Vec<_> = it_p.collect::<Result<_, _>>().acc()?;
     let (gvk, jvk) = (st.gate_verifying_key(), st.judge_verifying_key());
-    let mut bv = json!({ "schema": "qdp-proof-bundle-v1", "workspace_id": ve.workspace_id, "family_id": ve.family_id, "candidate_id": rep.candidate_id, "candidate_trial_id": rep.trial_id, "candidate_returns_len": rep.returns.len(), "candidate_returns_sha256": rep.returns_sha256, "allow_holdout_ceremony": cer, "ledger_head_sha256": pch[0].entry_sha256, "ledger_tail_sha256": ve.entry_sha256, "ledger_chain": pch, "receipts": [rcpt.to_public_receipt().acc()?], "gate_verifying_key_hex": hex::encode(gvk.to_bytes()), "judge_verifying_key_hex": hex::encode(jvk.to_bytes()), "stats_summary": stats, "lord_summary": lord, "orthogonal_summary": ortho, "verdict": verdict });
+    let mut bv = json!({ "schema": "qdp-proof-bundle-v1", "workspace_id": w, "family_id": ve.family_id, "candidate_id": rep.candidate_id, "candidate_trial_id": tid, "candidate_returns_len": rep.returns.len(), "candidate_returns_sha256": rep.returns_sha256, "allow_holdout_ceremony": cer, "ledger_head_sha256": pch[0].entry_sha256, "ledger_tail_sha256": ve.entry_sha256, "ledger_chain": pch, "receipts": [rcpt.to_public_receipt().acc()?], "gate_verifying_key_hex": hex::encode(gvk.to_bytes()), "judge_verifying_key_hex": hex::encode(jvk.to_bytes()), "stats_summary": stats, "lord_summary": lord, "orthogonal_summary": ortho, "verdict": verdict });
     let c = canonical_json_string(&bv).int()?;
     let sb = [b"qdp.proof_bundle.v1:".as_slice(), c.as_bytes()].concat();
     let sig = st.config.judge_signing_key.sign(&sb);
     bv["judge_signature_hex"] = json!(hex::encode(sig.to_bytes()));
     let pb: ProofBundle = serde_json::from_value(bv).int()?;
     verify_proof_bundle(&pb, &gvk, &jvk).map_err(|e| conf(e.to_string()))?;
-    Ok(JudgeOutcome {
+    let out = JudgeOutcome {
         verdict,
         verdict_entry: ve.clone(),
         stats,
         lord,
         orthogonal: ortho,
         proof_bundle: pb,
-    })
+    };
+    Ok((out, bm.into(), ip))
 }
 
 /// Strictly causal 1-bar lagged target builder (`HIGH 5`): bar `t` signals apply at `t + 1` (`t = 0` -> `0.0`).
@@ -1707,27 +1741,9 @@ pub(crate) async fn evaluate_backtest_trial(
     )?;
     let ts_vec: Vec<i64> = bars.iter().map(|x| x.timestamp_us).collect();
     let tl_sha = timeline_sha256(&ts_vec);
-    let (all_pkgs, matched_pkgs, active_rets) =
-        resolve_active_incumbents(st, ws, bars.len(), Some(&tl_sha)).await?;
-    let (inc_rets, basis_mode, incumbent_pkgs) = if !all_pkgs.is_empty() {
-        let all_aligned = matched_pkgs.len() == all_pkgs.len();
-        if let Some(ri) = b.incumbent_returns {
-            chk_conf(
-                all_aligned && ri == active_rets,
-                "cannot override active incumbents",
-            )?;
-        }
-        let mode = if all_aligned {
-            "active_portfolio_incumbents"
-        } else {
-            "incompatible_active_portfolio"
-        };
-        (active_rets, mode, all_pkgs)
-    } else if let Some(ri) = b.incumbent_returns.filter(|v| !v.is_empty()) {
-        (ri, "exploratory_supplied_incumbents", Vec::new())
-    } else {
-        (Vec::new(), "bootstrap_empty_active_portfolio", Vec::new())
-    };
+    let sup_inc = b.incumbent_returns;
+    let sup_s = canonical_json_string(&json!(&sup_inc)).int()?;
+    let sup_sha = sup_inc.as_ref().map(|_| sha256_hex(sup_s.as_bytes()));
     let bt_req = BacktestRequest {
         config: BacktestConfig {
             workspace_id: ws,
@@ -1764,9 +1780,14 @@ pub(crate) async fn evaluate_backtest_trial(
     let bt_req_sha = jstr(&bt_e.payload, "request_sha256")
         .ok_or_else(|| LabError::internal("no rq"))?
         .to_owned();
+    let sc_sha = sha256_hex(format!("qdp.strategy.v1:{strategy_id}:{sleeve_id}").as_bytes());
+    let cfg_val = json!({ "schema": "qdp.trial_config.v1", "workspace_id": ws, "family_id": fam, "candidate_id": cand, "strategy_id": strategy_id, "trial_id": rep.trial_id, "table_fqn": req_fqn, "symbol": sym, "strategy_preset": preset, "indicator_hashes": used_hashes, "inline_unregistered": inline_unreg, "signal_threshold": thr, "asset_mode": if perp { "linear_perp" } else { "spot" }, "initial_cash": cash, "periods_per_year": ppy, "bt_request_sha256": bt_req_sha });
+    let cfg_sha = sha256_hex(canonical_json_string(&cfg_val).int()?.as_bytes());
+    let id_val = json!({ "schema": "qdp.trial_intent.v1", "workspace_id": ws, "family_id": fam, "candidate_id": cand, "trial_id": rep.trial_id, "bt_result_entry_sha256": bt_e.entry_sha256, "bt_request_sha256": bt_req_sha, "strategy_id": strategy_id, "strategy_code_sha256": sc_sha, "config_sha256": cfg_sha, "indicator_hashes": used_hashes, "inline_unregistered": inline_unreg, "supplied_incumbent_sha256": sup_sha });
+    let id_sha = sha256_hex(canonical_json_string(&id_val).int()?.as_bytes());
     let fam_lock = st.family_lock(ws, &fam).await;
-    let out = {
-        let _guard = fam_lock.lock().await;
+    let _guard = fam_lock.lock().await;
+    let (out, basis_mode, incumbent_pkgs) = {
         let mut attempt = 0_u8;
         loop {
             attempt += 1;
@@ -1777,11 +1798,35 @@ pub(crate) async fn evaluate_backtest_trial(
                     && jstr(&e.payload, "candidate_trial_id") == Some(&rep.trial_id)
             };
             if let Some(vi) = ch.iter().position(is_v) {
-                let pq = "SELECT 1 FROM lineage_edges WHERE workspace_id = $1 AND src_kind = 'trial' AND src_id = $2 AND dst_kind = 'trial' AND dst_id = $3 AND relation = 'trial_provenance'";
-                let has: Option<(i32,)> =
-                    ws_opt!(&st.store, pq, ws, &ch[vi].entry_sha256, &rep.trial_id);
-                chk_conf(has.is_none(), "candidate already adjudicated")?;
-                break recover_verdict(st, &ch, vi, (&rcpt, &rep, &inc_rets))?;
+                let x = (&rcpt, &rep, bt_e.entry_sha256.as_str(), id_sha.as_str());
+                break recover_verdict(st, &ch, vi, x).await?;
+            }
+            let (ap, mp, ar) = resolve_active_incumbents(st, ws, bars.len(), Some(&tl_sha)).await?;
+            let (inc_rets, bm, ip) = if !ap.is_empty() {
+                let ok = mp.len() == ap.len();
+                if let Some(ref ri) = sup_inc {
+                    chk_conf(ok && *ri == ar, "cannot override active incumbents")?;
+                }
+                let ms = [
+                    "incompatible_active_portfolio",
+                    "active_portfolio_incumbents",
+                ];
+                (ar, ms[usize::from(ok)].into(), ap)
+            } else if let Some(ri) = sup_inc.as_ref().filter(|v| !v.is_empty()) {
+                (ri.clone(), "exploratory_supplied_incumbents".into(), vec![])
+            } else {
+                (vec![], "bootstrap_empty_active_portfolio".into(), vec![])
+            };
+            let cfg_o = &st.config.judge_config.orthogonal;
+            let ev_o = || evaluate_orthogonal_gate(&rep.returns, &inc_rets, None, cfg_o).int();
+            let ortho = (!inc_rets.is_empty()).then(ev_o).transpose()?;
+            let mut it = json!({ "schema": "qdp.trial_intent.v1", "intent_id_sha256": id_sha, "workspace_id": ws, "family_id": fam, "candidate_id": cand, "strategy_id": strategy_id, "trial_id": rep.trial_id, "bt_result_entry_sha256": bt_e.entry_sha256, "bt_request_sha256": bt_req_sha, "strategy_code_sha256": sc_sha, "config_sha256": cfg_sha, "indicator_hashes": used_hashes, "inline_unregistered": inline_unreg, "basis_mode": bm, "incumbent_package_shas": ip, "orthogonal_summary": ortho });
+            it["signature_hex"] = json!(sign_provenance(&st.config.judge_signing_key, &it)?);
+            let k = [&fam, cand, &bt_e.entry_sha256, &rep.trial_id, &id_sha];
+            if !save_intent(st, ws, k, &it).await? {
+                chk_conf(attempt < 12, "concurrent verdict conflict")?;
+                tokio::task::yield_now().await;
+                continue;
             }
             let mut fam_rets: Vec<Vec<f64>> = ch.iter().filter_map(bt_returns).collect();
             if fam_rets.is_empty() {
@@ -1802,22 +1847,21 @@ pub(crate) async fn evaluate_backtest_trial(
                 trial_id: Some(rep.trial_id.clone()),
                 candidate_returns: rep.returns.clone(),
                 family_returns: fam_rets,
-                incumbent_returns: inc_rets.clone(),
+                incumbent_returns: inc_rets,
                 crisis_mask: None,
                 receipts: vec![ReceiptAttestation::from(rcpt.clone())],
                 allow_holdout_ceremony: false,
                 recorded_at: None,
             };
             match judge.judge_candidate(inp).await {
-                Ok(v) => break v,
-                Err(JudgeError::InvalidInput(ref m)) if m.contains("family_returns count") => {
+                Ok(v) => break (v, bm, ip),
+                Err(JudgeError::InvalidInput(ref m))
+                    if m.contains("family_returns count") || m.contains("already adjudicated") =>
+                {
                     if attempt < 12 {
                         tokio::task::yield_now().await;
                         continue;
                     }
-                    return Err(conf("concurrent family ledger conflict"));
-                }
-                Err(JudgeError::InvalidInput(ref m)) if m.contains("already adjudicated") => {
                     return Err(conf(m.clone()));
                 }
                 Err(JudgeError::ReceiptRejected(m)) => return Err(fob(m)),
@@ -1826,9 +1870,6 @@ pub(crate) async fn evaluate_backtest_trial(
             }
         }
     };
-    let sc_sha = sha256_hex(format!("qdp.strategy.v1:{strategy_id}:{sleeve_id}").as_bytes());
-    let cfg_val = json!({ "schema": "qdp.trial_config.v1", "workspace_id": ws, "family_id": fam, "candidate_id": cand, "strategy_id": strategy_id, "trial_id": rep.trial_id, "table_fqn": req_fqn, "symbol": sym, "strategy_preset": preset, "indicator_hashes": used_hashes, "inline_unregistered": inline_unreg, "signal_threshold": thr, "asset_mode": if perp { "linear_perp" } else { "spot" }, "initial_cash": cash, "periods_per_year": ppy, "bt_request_sha256": bt_req_sha });
-    let cfg_sha = sha256_hex(canonical_json_string(&cfg_val).int()?.as_bytes());
     let vsha = &out.verdict_entry.entry_sha256;
     let mut prov = json!({ "schema": "qdp.trial_provenance.v1", "workspace_id": ws, "family_id": fam, "candidate_id": cand, "strategy_id": strategy_id, "trial_id": rep.trial_id, "verdict_entry_sha256": vsha, "bt_result_entry_sha256": rep.result_ledger_entry_sha256, "bt_request_sha256": bt_req_sha, "strategy_code_sha256": sc_sha, "config_sha256": cfg_sha, "indicator_hashes": used_hashes, "inline_unregistered": inline_unreg, "basis_mode": basis_mode, "incumbent_package_shas": incumbent_pkgs });
     let psig = sign_provenance(&st.config.judge_signing_key, &prov)?;

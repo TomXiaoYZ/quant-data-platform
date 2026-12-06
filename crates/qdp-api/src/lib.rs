@@ -30,7 +30,7 @@ pub use extension::{
     BUILTIN_MCP_TOOLS, ExtensionHealth, McpToolError, McpToolExtension, McpToolSpec,
     RESERVED_PREFIXES, RouteExtension, prefixes_overlap, validate_prefix,
 };
-pub use mcp::{PreviewSqlError, collect_preview_rows, validate_preview_sql};
+pub use mcp::collect_preview_rows;
 
 pub const MAX_PAGE_LIMIT: usize = 1_000;
 pub const DEFAULT_PAGE_LIMIT: usize = 100;
