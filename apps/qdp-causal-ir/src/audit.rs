@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use chrono::{Duration, NaiveDate};
 use qdp_core::{AsOfCtx, ClosedBar, ClosedBarInput, InstrumentId, PriceDomain, TimestampUs};
-use qdp_indicators::{CtxProvider, FieldKind, FieldValue as V, Indicator, IndicatorOutput, NoAsOf};
+use qdp_indicators::{CtxProvider, FieldKind, FieldValue as V, Indicator, IndicatorOutput};
 
 use crate::catalog::{ResampleCalendar, ResampleFreq};
 use crate::compiler::{CompiledPlan, IrOp};
@@ -224,16 +224,26 @@ impl ThreeAxisAuditor {
             t.evaluate_series(bars, ctx),
             select_cuts(bars.len(), k, self.seed),
         );
-        let mut rng = Rng(self.seed ^ 0xA115_0001);
+        if base.len() != bars.len() {
+            return Err(fail(Ax::Temporal, t.name(), 0, 0, "uncovered: len"));
+        }
+        let (mut rng, mut obs) = (Rng(self.seed ^ 0xA115_0001), 0usize);
         for &tk in &cuts {
             let p1 = t.evaluate_series(&bars[..=tk], ctx);
             let p2 = t.evaluate_series(&perturb_bars(bars, tk, &mut rng), ctx);
+            if p1.len() != tk + 1 || p2.len() != bars.len() {
+                return Err(fail(Ax::Temporal, t.name(), tk, 0, "uncovered: len"));
+            }
             for (msg, out) in [("prefix diverged", &p1), ("future noise leaked", &p2)] {
                 let fi = (Ax::Temporal, t.name(), tk, msg);
                 for i in 0..=tk {
                     cmp_one(fi, i, base.get(i), out.get(i))?;
                 }
             }
+            obs += (0..=tk).filter(|&i| has_obs(&base[i])).count();
+        }
+        if obs == 0 {
+            return Err(fail(Ax::Temporal, t.name(), 0, 0, "uncovered: zero obs"));
         }
         Ok(cuts.len())
     }
@@ -299,14 +309,14 @@ impl ThreeAxisAuditor {
                 facts,
             })
         };
-        let (o_p, o_e, o_d) = (
+        let arms = [
             run(None),
             run(Some(None)),
             run(Some(Some(ds.delayed_available_at))),
-        );
+        ];
         let (mut acc, mut n, win) = (AsOfAcc::default(), 0, (early, ds.delayed_available_at));
         for (i, b) in ds.bars.iter().enumerate() {
-            let row = [o_p.get(i), o_e.get(i), o_d.get(i)];
+            let row = arms.each_ref().map(|o| o.get(i));
             n += usize::from(acc.step(t.name(), i, b.available_at, win, row)?);
         }
         acc.finish(t.name(), n)
@@ -325,12 +335,8 @@ impl ThreeAxisAuditor {
         let a3_end = delay + (plan.warmup_bars + 4).max(11).max(mo * 35);
         let nb = b_nb.max(ns).max(a3_end);
         let wins = synth_windows(plan, nb);
-        let id = InstrumentId::from_canonical_key("AUDIT:SYNTH");
-        let t_cnt =
-            self.audit_temporal(ind, &synth_bars_win(id, &wins, self.seed), &NoAsOf, mode)?;
-        let mut refs: Vec<_> = plan
-            .asof_bindings
-            .iter()
+        let it = plan.asof_bindings.iter();
+        let mut refs: Vec<_> = it
             .map(|((s, f), (_, k))| (s.clone(), f.clone(), *k))
             .collect();
         if refs.is_empty() {
@@ -339,13 +345,18 @@ impl ThreeAxisAuditor {
         let u = plan.universes.first().map_or("audit_pit", String::as_str);
         let s_cnt = self.audit_survivorship(ind, &self.build_panel(u, &wins[..ns], ni, &refs))?;
         let win = (wins[t0d + 5].1, wins[delay].1);
-        let n3 = if plan.universes.is_empty() {
-            1
-        } else {
-            4 + 6 * usize::from(!fast)
-        };
+        let n3 = [4 + 6 * usize::from(!fast), 1][usize::from(plan.universes.is_empty())];
         let bp = self.build_panel(u, &wins[..a3_end], n3, &refs);
-        let o_p = ind.evaluate_cross_section(&bp);
+        let (o_p, ctxp) = ind.eval_panel_with_ctx(&bp);
+        let t_bars: Vec<_> = bp
+            .bars
+            .values()
+            .next()
+            .expect("b")
+            .values()
+            .copied()
+            .collect();
+        let t_cnt = self.audit_temporal(ind, &t_bars, &ctxp, mode)?;
         let mut a_cnt = usize::MAX;
         for (ti, r) in refs.iter().enumerate() {
             a_cnt = a_cnt.min(self.audit_asof_panel(ind, (&bp, &o_p), (r, ti), win)?);

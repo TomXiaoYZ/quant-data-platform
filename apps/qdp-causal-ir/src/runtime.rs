@@ -19,8 +19,12 @@ use sha2::{Digest, Sha256};
 use crate::catalog::{ResampleCalendar, ResampleFreq};
 use crate::compiler::{BinOp, CompiledPlan, IrOp};
 
-pub type PanelOut = BTreeMap<InstrumentId, BTreeMap<TimestampUs, IndicatorOutput>>;
 const CS_CTX_SOURCE: &str = "__qdp_cs";
+pub type PanelOut = BTreeMap<InstrumentId, BTreeMap<TimestampUs, IndicatorOutput>>;
+type OptTs = Option<TimestampUs>;
+type StMap = BTreeMap<InstrumentId, CompiledIrState>;
+type Act<'a> = [(InstrumentId, &'a ClosedBar)];
+type CsStep = (TimestampUs, TimestampUs, usize, bool);
 fn canon(v: f64) -> Option<f64> {
     v.is_finite().then_some(v + 0.0)
 }
@@ -57,9 +61,9 @@ enum EvalSrc<'a> {
     Live(&'a dyn AsOfCtx),
     Saved(&'a [(usize, V)]),
 }
-fn is_ext_op(op: &IrOp) -> bool {
+fn is_ext_op(o: &IrOp) -> bool {
     matches!(
-        op,
+        o,
         IrOp::AsOf(..) | IrOp::CsStat(..) | IrOp::CsNeutralize(..)
     )
 }
@@ -171,9 +175,9 @@ impl CompiledIrIndicator {
     fn compute_panel_cs(
         &self,
         panel: &CrossSectionPanel,
-        mut st: BTreeMap<InstrumentId, CompiledIrState>,
-        kw_ov: Option<TimestampUs>,
-        max_ev: Option<TimestampUs>,
+        mut st: StMap,
+        kw_ov: OptTs,
+        max_ev: OptTs,
     ) -> CsMap {
         let (mut cs, n) = (CsMap::new(), self.plan.nodes.len());
         if self.plan.universes.is_empty() {
@@ -248,10 +252,10 @@ impl CompiledIrIndicator {
         cs
     }
     pub fn evaluate_cross_section(&self, panel: &CrossSectionPanel) -> PanelOut {
-        self.eval_panel_inner(panel, None, None)
+        self.eval_panel(panel, None, None).0
     }
     pub fn evaluate_cross_section_as_of(&self, p: &CrossSectionPanel, kw: TimestampUs) -> PanelOut {
-        self.eval_panel_inner(p, Some(kw), None)
+        self.eval_panel(p, Some(kw), None).0
     }
     pub fn evaluate_cross_section_at(
         &self,
@@ -259,17 +263,17 @@ impl CompiledIrIndicator {
         ev: TimestampUs,
         kw: TimestampUs,
     ) -> BTreeMap<InstrumentId, IndicatorOutput> {
-        let m = self.eval_panel_inner(p, Some(kw), Some(ev));
-        m.into_iter()
+        self.eval_panel(p, Some(kw), Some(ev))
+            .0
+            .into_iter()
             .filter_map(|(id, mut r)| Some((id, r.remove(&ev)?)))
             .collect()
     }
-    fn eval_panel_inner(
-        &self,
-        p: &CrossSectionPanel,
-        kw: Option<TimestampUs>,
-        max_ev: Option<TimestampUs>,
-    ) -> PanelOut {
+    pub(crate) fn eval_panel_with_ctx(&self, p: &CrossSectionPanel) -> (PanelOut, PanelCsCtx) {
+        let (out, cs) = self.eval_panel(p, None, None);
+        (out, PanelCsCtx(p.clone(), cs, None))
+    }
+    fn eval_panel(&self, p: &CrossSectionPanel, kw: OptTs, max_ev: OptTs) -> (PanelOut, CsMap) {
         let cs = self.compute_panel_cs(p, BTreeMap::new(), kw, max_ev);
         let (mut outs, ts) = (PanelOut::new(), sorted_ts(&p.timestamps));
         for (&id, s) in &p.bars {
@@ -281,7 +285,7 @@ impl CompiledIrIndicator {
                 }
             }
         }
-        outs
+        (outs, cs)
     }
 }
 impl Indicator for CompiledIrIndicator {
@@ -290,18 +294,18 @@ impl Indicator for CompiledIrIndicator {
         &self.spec
     }
     fn init_state(&self) -> Self::State {
-        let slots = self
-            .plan
-            .nodes
-            .iter()
-            .filter_map(|n| match n.op {
-                IrOp::Rolling(6 | 7, ..) => Some(NodeState::Smoother(Smoother::default())),
-                IrOp::Lag(..) | IrOp::Rolling(..) => Some(NodeState::Ring(VecDeque::new())),
-                IrOp::Expanding(..) => Some(NodeState::Expanding(0, None, 0.0, 0.0)),
-                IrOp::ResampleClosed(..) => Some(NodeState::Resample(None, None, None, Vec::new())),
-                _ => None,
-            })
-            .collect();
+        let mut slots = Vec::new();
+        for n in &self.plan.nodes {
+            match n.op {
+                IrOp::Rolling(6 | 7, ..) => slots.push(NodeState::Smoother(Smoother::default())),
+                IrOp::Lag(..) | IrOp::Rolling(..) => slots.push(NodeState::Ring(VecDeque::new())),
+                IrOp::Expanding(..) => slots.push(NodeState::Expanding(0, None, 0.0, 0.0)),
+                IrOp::ResampleClosed(..) => {
+                    slots.push(NodeState::Resample(None, None, None, Vec::new()));
+                }
+                _ => {}
+            }
+        }
         CompiledIrState {
             slots,
             pending: VecDeque::new(),
@@ -364,11 +368,7 @@ fn step_slot(op: &IrOp, slots: &mut [NodeState], bar: &ClosedBar, r: &[V]) -> Op
             }
         }
         (IrOp::Rolling(k, a, w, _), NodeState::Smoother(s)) => {
-            let alpha = if *k == 6 {
-                2.0 / (*w + 1) as f64
-            } else {
-                1.0 / *w as f64
-            };
+            let alpha = [1.0 / *w as f64, 2.0 / (*w + 1) as f64][usize::from(*k == 6)];
             s.step(as_f64(&r[*a])?, *w, alpha)
         }
         (IrOp::Rolling(k, a, w, _), NodeState::Ring(buf)) => {
@@ -478,11 +478,11 @@ fn eval_bin(op: BinOp, l: &V, r: &V) -> V {
 }
 fn step_cs(
     op: &IrOp,
-    act: &[(InstrumentId, &ClosedBar)],
+    act: &Act<'_>,
     p: &CrossSectionPanel,
     regs: &mut [Vec<V>],
     cs: &mut CsMap,
-    (ts, cut, idx, all_rows): (TimestampUs, TimestampUs, usize, bool),
+    (ts, cut, idx, all_rows): CsStep,
 ) {
     match op {
         IrOp::CsStat(_, _, u) | IrOp::CsNeutralize(_, _, _, u) if u == &p.universe_id => {}
@@ -607,11 +607,7 @@ fn bucket_seal(
         let base = if crypto { 0 } else { so.0 };
         let k = (open.0 - base).div_euclid(step);
         let e = (base + (k + 1).saturating_mul(step)).min(if crypto { i64::MAX } else { sc.0 });
-        let id = if crypto {
-            k
-        } else {
-            i64::from(d.num_days_from_ce()) * 1_000 + k
-        };
+        let id = [i64::from(d.num_days_from_ce()) * 1_000 + k, k][usize::from(crypto)];
         (id, TimestampUs(e))
     } else if f == ResampleFreq::Day1 {
         (i64::from(d.num_days_from_ce()), sc)

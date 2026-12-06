@@ -1193,6 +1193,27 @@ fn three_axis_invariance_auditor_catches_poisoned_l2_indicators_and_fast_mode_un
         let r = auditor.audit_compiled(&ind, AuditMode::Fast).expect(nm);
         assert!(r.elapsed_ms < 150.0);
     }
+    // Axis 1 rejects empty-output or all-Null (warmup > history) TemporalTargets as uncovered.
+    struct EmptyTemp;
+    impl TemporalTarget for EmptyTemp {
+        fn name(&self) -> &str {
+            "empty_t"
+        }
+        fn evaluate_series(&self, _: &[ClosedBar], _: &dyn CtxProvider) -> Vec<IndicatorOutput> {
+            Vec::new()
+        }
+    }
+    let e1 = auditor
+        .audit_temporal(&EmptyTemp, &bars[..20], &NoAsOf, AuditMode::Fast)
+        .expect_err("empty");
+    let sma50 = Sma::new(50).expect("sma50");
+    let e2 = auditor
+        .audit_temporal(&sma50, &bars[..20], &NoAsOf, AuditMode::Fast)
+        .expect_err("nulls");
+    assert_eq!(
+        (e1.code, e2.code),
+        ("E_AUDIT_TEMPORAL_LEAK", "E_AUDIT_TEMPORAL_LEAK")
+    );
 }
 
 #[test]
@@ -1432,27 +1453,15 @@ fn review_regressions_fold_depth_asof_i64_and_signed_domain() {
     let out_lo = cs_rank_ind.evaluate_cross_section(&p_lo);
     assert_eq!(out_hi[&a_id][&t0].get("r"), Some(&FieldValue::Null));
     assert_eq!(out_lo[&a_id][&t0].get("r"), Some(&FieldValue::Null));
-    assert_eq!(
-        out_hi[&b_id][&t0].get("r"),
-        Some(&FieldValue::f64_or_null(1.0))
-    );
-    assert_eq!(
-        out_lo[&b_id][&t0].get("r"),
-        Some(&FieldValue::f64_or_null(0.0))
-    );
+    let f = FieldValue::f64_or_null;
+    assert_eq!(out_hi[&b_id][&t0].get("r"), Some(&f(1.0)));
+    assert_eq!(out_lo[&b_id][&t0].get("r"), Some(&f(0.0)));
     // Nested cross-section with staggered availability evaluates inner ops at each common cutoff.
-    let nested_cs = compile(
-        "nested_cs",
-        r#"emit { r: cs_rank(cs_rank(close, "us_eq_pit"), "us_eq_pit") };"#,
-        &cat,
-    )
-    .expect("nested_cs");
+    let ns = r#"emit { r: cs_rank(cs_rank(close, "us_eq_pit"), "us_eq_pit") };"#;
+    let nested_cs = compile("nested_cs", ns, &cat).expect("nested_cs");
     let n_hi = nested_cs.evaluate_cross_section(&p_hi);
     assert_eq!(n_hi[&a_id][&t0].get("r"), Some(&FieldValue::Null));
-    assert_eq!(
-        n_hi[&b_id][&t0].get("r"),
-        Some(&FieldValue::f64_or_null(1.0))
-    );
+    assert_eq!(n_hi[&b_id][&t0].get("r"), Some(&f(1.0)));
 
     // 7. Catalog-resolved execution semantics change `spec_hash` even for identical IR source.
     let neut_src = r#"emit { n: cs_neutralize(close, asof(meta.factor), "us_eq_pit") };"#;
@@ -1524,24 +1533,16 @@ fn review_regressions_fold_depth_asof_i64_and_signed_domain() {
             (0..bars.len())
                 .map(|i| {
                     let b = bars.get(i + 1).unwrap_or(&bars[i]);
-                    let v = if self.0 {
-                        Some(b.volume)
-                    } else {
-                        b.funding_rate
-                    };
+                    let v = [b.funding_rate, Some(b.volume)][usize::from(self.0)];
                     IndicatorOutput::new().with_f64("x", v)
                 })
                 .collect()
         }
     }
     for is_vol in [true, false] {
+        let tgt = PeekFieldL2(is_vol);
         let e = auditor
-            .audit_temporal(
-                &PeekFieldL2(is_vol),
-                &const_tv_bars,
-                &NoAsOf,
-                AuditMode::Fast,
-            )
+            .audit_temporal(&tgt, &const_tv_bars, &NoAsOf, AuditMode::Fast)
             .expect_err("Axis 1 must catch zero-volume / zero-funding future peek");
         assert_eq!(e.code, "E_AUDIT_TEMPORAL_LEAK");
     }

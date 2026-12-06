@@ -405,11 +405,9 @@ impl<'a> Comp<'a> {
         (self.cur().0 == Tok::Sym(c)).then(|| self.bump()).is_some()
     }
     fn sym(&mut self, c: u8) -> Res<Span> {
-        if self.cur().0 == Tok::Sym(c) {
-            Ok(self.bump().1)
-        } else {
-            Dc::Syntax.err(self.cur().1, "tok")
-        }
+        let sp = self.cur().1;
+        Dc::Syntax.req(self.eat(c), sp, "tok")?;
+        Ok(sp)
     }
     fn ident(&mut self) -> Res<(String, Span)> {
         match self.cur().clone() {
