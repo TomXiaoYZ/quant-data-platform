@@ -336,34 +336,18 @@ fn target_to_sleeves(
     Ok((sv, ht, ns))
 }
 
-fn step_cf(
-    tr: &mut (AccountingStepper, Option<ProtectiveStop>),
-    c: &CfCtx<'_>,
-    tgt: Option<&TargetPortfolio>,
-    (lot, bbo, fund_ovr): (Option<f64>, Option<(f64, f64)>, Option<f64>),
-) -> Result<StepSnapshot, SimError> {
-    tr.0.arm_cf(c.primary, c.tick)?;
-    let open = tr.0.begin_bar(c.tick, tr.1, c.cf)?;
-    let (sv, ht, ns) =
-        target_to_sleeves(tgt, c.inst, c.tick.mark_price, c.cs, tr.0.total_equity())?;
-    let slvs = quantize_sleeves(&sv, lot)?;
-    let snap =
-        tr.0.finish_bar_counterfactual(c.tick, open, &slvs, bbo, fund_ovr)?;
-    tr.1 = next_stop(&snap, ht, ns, tr.1);
-    Ok(snap)
-}
-
+#[allow(clippy::type_complexity)]
 fn step_strat_cf(
     tr: &mut (AccountingStepper, Option<ProtectiveStop>),
     c: &CfCtx<'_>,
     st: &mut DynStrategyState,
-    (strat, sched, pre_as_of, due, bf): (
+    (strat, sched, pre_as_of, due): (
         &dyn DynStrategy,
         &CausalFrameScheduler,
         TimestampUs,
         &[TimestampUs],
-        Option<f64>,
     ),
+    (lot, bbo, bf): (Option<f64>, Option<(f64, f64)>, Option<f64>),
 ) -> Result<StepSnapshot, SimError> {
     tr.0.arm_cf(c.primary, c.tick)?;
     let (m, pre) = (
@@ -380,8 +364,9 @@ fn step_strat_cf(
         tgt = Some(strat.on_bar(st, &sched.build_ctx(dt, pf)?)?);
     }
     let (sv, ht, ns) = target_to_sleeves(tgt.as_ref(), c.inst, m, c.cs, tr.0.total_equity())?;
+    let slvs = quantize_sleeves(&sv, lot)?;
     let snap =
-        tr.0.finish_bar_counterfactual(c.tick, open, &sv, None, bf)?;
+        tr.0.finish_bar_counterfactual(c.tick, open, &slvs, bbo, bf)?;
     tr.1 = next_stop(&snap, ht, ns, tr.1);
     Ok(snap)
 }
@@ -416,6 +401,7 @@ struct Slot {
     st: DynStrategyState,
     obs_st: DynStrategyState,
     theo_st: DynStrategyState,
+    fill_st: DynStrategyState,
     stp: Option<AccountingStepper>,
     stop: Option<ProtectiveStop>,
     baseline: Option<FrozenBacktestBaseline>,
@@ -517,6 +503,7 @@ impl PaperSimEngine {
             st: strat.init_state(),
             obs_st: strat.init_state(),
             theo_st: strat.init_state(),
+            fill_st: strat.init_state(),
             strat,
             bl_strat: None,
             stp: None,
@@ -913,10 +900,11 @@ impl PaperSimEngine {
                 let cp = |st_impl: &dyn DynStrategy, x: &DynStrategyState| {
                     st_impl.load_state(&st_impl.dump_state(x)?)
                 };
-                let (mut st, mut obs_st, mut theo_st, mut stp, mut mon) = (
+                let (mut st, mut obs_st, mut theo_st, mut fill_st, mut stp, mut mon) = (
                     cp(s.strat.as_ref(), &s.st)?,
                     cp(obs_s, &s.obs_st)?,
                     cp(s.strat.as_ref(), &s.theo_st)?,
+                    cp(s.strat.as_ref(), &s.fill_st)?,
                     base_stp.clone_head_without_history(),
                     s.mon.clone(),
                 );
@@ -986,13 +974,30 @@ impl PaperSimEngine {
                             (idx.checked_sub(1).map(|i| bl.step_timestamps()[i]) == prev_tick_ts)
                                 .then(|| bl.returns()[idx])
                         });
-                        let sc1 = (b_strat, &next_sched, pre_as_of, &due[..], bf);
-                        let sc2 = (s.strat.as_ref(), &next_sched, pre_as_of, &due[..], bf);
+                        let sc1 = (b_strat, &next_sched, pre_as_of, &due[..]);
+                        let sc2 = (s.strat.as_ref(), &next_sched, pre_as_of, &due[..]);
                         let mut run_cf = || -> Result<_, SimError> {
-                            let s1 = step_strat_cf(&mut cf_t.0[0], &cfc, &mut obs_st, sc1)?;
-                            let s2 = step_strat_cf(&mut cf_t.0[1], &cfc, &mut theo_st, sc2)?;
-                            let b3 = (lot_size, bbo_opt, bf);
-                            let s3 = step_cf(&mut cf_t.0[2], &cfc, latest_tgt, b3)?;
+                            let s1 = step_strat_cf(
+                                &mut cf_t.0[0],
+                                &cfc,
+                                &mut obs_st,
+                                sc1,
+                                (None, None, bf),
+                            )?;
+                            let s2 = step_strat_cf(
+                                &mut cf_t.0[1],
+                                &cfc,
+                                &mut theo_st,
+                                sc2,
+                                (None, None, bf),
+                            )?;
+                            let s3 = step_strat_cf(
+                                &mut cf_t.0[2],
+                                &cfc,
+                                &mut fill_st,
+                                sc2,
+                                (lot_size, bbo_opt, bf),
+                            )?;
                             Ok((s1, s2, s3))
                         };
                         match (run_cf(), aligned_r_l0) {
@@ -1059,7 +1064,7 @@ impl PaperSimEngine {
                     e_value: e_val,
                     e_value_triggered: e_trig,
                 };
-                let st = (st, obs_st, theo_st);
+                let st = (st, obs_st, theo_st, fill_st);
                 Ok((
                     st, stp, staged_cf, mon, next_st, nav_pt, drift_pt, new_tgts, new_digs, exec_dt,
                 ))
@@ -1076,7 +1081,7 @@ impl PaperSimEngine {
             (st, stp, staged_cf, mon, next_st, nav_pt, drift_pt, new_tgts, new_digs, exec_dt),
         ) in self.slots.iter_mut().zip(staged)
         {
-            (s.st, s.obs_st, s.theo_st) = st;
+            (s.st, s.obs_st, s.theo_st, s.fill_st) = st;
             if let Some(ref mut live_stp) = s.stp {
                 live_stp.apply_head_from(stp);
             }

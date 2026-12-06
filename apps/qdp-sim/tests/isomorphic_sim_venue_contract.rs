@@ -2701,6 +2701,50 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         }
         assert!(pf_l1 < 1e-12 && pf_l2 > 1e-6, "lot-rounding feedback must stay in L2 (l1={pf_l1}, l2={pf_l2})");
 
+        // Carry-dependent portfolio feedback (total_equity / 100, 100->100->110, live taker fee 1% vs 0%) stays in L3 (L1=L2=L4=0)!
+        struct EqQtyStrat(StrategySpec, InstrumentId);
+        impl Strategy for EqQtyStrat {
+            type State = ();
+            fn spec(&self) -> &StrategySpec { &self.0 }
+            fn init_state(&self) {}
+            fn on_bar(&self, _: &mut (), ctx: &dyn DecisionCtx) -> TargetPortfolio {
+                let mut t = TargetPortfolio::new(ctx.decision_time());
+                let _ = t.set_sleeve_qty(self.1, "eq", ctx.portfolio().total_equity / 100.0, ExecutionPreference::Taker);
+                t
+            }
+        }
+        let eq_strat = erase_strategy(EqQtyStrat(StrategySpec::new("eq-qty", 1, vec![inst], vec![], BTreeMap::new()), inst));
+        let mut c_frames = build_frames(inst, 3);
+        for (i, px) in [100.0, 100.0, 110.0].into_iter().enumerate() {
+            let mut inp: ClosedBarInput = *c_frames[i].bar;
+            (inp.open, inp.high, inp.low, inp.close, inp.mark_close, inp.funding_rate) = (px, px, px, px, Some(px), Some(0.0));
+            c_frames[i].bar = ClosedBar::try_new_with_domain(inp, PriceDomain::PositiveOnly).expect("c bar");
+            (c_frames[i].tick.trade_price, c_frames[i].tick.trade_high, c_frames[i].tick.trade_low, c_frames[i].tick.mark_price, c_frames[i].tick.mark_high, c_frames[i].tick.mark_low, c_frames[i].tick.funding_rate) = (px, px, px, px, px, px, 0.0);
+        }
+        let c_now = c_frames.last().expect("last").tick.timestamp_us + 1000;
+        let c_rcpt = issue_receipt(&tl, &gate_sk, &z_spec.symbol, &c_frames, c_now).await;
+        let mut c_req = bt_req("carry-bl", inst, z_spec.clone(), c_rcpt.clone(), c_frames.clone());
+        c_req.config.initial_cash = 1_000.0;
+        let c_bl = BacktestEngine::with_clock(gate_sk.verifying_key(), Arc::new(FixedClock(c_now)))
+            .run_dyn_strategy(eq_strat.as_ref(), &c_req, &tl, Some(TimestampUs(c_now)))
+            .await.expect("c bl").freeze_baseline().expect("freeze");
+        let mut c_cfg = mk_sim_cfg("carry-l3");
+        let mut live_fee = z_spec.clone();
+        live_fee.taker_fee_rate = 0.01;
+        (c_cfg.instrument, c_cfg.initial_cash) = (live_fee, 1_000.0);
+        let mut c_sim = PaperSimEngine::with_clock(c_cfg, gate_sk.verifying_key(), Arc::new(FixedClock(c_now))).expect("csim");
+        c_sim.register_candidate("c-fee", eq_strat).expect("reg");
+        c_sim.bind_candidate_baseline("c-fee", c_bl, &tl).await.expect("bind");
+        c_sim.authorize_batch(&c_frames, &[], &ReceiptEnvelope { receipt: c_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(c_now))).await.expect("auth");
+        for f in &c_frames { c_sim.on_closed_bar(f, 0.0).expect("step"); }
+        let c_rep = c_sim.query_candidate_report("c-fee").expect("rep");
+        let mut cs = [0.0_f64; 4];
+        for d in &c_rep.drift_series {
+            let DriftAttribution::Bound { attr, .. } = &d.attribution else { panic!("expected Bound"); };
+            (cs[0], cs[1], cs[2], cs[3]) = (cs[0] + attr.l1_signal_logic.abs(), cs[1] + attr.l2_execution_slippage.abs(), cs[2] + attr.l3_funding_and_carry.abs(), cs[3] + attr.l4_data_revision.abs());
+        }
+        assert!(cs[0] < 1e-12 && cs[1] < 1e-12 && cs[3] < 1e-12 && cs[2] > 1e-6, "carry feedback must stay in L3 only: {cs:?}");
+
         // Unaffordable CF withdrawal (solvent primary 1000 withdraws 975 while high-fee CF has <975) -> Unbound, primary advances.
         let mut hi_fee = z_spec.clone();
         hi_fee.taker_fee_rate = 0.05;
