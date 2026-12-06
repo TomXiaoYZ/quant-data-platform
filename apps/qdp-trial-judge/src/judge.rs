@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 pub const PROOF_BUNDLE_SCHEMA: &str = "qdp-proof-bundle-v1";
-pub const LORD_CONTROLLER_FAMILY_ID: &str = "__qdp_lord_controller__";
+pub const LORD_CONTROLLER_FAMILY_ID: &str = qdp_access::RESERVED_LORD_CONTROLLER_FAMILY_ID;
 const PROOF_BUNDLE_DOMAIN: &[u8] = b"qdp.proof_bundle.v1:";
 fn bad(ok: bool, m: &str) -> Result<(), JE> {
     ok.then_some(()).ok_or_else(|| JE::InvalidInput(m.into()))
@@ -453,7 +453,7 @@ fn has_read(ch: &[LedgerEntry], seq: i64, sha: &str, csha: &str) -> bool {
             && e.receipt_digests.iter().any(|d| d == csha)
     })
 }
-fn req_v<'a, T>(v: &'a Value, k: &str, f: impl FnOnce(&'a Value) -> Option<T>) -> Result<T, JE> {
+fn req_v<'a, T>(v: &'a Value, k: &str, f: fn(&'a Value) -> Option<T>) -> Result<T, JE> {
     v.get(k)
         .and_then(f)
         .ok_or_else(|| JE::InvalidInput(format!("missing `{k}`")))
@@ -462,21 +462,19 @@ fn req_str<'a>(v: &'a Value, k: &str) -> Result<&'a str, JE> {
     req_v(v, k, Value::as_str)
 }
 fn req_usize(v: &Value, k: &str) -> Result<usize, JE> {
-    req_v(v, k, |x| x.as_u64().and_then(|n| usize::try_from(n).ok()))
-}
-fn req_f64(v: &Value, k: &str) -> Result<f64, JE> {
-    req_v(v, k, Value::as_f64)
+    req_v(v, k, Value::as_u64)
+        .and_then(|n| usize::try_from(n).map_err(|_| JE::InvalidInput(format!("bad `{k}`"))))
 }
 fn reconstruct_lord(ctrl: &[LedgerEntry], w0_def: f64, alpha_def: f64) -> Result<LordPlusPlus, JE> {
     if ctrl.is_empty() {
         return LordPlusPlus::new(w0_def, alpha_def);
     }
     let mut lord = LordPlusPlus::new(
-        req_f64(&ctrl[0].payload, "w0")?,
-        req_f64(&ctrl[0].payload, "alpha_target")?,
+        req_v(&ctrl[0].payload, "w0", Value::as_f64)?,
+        req_v(&ctrl[0].payload, "alpha_target", Value::as_f64)?,
     )?;
     for e in ctrl {
-        let r = lord.test(req_f64(&e.payload, "p_value")?)?;
+        let r = lord.test(req_v(&e.payload, "p_value", Value::as_f64)?)?;
         let disc = e.payload.get("discovery").and_then(Value::as_bool);
         bad(
             r.step == req_usize(&e.payload, "step")? && disc == Some(r.discovery),

@@ -754,6 +754,16 @@ print("PY_LEDGER_OK")
         );
         store.execute_sql(&ins_tampered).await.expect("insert tampered legacy row");
         assert!(gw.ledger().verify_ledger_chain(WS, "fam-legacy-tampered").await.is_err(), "tampered legacy row must fail verification");
+        // Reserved LORD++ controller namespace must be rejected at gateway & ledger write boundaries.
+        let res_fam = qdp_access::RESERVED_LORD_CONTROLLER_FAMILY_ID;
+        assert!(matches!(
+            gw.plan_query(&AccessRequestContext::new("alice", WS, res_fam), "SELECT id, close FROM silver.metered_conc").await,
+            Err(qdp_access::AccessError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            gw.ledger().append((WS, res_fam, "read_receipt"), serde_json::json!({"x": 1}), vec![], None).await,
+            Err(qdp_access::AccessError::InvalidArgument(_))
+        ));
 
         // Ledger-first fail-closed: ledger failure blocks receipt & ticket issuance.
         let bd = TempDir::new().expect("bd");

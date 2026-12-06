@@ -22,6 +22,7 @@ type Row<T> = (
     Json<Vec<String>>,
     T,
 );
+pub const RESERVED_LORD_CONTROLLER_FAMILY_ID: &str = "__qdp_lord_controller__";
 const TAIL_SQL: &str = "SELECT seq, entry_sha256 FROM access_trial_ledger \
     WHERE workspace_id = $1 AND family_id = $2 ORDER BY seq DESC LIMIT 1";
 const INS_SQL: &str = "INSERT INTO access_trial_ledger (entry_sha256, prev_sha256, workspace_id, \
@@ -223,6 +224,9 @@ impl TrialLedger {
         at: Option<TimestampUs>,
     ) -> Res<LedgerEntry> {
         let (ws, fam, kind) = scope;
+        if fam == RESERVED_LORD_CONTROLLER_FAMILY_ID {
+            return Err(AE::InvalidArgument("reserved family_id".into()));
+        }
         normalize_neg_zero(&mut payload);
         let ts = at.unwrap_or_else(|| TimestampUs::from_datetime_utc(Utc::now()));
         let rec_str = format_ts_us(ts)?;
@@ -283,6 +287,9 @@ impl TrialLedger {
         F: FnOnce(&[LedgerEntry]) -> Result<(Option<PendingLedgerWrite>, T), E>,
         E: From<AE>,
     {
+        if fam == RESERVED_LORD_CONTROLLER_FAMILY_ID {
+            return Err(AE::InvalidArgument("reserved family_id".into()).into());
+        }
         let (ts, rec, pg, ins) = tx_meta(self.0.pool(), at)?;
         let lk = format!("qdp.ledger:{ws}:{fam}");
         with_backend!(&self.0, |pool, c| {
@@ -326,6 +333,9 @@ impl TrialLedger {
     {
         if fam == ctrl_fam {
             return Err(AE::InvalidArgument("family_id reserved for controller".into()).into());
+        }
+        if fam == RESERVED_LORD_CONTROLLER_FAMILY_ID {
+            return Err(AE::InvalidArgument("reserved family_id".into()).into());
         }
         let (ts, rec, pg, ins) = tx_meta(self.0.pool(), at)?;
         let lks = [

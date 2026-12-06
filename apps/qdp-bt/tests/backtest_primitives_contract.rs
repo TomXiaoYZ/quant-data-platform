@@ -457,6 +457,25 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
             engine.run(&bad_cf, &ledger, ts_now).await,
             Err(BacktestError::InvalidInput(_))
         ));
+        // Reject perpetual tick gaps that straddle/skip an 8h funding boundary while trading (07:00 -> 09:00 and daily 24h).
+        for gap_ticks in [
+            vec![
+                tick(BASE_TS + 7 * HOUR_US, 100.0, 100.0, 100.0, 100.0, 0.01),
+                tick(BASE_TS + 9 * HOUR_US, 100.0, 100.0, 100.0, 100.0, 0.01),
+            ],
+            vec![
+                tick(BASE_TS, 100.0, 100.0, 100.0, 100.0, 0.01),
+                tick(BASE_TS + DAY_US, 100.0, 100.0, 100.0, 100.0, 0.01),
+            ],
+        ] {
+            let mut gap_req = req_p126.clone();
+            gap_req.ticks = gap_ticks;
+            gap_req.sleeve_targets = vec![vec![slv("a", 1.0, true)]; 2];
+            assert!(matches!(
+                engine.run(&gap_req, &ledger, ts_now).await,
+                Err(BacktestError::InvalidInput(_))
+            ));
+        }
 
         let rep_p126 = engine.run(&req_p126, &ledger, ts_now).await.expect("p126");
         assert!(

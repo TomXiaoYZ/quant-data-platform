@@ -34,9 +34,9 @@ use uuid::Uuid;
 
 const WS: Uuid = Uuid::from_u128(0x0195_c101_c202_7303_8404_c505_c606_c707);
 const BASE_US: i64 = 1_704_067_200_000_000;
-const DAY_US: i64 = 86_400_000_000;
-const HOLDOUT_US: i64 = BASE_US + 150 * DAY_US;
-const NOW_US: i64 = BASE_US + 155 * DAY_US;
+const BAR_US: i64 = 8 * 3_600_000_000;
+const HOLDOUT_US: i64 = BASE_US + 150 * BAR_US;
+const NOW_US: i64 = BASE_US + 155 * BAR_US;
 
 fn signing_key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
@@ -145,13 +145,13 @@ async fn setup_gateway_and_bars(
         }
         ids.push((i + 1) as i64);
         syms.push("BTC-PERP");
-        tss.push(Some(BASE_US + ((i + 1) as i64) * DAY_US));
+        tss.push(Some(BASE_US + ((i + 1) as i64) * BAR_US));
         closes.push(px);
     }
     for j in 1..=2 {
         ids.push((n + j) as i64);
         syms.push("BTC-PERP");
-        tss.push(Some(HOLDOUT_US + (j as i64) * DAY_US));
+        tss.push(Some(HOLDOUT_US + (j as i64) * BAR_US));
         closes.push(999_999.0);
     }
     let batch = RecordBatch::try_new(
@@ -552,6 +552,34 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         assert_eq!(bk_out.stats.trials_in_family, 2);
         assert!((bk_out.stats.n_eff - 2.0).abs() < 1e-9);
         verify_proof_bundle(&bk_out.proof_bundle, &gate_key.verifying_key(), &judge_key.verifying_key()).expect("bundle verifies");
+
+        // Constant nonzero committed sibling must not brick valid candidates in the same family,
+        // while adjudicating the constant candidate itself still fails with InvalidInput.
+        let fam_const = "fam-const-sibling";
+        let mut rco = AccessRequestContext::new("secret-principal-alice", WS, fam_const);
+        rco.now_us = Some(NOW_US);
+        let (rcpt_co, _) = gw.export_attested_bars(&rco, "SELECT id, symbol, available_at, close FROM market.bars_m3 ORDER BY id").await.expect("r_co");
+        let const_nz = vec![0.001_f64; 120];
+        let att_co = ReceiptAttestation::from(rcpt_co);
+        restarted.record_external_evaluation((WS, fam_const, "cand-const-nz"), &const_nz, &att_co, false, Some(TimestampUs::from_micros(NOW_US + 12))).await.expect("const eval");
+        restarted.record_external_evaluation((WS, fam_const, "cand-real-valid"), &surv_rep.returns, &att_co, false, Some(TimestampUs::from_micros(NOW_US + 13))).await.expect("real eval");
+        assert!(matches!(
+            restarted.judge_candidate(CandidateEvaluationInput {
+                workspace_id: WS, family_id: fam_const.into(), candidate_id: "cand-const-nz".into(),
+                trial_id: None, candidate_returns: const_nz.clone(), family_returns: vec![const_nz.clone(), surv_rep.returns.clone()],
+                incumbent_returns: vec![], crisis_mask: None, receipts: vec![att_co.clone()],
+                allow_holdout_ceremony: false, recorded_at: Some(TimestampUs::from_micros(NOW_US + 14)),
+            }).await,
+            Err(JudgeError::InvalidInput(_))
+        ));
+        let co_out = restarted.judge_candidate(CandidateEvaluationInput {
+            workspace_id: WS, family_id: fam_const.into(), candidate_id: "cand-real-valid".into(),
+            trial_id: None, candidate_returns: surv_rep.returns.clone(), family_returns: vec![const_nz, surv_rep.returns],
+            incumbent_returns: vec![], crisis_mask: None, receipts: vec![att_co],
+            allow_holdout_ceremony: false, recorded_at: Some(TimestampUs::from_micros(NOW_US + 15)),
+        }).await.expect("valid candidate with constant nonzero sibling must adjudicate");
+        assert_eq!(co_out.stats.trials_in_family, 2);
+        assert!((co_out.stats.n_eff - 2.0).abs() < 1e-9);
     })
     .await;
 }

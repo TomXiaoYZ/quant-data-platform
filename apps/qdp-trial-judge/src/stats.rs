@@ -262,14 +262,14 @@ pub fn compute_psr_dsr_with_penalty(
     } else {
         let mut srs = Vec::with_capacity(fam.len());
         for s in fam {
-            srs.push(if s.iter().all(|&v| v == 0.0) {
-                0.0
-            } else {
-                sample_sharpe_moments(s)?.0
-            });
+            if s.iter().all(|&v| v == 0.0) {
+                srs.push(0.0);
+            } else if scale_deviations(s).is_some() {
+                srs.push(sample_sharpe_moments(s)?.0);
+            }
         }
-        let m_sr = srs.iter().sum::<f64>() / (srs.len() as f64);
         let v_sr = if srs.len() > 1 {
+            let m_sr = srs.iter().sum::<f64>() / (srs.len() as f64);
             srs.iter().map(|&v| (v - m_sr).powi(2)).sum::<f64>() / ((srs.len() - 1) as f64)
         } else {
             0.0

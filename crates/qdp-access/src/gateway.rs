@@ -664,6 +664,9 @@ impl AccessGateway {
         holdout_rows_exposed: u64,
         coverage: Option<MarketSliceCoverage>,
     ) -> Res<ReadReceiptV2> {
+        if req.family_id == crate::RESERVED_LORD_CONTROLLER_FAMILY_ID {
+            return Err(AE::InvalidArgument("reserved family_id".into()));
+        }
         let fdig = files_digest(&log.files)?;
         let cols = log
             .cols

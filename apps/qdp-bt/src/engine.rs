@@ -140,13 +140,19 @@ fn validate_inputs(req: &BacktestRequest) -> Result<(), BE> {
         AssetMode::LinearPerp => matches!(s.funding_interval_h, 1 | 2 | 4 | 8),
     };
     bad(f_ok && !ticks.is_empty(), "bad funding_interval_h or ticks")?;
+    let check_fund =
+        s.mode == AssetMode::LinearPerp && req.sleeve_targets.iter().any(|v| !v.is_empty());
+    let fs = i64::from(s.funding_interval_h) * US_PER_HOUR;
     let mut prev: Option<i64> = None;
     for t in ticks {
+        let gap_ok = !check_fund
+            || prev.is_none_or(|p| (t.timestamp_us - 1).div_euclid(fs) <= p.div_euclid(fs));
         bad(
             prev.is_none_or(|p| t.timestamp_us > p)
+                && gap_ok
                 && f(&[t.trade_price, t.trade_high, t.trade_low, t.mark_price])
                 && f(&[t.mark_high, t.mark_low, t.funding_rate]),
-            "bad tick",
+            "bad tick or skipped funding boundary",
         )?;
         prev = Some(t.timestamp_us);
     }
@@ -303,11 +309,9 @@ impl BacktestEngine {
         Ok((tid, r_pub, sha))
     }
     async fn record_result(
-        &self,
         req: &BacktestRequest,
         rep: &BacktestReport,
-        a_sha: &str,
-        r_pub: &str,
+        (a_sha, r_pub): (&str, &str),
         ledger: &TrialLedger,
         at: Option<TimestampUs>,
     ) -> Result<String, BE> {
@@ -393,7 +397,7 @@ impl BacktestEngine {
             })
             .collect::<Result<_, _>>()?;
         for ((req, _, r, a), rep) in prep.iter().zip(&mut reps) {
-            let s = self.record_result(req, rep, a, r, ledger, at).await?;
+            let s = Self::record_result(req, rep, (a, r), ledger, at).await?;
             (rep.result_ledger_entry_sha256, rep.ledger_entry_sha256) = (Some(s.clone()), Some(s));
         }
         Ok(reps)
@@ -500,11 +504,8 @@ impl BacktestEngine {
                         };
                         if hit && !beyond {
                             let cq = -pos_qty;
-                            let base = if pos_qty > 0.0 {
-                                tick.trade_price.min(stop.trigger_mark_price)
-                            } else {
-                                tick.trade_price.max(stop.trigger_mark_price)
-                            };
+                            let (tp, trig) = (tick.trade_price, stop.trigger_mark_price);
+                            let base = [tp.max(trig), tp.min(trig)][usize::from(pos_qty > 0.0)];
                             let px = base * (1.0 + cq.signum() * slip);
                             let fee = cq.abs() * cs * px * spec.taker_fee_rate;
                             cash += pos_qty * cs * (px - prev_mark) - fee;
@@ -519,11 +520,7 @@ impl BacktestEngine {
                         }
                     }
                     if !stop_step && spec.mode == AssetMode::LinearPerp {
-                        let wm = if pos_qty > 0.0 {
-                            tick.mark_low
-                        } else {
-                            tick.mark_high
-                        };
+                        let wm = [tick.mark_high, tick.mark_low][usize::from(pos_qty > 0.0)];
                         liq_step = liq_check(
                             tick,
                             (wm, prev_mark),
@@ -559,11 +556,7 @@ impl BacktestEngine {
                     if dq.abs() > QTY_EPS {
                         let px =
                             tick.trade_price * (1.0 + dq.signum() * if taker { slip } else { 0.0 });
-                        let rate = if taker {
-                            spec.taker_fee_rate
-                        } else {
-                            spec.maker_fee_rate
-                        };
+                        let rate = [spec.maker_fee_rate, spec.taker_fee_rate][usize::from(taker)];
                         let fee = dq.abs() * cs * px * rate;
                         cash += dq * cs * (tick.mark_price - px) - fee;
                         (fee_paid, tot_fees, net_tr, pos_qty) =
@@ -602,17 +595,10 @@ impl BacktestEngine {
                 (0.0, 0.0, 0.0, ret, -1.0)
             } else {
                 let nav = raw_eq / shares;
-                let ret = if prev_nav > 0.0 {
-                    nav / prev_nav - 1.0
-                } else {
-                    0.0
-                };
+                let div = |a: f64, b: f64| if b > 0.0 { a / b } else { 0.0 };
+                let ret = div(nav - prev_nav, prev_nav);
                 (prev_nav, peak_nav) = (nav, peak_nav.max(nav));
-                let dd = if peak_nav > 0.0 {
-                    (nav - peak_nav) / peak_nav
-                } else {
-                    0.0
-                };
+                let dd = div(nav - peak_nav, peak_nav);
                 max_dd = max_dd.min(dd);
                 (raw_eq, cash + eff_c(&col), nav, ret, dd)
             };
