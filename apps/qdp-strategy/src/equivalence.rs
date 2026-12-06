@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use qdp_core::InstrumentId;
+use qdp_core::{InMemoryAsOfCtx, InstrumentId};
+use qdp_indicators::window::Smoother;
+use qdp_indicators::{Ema, Indicator};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -158,8 +160,8 @@ pub struct DualMaFundingConfig {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DualMaFundingState {
     pub bars_seen: u64,
-    pub fast_ema: Option<f64>,
-    pub slow_ema: Option<f64>,
+    pub fast_ema_state: Smoother,
+    pub slow_ema_state: Smoother,
     pub last_regime: i8,
 }
 
@@ -167,6 +169,8 @@ pub struct DualMaFundingState {
 pub struct DualMaFundingStrategy {
     config: DualMaFundingConfig,
     spec: StrategySpec,
+    fast_ema: Ema,
+    slow_ema: Ema,
 }
 
 impl DualMaFundingStrategy {
@@ -178,6 +182,8 @@ impl DualMaFundingStrategy {
         if c.strategy_id.trim().is_empty() || c.fast_period < 2 || c.slow_period <= c.fast_period {
             return Err(inv("strategy_id/periods", "invalid"));
         }
+        let fast_ema = Ema::new(c.fast_period).map_err(|e| inv("fast_period", &e.to_string()))?;
+        let slow_ema = Ema::new(c.slow_period).map_err(|e| inv("slow_period", &e.to_string()))?;
         let (mf, tq, cq, sl) = (
             cf64(c.max_abs_funding_rate, "max_abs_funding_rate")?,
             cf64(c.trend_qty, "trend_qty")?,
@@ -200,6 +206,18 @@ impl DualMaFundingStrategy {
             ("trend_qty".into(), format!("{tq:.12}")),
             ("carry_qty".into(), format!("{cq:.12}")),
             ("stop_loss_pct".into(), format!("{sl:.12}")),
+            (
+                "fast_indicator_hash".into(),
+                c.fast_indicator_hash
+                    .clone()
+                    .unwrap_or_else(|| "<builtin:ema>".into()),
+            ),
+            (
+                "slow_indicator_hash".into(),
+                c.slow_indicator_hash
+                    .clone()
+                    .unwrap_or_else(|| "<builtin:ema>".into()),
+            ),
         ]);
         let spec = StrategySpec::new(
             c.strategy_id.clone(),
@@ -208,14 +226,13 @@ impl DualMaFundingStrategy {
             inds,
             params,
         );
-        Ok(Self { config: c, spec })
+        Ok(Self {
+            config: c,
+            spec,
+            fast_ema,
+            slow_ema,
+        })
     }
-}
-
-fn ema(p: Option<f64>, x: f64, n: usize) -> f64 {
-    let a = 2.0 / (n as f64 + 1.0);
-    let y = p.map_or(x, |v| a * x + (1.0 - a) * v);
-    if y == 0.0 { 0.0 } else { y }
 }
 
 impl Strategy for DualMaFundingStrategy {
@@ -236,8 +253,13 @@ impl Strategy for DualMaFundingStrategy {
             return tgt;
         };
         st.bars_seen += 1;
-        st.fast_ema = Some(ema(st.fast_ema, bar.close, c.fast_period));
-        st.slow_ema = Some(ema(st.slow_ema, bar.close, c.slow_period));
+        let empty_asof = InMemoryAsOfCtx::default();
+        let f_ind = self
+            .fast_ema
+            .update(&mut st.fast_ema_state, bar, &empty_asof);
+        let s_ind = self
+            .slow_ema
+            .update(&mut st.slow_ema_state, bar, &empty_asof);
         if ctx.is_degraded(inst) {
             st.last_regime = 0;
             let _ = tgt.set_sleeve_qty(inst, "trend", 0.0, EP::Taker);
@@ -246,12 +268,18 @@ impl Strategy for DualMaFundingStrategy {
         }
         let ext = |h: &Option<String>| {
             h.as_deref()
-                .and_then(|k| ctx.indicator(inst, k, "value"))
+                .and_then(|k| {
+                    ctx.indicator(inst, k, "ema")
+                        .or_else(|| ctx.indicator(inst, k, "value"))
+                })
                 .and_then(|v| v.as_f64())
         };
         let (fv, sv) = match (ext(&c.fast_indicator_hash), ext(&c.slow_indicator_hash)) {
             (Some(f), Some(s)) => (Some(f), Some(s)),
-            _ if st.bars_seen >= c.slow_period as u64 => (st.fast_ema, st.slow_ema),
+            _ if st.bars_seen >= c.slow_period as u64 => (
+                f_ind.get("ema").and_then(|v| v.as_f64()),
+                s_ind.get("ema").and_then(|v| v.as_f64()),
+            ),
             _ => (None, None),
         };
         let tq = match (fv, sv) {

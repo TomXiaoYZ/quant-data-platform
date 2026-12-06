@@ -293,4 +293,28 @@ fn target_portfolio_is_deterministic_across_insertion_orders_and_nets_sleeves() 
         BTreeMap::from([("k".into(), "v".into())]),
     );
     assert_eq!(s1.spec_hash(), s2.spec_hash());
+
+    // Swapping fast/slow indicator roles must produce distinct strategy spec hashes.
+    let mut cfg_a = DualMaFundingConfig {
+        strategy_id: "role-hash-test".into(),
+        instrument_id: inst_a,
+        fast_period: 3,
+        slow_period: 8,
+        max_abs_funding_rate: 0.001,
+        trend_qty: 1.0,
+        carry_qty: 0.25,
+        stop_loss_pct: 0.05,
+        fast_indicator_hash: Some("a".repeat(64)),
+        slow_indicator_hash: Some("b".repeat(64)),
+    };
+    let strat_a = DualMaFundingStrategy::try_new(cfg_a.clone()).expect("strat_a");
+    std::mem::swap(
+        &mut cfg_a.fast_indicator_hash,
+        &mut cfg_a.slow_indicator_hash,
+    );
+    let strat_b = DualMaFundingStrategy::try_new(cfg_a).expect("strat_b");
+    assert_ne!(
+        qdp_strategy::Strategy::spec(&strat_a).spec_hash(),
+        qdp_strategy::Strategy::spec(&strat_b).spec_hash()
+    );
 }

@@ -17,7 +17,7 @@ pub use ledger::{
 };
 pub use paper_sim::{
     CandidateSimReport, CandidateSummary, DriftBreakdown, IntradayQuote, PaperSimConfig,
-    PaperSimEngine, SignalDriftSummary, UnitNavPoint, compare_target_signals,
+    PaperSimEngine, SignalDriftSummary, SimAttemptCommitment, UnitNavPoint, compare_target_signals,
 };
 pub use paper_venue::{
     InMemorySandboxVenue, MarkStopOrder, MarkStopRequest, OrderPlanDisposition, PaginatedPage,
@@ -37,6 +37,8 @@ pub static QUANT_APPS_MIGRATIONS: MigrationSet = MigrationSet {
 pub enum SimError {
     #[error("invalid simulation input: {0}")]
     InvalidInput(String),
+    #[error("receipt guard rejected paper-sim evaluation: {0}")]
+    ReceiptGuard(String),
     #[error("non-sandbox or live trading endpoint rejected: {0}")]
     LiveEndpointRejected(String),
     #[error("shadow forward ledger integrity error: {0}")]

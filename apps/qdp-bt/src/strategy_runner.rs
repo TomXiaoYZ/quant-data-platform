@@ -54,11 +54,17 @@ pub struct StrategyBacktestOutput {
     pub final_checkpoint: Vec<u8>,
 }
 
+/// Earliest decision timestamp at which a sealed bar and its indicators are observable.
+pub fn frame_decision_time(f: &StrategyBarFrame) -> TimestampUs {
+    f.bar.close_time.max(f.bar.available_at)
+}
+
 pub fn build_frame_ctx(
     inst: InstrumentId,
     pf: PortfolioSnapshot,
     f: &StrategyBarFrame,
 ) -> Result<GuardedDecisionCtx, BE> {
+    let dt = frame_decision_time(f);
     let inds: Vec<_> = f
         .indicators
         .iter()
@@ -72,11 +78,11 @@ pub fn build_frame_ctx(
         .collect();
     let deg = [DegradedSignal {
         instrument_id: inst,
-        observed_at: f.bar.close_time,
+        observed_at: dt,
         degraded: f.degraded,
     }];
     Ok(GuardedDecisionCtx::new(
-        f.bar.close_time,
+        dt,
         pf,
         std::slice::from_ref(&f.bar),
         &inds,
@@ -84,6 +90,9 @@ pub fn build_frame_ctx(
     )?)
 }
 
+/// Convert a [`TargetPortfolio`] into backtest sleeves and optional protective stop.
+/// Omitting `inst` (or emitting empty sleeves) uses **Hold** semantics consistently across
+/// `qdp-bt`, `Paper-Sim`, and `Paper-Venue`; explicit flattening must emit zero-valued sleeves.
 pub fn target_portfolio_to_bt_inputs(
     tgt: &TargetPortfolio,
     inst: InstrumentId,
@@ -266,10 +275,14 @@ impl BacktestEngine {
                 stop,
                 cfs.remove(&f.tick.timestamp_us).unwrap_or(0.0),
             )?;
-            let pf =
-                stp.portfolio_snapshot(req.instrument_id, f.bar.close_time, f.tick.mark_price)?;
+            let dt = frame_decision_time(f);
+            let pf = stp.portfolio_snapshot(req.instrument_id, dt, f.tick.mark_price)?;
             let tgt = strat.on_bar(&mut st, &build_frame_ctx(req.instrument_id, pf, f)?)?;
             let dig = tgt.canonical_sha256()?;
+            let has_target = tgt
+                .targets
+                .get(&req.instrument_id)
+                .is_some_and(|e| !e.sleeves.is_empty());
             let (slvs, nstop) = target_portfolio_to_bt_inputs(
                 &tgt,
                 req.instrument_id,
@@ -279,7 +292,11 @@ impl BacktestEngine {
             )?;
             let snap = stp.finish_bar(&f.tick, open, &slvs)?;
             stop = if snap.position_qty.abs() > QTY_EPS && !snap.bankrupt {
-                nstop
+                if has_target || nstop.is_some() {
+                    nstop
+                } else {
+                    stop
+                }
             } else {
                 None
             };

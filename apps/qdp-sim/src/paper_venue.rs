@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use qdp_bt::{StrategyBarFrame, build_frame_ctx};
+use qdp_bt::{StrategyBarFrame, build_frame_ctx, frame_decision_time};
 use qdp_core::{InstrumentId, TimestampUs};
-use qdp_strategy::{DynStrategy, PortfolioSnapshot, TargetPortfolio};
+use qdp_strategy::{DynStrategy, PortfolioSnapshot, StopLossHint, TargetPortfolio};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::de::DeserializeOwned;
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-use crate::{Gate1Input, SimError, norm_finite};
+use crate::{Gate1Input, SimError, compare_target_signals, norm_finite};
 
 const QTY_EPS: f64 = 1e-12;
 const MAX_PAGES: usize = 10_000;
@@ -107,6 +107,7 @@ pub fn round_down_lot_size(raw_qty: f64, lot_size: f64) -> Result<f64, SimError>
 #[serde(rename_all = "snake_case")]
 pub enum OrderPlanDisposition {
     Submit,
+    HoldOmitted,
     SkippedZeroDelta,
     FilteredBelowMinNotional,
 }
@@ -132,6 +133,15 @@ pub fn net_and_quantize_order(
         norm_finite(cur_pos, "cur_pos")?,
         norm_finite(ref_px, "ref_px")?,
     );
+    if tgt.targets.get(&inst).is_none_or(|e| e.sleeves.is_empty()) {
+        return Ok(QuantizedOrderPlan {
+            quantized_target_qty: round_down_lot_size(cur, r.lot_size)?,
+            quantized_delta_qty: 0.0,
+            estimated_notional: 0.0,
+            is_taker: false,
+            disposition: OrderPlanDisposition::HoldOmitted,
+        });
+    }
     let q_tgt = round_down_lot_size(tgt.net_quantity(inst, px, r.contract_size, eq)?, r.lot_size)?;
     let q_dq = round_down_lot_size(norm_finite(q_tgt - cur, "delta")?, r.lot_size)?;
     let not = norm_finite(q_dq.abs() * r.contract_size * px.abs(), "notional")?;
@@ -481,9 +491,17 @@ impl PaperVenueRunner {
         &self,
         strat: &dyn DynStrategy,
         frames: &[StrategyBarFrame],
+        reference_targets: Option<&[TargetPortfolio]>,
     ) -> Result<PaperVenueRunResult, SimError> {
         if frames.is_empty() {
             return Err(SimError::InvalidInput("empty frames".into()));
+        }
+        if let Some(refs) = reference_targets
+            && refs.len() != frames.len()
+        {
+            return Err(SimError::InvalidInput(
+                "reference_targets length mismatch".into(),
+            ));
         }
         let (inst, sym, ps, r) = (
             self.config.instrument_id,
@@ -491,16 +509,33 @@ impl PaperVenueRunner {
             self.config.page_size,
             &self.config.rules,
         );
+        let mut prev_ts: Option<i64> = None;
+        for f in frames {
+            if f.bar.instrument_id != inst
+                || f.bar.close_time.as_micros() != f.tick.timestamp_us
+                || prev_ts.is_some_and(|p| f.tick.timestamp_us <= p)
+            {
+                return Err(SimError::InvalidInput(
+                    "invalid replay frame sequence".into(),
+                ));
+            }
+            prev_ts = Some(f.tick.timestamp_us);
+        }
         let (mut st, mut cash, mut pos, mut pm) = (
             strat.init_state(),
             self.config.initial_cash,
             0.0_f64,
             frames[0].tick.mark_price,
         );
+        let mut active_stop: Option<(f64, StopLossHint)> = None;
         let (mut fills, mut s_exp, mut s_ok) = (0usize, 0usize, 0usize);
         let (mut s_fails, mut diffs, mut targets, mut digests) = (
             Vec::new(),
             Vec::new(),
+            Vec::with_capacity(frames.len()),
+            Vec::with_capacity(frames.len()),
+        );
+        let (mut marks, mut equities) = (
             Vec::with_capacity(frames.len()),
             Vec::with_capacity(frames.len()),
         );
@@ -514,22 +549,25 @@ impl PaperVenueRunner {
             } else {
                 BTreeMap::new()
             };
+            let eq = cash.max(0.0);
             let nav = if self.config.initial_cash > 0.0 {
-                cash.max(0.0) / self.config.initial_cash
+                eq / self.config.initial_cash
             } else {
                 0.0
             };
+            let dt = frame_decision_time(f);
             let pf = PortfolioSnapshot {
-                as_of: f.bar.close_time,
+                as_of: dt,
                 cash,
-                total_equity: cash.max(0.0),
+                total_equity: eq,
                 unit_nav: nav,
                 positions,
             };
+            marks.push(f.tick.mark_price);
+            equities.push(eq);
             let tgt = strat.on_bar(&mut st, &build_frame_ctx(inst, pf, f)?)?;
             let dig = tgt.canonical_sha256()?;
-            let plan =
-                net_and_quantize_order(&tgt, inst, pos, f.tick.trade_price, cash.max(0.0), r)?;
+            let plan = net_and_quantize_order(&tgt, inst, pos, f.tick.trade_price, eq, r)?;
             let mut changed = false;
             if plan.disposition == OrderPlanDisposition::Submit {
                 let ack = self
@@ -547,44 +585,76 @@ impl PaperVenueRunner {
                 pos = norm_finite(pos + ack.signed_qty, "pos")?;
                 (fills, changed) = (fills + 1, true);
             }
-            if changed {
-                let _ = self.adapter.cancel_mark_stops(sym).await?;
-                if pos.abs() > QTY_EPS
-                    && let Some(sl) = tgt.stop_loss(inst)
-                {
-                    s_exp += 1;
-                    let p = self
-                        .adapter
-                        .place_mark_stop(&MarkStopRequest {
-                            symbol: sym.clone(),
-                            qty: pos.abs(),
-                            trigger_mark_price: sl.trigger_mark_price,
-                            is_long_stop_below: sl.is_long_stop_below,
-                            reduce_only: sl.reduce_only,
-                            timestamp_us: f.tick.timestamp_us,
-                        })
-                        .await?;
-                    let active: Vec<MarkStopOrder> = fetch_all_pages(
-                        self.adapter.as_ref(),
-                        VenueResource::MarkStops,
-                        Some(sym),
-                        ps,
-                    )
-                    .await?;
-                    let ok = active.iter().any(|s| {
-                        s.stop_id == p.stop_id
-                            && s.active
-                            && s.trigger_type == "MARK_PRICE"
-                            && s.req.reduce_only == sl.reduce_only
-                            && s.req.is_long_stop_below == sl.is_long_stop_below
-                            && (s.req.trigger_mark_price - sl.trigger_mark_price).abs()
-                                <= r.tick_size.max(1e-9)
-                            && (s.req.qty - pos.abs()).abs() <= r.lot_size.max(1e-9)
+            if pos.abs() <= QTY_EPS {
+                if changed || active_stop.is_some() {
+                    let _ = self.adapter.cancel_mark_stops(sym).await?;
+                    active_stop = None;
+                }
+            } else {
+                let has_target = tgt
+                    .targets
+                    .get(&inst)
+                    .is_some_and(|e| !e.sleeves.is_empty());
+                let desired = tgt.stop_loss(inst);
+                if !has_target && desired.is_none() {
+                    if active_stop.is_none() {
+                        s_exp += 1;
+                        s_fails.push(format!(
+                            "bar {idx}: held open position {pos:.8} lacks protective stop"
+                        ));
+                    }
+                } else {
+                    let stop_changed = active_stop.as_ref().is_none_or(|(aq, asl)| {
+                        (*aq - pos.abs()).abs() > r.lot_size.max(1e-9) || desired != Some(*asl)
                     });
-                    if ok {
-                        s_ok += 1;
-                    } else {
-                        s_fails.push(format!("bar {idx}: stop `{}` missing", p.stop_id));
+                    if changed || stop_changed {
+                        let _ = self.adapter.cancel_mark_stops(sym).await?;
+                        active_stop = None;
+                        s_exp += 1;
+                        match desired {
+                            Some(sl) => {
+                                let p = self
+                                    .adapter
+                                    .place_mark_stop(&MarkStopRequest {
+                                        symbol: sym.clone(),
+                                        qty: pos.abs(),
+                                        trigger_mark_price: sl.trigger_mark_price,
+                                        is_long_stop_below: sl.is_long_stop_below,
+                                        reduce_only: sl.reduce_only,
+                                        timestamp_us: f.tick.timestamp_us,
+                                    })
+                                    .await?;
+                                let active: Vec<MarkStopOrder> = fetch_all_pages(
+                                    self.adapter.as_ref(),
+                                    VenueResource::MarkStops,
+                                    Some(sym),
+                                    ps,
+                                )
+                                .await?;
+                                let ok = active.iter().any(|s| {
+                                    s.stop_id == p.stop_id
+                                        && s.active
+                                        && s.trigger_type == "MARK_PRICE"
+                                        && s.req.reduce_only == sl.reduce_only
+                                        && s.req.is_long_stop_below == sl.is_long_stop_below
+                                        && (s.req.trigger_mark_price - sl.trigger_mark_price).abs()
+                                            <= r.tick_size.max(1e-9)
+                                        && (s.req.qty - pos.abs()).abs() <= r.lot_size.max(1e-9)
+                                });
+                                if ok {
+                                    s_ok += 1;
+                                    active_stop = Some((pos.abs(), sl));
+                                } else {
+                                    s_fails
+                                        .push(format!("bar {idx}: stop `{}` missing", p.stop_id));
+                                }
+                            }
+                            None => {
+                                s_fails.push(format!(
+                                    "bar {idx}: open position {pos:.8} missing StopLossHint"
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -631,6 +701,15 @@ impl PaperVenueRunner {
             targets.push(tgt);
             digests.push(dig);
         }
+        let (l1_bars_compared, max_abs_l1_drift, l1_digest_mismatches) = if let Some(refs) =
+            reference_targets
+        {
+            let d =
+                compare_target_signals(refs, &targets, inst, &marks, r.contract_size, &equities)?;
+            (d.bars_compared, d.max_abs_qty_diff, d.digest_mismatches)
+        } else {
+            (0, 0.0, 0)
+        };
         let (started_at, ended_at) = (
             frames[0].bar.open_time,
             frames[frames.len() - 1].bar.close_time,
@@ -640,8 +719,9 @@ impl PaperVenueRunner {
         let gate1_input = Gate1Input {
             elapsed_days,
             rebalance_count: fills,
-            max_abs_l1_drift: 0.0,
-            l1_digest_mismatches: 0,
+            l1_bars_compared,
+            max_abs_l1_drift,
+            l1_digest_mismatches,
             stop_orders_expected: s_exp,
             stop_orders_confirmed: s_ok,
             reconciliation_discrepancies: diffs.len(),

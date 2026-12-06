@@ -1,12 +1,15 @@
 //! Single-stream multi-candidate `Paper-Sim` arena, cashflow-immune `UnitNavPoint` tracking,
 //! `L1..L4` telescoping `DriftBreakdown` linked to `qdp-trial-judge`, and daily ledger commits.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
+use ed25519_dalek::VerifyingKey;
+use qdp_access::{PendingLedgerWrite, TrialLedger, attested_bars_sha256};
 use qdp_bt::{
-    AccountingStepper, InstrumentSpec, ProtectiveStop, StepSnapshot, StrategyBarFrame,
-    YieldCollateral, build_frame_ctx, target_portfolio_to_bt_inputs,
+    AccountingStepper, AssetMode, BacktestError, Clock, InstrumentSpec, ProtectiveStop,
+    ReceiptEnvelope, StepSnapshot, StrategyBarFrame, SystemClock, YieldCollateral, build_frame_ctx,
+    frame_decision_time, target_portfolio_to_bt_inputs, verify_receipt_guard,
 };
 use qdp_core::{InstrumentId, TimestampUs};
 use qdp_strategy::{DynStrategy, DynStrategyState, TargetPortfolio};
@@ -21,6 +24,7 @@ use uuid::Uuid;
 use crate::{ShadowForwardLedger, ShadowLedgerEntry, ShadowLedgerWrite, SimError, norm_finite};
 
 const QTY_EPS: f64 = 1e-12;
+const US_PER_HOUR: i64 = 3_600_000_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnitNavPoint {
@@ -112,11 +116,63 @@ pub struct CandidateSimReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PaperSimConfig {
     pub workspace_id: Uuid,
+    pub family_id: String,
     pub arena_id: String,
     pub instrument_id: InstrumentId,
     pub instrument: InstrumentSpec,
     pub initial_cash: f64,
     pub collateral: Option<YieldCollateral>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimAttemptCommitment {
+    pub attempt_entry_sha256: String,
+    pub receipt_public_sha256: String,
+    pub bars_sha256: String,
+    pub frames_authorized: usize,
+}
+
+#[derive(Debug, Clone)]
+struct AuthorizedFrame {
+    timestamp_us: i64,
+    bar_sha256: String,
+    attempt_sha256: String,
+}
+
+fn validate_frame_step(
+    cfg: &PaperSimConfig,
+    prev_ts: Option<i64>,
+    f: &StrategyBarFrame,
+) -> Result<(), SimError> {
+    if f.bar.instrument_id != cfg.instrument_id {
+        return Err(SimError::InvalidInput(
+            "frame instrument_id mismatch".into(),
+        ));
+    }
+    if f.bar.close_time.as_micros() != f.tick.timestamp_us {
+        return Err(SimError::InvalidInput(
+            "frame bar.close_time != tick.timestamp_us".into(),
+        ));
+    }
+    if let Some(p) = prev_ts {
+        if f.tick.timestamp_us <= p {
+            return Err(SimError::InvalidInput(format!(
+                "non-monotonic frame timestamp {} <= {p}",
+                f.tick.timestamp_us
+            )));
+        }
+        let fs = i64::from(cfg.instrument.funding_interval_h) * US_PER_HOUR;
+        if cfg.instrument.mode == AssetMode::LinearPerp
+            && fs > 0
+            && (f.tick.timestamp_us - 1).div_euclid(fs) > p.div_euclid(fs)
+        {
+            return Err(SimError::InvalidInput(format!(
+                "skipped funding boundary between {p} and {}",
+                f.tick.timestamp_us
+            )));
+        }
+    }
+    Ok(())
 }
 
 struct Slot {
@@ -156,13 +212,26 @@ impl Slot {
 
 pub struct PaperSimEngine {
     cfg: PaperSimConfig,
+    gate_vk: VerifyingKey,
+    clock: Arc<dyn Clock>,
     slots: Vec<Slot>,
+    authorized: VecDeque<AuthorizedFrame>,
+    last_authorized_ts: Option<i64>,
+    last_tick_ts: Option<i64>,
+    last_attempt_sha256: Option<String>,
 }
 
 impl PaperSimEngine {
-    pub fn new(cfg: PaperSimConfig) -> Result<Self, SimError> {
-        if cfg.arena_id.trim().is_empty() {
-            return Err(SimError::InvalidInput("empty arena_id".into()));
+    pub fn new(cfg: PaperSimConfig, gate_vk: VerifyingKey) -> Result<Self, SimError> {
+        Self::with_clock(cfg, gate_vk, Arc::new(SystemClock))
+    }
+    pub fn with_clock(
+        cfg: PaperSimConfig,
+        gate_vk: VerifyingKey,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, SimError> {
+        if cfg.arena_id.trim().is_empty() || cfg.family_id.trim().is_empty() {
+            return Err(SimError::InvalidInput("empty arena_id or family_id".into()));
         }
         let _ = AccountingStepper::try_new(
             cfg.instrument.clone(),
@@ -171,7 +240,13 @@ impl PaperSimEngine {
         )?;
         Ok(Self {
             cfg,
+            gate_vk,
+            clock,
             slots: Vec::new(),
+            authorized: VecDeque::new(),
+            last_authorized_ts: None,
+            last_tick_ts: None,
+            last_attempt_sha256: None,
         })
     }
     pub fn candidate_count(&self) -> usize {
@@ -182,6 +257,11 @@ impl PaperSimEngine {
         id: impl Into<String>,
         strat: Arc<dyn DynStrategy>,
     ) -> Result<(), SimError> {
+        if self.last_authorized_ts.is_some() || self.last_tick_ts.is_some() {
+            return Err(SimError::InvalidInput(
+                "cannot register candidate after evaluation batch authorization".into(),
+            ));
+        }
         let id = id.into();
         if id.trim().is_empty() || self.slots.iter().any(|c| c.id == id) {
             return Err(SimError::InvalidInput(format!("invalid/duplicate `{id}`")));
@@ -210,6 +290,111 @@ impl PaperSimEngine {
         self.slots.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(())
     }
+    /// Verify `ReadReceiptV2` provenance and record an immutable pre-execution `paper_sim_attempt`
+    /// entry in `TrialLedger` before advancing any candidates via `on_closed_bar`.
+    pub async fn authorize_batch(
+        &mut self,
+        frames: &[StrategyBarFrame],
+        receipt: &ReceiptEnvelope,
+        trial_ledger: &TrialLedger,
+        at: Option<TimestampUs>,
+    ) -> Result<SimAttemptCommitment, SimError> {
+        if self.slots.is_empty() || frames.is_empty() {
+            return Err(SimError::InvalidInput(
+                "authorize_batch requires >= 1 candidate and >= 1 frame".into(),
+            ));
+        }
+        let (mut prev, mut ticks) = (self.last_authorized_ts, Vec::with_capacity(frames.len()));
+        for f in frames {
+            validate_frame_step(&self.cfg, prev, f)?;
+            prev = Some(f.tick.timestamp_us);
+            ticks.push(f.tick.clone());
+        }
+        let now = self.clock.now_us();
+        let (r_pub, b_sha) = verify_receipt_guard(
+            receipt,
+            &self.gate_vk,
+            self.cfg.workspace_id,
+            &self.cfg.family_id,
+            (&self.cfg.instrument.symbol, self.cfg.instrument.mode),
+            &ticks,
+            now,
+        )
+        .map_err(|e| match e {
+            BacktestError::ReceiptGuard(m) => SimError::ReceiptGuard(m),
+            other => SimError::Backtest(other),
+        })?;
+        let r_sha = receipt
+            .receipt
+            .ledger_entry_sha256
+            .clone()
+            .ok_or_else(|| SimError::ReceiptGuard("missing ledger_entry_sha256".into()))?;
+        let (r_seq, pc_sha) = (
+            receipt.receipt.seq,
+            receipt.receipt.claim.public_claim_sha256()?,
+        );
+        let cands: BTreeMap<String, String> = self
+            .slots
+            .iter()
+            .map(|s| (s.id.clone(), s.strat.spec().spec_hash().to_owned()))
+            .collect();
+        let w = PendingLedgerWrite {
+            kind: "evaluation".into(),
+            candidate_id: None,
+            verdict: None,
+            payload: json!({
+                "source": "qdp-sim",
+                "phase": "paper_sim_attempt",
+                "arena_id": self.cfg.arena_id,
+                "instrument_symbol": self.cfg.instrument.symbol,
+                "candidates": cands,
+                "receipt_entry_sha256": r_sha,
+                "receipt_public_sha256": r_pub,
+                "bars_sha256": b_sha,
+                "frame_count": frames.len(),
+                "holdout_rows_exposed": receipt.receipt.claim.holdout_rows_exposed,
+            }),
+            receipt_digests: vec![r_pub.clone(), r_sha.clone()],
+        };
+        let (ins, ()) = trial_ledger
+            .append_checked::<_, (), SimError>(
+                self.cfg.workspace_id,
+                &self.cfg.family_id,
+                at,
+                |ch| {
+                    let on = ch.iter().any(|e| {
+                        e.kind == "read_receipt"
+                            && e.seq == r_seq
+                            && e.entry_sha256 == r_sha
+                            && e.receipt_digests.contains(&pc_sha)
+                    });
+                    if !on {
+                        return Err(SimError::ReceiptGuard("receipt not on chain".into()));
+                    }
+                    Ok((Some(w), ()))
+                },
+            )
+            .await?;
+        let attempt_entry_sha256 = ins
+            .ok_or_else(|| SimError::ReceiptGuard("missing paper_sim_attempt entry".into()))?
+            .entry_sha256;
+        let sym = self.cfg.instrument.symbol.as_str();
+        for f in frames {
+            let bar_sha256 = attested_bars_sha256(&[f.tick.to_attested_bar(sym)]);
+            self.authorized.push_back(AuthorizedFrame {
+                timestamp_us: f.tick.timestamp_us,
+                bar_sha256,
+                attempt_sha256: attempt_entry_sha256.clone(),
+            });
+        }
+        self.last_authorized_ts = prev;
+        Ok(SimAttemptCommitment {
+            attempt_entry_sha256,
+            receipt_public_sha256: r_pub,
+            bars_sha256: b_sha,
+            frames_authorized: frames.len(),
+        })
+    }
     pub fn on_intraday_quote(&mut self, q: IntradayQuote) -> Result<(), SimError> {
         if q.instrument_id != self.cfg.instrument_id {
             return Err(SimError::InvalidInput(
@@ -235,22 +420,36 @@ impl PaperSimEngine {
         cf: f64,
         teles: Option<&BTreeMap<String, TelescopeSnapshot>>,
     ) -> Result<(), SimError> {
-        if f.bar.instrument_id != self.cfg.instrument_id {
-            return Err(SimError::InvalidInput(
-                "frame instrument_id mismatch".into(),
+        validate_frame_step(&self.cfg, self.last_tick_ts, f)?;
+        let auth = self.authorized.front().ok_or_else(|| {
+            SimError::ReceiptGuard(
+                "frame not authorized via ReadReceiptV2 and TrialLedger commitment".into(),
+            )
+        })?;
+        let sym = self.cfg.instrument.symbol.as_str();
+        let bar_sha = attested_bars_sha256(&[f.tick.to_attested_bar(sym)]);
+        if f.tick.timestamp_us != auth.timestamp_us || bar_sha != auth.bar_sha256 {
+            return Err(SimError::ReceiptGuard(
+                "frame does not match authorized ReadReceiptV2 batch".into(),
             ));
         }
-        let (inst, cs) = (self.cfg.instrument_id, self.cfg.instrument.contract_size);
+        let (inst, cs, dt) = (
+            self.cfg.instrument_id,
+            self.cfg.instrument.contract_size,
+            frame_decision_time(f),
+        );
         self.slots
             .par_iter_mut()
             .try_for_each(|s| -> Result<(), SimError> {
                 let open = s.stp.begin_bar(&f.tick, s.stop, cf)?;
-                let pf = s
-                    .stp
-                    .portfolio_snapshot(inst, f.bar.close_time, f.tick.mark_price)?;
+                let pf = s.stp.portfolio_snapshot(inst, dt, f.tick.mark_price)?;
                 let ctx = build_frame_ctx(inst, pf, f)?;
                 let tgt = s.strat.on_bar(&mut s.st, &ctx)?;
                 let dig = tgt.canonical_sha256()?;
+                let has_target = tgt
+                    .targets
+                    .get(&inst)
+                    .is_some_and(|e| !e.sleeves.is_empty());
                 let (slvs, nstop) = target_portfolio_to_bt_inputs(
                     &tgt,
                     inst,
@@ -260,7 +459,11 @@ impl PaperSimEngine {
                 )?;
                 let step = s.stp.finish_bar(&f.tick, open, &slvs)?;
                 s.stop = if step.position_qty.abs() > QTY_EPS && !step.bankrupt {
-                    nstop
+                    if has_target || nstop.is_some() {
+                        nstop
+                    } else {
+                        s.stop
+                    }
                 } else {
                     None
                 };
@@ -288,10 +491,15 @@ impl PaperSimEngine {
                 });
                 s.targets.push(tgt);
                 s.digests.push(dig);
-                s.last_dt = Some(f.bar.close_time);
+                s.last_dt = Some(dt);
                 s.intraday = None;
                 Ok(())
-            })
+            })?;
+        if let Some(done) = self.authorized.pop_front() {
+            self.last_attempt_sha256 = Some(done.attempt_sha256);
+        }
+        self.last_tick_ts = Some(f.tick.timestamp_us);
+        Ok(())
     }
     pub async fn commit_ledger_snapshot(
         &self,
@@ -322,7 +530,11 @@ impl PaperSimEngine {
                 l2_drift: d.attr.l2_execution_slippage,
                 l3_drift: d.attr.l3_funding_and_carry,
                 l4_drift: d.attr.l4_data_revision,
-                payload: json!({"unit_nav_point": n, "drift_breakdown": d}),
+                payload: json!({
+                    "unit_nav_point": n,
+                    "drift_breakdown": d,
+                    "trial_attempt_sha256": self.last_attempt_sha256,
+                }),
             };
             out.push(ledger.append(w, at).await?);
         }

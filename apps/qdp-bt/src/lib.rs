@@ -15,7 +15,7 @@ pub use model::{
 };
 pub use strategy_runner::{
     StrategyBacktestOutput, StrategyBacktestRequest, StrategyBarFrame, build_frame_ctx,
-    target_portfolio_to_bt_inputs,
+    frame_decision_time, target_portfolio_to_bt_inputs,
 };
 use thiserror::Error;
 #[derive(Debug, Error)]

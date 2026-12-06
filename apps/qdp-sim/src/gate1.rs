@@ -33,6 +33,7 @@ impl Default for Gate1Criteria {
 pub struct Gate1Input {
     pub elapsed_days: f64,
     pub rebalance_count: usize,
+    pub l1_bars_compared: usize,
     pub max_abs_l1_drift: f64,
     pub l1_digest_mismatches: usize,
     pub stop_orders_expected: usize,
@@ -51,6 +52,7 @@ pub enum Gate1FailureReason {
         count: usize,
         required: usize,
     },
+    MissingL1SignalComparison,
     NonZeroL1SignalDrift {
         max_abs_l1_drift: f64,
         digest_mismatches: usize,
@@ -125,11 +127,15 @@ impl Gate1Evaluator {
                 required: c.min_rebalance_count,
             });
         }
-        if c.require_zero_l1_drift && (l1 != 0.0 || i.l1_digest_mismatches > 0) {
-            fails.push(F::NonZeroL1SignalDrift {
-                max_abs_l1_drift: l1,
-                digest_mismatches: i.l1_digest_mismatches,
-            });
+        if c.require_zero_l1_drift {
+            if i.l1_bars_compared == 0 {
+                fails.push(F::MissingL1SignalComparison);
+            } else if l1 != 0.0 || i.l1_digest_mismatches > 0 {
+                fails.push(F::NonZeroL1SignalDrift {
+                    max_abs_l1_drift: l1,
+                    digest_mismatches: i.l1_digest_mismatches,
+                });
+            }
         }
         let rate = match (i.stop_orders_expected, i.rebalance_count) {
             (0, r) if r > 0 => {
