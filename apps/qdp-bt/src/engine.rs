@@ -64,20 +64,21 @@ pub fn verify_receipt_guard(
     let valid_t =
         c.issued_at_us <= c.expires_at_us && (c.issued_at_us..=c.expires_at_us).contains(&now);
     rej(valid_t, "expired")?;
-    let h_ok = if env.allow_holdout_ceremony {
-        c.holdout_unlocked
-    } else {
-        c.holdout_rows_exposed == 0 && !c.holdout_unlocked
-    };
-    rej(h_ok, "holdout policy violation")?;
+    rej(
+        if env.allow_holdout_ceremony {
+            c.holdout_unlocked
+        } else {
+            c.holdout_rows_exposed == 0 && !c.holdout_unlocked
+        },
+        "holdout policy violation",
+    )?;
     let cov = c
         .coverage
         .as_ref()
         .ok_or_else(|| BE::ReceiptGuard("missing coverage".into()))?;
     rej(cov.symbols.iter().any(|s| s == sym), "symbol not covered")?;
-    let (first, last) = match (ticks.first(), ticks.last()) {
-        (Some(f), Some(l)) => (f, l),
-        _ => return Err(BE::InvalidInput("empty ticks".into())),
+    let (Some(first), Some(last)) = (ticks.first(), ticks.last()) else {
+        return Err(BE::InvalidInput("empty ticks".into()));
     };
     let in_w = cov.delayed_availability_rows == 0
         && cov.max_available_at_us <= cov.max_event_time_us
@@ -130,16 +131,14 @@ pub fn tiered_maintenance_margin(notional: f64, tiers: &[MarginTier]) -> Result<
 fn validate_inputs(req: &BacktestRequest) -> Result<(), BE> {
     let (s, c, ticks) = (&req.instrument, &req.config, &req.ticks);
     let f = |xs: &[f64]| xs.iter().all(|v| v.is_finite());
-    bad(
-        f(&[
-            s.contract_size,
-            s.bankruptcy_fee_rate,
-            s.maker_fee_rate,
-            s.taker_fee_rate,
-        ]) && f(&[s.half_spread_bps, s.slippage_bps])
-            && s.contract_size > 0.0,
-        "bad instrument",
-    )?;
+    let s_ok = f(&[
+        s.contract_size,
+        s.bankruptcy_fee_rate,
+        s.maker_fee_rate,
+        s.taker_fee_rate,
+    ]) && f(&[s.half_spread_bps, s.slippage_bps])
+        && s.contract_size > 0.0;
+    bad(s_ok, "bad instrument")?;
     let f_ok = match s.mode {
         AssetMode::Spot => s.funding_interval_h == 0,
         AssetMode::LinearPerp => matches!(s.funding_interval_h, 1 | 2 | 4 | 8),
@@ -199,20 +198,12 @@ pub struct BacktestEngine {
     gate_vk: VerifyingKey,
     clock: Arc<dyn Clock>,
 }
-impl std::fmt::Debug for BacktestEngine {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("BacktestEngine")
-    }
-}
 impl BacktestEngine {
     pub fn new(gate_vk: VerifyingKey) -> Self {
         Self::with_clock(gate_vk, Arc::new(SystemClock))
     }
     pub fn with_clock(gate_vk: VerifyingKey, clock: Arc<dyn Clock>) -> Self {
         Self { gate_vk, clock }
-    }
-    pub fn gate_verifying_key(&self) -> &VerifyingKey {
-        &self.gate_vk
     }
     async fn append_eval(
         (ledger, req, at): (&TrialLedger, &BacktestRequest, Option<TimestampUs>),
@@ -313,13 +304,13 @@ impl BacktestEngine {
         at: Option<TimestampUs>,
     ) -> Result<String, BE> {
         let r_sha = Self::receipt_entry_sha(req)?;
-        let commit = trial_commitment_sha256(
+        let c = trial_commitment_sha256(
             &rep.trial_id,
             &rep.candidate_id,
             rep.returns.len(),
             &rep.returns_sha256,
         );
-        let ts_obs: Vec<i64> = req
+        let ts: Vec<i64> = req
             .ticks
             .iter()
             .take(rep.returns.len())
@@ -330,13 +321,13 @@ impl BacktestEngine {
             "candidate_id": rep.candidate_id, "attempt_entry_sha256": a_sha,
             "receipt_entry_sha256": r_sha, "receipt_public_sha256": r_pub,
             "returns_len": rep.returns.len(), "returns_sha256": rep.returns_sha256,
-            "timeline_sha256": timeline_sha256(&ts_obs), "sharpe": rep.sharpe,
+            "timeline_sha256": timeline_sha256(&ts), "sharpe": rep.sharpe,
             "max_drawdown": rep.max_drawdown, "final_unit_nav": rep.final_unit_nav,
             "bankrupt": rep.bankrupt, "bankruptcy_deficit": rep.bankruptcy_deficit,
         });
         Self::append_eval(
             (ledger, req, at),
-            (payload, vec![r_pub.into(), r_sha, commit]),
+            (payload, vec![r_pub.into(), r_sha, c]),
             |ch| {
                 let ok = ch.iter().any(|e| {
                     e.kind == "evaluation"
@@ -369,14 +360,6 @@ impl BacktestEngine {
             .await?
             .pop()
             .ok_or_else(|| BE::InvalidInput("missing backtest report".into()))
-    }
-    pub async fn run_and_record(
-        &self,
-        req: &BacktestRequest,
-        ledger: &TrialLedger,
-        at: Option<TimestampUs>,
-    ) -> Result<BacktestReport, BE> {
-        self.run(req, ledger, at).await
     }
     pub async fn run_batch_parallel(
         &self,

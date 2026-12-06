@@ -24,16 +24,14 @@ pub struct TelescopeAttribution {
     pub l1_gate_passed: bool,
 }
 pub fn evaluate_telescope(s: TelescopeSnapshot) -> Result<TelescopeAttribution, JE> {
-    if ![
+    let vs = [
         s.r_l0,
         s.r_obs_bt,
         s.r_live_wt_theo,
         s.r_real_fill_theo_carry,
         s.r_live,
-    ]
-    .into_iter()
-    .all(f64::is_finite)
-    {
+    ];
+    if !vs.into_iter().all(f64::is_finite) {
         return Err(JE::InvalidInput("non-finite telescope snapshot".into()));
     }
     let (l4, l1) = (s.r_obs_bt - s.r_l0, s.r_live_wt_theo - s.r_obs_bt);
@@ -41,8 +39,10 @@ pub fn evaluate_telescope(s: TelescopeSnapshot) -> Result<TelescopeAttribution, 
         s.r_real_fill_theo_carry - s.r_live_wt_theo,
         s.r_live - s.r_real_fill_theo_carry,
     );
-    let total = s.r_live - s.r_l0;
-    let res = (total - (l1 + l2 + l3 + l4)).abs();
+    let (total, res) = (
+        s.r_live - s.r_l0,
+        ((s.r_live - s.r_l0) - (l1 + l2 + l3 + l4)).abs(),
+    );
     if ![l4, l1, l2, l3, total, res].into_iter().all(f64::is_finite) {
         return Err(JE::InvalidInput(
             "non-finite telescoping attribution".into(),
@@ -86,7 +86,7 @@ pub struct EValueDriftMonitor {
 impl EValueDriftMonitor {
     pub fn new(lambda: f64, sigma: f64, alpha: f64) -> Result<Self, JE> {
         let ls = lambda * sigma;
-        let ok = [
+        let f = [
             lambda,
             sigma,
             alpha,
@@ -94,14 +94,13 @@ impl EValueDriftMonitor {
             0.5 * ls * ls,
             -alpha.ln(),
             1.0 / alpha,
-        ]
-        .into_iter()
-        .all(f64::is_finite)
+        ];
+        if !(f.into_iter().all(f64::is_finite)
             && lambda != 0.0
             && sigma > 0.0
             && alpha > 0.0
-            && alpha < 1.0;
-        if !ok {
+            && alpha < 1.0)
+        {
             return Err(JE::InvalidInput("invalid monitor params".into()));
         }
         Ok(Self {
@@ -125,9 +124,6 @@ impl EValueDriftMonitor {
         self.log_e_value = next.clamp(-f64::MAX, f64::MAX);
         self.steps += 1;
         Ok(self.is_triggered())
-    }
-    pub fn log_e_value(&self) -> f64 {
-        self.log_e_value
     }
     pub fn e_value(&self) -> f64 {
         match self.log_e_value.exp() {

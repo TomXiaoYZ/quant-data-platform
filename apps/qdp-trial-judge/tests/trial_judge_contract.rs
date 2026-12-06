@@ -106,6 +106,7 @@ async fn setup_gateway_and_bars(
             f(2, "symbol", PrimitiveType::String),
             f(3, "available_at", PrimitiveType::Timestamptz),
             f(4, "close", PrimitiveType::Double),
+            f(5, "timestamp_us", PrimitiveType::Timestamptz),
         ])
         .build()
         .expect("schema");
@@ -154,6 +155,7 @@ async fn setup_gateway_and_bars(
         tss.push(Some(HOLDOUT_US + (j as i64) * BAR_US));
         closes.push(999_999.0);
     }
+    let evs: Vec<Option<i64>> = tss.iter().map(|t| t.map(|v| v - BAR_US)).collect();
     let batch = RecordBatch::try_new(
         arrow_schema(&schema).expect("arrow schema"),
         vec![
@@ -161,6 +163,7 @@ async fn setup_gateway_and_bars(
             Arc::new(StringArray::from(syms)),
             Arc::new(TimestampMicrosecondArray::from(tss).with_timezone("+00:00")),
             Arc::new(Float64Array::from(closes)),
+            Arc::new(TimestampMicrosecondArray::from(evs).with_timezone("+00:00")),
         ],
     )
     .expect("batch");
@@ -394,7 +397,7 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         // CRITICAL 1: Native `qdp-bt` runs FULL 120 real bars from Iceberg and commits its ACTUAL returns!
         let bt = BacktestEngine::with_clock(gate_key.verifying_key(), Arc::new(FixedClock(NOW_US + 10)));
         let bt_rep = bt
-            .run_and_record(&bt_request(fam, "cand-bt-native", receipt_120.clone(), &bars_120), &ledger, Some(TimestampUs::from_micros(NOW_US + 3)))
+            .run(&bt_request(fam, "cand-bt-native", receipt_120.clone(), &bars_120), &ledger, Some(TimestampUs::from_micros(NOW_US + 3)))
             .await
             .expect("120-bar bt run");
         assert_eq!(bt_rep.returns.len(), 120);
@@ -419,10 +422,7 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         assert_eq!(bars_2.len(), 2);
         // Delayed per-bar availability (`available_at > timestamp_us`) must be attested and rejected by qdp-bt!
         let (rcpt_del, bars_del) = gw
-            .export_attested_bars(
-                &req2,
-                "SELECT id, symbol, available_at - INTERVAL '8 hour' AS timestamp_us, available_at, close FROM market.bars_m3 WHERE id <= 3 ORDER BY id",
-            )
+            .export_attested_bars(&req2, "SELECT id, symbol, timestamp_us, available_at, close FROM market.bars_m3 WHERE id <= 3 ORDER BY id")
             .await
             .expect("delayed export");
         assert_eq!(rcpt_del.claim.coverage.as_ref().expect("cov").delayed_availability_rows, 3);
@@ -430,8 +430,16 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
             bt.run(&bt_request("fam-tamper-c1", "cand-delayed", rcpt_del, &bars_del), &ledger, None).await,
             Err(qdp_bt::BacktestError::ReceiptGuard(_))
         ));
-        // Omitting source `available_at` from attested export must fail closed (never assume available_at == timestamp_us).
-        assert!(gw.export_attested_bars(&req2, "SELECT id, symbol, close FROM market.bars_m3 WHERE id <= 3 ORDER BY id").await.is_err());
+        // Omitting, transforming, cross-aliasing, wildcard-replacing, or CTE-wrapping timestamp columns must fail closed.
+        for bad_sql in [
+            "SELECT id, symbol, close FROM market.bars_m3 WHERE id <= 3 ORDER BY id",
+            "SELECT id, symbol, available_at - INTERVAL '8 hour' AS available_at, close FROM market.bars_m3 WHERE id <= 3",
+            "SELECT id, symbol, available_at AS timestamp_us, available_at, close FROM market.bars_m3 WHERE id <= 3",
+            "SELECT * REPLACE (available_at AS timestamp_us) FROM market.bars_m3 WHERE id <= 3",
+            "WITH s AS (SELECT id, symbol, available_at - INTERVAL '8 hour' AS available_at, close FROM market.bars_m3) SELECT * FROM s",
+        ] {
+            assert!(gw.export_attested_bars(&req2, bad_sql).await.is_err(), "must reject `{bad_sql}`");
+        }
         let rep_2 = bt.run(&bt_request("fam-tamper-c1", "cand-2bar", rcpt_2.clone(), &bars_2), &ledger, None).await.expect("2-bar run");
         assert_eq!(rep_2.returns.len(), 2);
         assert!(matches!(
@@ -555,9 +563,9 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         bk_req.sleeve_targets = (0..bars_bk.len())
             .map(|_| vec![qdp_bt::SleeveTarget { sleeve_id: "s1".into(), target_qty: -50.0, is_maker: false }])
             .collect();
-        let bk_rep = bt.run_and_record(&bk_req, &ledger, Some(TimestampUs::from_micros(NOW_US + 9))).await.expect("bankrupt bt");
+        let bk_rep = bt.run(&bk_req, &ledger, Some(TimestampUs::from_micros(NOW_US + 9))).await.expect("bankrupt bt");
         assert!(bk_rep.bankrupt && bk_rep.returns.len() < bars_bk.len(), "bankrupt trial must terminate early");
-        let surv_rep = bt.run_and_record(&bt_request(fam_bk, "cand-surviving", rcpt_bk.clone(), &bars_bk), &ledger, Some(TimestampUs::from_micros(NOW_US + 10))).await.expect("surviving bt");
+        let surv_rep = bt.run(&bt_request(fam_bk, "cand-surviving", rcpt_bk.clone(), &bars_bk), &ledger, Some(TimestampUs::from_micros(NOW_US + 10))).await.expect("surviving bt");
         assert!(!surv_rep.bankrupt && surv_rep.returns.len() == bars_bk.len());
         // Omitting the bankrupt sibling OR zero-padding it must still be rejected.
         let mk_bk_in = |pool: Vec<Vec<f64>>| CandidateEvaluationInput {
@@ -584,8 +592,8 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         rs.now_us = Some(NOW_US);
         let (rcpt_s2, bars_s2) = gw.export_attested_bars(&rs, "SELECT id, symbol, available_at, close FROM market.bars_m3 WHERE id <= 2 ORDER BY id").await.expect("r_s2");
         let (rcpt_s120, bars_s120) = gw.export_attested_bars(&rs, "SELECT id, symbol, available_at, close FROM market.bars_m3 ORDER BY id").await.expect("r_s120");
-        let rep_s2 = bt.run_and_record(&bt_request(fam_short, "cand-short-2bar", rcpt_s2.clone(), &bars_s2), &ledger, None).await.expect("2bar");
-        let rep_s120 = bt.run_and_record(&bt_request(fam_short, "cand-full-120bar", rcpt_s120.clone(), &bars_s120), &ledger, None).await.expect("120bar");
+        let rep_s2 = bt.run(&bt_request(fam_short, "cand-short-2bar", rcpt_s2.clone(), &bars_s2), &ledger, None).await.expect("2bar");
+        let rep_s120 = bt.run(&bt_request(fam_short, "cand-full-120bar", rcpt_s120.clone(), &bars_s120), &ledger, None).await.expect("120bar");
         assert!(matches!(
             restarted.judge_candidate(CandidateEvaluationInput {
                 workspace_id: WS, family_id: fam_short.into(), candidate_id: "cand-short-2bar".into(),
@@ -611,8 +619,8 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         rtl.now_us = Some(NOW_US);
         let (r_w1, b_w1) = gw.export_attested_bars(&rtl, "SELECT id, symbol, available_at, close FROM market.bars_m3 WHERE id <= 60 ORDER BY id").await.expect("w1");
         let (r_w2, b_w2) = gw.export_attested_bars(&rtl, "SELECT id, symbol, available_at, close FROM market.bars_m3 WHERE id > 60 ORDER BY id").await.expect("w2");
-        let rep_w1 = bt.run_and_record(&bt_request(fam_tl, "cand-w1", r_w1.clone(), &b_w1), &ledger, None).await.expect("rw1");
-        let rep_w2 = bt.run_and_record(&bt_request(fam_tl, "cand-w2", r_w2, &b_w2), &ledger, None).await.expect("rw2");
+        let rep_w1 = bt.run(&bt_request(fam_tl, "cand-w1", r_w1.clone(), &b_w1), &ledger, None).await.expect("rw1");
+        let rep_w2 = bt.run(&bt_request(fam_tl, "cand-w2", r_w2, &b_w2), &ledger, None).await.expect("rw2");
         assert_eq!((rep_w1.returns.len(), rep_w2.returns.len()), (60, 60));
         let tl_out = restarted.judge_candidate(CandidateEvaluationInput {
             workspace_id: WS, family_id: fam_tl.into(), candidate_id: "cand-w1".into(),

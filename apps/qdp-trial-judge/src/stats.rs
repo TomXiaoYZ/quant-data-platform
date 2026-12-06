@@ -297,7 +297,6 @@ pub struct LordSummary {
     pub wealth_after: f64,
     pub discovery: bool,
 }
-pub type LordDecision = LordSummary;
 /// Cross-family online `LORD++` alpha-wealth FDR controller maintaining `W_t >= 0`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LordPlusPlus {
@@ -324,16 +323,11 @@ impl LordPlusPlus {
     /// Enforce Spec §3.2 domain: `0 < w0 <= psi` where `psi = alpha_target - w0`, `alpha_target <= 1`.
     pub fn new(w0: f64, alpha_target: f64) -> Result<Self, JE> {
         let psi = alpha_target - w0;
-        let ok = w0.is_finite()
-            && alpha_target.is_finite()
-            && psi.is_finite()
+        let ok = [w0, alpha_target, psi].into_iter().all(f64::is_finite)
             && w0 > 0.0
             && alpha_target <= 1.0
             && w0 <= psi;
-        bad(
-            ok,
-            "LORD++ requires 0 < w0 <= alpha_target - w0 and alpha_target <= 1",
-        )?;
+        bad(ok, "LORD++ requires 0 < w0 <= alpha_target - w0 <= 1")?;
         Ok(Self {
             w0,
             alpha_target,
@@ -349,9 +343,6 @@ impl LordPlusPlus {
     pub fn alpha_target(&self) -> f64 {
         self.alpha_target
     }
-    pub fn psi(&self) -> f64 {
-        self.psi
-    }
     pub fn gamma(m: usize) -> f64 {
         if m == 0 {
             0.0
@@ -364,9 +355,6 @@ impl LordPlusPlus {
     }
     pub fn step(&self) -> usize {
         self.step
-    }
-    pub fn discovery_times(&self) -> &[usize] {
-        &self.discovery_times
     }
     pub fn test(&mut self, p_value: f64) -> Result<LordSummary, JE> {
         bad(

@@ -169,9 +169,6 @@ impl TrialJudge {
     pub fn judge_verifying_key(&self) -> VerifyingKey {
         self.judge_signing_key.verifying_key()
     }
-    pub fn lord_state(&self) -> &LordPlusPlus {
-        &self.lord
-    }
     pub async fn load_lord_state(&self, workspace_id: Uuid) -> Result<LordPlusPlus, JE> {
         let ctrl = self
             .ledger
@@ -255,17 +252,6 @@ impl TrialJudge {
         ins.or(prev)
             .ok_or_else(|| JE::InvalidInput("missing external eval entry".into()))
     }
-    pub async fn submit_external_evaluation(
-        &self,
-        scope: (Uuid, &str, &str),
-        returns: &[f64],
-        att: &ReceiptAttestation,
-        cer: bool,
-        at: Option<TimestampUs>,
-    ) -> Result<LedgerEntry, JE> {
-        self.record_external_evaluation(scope, returns, att, cer, at)
-            .await
-    }
     pub async fn judge_candidate(
         &mut self,
         input: CandidateEvaluationInput,
@@ -327,10 +313,10 @@ impl TrialJudge {
             .iter()
             .map(LedgerEntry::to_public_proof)
             .collect::<Result<_, _>>()?;
-        let head_sha = pub_chain
+        let head = pub_chain
             .first()
             .map(|e| e.entry_sha256.clone())
-            .ok_or_else(|| JE::BundleVerification("empty chain".into()))?;
+            .ok_or_else(|| JE::BundleVerification("empty".into()))?;
         let mut bundle = ProofBundle {
             schema: PROOF_BUNDLE_SCHEMA.into(),
             workspace_id: input.workspace_id,
@@ -340,22 +326,23 @@ impl TrialJudge {
             candidate_returns_len: clen,
             candidate_returns_sha256: csha,
             allow_holdout_ceremony: input.allow_holdout_ceremony,
-            ledger_head_sha256: head_sha,
+            ledger_head_sha256: head,
             ledger_tail_sha256: verdict_entry.entry_sha256.clone(),
             ledger_chain: pub_chain,
             receipts: pub_receipts,
             gate_verifying_key_hex: hex::encode(self.gate_vk.to_bytes()),
-            judge_verifying_key_hex: hex::encode(self.judge_signing_key.verifying_key().to_bytes()),
+            judge_verifying_key_hex: hex::encode(self.judge_verifying_key().to_bytes()),
             stats_summary: stats.clone(),
             lord_summary: lord_sum.clone(),
             orthogonal_summary: ortho.clone(),
             verdict,
             judge_signature_hex: String::new(),
         };
-        let sig = self
-            .judge_signing_key
-            .sign(&proof_bundle_signing_bytes(&bundle)?);
-        bundle.judge_signature_hex = hex::encode(sig.to_bytes());
+        bundle.judge_signature_hex = hex::encode(
+            self.judge_signing_key
+                .sign(&proof_bundle_signing_bytes(&bundle)?)
+                .to_bytes(),
+        );
         Ok(JudgeOutcome {
             verdict,
             verdict_entry,
@@ -743,22 +730,23 @@ pub fn verify_proof_bundle(
     }
     bver(linked, "evaluation unlinked to verified receipt")?;
     let (s, l) = (&b.stats_summary, &b.lord_summary);
-    let ok = [
+    let fin = [
         s.n_eff,
         s.sharpe,
         s.skewness,
         s.kurtosis,
         s.expected_max_sharpe,
         s.psr,
+        s.dsr,
+        s.p_value,
+        s.dsr_threshold,
+        l.alpha_t,
+        l.p_value,
+        l.wealth_after,
     ]
     .into_iter()
-    .all(f64::is_finite)
-        && s.dsr.is_finite()
-        && s.p_value.is_finite()
-        && s.dsr_threshold.is_finite()
-        && l.alpha_t.is_finite()
-        && l.p_value.is_finite()
-        && l.wealth_after.is_finite()
+    .all(f64::is_finite);
+    let ok = fin
         && s.trials_in_family > 0
         && s.n_eff >= 1.0
         && s.n_eff <= s.trials_in_family as f64 + 1e-9

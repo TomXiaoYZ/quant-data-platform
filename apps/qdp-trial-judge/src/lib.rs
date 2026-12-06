@@ -14,7 +14,7 @@ pub use judge::{
 };
 pub use orthogonal::{OrthogonalGateConfig, OrthogonalGateResult, evaluate_orthogonal_gate};
 pub use stats::{
-    DsrMetrics, LordDecision, LordPlusPlus, LordSummary, compute_effective_trials, compute_psr_dsr,
+    DsrMetrics, LordPlusPlus, LordSummary, compute_effective_trials, compute_psr_dsr,
     compute_psr_dsr_with_penalty, symmetric_jacobi_eigenvalues,
 };
 use thiserror::Error;

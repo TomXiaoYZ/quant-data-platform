@@ -225,6 +225,7 @@ struct AuditLog {
     cut: Option<i64>,
     unl: bool,
     met: bool,
+    non_av_pit: bool,
 }
 #[derive(Debug, Clone)]
 pub struct AccessGateway(
@@ -596,6 +597,7 @@ impl AccessGateway {
     ) -> Res<(ReadReceiptV2, Vec<AttestedBar>)> {
         use futures::TryStreamExt as _;
         validate_sql(sql)?;
+        validate_attested_bar_sql(sql)?;
         let now = req.now_us.unwrap_or_else(now_us);
         let audit = Arc::new(Mutex::new(AuditLog {
             cut: req.as_of_cutoff_us,
@@ -608,9 +610,12 @@ impl AccessGateway {
             .timed(async { st.try_collect().await.map_err(AE::from_df) })
             .await?;
         let mut log = audit.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if log.cols.is_empty() || !log.cols.values().all(|cs| cs.contains("available_at")) {
+        if log.non_av_pit
+            || log.cols.is_empty()
+            || !log.cols.values().all(|cs| cs.contains("available_at"))
+        {
             return Err(AE::InvalidArgument(
-                "export requires source `available_at`".into(),
+                "export requires authoritative `available_at`".into(),
             ));
         }
         log.met = true;
@@ -1035,6 +1040,7 @@ impl TableProvider for GuardedTable {
             g.files.extend(files);
             g.unl |= self.2.1;
             g.met |= !matches!(own.access_class, AccessClass::Open);
+            g.non_av_pit |= own.pit_time_col != "available_at";
             if let Some(c) = self.2.0 {
                 g.cut = Some(g.cut.map_or(c, |x| x.min(c)));
             }
@@ -1277,46 +1283,86 @@ fn parse_table(cat: &str, fqn: &str) -> Res<(String, String)> {
     let (n, ns) = b.split_last().ok_or_else(bad)?;
     Ok((ns.join("."), (*n).into()))
 }
-fn col_str(b: &RecordBatch, name: &str, r: usize) -> Res<String> {
-    use arrow::array::*;
+fn validate_attested_bar_sql(sql: &str) -> Res<()> {
+    use datafusion::sql::parser::{DFParser, Statement as DFStmt};
+    use datafusion::sql::sqlparser::ast::*;
+    let bad = |m: &str| AE::InvalidArgument(m.into());
+    fn ident(e: &Expr) -> Option<&str> {
+        match e {
+            Expr::Identifier(id) => Some(&id.value),
+            Expr::CompoundIdentifier(ps) => ps.last().map(|i| i.value.as_str()),
+            _ => None,
+        }
+    }
+    let plain_wc = |o: &WildcardAdditionalOptions| {
+        o.opt_exclude.is_none()
+            && o.opt_except.is_none()
+            && o.opt_replace.is_none()
+            && o.opt_rename.is_none()
+    };
+    let mut stmts = DFParser::parse_sql(sql.trim()).map_err(|e| bad(&e.to_string()))?;
+    let [DFStmt::Statement(st)] = stmts.make_contiguous() else {
+        return Err(bad("attested export requires single SELECT"));
+    };
+    let Statement::Query(q) = st.as_ref() else {
+        return Err(bad("require SELECT"));
+    };
+    let SetExpr::Select(sel) = q.body.as_ref() else {
+        return Err(bad("no set-ops"));
+    };
+    let plain = q.with.is_none()
+        && sel.distinct.is_none()
+        && sel.having.is_none()
+        && sel.qualify.is_none()
+        && sel.from.len() == 1
+        && sel.from[0].joins.is_empty()
+        && matches!(sel.from[0].relation, TableFactor::Table { .. })
+        && matches!(&sel.group_by, GroupByExpr::Expressions(v, _) if v.is_empty());
+    let has = plain
+        && sel.projection.iter().try_fold(false, |acc, it| match it {
+            SelectItem::Wildcard(o) | SelectItem::QualifiedWildcard(_, o) if plain_wc(o) => {
+                Ok(true)
+            }
+            SelectItem::UnnamedExpr(e) => ident(e)
+                .map(|c| acc || c.eq_ignore_ascii_case("available_at"))
+                .ok_or(()),
+            SelectItem::ExprWithAlias { expr, alias } => ident(expr)
+                .filter(|c| c.eq_ignore_ascii_case(&alias.value))
+                .map(|c| acc || c.eq_ignore_ascii_case("available_at"))
+                .ok_or(()),
+            _ => Err(()),
+        }) == Ok(true);
+    has.then_some(())
+        .ok_or_else(|| bad("plain single-table column SELECT with `available_at` required"))
+}
+fn col_arr<'a>(b: &'a RecordBatch, name: &str, r: usize) -> Res<&'a dyn arrow::array::Array> {
     let a = b.column(b.schema().index_of(name).map_err(|_| bad_col(name))?);
-    if a.is_null(r) {
-        return Err(AE::InvalidArgument(format!("null `{name}`")));
-    }
-    let any = a.as_any();
-    if let Some(s) = any.downcast_ref::<StringArray>() {
-        Ok(s.value(r).into())
-    } else if let Some(s) = any.downcast_ref::<LargeStringArray>() {
-        Ok(s.value(r).into())
-    } else if let Some(s) = any.downcast_ref::<StringViewArray>() {
-        Ok(s.value(r).into())
-    } else {
-        Err(AE::InvalidArgument(format!("`{name}` not string")))
-    }
+    (!a.is_null(r))
+        .then_some(a.as_ref())
+        .ok_or_else(|| AE::InvalidArgument(format!("null `{name}`")))
+}
+fn col_str(b: &RecordBatch, name: &str, r: usize) -> Res<String> {
+    let c = arrow::compute::cast(col_arr(b, name, r)?, &DT::Utf8)?;
+    let s = c
+        .as_any()
+        .downcast_ref::<arrow::array::StringArray>()
+        .ok_or_else(|| bad_col(name))?;
+    Ok(s.value(r).into())
 }
 fn col_ts_us(b: &RecordBatch, name: &str, r: usize) -> Res<i64> {
     use arrow::array::*;
-    let a = b.column(b.schema().index_of(name).map_err(|_| bad_col(name))?);
-    if a.is_null(r) {
-        return Err(AE::InvalidArgument(format!("null `{name}`")));
+    let a = col_arr(b, name, r)?;
+    if let Some(i) = a.as_any().downcast_ref::<Int64Array>() {
+        return Ok(i.value(r));
     }
-    let any = a.as_any();
-    if let Some(t) = any.downcast_ref::<TimestampMicrosecondArray>() {
-        Ok(t.value(r))
-    } else if let Some(t) = any.downcast_ref::<TimestampNanosecondArray>() {
-        Ok(t.value(r).div_euclid(1_000))
-    } else if let Some(t) = any.downcast_ref::<TimestampMillisecondArray>() {
-        Ok(t.value(r).saturating_mul(1_000))
-    } else if let Some(t) = any.downcast_ref::<TimestampSecondArray>() {
-        Ok(t.value(r).saturating_mul(1_000_000))
-    } else if let Some(t) = any.downcast_ref::<Int64Array>() {
-        Ok(t.value(r))
-    } else {
-        Err(AE::InvalidArgument(format!("`{name}` not ts/i64")))
-    }
+    let dt = DT::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None);
+    let c = arrow::compute::cast(a, &dt)?;
+    Ok(c.as_any()
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .ok_or_else(|| bad_col(name))?
+        .value(r))
 }
 fn col_f64(b: &RecordBatch, name: &str, r: usize) -> Res<Option<f64>> {
-    use arrow::array::{Array as _, Float64Array};
     let Ok(i) = b.schema().index_of(name) else {
         return Ok(None);
     };
@@ -1326,8 +1372,8 @@ fn col_f64(b: &RecordBatch, name: &str, r: usize) -> Res<Option<f64>> {
     }
     let v = a
         .as_any()
-        .downcast_ref::<Float64Array>()
-        .ok_or_else(|| AE::InvalidArgument(format!("`{name}` not f64")))?
+        .downcast_ref::<arrow::array::Float64Array>()
+        .ok_or_else(|| bad_col(name))?
         .value(r);
     v.is_finite()
         .then_some(Some(v))
@@ -1340,8 +1386,17 @@ fn extract_attested_bars(
     let (mut bars, mut syms, mut exp, mut delayed) = (Vec::new(), BTreeSet::new(), 0u64, 0u64);
     let (mut min_ev, mut max_ev, mut max_av) = (i64::MAX, i64::MIN, i64::MIN);
     for b in batches {
-        let ev_c = ["available_at", "timestamp_us"]
-            [usize::from(b.schema().index_of("timestamp_us").is_ok())];
+        let sc = b.schema();
+        let n_av = sc
+            .fields()
+            .iter()
+            .filter(|f| f.name().eq_ignore_ascii_case("available_at"))
+            .count();
+        if n_av != 1 {
+            return Err(AE::InvalidArgument("unique `available_at` required".into()));
+        }
+        let ev_c =
+            ["available_at", "timestamp_us"][usize::from(sc.index_of("timestamp_us").is_ok())];
         for r in 0..b.num_rows() {
             let (sym, ev, av) = (
                 col_str(b, "symbol", r)?,
