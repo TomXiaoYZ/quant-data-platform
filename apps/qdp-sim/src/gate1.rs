@@ -6,16 +6,153 @@ use chrono::Utc;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use qdp_access::{TrialLedger, canonical_json_string, sha256_hex};
 use qdp_bt::{FrozenBacktestBaseline, strategy_runner::target_trace_sha256};
-use qdp_catalog::CatalogStore;
-use qdp_core::TimestampUs;
+use qdp_catalog::{CatalogStore, ConnectorRegistration, with_backend};
+use qdp_core::{LicenseClass, TimestampUs};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
+use sqlx::{Row, types::Json};
 use uuid::Uuid;
 
 use crate::{
-    ExecutionMode, PaperVenueAuditRecord, PaperVenueRunArtifact, SandboxEndpoint,
-    ShadowForwardLedger, SimError, compare_target_signals, norm_finite,
+    ClockSource, ExecutionMedium, ExecutionMode, PaperVenueAuditRecord, PaperVenueRunArtifact,
+    SandboxEndpoint, ShadowForwardLedger, ShadowLedgerWrite, SimError, compare_target_signals,
+    norm_finite,
 };
+
+const OBS_EP: &str = "qdp.gate1.sandbox_observer.v1";
+const OBS_KIND: &str = "sandbox_observation";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedSandboxObserver {
+    pub workspace_id: Uuid,
+    pub venue_name: String,
+    pub sandbox_endpoint: String,
+    pub observer_id: String,
+    pub verifying_key_hex: String,
+}
+
+fn obs_cid(ws: Uuid, v: &str, ep: &SandboxEndpoint) -> String {
+    format!(
+        "gate1-obs:{}",
+        sha256_hex(format!("{ws}|{v}|{}", ep.as_str()).as_bytes())
+    )
+}
+fn parse_vk(h: &str) -> Result<VerifyingKey, SimError> {
+    let e = || SimError::InvalidInput("bad observer vk".into());
+    let b: [u8; 32] = hex::decode(h.trim())
+        .map_err(|_| e())?
+        .try_into()
+        .map_err(|_| e())?;
+    VerifyingKey::from_bytes(&b).map_err(|_| e())
+}
+fn req_remote(ep: &SandboxEndpoint, ok_mc: bool) -> Result<(), SimError> {
+    let ok = ep.is_remote_official_sandbox() && ok_mc;
+    ok.then_some(())
+        .ok_or_else(|| SimError::LiveEndpointRejected("remote sandbox".into()))
+}
+fn rej_rg(ok: bool, m: &str) -> Result<(), SimError> {
+    ok.then_some(())
+        .ok_or_else(|| SimError::ReceiptGuard(m.into()))
+}
+fn is_rem(m: ExecutionMedium, c: ClockSource) -> bool {
+    m == ExecutionMedium::RemoteExchangeSandbox && c == ClockSource::SystemWallClock
+}
+
+pub async fn register_trusted_sandbox_observer(
+    db: &CatalogStore,
+    c: &TrustedSandboxObserver,
+) -> Result<(), SimError> {
+    let ep = SandboxEndpoint::parse(&c.sandbox_endpoint, true)?;
+    req_remote(&ep, true)?;
+    if c.venue_name.trim().is_empty() || c.observer_id.trim().is_empty() {
+        return Err(SimError::InvalidInput("empty observer".into()));
+    }
+    let _ = parse_vk(&c.verifying_key_hex)?;
+    let mut norm = c.clone();
+    norm.sandbox_endpoint = ep.as_str().into();
+    norm.verifying_key_hex = c.verifying_key_hex.trim().into();
+    db.register_connector(&ConnectorRegistration {
+        connector_id: obs_cid(c.workspace_id, &c.venue_name, &ep),
+        workspace_id: c.workspace_id,
+        kind: "stream".into(),
+        plugin_entrypoint: OBS_EP.into(),
+        license_class: LicenseClass::InternalResearchOnly,
+        terms_url: Some(ep.as_str().into()),
+        export_allowed: false,
+        config_json: serde_json::to_value(&norm)?,
+        enabled: true,
+    })
+    .await?;
+    Ok(())
+}
+
+pub async fn resolve_trusted_sandbox_observer(
+    db: &CatalogStore,
+    ws: Uuid,
+    v: &str,
+    ep: &SandboxEndpoint,
+) -> Result<(String, VerifyingKey), SimError> {
+    req_remote(ep, true)?;
+    let cid = obs_cid(ws, v, ep);
+    let q = "SELECT config_json FROM connector_registry WHERE connector_id = $1 AND workspace_id = $2 AND plugin_entrypoint = $3 AND enabled = TRUE";
+    let opt: Option<Value> = with_backend!(db, |p, c| {
+        let r = sqlx::query(q)
+            .bind(&cid)
+            .bind(c::uid(ws))
+            .bind(OBS_EP)
+            .fetch_optional(p)
+            .await?;
+        r.map(|x| x.try_get::<Json<Value>, _>(0).map(|j| j.0))
+            .transpose()?
+    });
+    let val = opt.ok_or_else(|| SimError::ReceiptGuard("unregistered observer".into()))?;
+    let cfg: TrustedSandboxObserver = serde_json::from_value(val)?;
+    let ok = cfg.workspace_id == ws && cfg.venue_name == v && cfg.sandbox_endpoint == ep.as_str();
+    rej_rg(
+        ok && !cfg.observer_id.trim().is_empty(),
+        "observer mismatch",
+    )?;
+    Ok((cfg.observer_id, parse_vk(&cfg.verifying_key_hex)?))
+}
+
+pub async fn record_sandbox_observation(
+    db: &CatalogStore,
+    obs: &SignedSandboxObservation,
+) -> Result<String, SimError> {
+    let ep = SandboxEndpoint::parse(&obs.meta.sandbox_endpoint, true)?;
+    req_remote(&ep, is_rem(obs.execution_medium, obs.clock_source))?;
+    let m = &obs.meta;
+    let (id, vk) = resolve_trusted_sandbox_observer(db, m.workspace_id, &m.venue_name, &ep).await?;
+    rej_rg(obs.observer_id == id, "observer_id mismatch")?;
+    let sha = obs.verify(&vk)?;
+    let day = m
+        .ended_at
+        .to_datetime_utc()
+        .map_or_else(|| "1970-01-01".into(), |d| d.format("%Y-%m-%d").to_string());
+    let w = ShadowLedgerWrite {
+        workspace_id: m.workspace_id,
+        arena_id: format!("gate1-obs:{}", m.venue_name),
+        candidate_id: m.candidate_id.clone(),
+        event_kind: OBS_KIND.into(),
+        idempotency_key: m.run_id.clone(),
+        strategy_spec_hash: m.strategy_spec_hash.clone(),
+        trading_day: day,
+        decision_time: m.ended_at,
+        target_sha256: obs.target_trace_sha256.clone(),
+        unit_nav: 1.0,
+        total_equity: 0.0,
+        attribution_status: "unbound".into(),
+        l1_drift: None,
+        l2_drift: None,
+        l3_drift: None,
+        l4_drift: None,
+        payload: json!({ "observation": obs, "observation_sha256": sha }),
+    };
+    Ok(ShadowForwardLedger::new(db.clone())
+        .append(w, None)
+        .await?
+        .entry_sha256)
+}
 
 pub const GATE1_MIN_ELAPSED_DAYS: f64 = 14.0;
 pub const GATE1_MIN_ACTIVE_REBALANCES: usize = 20;
@@ -128,6 +265,9 @@ pub struct AuditRunMeta {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SignedSandboxObservation {
+    pub observer_id: String,
+    pub execution_medium: ExecutionMedium,
+    pub clock_source: ClockSource,
     pub meta: AuditRunMeta,
     pub gate1_input: Gate1Input,
     pub target_trace_sha256: String,
@@ -300,27 +440,47 @@ impl Gate1Evaluator {
         db: &CatalogStore,
         baseline: &FrozenBacktestBaseline,
         artifact: &PaperVenueRunArtifact,
-        obs: &SignedSandboxObservation,
-        observer_vk: &VerifyingKey,
+        run_id: &str,
     ) -> Result<Gate1Verdict, SimError> {
-        let wall_now = TimestampUs::from_datetime_utc(Utc::now());
-        let (obs_sha, m) = (obs.verify(observer_vk)?, &obs.meta);
+        let (b, a, now) = (
+            baseline,
+            artifact,
+            TimestampUs::from_datetime_utc(Utc::now()),
+        );
+        let a_ep = SandboxEndpoint::parse(a.sandbox_endpoint(), true)?;
+        req_remote(&a_ep, is_rem(a.execution_medium(), a.clock_source()))?;
+        let (oid, vk) =
+            resolve_trusted_sandbox_observer(db, b.workspace_id(), a.venue_name(), &a_ep).await?;
+        let arena = format!("gate1-obs:{}", a.venue_name());
+        let es = ShadowForwardLedger::new(db.clone())
+            .verify_chain(b.workspace_id(), &arena, b.candidate_id())
+            .await?;
+        let e = es
+            .iter()
+            .find(|e| e.data.event_kind == OBS_KIND && e.data.idempotency_key == run_id)
+            .ok_or_else(|| SimError::ReceiptGuard("missing observation".into()))?;
+        let ov = e.data.payload.get("observation").cloned();
+        let obs: SignedSandboxObservation =
+            serde_json::from_value(ov.ok_or_else(|| SimError::ReceiptGuard("obs".into()))?)?;
+        let (obs_sha, m) = (obs.verify(&vk)?, &obs.meta);
         let ep = SandboxEndpoint::parse(&m.sandbox_endpoint, true)?;
-        let a_ep = SandboxEndpoint::parse(artifact.sandbox_endpoint(), true)?;
-        if !ep.is_remote_official_sandbox() || ep != a_ep {
-            return Err(SimError::LiveEndpointRejected("remote sandbox".into()));
-        }
-        let (b, a, sh) = (baseline, artifact, &m.strategy_spec_hash);
-        let at = target_trace_sha256(a.target_digests())?;
-        let mut ok = !m.run_id.trim().is_empty() && m.workspace_id == b.workspace_id();
-        ok &= m.candidate_id == b.candidate_id() && m.venue_name == a.venue_name();
-        ok &= sh == b.strategy_spec_hash() && sh == a.strategy_spec_hash();
+        req_remote(
+            &ep,
+            ep == a_ep && is_rem(obs.execution_medium, obs.clock_source),
+        )?;
+        let (sh, at) = (
+            &m.strategy_spec_hash,
+            target_trace_sha256(a.target_digests())?,
+        );
+        let mut ok = obs.observer_id == oid && m.run_id == run_id && !m.run_id.trim().is_empty();
+        ok &= m.workspace_id == b.workspace_id() && m.candidate_id == b.candidate_id();
+        ok &= m.venue_name == a.venue_name()
+            && sh == b.strategy_spec_hash()
+            && sh == a.strategy_spec_hash();
         ok &= obs.artifact_sha256 == a.artifact_sha256() && obs.target_trace_sha256 == at;
         ok &= obs.gate1_input == *a.gate1_input() && m.started_at == a.started_at();
-        ok &= m.ended_at == a.ended_at() && m.started_at <= m.ended_at && m.ended_at <= wall_now;
-        if !ok {
-            return Err(SimError::ReceiptGuard("obs/clock mismatch".into()));
-        }
+        ok &= m.ended_at == a.ended_at() && m.started_at <= m.ended_at && m.ended_at <= now;
+        rej_rg(ok, "obs/clock mismatch")?;
         let mut inp = a.gate1_input().clone();
         let span = (m.ended_at.as_micros() - m.started_at.as_micros()) as f64 / 86_400_000_000.0;
         inp.elapsed_days = norm_finite(inp.elapsed_days, "elapsed_days")?.min(span);
@@ -329,11 +489,14 @@ impl Gate1Evaluator {
         let promotion_certificate = if passed {
             let pre = json!({
                 "domain": "qdp.gate1_promotion_certificate.v2",
-                "workspace_id": baseline.workspace_id(), "candidate_id": baseline.candidate_id(),
+                "workspace_id": baseline.workspace_id(),
+                "candidate_id": baseline.candidate_id(),
                 "strategy_spec_hash": baseline.strategy_spec_hash(),
                 "baseline_sha256": baseline.baseline_sha256(),
                 "artifact_sha256": artifact.artifact_sha256(),
-                "observation_sha256": obs_sha, "issued_at_us": wall_now.as_micros(),
+                "observer_id": oid,
+                "observation_sha256": obs_sha,
+                "issued_at_us": now.as_micros(),
             });
             Some(Gate1PromotionCertificate {
                 workspace_id: baseline.workspace_id(),
@@ -360,10 +523,9 @@ impl Gate1Evaluator {
         db: &CatalogStore,
         bl: &FrozenBacktestBaseline,
         art: &PaperVenueRunArtifact,
-        obs: &SignedSandboxObservation,
-        vk: &VerifyingKey,
+        run_id: &str,
     ) -> Result<Gate1PromotionCertificate, SimError> {
-        let v = self.evaluate_gate1_promotion(db, bl, art, obs, vk).await?;
+        let v = self.evaluate_gate1_promotion(db, bl, art, run_id).await?;
         v.promotion_certificate
             .ok_or_else(|| SimError::ReceiptGuard(format!("{:?}", v.failure_reasons)))
     }
@@ -374,13 +536,22 @@ impl Gate1Evaluator {
         ledger: &ShadowForwardLedger,
         baseline: &FrozenBacktestBaseline,
         artifact: &PaperVenueRunArtifact,
-        obs: &SignedSandboxObservation,
-        vk: &VerifyingKey,
+        run_id: &str,
     ) -> Result<Gate1Verdict, SimError> {
-        let (b, a) = (baseline, artifact);
-        let verdict = self.evaluate_gate1_promotion(db, b, a, obs, vk).await?;
+        let verdict = self
+            .evaluate_gate1_promotion(db, baseline, artifact, run_id)
+            .await?;
         let rec = PaperVenueAuditRecord {
-            meta: obs.meta.clone(),
+            meta: AuditRunMeta {
+                run_id: run_id.into(),
+                workspace_id: baseline.workspace_id(),
+                candidate_id: baseline.candidate_id().to_owned(),
+                strategy_spec_hash: artifact.strategy_spec_hash().to_owned(),
+                venue_name: artifact.venue_name().to_owned(),
+                sandbox_endpoint: artifact.sandbox_endpoint().to_owned(),
+                started_at: artifact.started_at(),
+                ended_at: artifact.ended_at(),
+            },
             verdict: verdict.clone(),
             recorded_at: TimestampUs::from_datetime_utc(Utc::now()),
         };

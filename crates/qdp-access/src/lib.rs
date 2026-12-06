@@ -1,10 +1,12 @@
 //! Data access gateway: PIT/holdout pruning, Ed25519 `ReadReceiptV2`, MAC `Ticket`/`ScanTask`,
 //! dual-DB SQL hash-chain ledger (`access_trial_ledger`), and Arrow Flight SQL gRPC server.
+pub mod bbo;
 pub mod crypto;
 pub mod flight;
 pub mod gateway;
 pub mod ledger;
 pub mod put;
+pub use bbo::*;
 pub use crypto::*;
 use datafusion::error::DataFusionError as DfErr;
 pub use flight::*;

@@ -12,7 +12,8 @@ pub use gate1::{
     AuditRunMeta, GATE1_MIN_ACTIVE_REBALANCES, GATE1_MIN_ELAPSED_DAYS, Gate1DiagnosticConfig,
     Gate1DiagnosticEvaluator, Gate1DiagnosticReport, Gate1Evaluator, Gate1FailureReason,
     Gate1Input, Gate1PromotionCertificate, Gate1Verdict, SignedSandboxObservation,
-    SimulatedGate1Pass,
+    SimulatedGate1Pass, TrustedSandboxObserver, record_sandbox_observation,
+    register_trusted_sandbox_observer, resolve_trusted_sandbox_observer,
 };
 pub use ledger::{
     PaperVenueAuditRecord, ShadowForwardLedger, ShadowLedgerEntry, ShadowLedgerWrite,
@@ -24,12 +25,12 @@ pub use paper_sim::{
     SimAttemptCommitment, UnitNavPoint, canonical_bbo_digest, compare_target_signals,
 };
 pub use paper_venue::{
-    DEFAULT_MAX_OBSERVATION_GAP_US, ExecutionMode, InMemorySandboxVenue, MarkStopOrder,
-    MarkStopRequest, OFFICIAL_SANDBOX_HOSTS, OrderPlanDisposition, PaginatedPage, PaperVenueConfig,
-    PaperVenueRunArtifact, PaperVenueRunner, QuantizedOrderPlan, ReconciliationDiff,
-    SandboxEndpoint, SandboxFaults, SandboxVenueAdapter, VenueFill, VenueOrderAck,
-    VenueOrderRequest, VenuePosition, VenueResource, VenueRules, fetch_all_pages,
-    net_and_quantize_order, qty_to_exact_lots, round_down_lot_size,
+    ClockSource, DEFAULT_MAX_OBSERVATION_GAP_US, ExecutionMedium, ExecutionMode,
+    InMemorySandboxVenue, MarkStopOrder, MarkStopRequest, OFFICIAL_SANDBOX_HOSTS,
+    OrderPlanDisposition, PaginatedPage, PaperVenueConfig, PaperVenueRunArtifact, PaperVenueRunner,
+    QuantizedOrderPlan, ReconciliationDiff, RemoteMediumSeal, SandboxEndpoint, SandboxFaults,
+    SandboxVenueAdapter, VenueFill, VenueOrderAck, VenueOrderRequest, VenuePosition, VenueResource,
+    VenueRules, fetch_all_pages, net_and_quantize_order, qty_to_exact_lots, round_down_lot_size,
 };
 
 pub static QUANT_APPS_MIGRATIONS: MigrationSet = MigrationSet {

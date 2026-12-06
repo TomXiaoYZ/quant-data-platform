@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use arrow::array::{Float64Array, Int64Array, RecordBatch, TimestampMicrosecondArray};
+use arrow::array::{Float64Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
 use async_trait::async_trait;
 use datafusion::datasource::MemTable;
@@ -22,6 +22,7 @@ use qdp_access::{
     AccessGateway, AccessRequestContext, GatewayConfig, MarketSliceCoverage, ReadReceiptClaim,
     ReadReceiptV2, TrialLedger, attested_bars_sha256, canonical_json_string, sha256_hex,
 };
+use qdp_bt::engine::{accounting_config_digest_sha256, verify_slice_receipt};
 use qdp_bt::{
     AccountingStepper, AssetMode, BacktestConfig, BacktestEngine, BacktestError, CashFlowEvent,
     Clock, FixedClock, FrozenBacktestBaseline, InstrumentSpec, MarginTier, MarketTick,
@@ -33,14 +34,16 @@ use qdp_core::{ClosedBar, ClosedBarInput, InstrumentId, LicenseClass, PriceDomai
 use qdp_indicators::{FieldValue, IndicatorOutput};
 use qdp_query::{QueryEngine, QueryEngineConfig};
 use qdp_sim::{
-    AuditRunMeta, DEFAULT_MAX_OBSERVATION_GAP_US, DriftAttribution, ExecutionMode,
-    Gate1DiagnosticConfig, Gate1DiagnosticEvaluator, Gate1Evaluator, Gate1FailureReason,
-    GuardedBboBatch, InMemorySandboxVenue, IntradayQuote, MarkStopOrder, MarkStopRequest,
-    OrderPlanDisposition, PaginatedPage, PaperSimConfig, PaperSimEngine, PaperVenueConfig,
-    PaperVenueRunArtifact, PaperVenueRunner, QUANT_APPS_MIGRATIONS, SandboxEndpoint, SandboxFaults,
-    SandboxVenueAdapter, ShadowForwardLedger, ShadowLedgerWrite, SignedSandboxObservation,
-    SimError, VenueFill, VenueOrderAck, VenueOrderRequest, VenueResource, VenueRules,
-    compare_target_signals, net_and_quantize_order, round_down_lot_size, verify_shadow_chain,
+    AuditRunMeta, ClockSource, DEFAULT_MAX_OBSERVATION_GAP_US, DriftAttribution, ExecutionMedium,
+    ExecutionMode, Gate1DiagnosticConfig, Gate1DiagnosticEvaluator, Gate1Evaluator,
+    Gate1FailureReason, GuardedBboBatch, InMemorySandboxVenue, IntradayQuote, MarkStopOrder,
+    MarkStopRequest, OrderPlanDisposition, PaginatedPage, PaperSimConfig, PaperSimEngine,
+    PaperVenueConfig, PaperVenueRunArtifact, PaperVenueRunner, QUANT_APPS_MIGRATIONS,
+    SandboxEndpoint, SandboxFaults, SandboxVenueAdapter, ShadowForwardLedger, ShadowLedgerWrite,
+    SignedSandboxObservation, SimError, TrustedSandboxObserver, VenueFill, VenueOrderAck,
+    VenueOrderRequest, VenueResource, VenueRules, compare_target_signals, net_and_quantize_order,
+    record_sandbox_observation, register_trusted_sandbox_observer, round_down_lot_size,
+    verify_shadow_chain,
 };
 use qdp_strategy::{
     DecisionCtx, DegradedSignal, DualMaFundingConfig, DualMaFundingStrategy, ExecutionPreference,
@@ -943,10 +946,24 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
                 .any(|r| matches!(r, Gate1FailureReason::InsufficientDuration { .. }))
         );
 
-        // Positive Gate 1: official remote HTTPS endpoint + trusted observer signature passes 100%.
+        // Positive Gate 1: local memory harness + synthetic clock (even with remote URL) yields
+        // SimulatedPass only and is REJECTED by official promotion; official promotion succeeds
+        // only against a CatalogStore-registered trusted observer + persisted remote observation.
         let obs_signer = SigningKey::from_bytes(&[11u8; 32]);
         let remote_ep =
             SandboxEndpoint::parse("https://testnet.binancefuture.com", true).expect("ep");
+        register_trusted_sandbox_observer(
+            store,
+            &TrustedSandboxObserver {
+                workspace_id: WS,
+                venue_name: "demo-sandbox".into(),
+                sandbox_endpoint: remote_ep.as_str().into(),
+                observer_id: "obs-demo-1".into(),
+                verifying_key_hex: hex::encode(obs_signer.verifying_key().to_bytes()),
+            },
+        )
+        .await
+        .expect("reg obs");
         let ok_venue = Arc::new(LiveSandboxHarness(InMemorySandboxVenue::new(
             "demo-sandbox",
             remote_ep.clone(),
@@ -966,12 +983,13 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
             )
             .await
             .expect("burn-in");
+        assert_eq!(ok_art.execution_medium(), ExecutionMedium::LocalInMemory);
+        assert_eq!(ok_art.clock_source(), ClockSource::Synthetic);
         // Tampering body.targets in serialized PaperVenueRunArtifact JSON MUST fail deserialization!
         let mut art_val = serde_json::to_value(&ok_art).expect("ser art");
         art_val["body"]["targets"][0] =
             serde_json::to_value(TargetPortfolio::new(TimestampUs(BASE_TS))).expect("t");
         assert!(serde_json::from_value::<PaperVenueRunArtifact>(art_val).is_err());
-
         assert!(ok_art.gate1_input().elapsed_days >= 14.0);
         assert!(ok_art.gate1_input().active_rebalance_count >= 20);
         assert_eq!(
@@ -979,15 +997,37 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
             ok_art.gate1_input().stop_orders_expected
         );
         assert!(ok_art.reconciliation_diffs().is_empty());
-        let ok_obs = sign_obs(&obs_signer, "gate1-pass-001", &baseline, &ok_art);
+        // Local memory artifact with remote URL MUST be rejected by official promotion!
+        assert!(matches!(
+            evaluator
+                .evaluate_and_persist_promotion(
+                    store,
+                    &shadow_ledger,
+                    &baseline,
+                    &ok_art,
+                    "gate1-pass-001",
+                )
+                .await,
+            Err(SimError::LiveEndpointRejected(_))
+        ));
+        let ok_remote_art = as_remote_observer_artifact(&ok_art);
+        let ok_obs = sign_obs(
+            &obs_signer,
+            "obs-demo-1",
+            "gate1-pass-001",
+            &baseline,
+            &ok_remote_art,
+        );
+        record_sandbox_observation(store, &ok_obs)
+            .await
+            .expect("rec obs");
         let pass_v = evaluator
             .evaluate_and_persist_promotion(
                 store,
                 &shadow_ledger,
                 &baseline,
-                &ok_art,
-                &ok_obs,
-                &obs_signer.verifying_key(),
+                &ok_remote_art,
+                "gate1-pass-001",
             )
             .await
             .expect("persist pass");
@@ -1015,15 +1055,24 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
                 )
                 .await
                 .expect("stop fault");
-        let stop_obs = sign_obs(&obs_signer, "gate1-fail-stop", &baseline, &stop_art);
+        let stop_remote_art = as_remote_observer_artifact(&stop_art);
+        let stop_obs = sign_obs(
+            &obs_signer,
+            "obs-demo-1",
+            "gate1-fail-stop",
+            &baseline,
+            &stop_remote_art,
+        );
+        record_sandbox_observation(store, &stop_obs)
+            .await
+            .expect("rec stop obs");
         let stop_blocked = evaluator
             .evaluate_and_persist_promotion(
                 store,
                 &shadow_ledger,
                 &baseline,
-                &stop_art,
-                &stop_obs,
-                &obs_signer.verifying_key(),
+                &stop_remote_art,
+                "gate1-fail-stop",
             )
             .await
             .expect("persist stop fail");
@@ -1115,7 +1164,8 @@ async fn h1_h2_h7_m2_cleanroom_causal_clock_univariate_drift_and_idempotent_reco
             &wrong_key,
         )
         .expect("bad");
-        let (cfg_dig, batch_dig) = ("c".repeat(64), "d".repeat(64));
+        let cfg_dig = accounting_config_digest_sha256(&spec, 100_000.0, None).expect("cfg");
+        let batch_dig = "d".repeat(64);
         assert!(matches!(
             bt_engine
                 .authorize_forward_attempt(
@@ -1345,7 +1395,12 @@ async fn h1_h2_h7_m2_cleanroom_causal_clock_univariate_drift_and_idempotent_reco
                     degraded: true,
                 });
             }
-            let (tl, gk, bl) = (trial_ledger.clone(), gate_key.clone(), h7_bl.clone());
+            let (tl, gk, bl, bl_s) = (
+                trial_ledger.clone(),
+                gate_key.clone(),
+                h7_bl.clone(),
+                strat_main.clone(),
+            );
             let arena = arena.to_owned();
             async move {
                 let r = issue_receipt(&tl, &gk, &live_spec.symbol, &live_frames, now).await;
@@ -1365,7 +1420,9 @@ async fn h1_h2_h7_m2_cleanroom_causal_clock_univariate_drift_and_idempotent_reco
                 )
                 .expect("sim");
                 sim.register_candidate("c", strat_live).expect("ok");
-                sim.bind_candidate_baseline("c", bl, &tl).await.expect("ok");
+                sim.bind_candidate_baseline_with_strategy("c", bl, Some(bl_s), &tl)
+                    .await
+                    .expect("ok");
                 let quotes: Vec<(i64, IntradayQuote)> = if use_wide_bbo {
                     live_frames
                         .iter()
@@ -1995,7 +2052,12 @@ async fn codex_r6_intermediate_accounting_missing_baseline_and_dual_ma_dedup() {
         .await
         .expect("ok");
     // Bind baseline AFTER authorize_batch (before first frame): cf_tracks must initialize cleanly.
-    sim.bind_candidate_baseline("cand-cf", bl, &trial_ledger)
+    let bl_spy = erase_strategy(SpyStrat(
+        StrategySpec::new("spy-pre-mtm", 1, vec![inst], vec![], BTreeMap::new()),
+        inst,
+        Arc::new(std::sync::Mutex::new(Vec::new())),
+    ));
+    sim.bind_candidate_baseline_with_strategy("cand-cf", bl, Some(bl_spy), &trial_ledger)
         .await
         .expect("ok");
     for f in &sim_frames {
@@ -2037,17 +2099,13 @@ async fn codex_r6_intermediate_accounting_missing_baseline_and_dual_ma_dedup() {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn export_bbo_via_gateway(
+async fn make_bbo_gateway(
     store: &CatalogStore,
     sk: &SigningKey,
-    ws: Uuid,
-    fam: &str,
-    symbol: &str,
-    inst: InstrumentId,
+    row_symbol: &str,
     quotes: &[(i64, IntradayQuote)],
     now: i64,
-    cutoff: Option<i64>,
-) -> Result<GuardedBboBatch, SimError> {
+) -> (AccessGateway, TempDir) {
     let fqn = "qdp.silver.bbo_quotes";
     store
         .register_table_owner(&TableOwner {
@@ -2061,6 +2119,7 @@ async fn export_bbo_via_gateway(
         .expect("register bbo owner");
     let ts_dt = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
     let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("symbol", DataType::Utf8, false),
         Field::new("bar_ts_us", DataType::Int64, false),
         Field::new("observed_at_us", ts_dt, false),
         Field::new("mark_price", DataType::Float64, false),
@@ -2070,6 +2129,7 @@ async fn export_bbo_via_gateway(
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
+            Arc::new(StringArray::from(vec![row_symbol; quotes.len()])),
             Arc::new(Int64Array::from_iter_values(quotes.iter().map(|(t, _)| *t))),
             Arc::new(
                 TimestampMicrosecondArray::from_iter_values(
@@ -2102,19 +2162,73 @@ async fn export_bbo_via_gateway(
         fqn,
         Arc::new(MemTable::try_new(schema, vec![vec![batch]]).expect("mem")),
     );
+    (gw, tmp)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn export_bbo_via_gateway(
+    store: &CatalogStore,
+    sk: &SigningKey,
+    ws: Uuid,
+    fam: &str,
+    symbol: &str,
+    inst: InstrumentId,
+    quotes: &[(i64, IntradayQuote)],
+    now: i64,
+    cutoff: Option<i64>,
+) -> Result<GuardedBboBatch, SimError> {
+    let (gw, _tmp) = make_bbo_gateway(store, sk, symbol, quotes, now).await;
     let mut req = AccessRequestContext::new("quant-researcher", ws, fam);
     req.as_of_cutoff_us = cutoff;
-    let sql = "SELECT bar_ts_us, observed_at_us, mark_price, bid_price, ask_price FROM qdp.silver.bbo_quotes ORDER BY bar_ts_us";
-    GuardedBboBatch::export_from_gateway(&gw, &req, sql, symbol, inst, false).await
+    let sql = "SELECT symbol, bar_ts_us, observed_at_us, mark_price, bid_price, ask_price FROM qdp.silver.bbo_quotes ORDER BY bar_ts_us";
+    GuardedBboBatch::export_from_gateway(&gw, &req, sql, symbol, inst, None, false).await
+}
+
+fn as_remote_observer_artifact(art: &PaperVenueRunArtifact) -> PaperVenueRunArtifact {
+    let mut v = serde_json::to_value(art).expect("ser");
+    v["body"]["execution_medium"] = json!("remote_exchange_sandbox");
+    v["body"]["clock_source"] = json!("system_wall_clock");
+    let b = &v["body"];
+    let to_bits = |arr: &serde_json::Value| -> Vec<String> {
+        arr.as_array()
+            .expect("arr")
+            .iter()
+            .map(|x| {
+                let f = x.as_f64().expect("f64");
+                format!("0x{:016x}", if f == 0.0 { 0.0 } else { f }.to_bits())
+            })
+            .collect()
+    };
+    let pre = json!({
+        "domain": "qdp.paper_venue_run_artifact.v2", "execution_mode": b["execution_mode"],
+        "adapter_is_live_sandbox": b["adapter_is_live_sandbox"],
+        "execution_medium": b["execution_medium"], "clock_source": b["clock_source"],
+        "strategy_spec_hash": b["strategy_spec_hash"], "instrument_id": b["instrument_id"],
+        "contract_size": b["contract_size"], "venue_name": b["venue_name"],
+        "sandbox_endpoint": b["sandbox_endpoint"], "baseline_sha256": b["baseline_sha256"],
+        "started_at": b["started_at"], "ended_at": b["ended_at"],
+        "target_digests": b["target_digests"], "decision_marks_bits": to_bits(&b["decision_marks"]),
+        "decision_equities_bits": to_bits(&b["decision_equities"]),
+        "stop_readback_failures": b["stop_readback_failures"],
+        "reconciliation_diffs": b["reconciliation_diffs"], "gate1_input": b["gate1_input"],
+    });
+    v["artifact_sha256"] = json!(sha256_hex(
+        canonical_json_string(&pre).expect("canon").as_bytes()
+    ));
+    serde_json::from_value(v).expect("remote art")
 }
 
 fn sign_obs(
     sk: &SigningKey,
+    observer_id: &str,
     run_id: &str,
     bl: &FrozenBacktestBaseline,
     art: &PaperVenueRunArtifact,
 ) -> SignedSandboxObservation {
     SignedSandboxObservation {
+        observer_id: observer_id.into(),
+        execution_medium: art.execution_medium(),
+        clock_source: art.clock_source(),
         meta: AuditRunMeta {
             run_id: run_id.into(),
             workspace_id: bl.workspace_id(),
@@ -2262,10 +2376,11 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         assert_eq!(f0_seen[0], (BASE_TS + 3 * hour, BASE_TS, 100_000.0, true));
         assert_eq!(f0_seen[1], (BASE_TS + 4 * hour, BASE_TS + 4 * hour, 107_000.0, true));
 
-        // 2. H1: Forged/off-chain receipt_entry_sha256 & invalid digests rejected; cf requires primary step.
+        // 2. H1: Forged/off-chain receipt_entry_sha256, config_digest tamper, and cross-trial cf arming all rejected.
         let r2 = issue_receipt(&tl, &gate_sk, &spec.symbol, &h2_frames[..2], h2_now).await;
         let forged_r = ReadReceiptV2::sign(r2.claim.clone(), r2.seq, Some("e".repeat(64)), &gate_sk).expect("s");
-        let (cd, bd) = ("c".repeat(64), "d".repeat(64));
+        let cd = accounting_config_digest_sha256(&spec, 100_000.0, None).expect("cd");
+        let bd = "d".repeat(64);
         assert!(matches!(
             h2_eng.authorize_forward_attempt(
                 WS, FAM, "c1", "t-forged", (&spec.symbol, spec.mode),
@@ -2287,11 +2402,39 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         let auth = h2_eng.authorize_forward_attempt(
             WS, FAM, "c1", "t-ok", (&spec.symbol, spec.mode),
             &[h2_frames[0].tick.clone(), h2_frames[1].tick.clone()],
-            &ReceiptEnvelope { receipt: r2, allow_holdout_ceremony: false },
+            &ReceiptEnvelope { receipt: r2.clone(), allow_holdout_ceremony: false },
             &cd, &bd, &tl, Some(TimestampUs(h2_now)),
         ).await.expect("auth ok");
+        // Tampered initial_cash or taker_fee_rate MUST be rejected by from_authorized!
+        let auth_bad_cash = h2_eng.authorize_forward_attempt(
+            WS, FAM, "c1", "t-ok-cash", (&spec.symbol, spec.mode),
+            &[h2_frames[0].tick.clone(), h2_frames[1].tick.clone()],
+            &ReceiptEnvelope { receipt: r2.clone(), allow_holdout_ceremony: false },
+            &cd, &bd, &tl, Some(TimestampUs(h2_now)),
+        ).await.expect("auth cash");
+        assert!(matches!(AccountingStepper::from_authorized(spec.clone(), 99_999.0, None, auth_bad_cash), Err(BacktestError::ReceiptGuard(_))));
+        let mut bad_spec = spec.clone();
+        bad_spec.taker_fee_rate = 0.05;
+        let auth_bad_fee = h2_eng.authorize_forward_attempt(
+            WS, FAM, "c1", "t-ok-fee", (&spec.symbol, spec.mode),
+            &[h2_frames[0].tick.clone(), h2_frames[1].tick.clone()],
+            &ReceiptEnvelope { receipt: r2.clone(), allow_holdout_ceremony: false },
+            &cd, &bd, &tl, Some(TimestampUs(h2_now)),
+        ).await.expect("auth fee");
+        assert!(matches!(AccountingStepper::from_authorized(bad_spec, 100_000.0, None, auth_bad_fee), Err(BacktestError::ReceiptGuard(_))));
         let mut stp = AccountingStepper::from_authorized(spec.clone(), 100_000.0, None, auth).expect("stp");
         let mut cf_stp = stp.fork_counterfactual(spec.clone()).expect("fork");
+        // Second committed primary trial for the SAME candidate_id & tick MUST NOT arm cf_stp!
+        let auth2 = h2_eng.authorize_forward_attempt(
+            WS, FAM, "c1", "t-ok-2", (&spec.symbol, spec.mode),
+            &[h2_frames[0].tick.clone(), h2_frames[1].tick.clone()],
+            &ReceiptEnvelope { receipt: r2, allow_holdout_ceremony: false },
+            &cd, &bd, &tl, Some(TimestampUs(h2_now)),
+        ).await.expect("auth2");
+        let mut stp2 = AccountingStepper::from_authorized(spec.clone(), 100_000.0, None, auth2).expect("stp2");
+        let o20 = stp2.begin_bar(&h2_frames[0].tick, None, 0.0).expect("b20");
+        let _ = stp2.finish_bar(&h2_frames[0].tick, o20, &[]).expect("f20");
+        assert!(matches!(cf_stp.arm_cf(&stp2, &h2_frames[0].tick), Err(BacktestError::ReceiptGuard(_))));
         assert!(matches!(cf_stp.begin_bar(&h2_frames[0].tick, None, 0.0), Err(BacktestError::ReceiptGuard(_))));
         assert!(matches!(cf_stp.arm_cf(&stp, &h2_frames[0].tick), Err(BacktestError::ReceiptGuard(_))));
         let o0 = stp.begin_bar(&h2_frames[0].tick, None, 0.0).expect("b0");
@@ -2302,7 +2445,7 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         let _ = cf_stp.finish_bar_counterfactual(&h2_frames[0].tick, co0, &[], None, Some(0.0)).expect("cf0");
         assert!(matches!(cf_stp.begin_bar(&h2_frames[1].tick, None, 0.0), Err(BacktestError::ReceiptGuard(_))));
 
-        // 3 & 4. H5 + H6: Authoritative bt_result verification + simulation vs official wall-clock certificate.
+        // 3 & 4. H5 + H6: Authoritative bt_result verification + sealed LocalInMemory/Synthetic vs CatalogStore trusted observer.
         let g_frames = build_frames(inst, 96);
         let g_now = g_frames.last().expect("last").tick.timestamp_us + 1000;
         let g_strat = erase_strategy(
@@ -2315,7 +2458,7 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
             .expect("g bt");
         let bl = g_out.freeze_baseline().expect("bl");
         let ev = Gate1Evaluator::strict();
-        // Memory adapter + synthetic clock -> SimulatedGate1Pass only; official certificate REJECTED!
+        // Memory adapter + synthetic clock (even with official remote URL!) -> SimulatedGate1Pass ONLY; official certificate REJECTED!
         let mk_burn = |ep: &str| {
             let v = Arc::new(LiveSandboxHarness(InMemorySandboxVenue::new(
                 "sbx",
@@ -2330,28 +2473,51 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
             .await.expect("mem art");
         let sim_pass = ev.evaluate_simulated(store, &bl, &mem_art).await.expect("sim pass");
         assert!(sim_pass.simulated_passed && !sim_pass.is_promotion_eligible);
-        let mem_obs = sign_obs(&obs_sk, "run-mem", &bl, &mem_art);
-        let ovk = obs_sk.verifying_key();
-        assert!(matches!(ev.issue_gate1_promotion_certificate(store, &bl, &mem_art, &mem_obs, &ovk).await, Err(SimError::LiveEndpointRejected(_))));
-        let rem_art = mk_burn("https://testnet.binancefuture.com")
+        assert!(matches!(ev.issue_gate1_promotion_certificate(store, &bl, &mem_art, "run-mem").await, Err(SimError::LiveEndpointRejected(_))));
+        let local_remote_url_art = mk_burn("https://testnet.binancefuture.com")
             .run_burn_in(g_strat.as_ref(), &g_frames, &bl, &StepObservationClock::from_frames(&g_frames))
             .await.expect("rem art");
-        let rem_obs = sign_obs(&obs_sk, "run-rem-ok", &bl, &rem_art);
-        let cert = ev.issue_gate1_promotion_certificate(store, &bl, &rem_art, &rem_obs, &ovk).await.expect("cert");
-        assert_eq!(cert.candidate_id(), "m4-1b-cand");
+        assert_eq!(local_remote_url_art.execution_medium(), ExecutionMedium::LocalInMemory);
+        assert_eq!(local_remote_url_art.clock_source(), ClockSource::Synthetic);
+        let sim_rem_pass = ev.evaluate_simulated(store, &bl, &local_remote_url_art).await.expect("sim rem");
+        assert!(sim_rem_pass.simulated_passed && !sim_rem_pass.is_promotion_eligible);
+        assert!(matches!(ev.issue_gate1_promotion_certificate(store, &bl, &local_remote_url_art, "run-local-url").await, Err(SimError::LiveEndpointRejected(_))));
+        // Persisted remote observer ledger flow: unregistered endpoint rejected; registered venue-bound observer succeeds!
+        let rem_art = as_remote_observer_artifact(&local_remote_url_art);
+        let rem_obs = sign_obs(&obs_sk, "obs-sbx-1", "run-rem-ok", &bl, &rem_art);
+        assert!(record_sandbox_observation(store, &rem_obs).await.is_err());
+        assert!(ev.issue_gate1_promotion_certificate(store, &bl, &rem_art, "run-rem-ok").await.is_err());
+        register_trusted_sandbox_observer(store, &TrustedSandboxObserver {
+            workspace_id: WS, venue_name: "sbx".into(),
+            sandbox_endpoint: "https://testnet.binancefuture.com".into(),
+            observer_id: "obs-sbx-1".into(),
+            verifying_key_hex: hex::encode(obs_sk.verifying_key().to_bytes()),
+        }).await.expect("reg trusted obs");
+        // Wrong signer key, bad sig, or LocalInMemory/Synthetic observation rejected at persistence!
+        assert!(record_sandbox_observation(store, &sign_obs(&wrong_sk, "obs-sbx-1", "run-bad-k", &bl, &rem_art)).await.is_err());
         let mut bad_sig_obs = rem_obs.clone();
         bad_sig_obs.signature_hex = "0".repeat(128);
-        assert!(ev.issue_gate1_promotion_certificate(store, &bl, &rem_art, &bad_sig_obs, &ovk).await.is_err());
-        assert!(ev.issue_gate1_promotion_certificate(store, &bl, &rem_art, &rem_obs, &wrong_sk.verifying_key()).await.is_err());
+        assert!(record_sandbox_observation(store, &bad_sig_obs).await.is_err());
+        assert!(record_sandbox_observation(store, &sign_obs(&obs_sk, "obs-sbx-1", "run-mem-obs", &bl, &local_remote_url_art)).await.is_err());
+        record_sandbox_observation(store, &rem_obs).await.expect("persist ok obs");
+        let cert = ev.issue_gate1_promotion_certificate(store, &bl, &rem_art, "run-rem-ok").await.expect("cert");
+        assert_eq!(cert.candidate_id(), "m4-1b-cand");
+        assert!(ev.issue_gate1_promotion_certificate(store, &bl, &rem_art, "run-missing").await.is_err());
         // Future clock (ended_at > Utc::now()) and short wall-clock span (< 14d) both rejected!
-        let fut_art = mk_burn("https://testnet.binancefuture.com")
-            .run_burn_in(g_strat.as_ref(), &g_frames, &bl, &FixedClock(chrono::Utc::now().timestamp_micros() + DAY_US))
-            .await.expect("fut art");
-        assert!(ev.issue_gate1_promotion_certificate(store, &bl, &fut_art, &sign_obs(&obs_sk, "run-fut", &bl, &fut_art), &ovk).await.is_err());
-        let short_art = mk_burn("https://testnet.binancefuture.com")
-            .run_burn_in(g_strat.as_ref(), &g_frames, &bl, &FixedClock(g_now))
-            .await.expect("short art");
-        assert!(ev.issue_gate1_promotion_certificate(store, &bl, &short_art, &sign_obs(&obs_sk, "run-short", &bl, &short_art), &ovk).await.is_err());
+        let fut_art = as_remote_observer_artifact(
+            &mk_burn("https://testnet.binancefuture.com")
+                .run_burn_in(g_strat.as_ref(), &g_frames, &bl, &FixedClock(chrono::Utc::now().timestamp_micros() + DAY_US))
+                .await.expect("fut art"),
+        );
+        record_sandbox_observation(store, &sign_obs(&obs_sk, "obs-sbx-1", "run-fut", &bl, &fut_art)).await.expect("rec fut");
+        assert!(ev.issue_gate1_promotion_certificate(store, &bl, &fut_art, "run-fut").await.is_err());
+        let short_art = as_remote_observer_artifact(
+            &mk_burn("https://testnet.binancefuture.com")
+                .run_burn_in(g_strat.as_ref(), &g_frames, &bl, &FixedClock(g_now))
+                .await.expect("short art"),
+        );
+        record_sandbox_observation(store, &sign_obs(&obs_sk, "obs-sbx-1", "run-short", &bl, &short_art)).await.expect("rec short");
+        assert!(ev.issue_gate1_promotion_certificate(store, &bl, &short_art, "run-short").await.is_err());
         // H5 + Codex Thread 2: Tampered bt_result hash OR tampered instrument/step_funding_rates MUST be rejected!
         let rehash_bl = |mut v: serde_json::Value| -> FrozenBacktestBaseline {
             let b = &v["body"];
@@ -2372,7 +2538,7 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         bl_bad_res["body"]["result_ledger_entry_sha256"] = json!("f".repeat(64));
         let forged_bl = rehash_bl(bl_bad_res);
         assert!(ev.evaluate_simulated(store, &forged_bl, &mem_art).await.is_err());
-        assert!(ev.issue_gate1_promotion_certificate(store, &forged_bl, &rem_art, &rem_obs, &ovk).await.is_err());
+        assert!(ev.issue_gate1_promotion_certificate(store, &forged_bl, &rem_art, "run-rem-ok").await.is_err());
         let mut bl_bad_fee = serde_json::to_value(&bl).expect("ser");
         bl_bad_fee["body"]["instrument"]["taker_fee_rate"] = json!(0.09);
         let forged_fee_bl = rehash_bl(bl_bad_fee);
@@ -2396,9 +2562,27 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         assert!(
             export_bbo_via_gateway(store, &gate_sk, WS, FAM, &spec.symbol, inst, &quotes, q_now, Some(BASE_TS)).await.is_err()
         );
+        // Plain query_stream receipt (coverage == None) & wrong returned row symbol MUST both be rejected!
+        let (gw_bbo, _tmp_bbo) = make_bbo_gateway(store, &gate_sk, &spec.symbol, &quotes, q_now).await;
+        let bbo_sql = "SELECT symbol, bar_ts_us, observed_at_us, mark_price, bid_price, ask_price FROM qdp.silver.bbo_quotes ORDER BY bar_ts_us";
+        let mut bbo_req = AccessRequestContext::new("quant-researcher", WS, FAM);
+        bbo_req.as_of_cutoff_us = Some(q_now);
+        let (plain_r, _) = gw_bbo.query_stream(&bbo_req, bbo_sql).await.expect("plain stream");
+        assert!(plain_r.claim.coverage.is_none());
+        let bbo_ok = GuardedBboBatch::export_from_gateway(&gw_bbo, &bbo_req, bbo_sql, &spec.symbol, inst, None, false).await.expect("gw bbo ok");
+        assert!(verify_slice_receipt(
+            (&ReceiptEnvelope { receipt: plain_r, allow_holdout_ceremony: false }, &gate_sk.verifying_key(), q_now, &tl),
+            (WS, FAM, &spec.symbol),
+            (q_frames[0].tick.timestamp_us, q_frames[3].tick.timestamp_us, quotes.len(), bbo_ok.digest_sha256()),
+        ).await.is_err());
+        assert!(gw_bbo.export_market_bbo_quotes(&bbo_req, bbo_sql, "ETH-USDT-PERP", None).await.is_err());
+        assert!(gw_bbo.export_market_bbo_quotes(&bbo_req, bbo_sql, &spec.symbol, Some((BASE_TS, BASE_TS))).await.is_err());
+        let (cov_r, _) = gw_bbo.export_market_bbo_quotes(&bbo_req, bbo_sql, &spec.symbol, None).await.expect("cov r");
+        let cov = cov_r.claim.coverage.as_ref().expect("signed coverage");
+        assert_eq!(cov.symbols, vec![spec.symbol.clone()]);
+        assert_eq!(cov.bars_sha256, bbo_ok.digest_sha256());
         let bbo_wrong_k = export_bbo_via_gateway(store, &wrong_sk, WS, FAM, &spec.symbol, inst, &quotes, q_now, Some(q_now)).await.expect("wrong k");
         let bbo_wrong_fam = export_bbo_via_gateway(store, &gate_sk, WS, "other-fam", &spec.symbol, inst, &quotes, q_now, Some(q_now)).await.expect("wrong fam");
-        let bbo_ok = export_bbo_via_gateway(store, &gate_sk, WS, FAM, &spec.symbol, inst, &quotes, q_now, Some(q_now)).await.expect("gw bbo ok");
         let mut q_sim = PaperSimEngine::with_clock(mk_sim_cfg("h7-bbo"), gate_sk.verifying_key(), Arc::new(FixedClock(q_now))).expect("qsim");
         q_sim.register_candidate("c-bbo", g_strat.clone()).expect("reg");
         assert!(q_sim.bind_candidate_baseline("c-bbo", forged_fee_bl.clone(), &tl).await.is_err());
@@ -2429,7 +2613,7 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         let rev_rcpt = issue_receipt(&tl, &gate_sk, &spec.symbol, &rev_frames, r_now).await;
         let mut r_sim = PaperSimEngine::with_clock(mk_sim_cfg("rev-exh"), gate_sk.verifying_key(), Arc::new(FixedClock(r_now))).expect("rsim");
         r_sim.register_candidate("c-rev", g_strat.clone()).expect("reg");
-        r_sim.bind_candidate_baseline("c-rev", short_bl, &tl).await.expect("bind");
+        r_sim.bind_candidate_baseline("c-rev", short_bl.clone(), &tl).await.expect("bind");
         let post_cf = CashFlowEvent { timestamp_us: rev_frames[10].tick.timestamp_us, amount: 5_000.0 };
         r_sim.authorize_batch(&rev_frames, &[post_cf], &ReceiptEnvelope { receipt: rev_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(r_now))).await.expect("auth rev");
         for f in &rev_frames {
@@ -2445,6 +2629,33 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         }
         assert!(l1 < 1e-12 && l4 > 1e-6, "revised bars must stay in L4 (l1={l1}, l4={l4})");
         assert!(matches!(r_rep.drift_series[10].attribution, DriftAttribution::Unbound { .. }));
+
+        // 6b. MEDIUM H7: Renamed identical-logic strategy + revised bars -> WITH frozen baseline strategy: L1==0, L4>0; WITHOUT it: Unbound!
+        let renamed_strat = erase_strategy(
+            DualMaFundingStrategy::try_new(base_strategy_cfg(inst, "m4-1b-v1-renamed", 3, 7)).expect("ren"),
+        );
+        assert_ne!(renamed_strat.spec().spec_hash(), g_strat.spec().spec_hash());
+        let mut rn_sim = PaperSimEngine::with_clock(mk_sim_cfg("rev-ren-with"), gate_sk.verifying_key(), Arc::new(FixedClock(r_now))).expect("rn");
+        rn_sim.register_candidate("c-ren", renamed_strat.clone()).expect("reg");
+        assert!(rn_sim.bind_candidate_baseline_with_strategy("c-ren", short_bl.clone(), Some(renamed_strat.clone()), &tl).await.is_err());
+        rn_sim.bind_candidate_baseline_with_strategy("c-ren", short_bl.clone(), Some(g_strat.clone()), &tl).await.expect("bind with orig");
+        let ren_rcpt = issue_receipt(&tl, &gate_sk, &spec.symbol, &rev_frames[..10], r_now).await;
+        rn_sim.authorize_batch(&rev_frames[..10], &[], &ReceiptEnvelope { receipt: ren_rcpt.clone(), allow_holdout_ceremony: false }, &tl, Some(TimestampUs(r_now))).await.expect("auth rn");
+        for f in &rev_frames[..10] { rn_sim.on_closed_bar(f, 0.0).expect("step rn"); }
+        let rn_rep = rn_sim.query_candidate_report("c-ren").expect("rep");
+        let (mut rn_l1, mut rn_l4) = (0.0_f64, 0.0_f64);
+        for d in &rn_rep.drift_series {
+            let DriftAttribution::Bound { attr, .. } = &d.attribution else { panic!("expected Bound"); };
+            (rn_l1, rn_l4) = (rn_l1 + attr.l1_signal_logic.abs(), rn_l4 + attr.l4_data_revision.abs());
+        }
+        assert!(rn_l1 < 1e-12 && rn_l4 > 1e-6, "renamed strategy + revised bars must give L1=0, L4>0 (l1={rn_l1}, l4={rn_l4})");
+        let mut rn_unb = PaperSimEngine::with_clock(mk_sim_cfg("rev-ren-no"), gate_sk.verifying_key(), Arc::new(FixedClock(r_now))).expect("rn2");
+        rn_unb.register_candidate("c-ren", renamed_strat).expect("reg");
+        rn_unb.bind_candidate_baseline("c-ren", short_bl, &tl).await.expect("bind no orig");
+        rn_unb.authorize_batch(&rev_frames[..10], &[], &ReceiptEnvelope { receipt: ren_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(r_now))).await.expect("auth rn2");
+        for f in &rev_frames[..10] { rn_unb.on_closed_bar(f, 0.0).expect("step rn2"); }
+        let rn_unb_rep = rn_unb.query_candidate_report("c-ren").expect("rep");
+        assert!(rn_unb_rep.drift_series.iter().all(|d| matches!(d.attribution, DriftAttribution::Unbound { .. })));
 
         // 7. Codex R2: portfolio-dependent lot rounding stays in L2 (L1=0) + unaffordable CF withdrawal -> Unbound + filtered flatten keeps stop.
         struct AddPosStrat(StrategySpec, InstrumentId);

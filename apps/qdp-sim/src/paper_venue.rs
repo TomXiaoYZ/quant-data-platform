@@ -317,6 +317,24 @@ pub struct MarkStopOrder {
     pub req: MarkStopRequest,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMedium {
+    LocalInMemory,
+    RemoteExchangeSandbox,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockSource {
+    Synthetic,
+    SystemWallClock,
+}
+
+/// Sealed capability token constructible only inside `paper_venue` for verified remote adapters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteMediumSeal(());
+
 #[async_trait]
 pub trait SandboxVenueAdapter: Send + Sync {
     fn endpoint(&self) -> &SandboxEndpoint;
@@ -324,6 +342,13 @@ pub trait SandboxVenueAdapter: Send + Sync {
     /// Returns `true` only for non-replay live sandbox venue adapters eligible for Gate 1 burn-in.
     fn is_live_sandbox_adapter(&self) -> bool {
         false
+    }
+    fn execution_medium(&self) -> ExecutionMedium {
+        ExecutionMedium::LocalInMemory
+    }
+    #[doc(hidden)]
+    fn remote_medium_seal(&self) -> Option<RemoteMediumSeal> {
+        None
     }
     async fn place_order(&self, req: &VenueOrderRequest) -> Result<VenueOrderAck, SimError>;
     async fn place_mark_stop(&self, req: &MarkStopRequest) -> Result<MarkStopOrder, SimError>;
@@ -701,6 +726,8 @@ fn default_max_gap() -> i64 {
 struct ArtifactBody {
     execution_mode: ExecutionMode,
     adapter_is_live_sandbox: bool,
+    execution_medium: ExecutionMedium,
+    clock_source: ClockSource,
     strategy_spec_hash: String,
     instrument_id: InstrumentId,
     contract_size: f64,
@@ -744,6 +771,7 @@ fn artifact_hash(b: &ArtifactBody) -> Result<String, SimError> {
     let pre = json!({
         "domain": "qdp.paper_venue_run_artifact.v2", "execution_mode": b.execution_mode,
         "adapter_is_live_sandbox": b.adapter_is_live_sandbox,
+        "execution_medium": b.execution_medium, "clock_source": b.clock_source,
         "strategy_spec_hash": b.strategy_spec_hash, "instrument_id": b.instrument_id,
         "contract_size": b.contract_size, "venue_name": b.venue_name,
         "sandbox_endpoint": b.sandbox_endpoint, "baseline_sha256": b.baseline_sha256,
@@ -791,6 +819,8 @@ impl PaperVenueRunArtifact {
     art_get!(self;
         execution_mode: ExecutionMode => self.b.execution_mode,
         adapter_is_live_sandbox: bool => self.b.adapter_is_live_sandbox,
+        execution_medium: ExecutionMedium => self.b.execution_medium,
+        clock_source: ClockSource => self.b.clock_source,
         strategy_spec_hash: &str => &self.b.strategy_spec_hash,
         instrument_id: InstrumentId => self.b.instrument_id,
         contract_size: f64 => self.b.contract_size,
@@ -930,6 +960,7 @@ impl PaperVenueRunner {
             baseline,
             ExecutionMode::DeterministicReplay,
             None,
+            ClockSource::Synthetic,
         )
         .await
     }
@@ -954,6 +985,28 @@ impl PaperVenueRunner {
             Some(baseline),
             ExecutionMode::LiveSandboxBurnIn,
             Some(observation_clock),
+            ClockSource::Synthetic,
+        )
+        .await
+    }
+    pub async fn run_live_burn_in_system_clock(
+        &self,
+        strat: &dyn DynStrategy,
+        frames: &[StrategyBarFrame],
+        bl: &FrozenBacktestBaseline,
+    ) -> Result<PaperVenueRunArtifact, SimError> {
+        if !self.adapter.is_live_sandbox_adapter() {
+            return Err(SimError::InvalidInput("replay-only adapter".into()));
+        }
+        let clk = qdp_bt::SystemClock;
+        let m = ExecutionMode::LiveSandboxBurnIn;
+        self.execute(
+            strat,
+            frames,
+            Some(bl),
+            m,
+            Some(&clk),
+            ClockSource::SystemWallClock,
         )
         .await
     }
@@ -1228,6 +1281,7 @@ impl PaperVenueRunner {
         baseline: Option<&FrozenBacktestBaseline>,
         mode: ExecutionMode,
         obs_clock: Option<&dyn Clock>,
+        clock_source: ClockSource,
     ) -> Result<PaperVenueRunArtifact, SimError> {
         if frames.is_empty() {
             return Err(SimError::InvalidInput("empty frames".into()));
@@ -1497,9 +1551,18 @@ impl PaperVenueRunner {
             }
         };
         let elapsed_days = eff_span_us as f64 / 86_400_000_000.0;
+        let rem = self.adapter.remote_medium_seal().is_some()
+            && self.adapter.execution_medium() == ExecutionMedium::RemoteExchangeSandbox
+            && self.adapter.endpoint().is_remote_official_sandbox();
+        let execution_medium = [
+            ExecutionMedium::LocalInMemory,
+            ExecutionMedium::RemoteExchangeSandbox,
+        ][usize::from(rem)];
         let body = ArtifactBody {
             execution_mode: mode,
             adapter_is_live_sandbox: self.adapter.is_live_sandbox_adapter(),
+            execution_medium,
+            clock_source,
             strategy_spec_hash: strat.spec().spec_hash().to_owned(),
             instrument_id: inst,
             contract_size: r.contract_size,

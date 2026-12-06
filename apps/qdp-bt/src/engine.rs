@@ -16,7 +16,10 @@ use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use uuid::Uuid;
 pub(crate) const US_PER_HOUR: i64 = 3_600_000_000;
@@ -123,15 +126,20 @@ pub async fn verify_slice_receipt(
     let mut ok = r.seq >= 1 && is_sha256_hex(sha) && c.workspace_id == ws && c.family_id == fam;
     ok &= env.allow_holdout_ceremony == c.holdout_unlocked;
     ok &= env.allow_holdout_ceremony || c.holdout_rows_exposed == 0;
-    ok &= !c.table_fqns.is_empty() && c.effective_cutoff_us.is_none_or(|x| hi <= x);
+    ok &= !c.table_fqns.is_empty();
     let cols = &c.projected_columns;
     let has = |ks: &[&str]| cols.values().flatten().any(|k| ks.contains(&k.as_str()));
-    ok &= has(&["bid", "bid_price"]) && has(&["ask", "ask_price"]);
-    if let Some(v) = c.coverage.as_ref() {
-        ok &= v.bars_sha256 == dig && v.rows_scanned as usize >= rows;
-        ok &= v.symbols.iter().any(|s| s == sym) && v.delayed_availability_rows == 0;
-        ok &= lo >= v.min_event_time_us && hi <= v.max_event_time_us;
-    }
+    ok &= has(&["symbol"]) && has(&["bid", "bid_price"]) && has(&["ask", "ask_price"]);
+    let v = c
+        .coverage
+        .as_ref()
+        .ok_or_else(|| BE::ReceiptGuard("missing coverage".into()))?;
+    ok &= v.bars_sha256 == dig && v.rows_scanned as usize == rows;
+    ok &= v.symbols.len() == 1 && v.symbols[0] == sym && v.delayed_availability_rows == 0;
+    ok &= lo >= v.min_event_time_us && hi <= v.max_event_time_us;
+    ok &= c
+        .effective_cutoff_us
+        .is_none_or(|x| v.max_available_at_us <= x);
     let pc = c.public_claim_sha256()?;
     let ch = l.verify_ledger_chain(ws, fam).await?;
     let hit = |e: &LedgerEntry| e.kind == "read_receipt" && e.seq == r.seq && e.entry_sha256 == sha;
@@ -568,6 +576,7 @@ impl BacktestEngine {
             receipt_public_sha256: r_pub,
             attempt_ledger_entry_sha256: attempt_sha,
             bars_sha256: b_sha,
+            config_digest_sha256: config_digest_sha256.to_owned(),
             symbol: sm.0.to_owned(),
             authorized_ticks,
         })
@@ -659,6 +668,7 @@ pub struct MeteredAccountingAuth {
     receipt_public_sha256: String,
     attempt_ledger_entry_sha256: String,
     bars_sha256: String,
+    config_digest_sha256: String,
     symbol: String,
     authorized_ticks: VecDeque<(i64, String)>,
 }
@@ -676,9 +686,30 @@ impl MeteredAccountingAuth {
         receipt_public_sha256: &str => &self.receipt_public_sha256,
         attempt_ledger_entry_sha256: &str => &self.attempt_ledger_entry_sha256,
         bars_sha256: &str => &self.bars_sha256,
+        config_digest_sha256: &str => &self.config_digest_sha256,
         frames_authorized: usize => self.authorized_ticks.len(),
     );
 }
+
+pub fn accounting_config_digest_sha256(
+    s: &crate::InstrumentSpec,
+    cash: f64,
+    col: Option<&crate::YieldCollateral>,
+) -> Result<String, BE> {
+    validate_instrument_and_cash(s, cash, col)?;
+    let v = json!([
+        "qdp.accounting_config.v1",
+        s,
+        col,
+        if cash == 0.0 { 0.0 } else { cash }.to_bits()
+    ]);
+    Ok(sha256_hex(canonical_json_string(&v)?.as_bytes()))
+}
+
+static NEXT_PRIMARY_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CfPrimaryId(Uuid, String, String, String, String, String, u64);
 
 pub fn validate_instrument_and_cash(
     spec: &crate::InstrumentSpec,
@@ -740,8 +771,7 @@ pub struct AccountingStepper {
     liqs: Vec<LiquidationEvent>,
     authorized_ticks: Option<VecDeque<(i64, String)>>,
     active_tick: Option<(i64, String)>,
-    #[allow(clippy::type_complexity)]
-    cf_bind: (u8, Option<(Uuid, String, String)>, Option<(i64, String)>),
+    cf_bind: (u8, Option<CfPrimaryId>, Option<(i64, String)>),
 }
 
 impl AccountingStepper {
@@ -777,17 +807,30 @@ impl AccountingStepper {
         auth: MeteredAccountingAuth,
     ) -> Result<Self, BE> {
         rej(spec.symbol == auth.symbol, "authorized symbol mismatch")?;
+        let cfg_sha = accounting_config_digest_sha256(&spec, cash, col.as_ref())?;
+        rej(cfg_sha == auth.config_digest_sha256, "config_digest")?;
         let mut stp = Self::try_new(spec, cash, col)?;
-        stp.cf_bind.1 = Some((auth.workspace_id, auth.family_id, auth.candidate_id));
+        let id = NEXT_PRIMARY_ID.fetch_add(1, Ordering::Relaxed);
+        let (ws, f, c, t, a) = (
+            auth.workspace_id,
+            auth.family_id,
+            auth.candidate_id,
+            auth.trial_id,
+            auth.attempt_ledger_entry_sha256,
+        );
+        stp.cf_bind.1 = Some(CfPrimaryId(ws, f, c, t, a, cfg_sha, id));
         stp.authorized_ticks = Some(auth.authorized_ticks);
         Ok(stp)
     }
     pub fn extend_authorization(&mut self, auth: MeteredAccountingAuth) -> Result<(), BE> {
-        let sc = (auth.workspace_id, auth.family_id, auth.candidate_id);
         let ok = self.cf_bind.0 == 0 && self.spec.symbol == auth.symbol;
-        let same = self.cf_bind.1.as_ref().is_none_or(|s| *s == sc);
+        let same = self.cf_bind.1.as_ref().is_some_and(|p| {
+            p.0 == auth.workspace_id
+                && p.1 == auth.family_id
+                && p.2 == auth.candidate_id
+                && p.5 == auth.config_digest_sha256
+        });
         rej(ok && same, "scope")?;
-        self.cf_bind.1 = Some(sc);
         match &mut self.authorized_ticks {
             Some(q) => q.extend(auth.authorized_ticks),
             None => self.authorized_ticks = Some(auth.authorized_ticks),
