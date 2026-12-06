@@ -381,6 +381,15 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
             judge.record_external_evaluation((WS, fam, "cand-external-py"), &weak_noise, &att_120, false, None).await,
             Err(JudgeError::InvalidInput(_))
         ));
+        // Short (< 3 obs) or horizon-mismatched external evaluations must be rejected before committing.
+        assert!(matches!(
+            judge.record_external_evaluation((WS, fam, "cand-too-short"), &[0.01, -0.01], &att_120, false, None).await,
+            Err(JudgeError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            judge.record_external_evaluation((WS, fam, "cand-wrong-horizon"), &[0.01, -0.01, 0.02, -0.02, 0.03], &att_120, false, None).await,
+            Err(JudgeError::InvalidInput(_))
+        ));
 
         // CRITICAL 1: Native `qdp-bt` runs FULL 120 real bars from Iceberg and commits its ACTUAL returns!
         let bt = BacktestEngine::with_clock(gate_key.verifying_key(), Arc::new(FixedClock(NOW_US + 10)));

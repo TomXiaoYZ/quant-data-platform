@@ -189,17 +189,14 @@ impl TrialJudge {
     ) -> Result<LedgerEntry, JE> {
         bad(fam != LORD_CONTROLLER_FAMILY_ID, "reserved family_id")?;
         validate_finite_series(returns, "external_returns")?;
-        let pr = att
-            .receipt
-            .to_public_receipt()
-            .map_err(|e| JE::ReceiptRejected(e.to_string()))?;
-        validate_public_receipt(&pr, &self.gate_vk, ws, fam, cer)?;
+        bad(returns.len() >= 3, "external_returns needs >= 3")?;
         let re = |e: qdp_access::AccessError| JE::ReceiptRejected(e.to_string());
-        let r_sha = pr
-            .ledger_entry_sha256
-            .clone()
-            .ok_or_else(|| JE::ReceiptRejected("missing sha".into()))?;
-        let (pub_sha, claim_sha) = (
+        let pr = att.receipt.to_public_receipt().map_err(re)?;
+        validate_public_receipt(&pr, &self.gate_vk, ws, fam, cer)?;
+        let (r_sha, pub_sha, claim_sha) = (
+            pr.ledger_entry_sha256
+                .clone()
+                .ok_or_else(|| JE::ReceiptRejected("missing sha".into()))?,
             pr.canonical_sha256().map_err(re)?,
             pr.public_claim_sha256().map_err(re)?,
         );
@@ -214,10 +211,7 @@ impl TrialJudge {
         let (ins, prev) = self
             .ledger
             .append_checked::<_, Option<LedgerEntry>, JE>(ws, fam, at, |ch| {
-                rej(
-                    has_read(ch, pr.seq, &r_sha, &claim_sha),
-                    "receipt not on chain",
-                )?;
+                rej(has_read(ch, pr.seq, &r_sha, &claim_sha), "receipt missing")?;
                 if let Some(ex) = ch.iter().find(|e| {
                     e.kind == "evaluation"
                         && req_str(&e.payload, "phase").ok() == Some("external_eval")
@@ -228,6 +222,16 @@ impl TrialJudge {
                     bad(same, "conflicting external evaluation")?;
                     return Ok((None, Some(ex.clone())));
                 }
+                let len_ok = ch.iter().all(|e| {
+                    e.kind != "evaluation"
+                        || req_str(&e.payload, "phase").ok() == Some("bt_attempt")
+                        || e.payload
+                            .get("bankrupt")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        || req_usize(&e.payload, "returns_len").ok() == Some(returns.len())
+                });
+                bad(len_ok, "external_returns length mismatch")?;
                 Ok((
                     Some(PendingLedgerWrite {
                         kind: "evaluation".into(),
