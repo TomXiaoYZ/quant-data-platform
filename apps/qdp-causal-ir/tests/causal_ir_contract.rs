@@ -13,12 +13,12 @@ use qdp_causal_ir::{
     TemporalTarget, ThreeAxisAuditor, compile, compile_with_limits, synth_bars_on,
 };
 use qdp_core::{
-    ClosedBar, ClosedBarInput, InstrumentId, LicenseClass, TimestampUs, TradingCalendar,
-    XnysCalendar,
+    ClosedBar, ClosedBarInput, InstrumentId, LicenseClass, PriceDomain, TimestampUs,
+    TradingCalendar, XnysCalendar,
 };
 use qdp_indicators::{
-    AsOfSeries, CtxProvider, FieldKind, FieldValue, Indicator, IndicatorOutput, NoAsOf, Sma,
-    assert_checkpoint_equivalence, erase, random_split_pairs,
+    AsOfSeries, BackfillRunner, CtxProvider, FieldKind, FieldValue, Indicator, IndicatorOutput,
+    NoAsOf, Sma, assert_checkpoint_equivalence, erase, random_split_pairs,
 };
 
 fn demo_catalog() -> CausalCatalog {
@@ -708,4 +708,160 @@ fn cross_section_rank_zscore_and_neutralize_match_exact_pit_math() {
     );
     // Keep unused import check satisfied if chrono::Datelike is not needed.
     assert_eq!(t0.to_datetime_utc().expect("dt").month(), 3);
+}
+
+#[test]
+fn review_regressions_fold_depth_asof_i64_and_signed_domain() {
+    let cat = demo_catalog();
+
+    // 1. Cross-sectional IR executes through the single shared `Indicator::update` fold kernel
+    //    (both `BackfillRunner` and `evaluate_cross_section` match byte-for-byte, including stateful
+    //    ops downstream of `cs_rank` and checkpoint equivalence).
+    let cs_src = r#"
+        let r = cs_rank(close, "us_eq_pit");
+        emit { r: r, r_ma2: rolling_mean(r, 2) };
+    "#;
+    let cs_ind = compile("cs_fold_shared", cs_src, &cat).expect("compile cs_fold_shared");
+    let t0 = TimestampUs(
+        Utc.with_ymd_and_hms(2024, 3, 1, 0, 0, 0)
+            .single()
+            .expect("ts")
+            .timestamp_micros(),
+    );
+    let ts: Vec<TimestampUs> = (0..4)
+        .map(|i| TimestampUs(t0.0 + i * 86_400_000_000))
+        .collect();
+    let mut panel = CrossSectionPanel::new("us_eq_pit", ts.clone());
+    let mut all_bars = Vec::new();
+    for (idx, sym) in ["A", "B", "C"].iter().enumerate() {
+        let id = InstrumentId::from_canonical_key(sym);
+        panel.set_pit_member(id, ts[0], true);
+        for (ti, &t) in ts.iter().enumerate() {
+            let px = 10.0 * (idx as f64 + 1.0) + ti as f64 * (3.0 - idx as f64);
+            let bar = ClosedBar::try_new(ClosedBarInput {
+                instrument_id: id,
+                open_time: t,
+                close_time: TimestampUs(t.0 + 3_600_000_000),
+                available_at: TimestampUs(t.0 + 3_600_000_000),
+                open: px,
+                high: px,
+                low: px,
+                close: px,
+                volume: 100.0,
+                turnover: None,
+                mark_close: None,
+                funding_rate: None,
+            })
+            .expect("valid bar");
+            panel.insert_bar(bar);
+            all_bars.push(bar);
+        }
+    }
+    let panel_out = cs_ind.evaluate_cross_section(&panel);
+    let provider = cs_ind.panel_ctx_provider(&panel);
+    let dyn_cs = erase(cs_ind.clone());
+    let bf = BackfillRunner::new(dyn_cs.as_ref(), &provider)
+        .run(&all_bars, &BTreeMap::new())
+        .expect("BackfillRunner cross-section fold");
+    assert_eq!(bf.rows.len(), all_bars.len());
+    for row in &bf.rows {
+        assert_eq!(row.output, panel_out[&row.instrument_id][&row.open_time]);
+    }
+    let split_ts = ts[2];
+    let first: Vec<ClosedBar> = all_bars
+        .iter()
+        .copied()
+        .filter(|b| b.open_time < split_ts)
+        .collect();
+    let second: Vec<ClosedBar> = all_bars
+        .iter()
+        .copied()
+        .filter(|b| b.open_time >= split_ts)
+        .collect();
+    let runner = BackfillRunner::new(dyn_cs.as_ref(), &provider);
+    let bf1 = runner.run(&first, &BTreeMap::new()).expect("bf part 1");
+    let bf2 = runner.run(&second, &bf1.checkpoints).expect("bf part 2");
+    for row in bf1.rows.iter().chain(bf2.rows.iter()) {
+        assert_eq!(row.output, panel_out[&row.instrument_id][&row.open_time]);
+    }
+    let id_a = InstrumentId::from_canonical_key("A");
+    let bars_a: Vec<ClosedBar> = panel.bars[&id_a].values().copied().collect();
+
+    // 2. Deeply nested parens/unary fail cleanly with E_LIMIT_EXCEEDED before stack overflow.
+    let deep_parens = format!(
+        "emit {{ x: {}close{} }};",
+        "(".repeat(2_000),
+        ")".repeat(2_000)
+    );
+    let deep_unary = format!("emit {{ x: {}close }};", "-".repeat(2_000));
+    for (label, src) in [("deep_parens", deep_parens), ("deep_unary", deep_unary)] {
+        assert_rejected(&src, &cat, "E_LIMIT_EXCEEDED", label);
+    }
+
+    // 3. AsOf tables reject FieldKind::I64 and FieldKind::Bool (unsupported by AsOfCtx).
+    let mut bad_cat = CausalCatalog::new();
+    for kind in [FieldKind::I64, FieldKind::Bool] {
+        let err = bad_cat
+            .register_asof_table(AsOfTableMeta::new("flags", "available_at").with_field("k", kind))
+            .expect_err("unsupported AsOf field kind must be rejected");
+        assert_eq!(err.code_str(), "E_T_ASOF");
+    }
+
+    // 4. Exact 64-bit integer comparisons do not lose precision via f64 coercion.
+    let i64_src = r#"
+        emit {
+            eq: 9007199254740992 == 9007199254740993,
+            ne: 9007199254740992 != 9007199254740993,
+            lt: 9007199254740992 < 9007199254740993,
+            gt: 9007199254740992 > 9007199254740993,
+        };
+    "#;
+    let i64_ind = compile("i64_cmp", i64_src, &cat).expect("compile i64_cmp");
+    let mut st = i64_ind.init_state();
+    let out = i64_ind.update(&mut st, &bars_a[0], NoAsOf.ctx_for(&bars_a[0]).as_ref());
+    assert_eq!(out.get("eq"), Some(&FieldValue::Bool(false)));
+    assert_eq!(out.get("ne"), Some(&FieldValue::Bool(true)));
+    assert_eq!(out.get("lt"), Some(&FieldValue::Bool(true)));
+    assert_eq!(out.get("gt"), Some(&FieldValue::Bool(false)));
+
+    // 5. Axis 1 temporal auditor preserves PriceDomain::Signed and catches future peeks on
+    //    flat negative signed series.
+    let signed_id = InstrumentId::from_canonical_key("SIGNED:SPREAD");
+    let signed_bars: Vec<ClosedBar> = (0..60)
+        .map(|i| TimestampUs(t0.0 + i * 86_400_000_000))
+        .map(|t| {
+            ClosedBar::try_new_with_domain(
+                ClosedBarInput {
+                    instrument_id: signed_id,
+                    open_time: t,
+                    close_time: TimestampUs(t.0 + 3_600_000_000),
+                    available_at: TimestampUs(t.0 + 3_600_000_000),
+                    open: -10.0,
+                    high: -9.5,
+                    low: -10.5,
+                    close: -10.0,
+                    volume: 100.0,
+                    turnover: None,
+                    mark_close: Some(-10.0),
+                    funding_rate: Some(-0.001),
+                },
+                PriceDomain::Signed,
+            )
+            .expect("valid signed bar")
+        })
+        .collect();
+    let auditor = ThreeAxisAuditor::default();
+    let sma = Sma::new(5).expect("sma 5");
+    auditor
+        .audit_temporal(&sma, &signed_bars, &NoAsOf, AuditMode::Fast)
+        .expect("legal SMA passes on signed negative bars");
+    let leak = auditor
+        .audit_temporal(
+            &PoisonedFuturePeekL2,
+            &signed_bars,
+            &NoAsOf,
+            AuditMode::Fast,
+        )
+        .expect_err("Axis 1 must catch future-peeking L2 on flat negative signed series");
+    assert_eq!(leak.code, "E_AUDIT_TEMPORAL_LEAK");
 }

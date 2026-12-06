@@ -12,10 +12,6 @@ const ARBITRARY: &str = "eval exec python py sql import __import__ from def clas
 const BAR_FIELDS: &str = "open high low close volume mark_close funding_rate";
 const BOUND_PRE: &str = "partial_ unsealed_ next_ future_ live_ intraday_";
 const BOUND_EX: &str = "partial unsealed partial_bar partialbar last_price live_price mark_price bid_price ask_price observed_at next_bar future_bar";
-const F_LAG: &str = "lead shift future forward_return next_bar";
-const F_GLOB: &str = "mean std stdev stddev var variance zscore min max median quantile percentile sum rank pca normalize scale demean corr cov global_mean global_std global_zscore";
-const F_RES: &str = "resample resample_open resample_live htf higher_timeframe timeframe";
-const F_ASOF: &str = "join left_join merge merge_asof lookup fundamental";
 
 fn has(list: &str, s: &str) -> bool {
     list.split(' ').any(|w| w == s)
@@ -46,7 +42,6 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
-    Rem,
     Eq,
     Ne,
     Lt,
@@ -102,7 +97,7 @@ pub struct IrNode {
     pub ty: CausalType,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct CompiledPlan {
     pub nodes: Vec<IrNode>,
     pub emits: BTreeMap<String, (usize, CausalType)>,
@@ -160,7 +155,6 @@ fn match_op(b: &[u8]) -> Option<(BinOp, usize)> {
         [b'-', ..] => (BinOp::Sub, 1),
         [b'*', ..] => (BinOp::Mul, 1),
         [b'/', ..] => (BinOp::Div, 1),
-        [b'%', ..] => (BinOp::Rem, 1),
         [b'<', ..] => (BinOp::Lt, 1),
         [b'>', ..] => (BinOp::Gt, 1),
         _ => return None,
@@ -192,52 +186,39 @@ fn tokenize(src: &str) -> Res<Vec<Token>> {
             let (mut s, mut closed) = (String::new(), false);
             while let Some(ch) = src[i..].chars().next() {
                 i += ch.len_utf8();
-                match ch {
-                    '"' => {
-                        closed = true;
-                        break;
+                if ch == '"' {
+                    closed = true;
+                    break;
+                } else if ch == '\n' {
+                    break;
+                } else if ch == '\\' {
+                    match src[i..].chars().next() {
+                        Some(e @ ('"' | '\\')) => s.push(e),
+                        Some('n') => s.push('\n'),
+                        Some('t') => s.push('\t'),
+                        _ => return Dc::Syntax.err(span_of(src, sb, i), "bad esc"),
                     }
-                    '\n' => break,
-                    '\\' => {
-                        match src[i..].chars().next() {
-                            Some(e @ ('"' | '\\')) => s.push(e),
-                            Some('n') => s.push('\n'),
-                            Some('t') => s.push('\t'),
-                            _ => return Dc::Syntax.err(span_of(src, sb, i), "bad esc"),
-                        }
-                        i += 1;
-                    }
-                    c => s.push(c),
+                    i += 1;
+                } else {
+                    s.push(ch);
                 }
             }
             Dc::Syntax.req(closed, span_of(src, sb, i), "unclosed str")?;
             Tok::Lit(Fv::Tag(s))
         } else if b[i].is_ascii_digit() {
-            let mut flt = false;
-            let eat = |p: &mut usize| {
-                while b.get(*p).is_some_and(u8::is_ascii_digit) {
-                    *p += 1;
-                }
-            };
-            eat(&mut i);
-            if b.get(i) == Some(&b'.') && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
-                (flt, i) = (true, i + 1);
-                eat(&mut i);
+            while b
+                .get(i)
+                .is_some_and(|c| c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E'))
+            {
+                let exp = matches!(b[i], b'e' | b'E') && matches!(b.get(i + 1), Some(b'+' | b'-'));
+                i += 1 + usize::from(exp);
             }
-            if matches!(b.get(i), Some(b'e' | b'E')) {
-                flt = true;
-                i += 1 + usize::from(matches!(b.get(i + 1), Some(b'+' | b'-')));
-                let es = i;
-                eat(&mut i);
-                Dc::Syntax.req(i > es, span_of(src, sb, i), "bad exp")?;
-            }
-            let (sp, syn) = (span_of(src, sb, i), |m| {
-                CompileError::new(Dc::Syntax, span_of(src, sb, i), m)
-            });
-            if !flt {
-                Tok::Lit(Fv::I64(src[sb..i].parse().map_err(|_| syn("i64"))?))
+            let (sp, s) = (span_of(src, sb, i), &src[sb..i]);
+            let syn = |m| CompileError::new(Dc::Syntax, sp, m);
+            if !s.contains(['.', 'e', 'E']) {
+                Tok::Lit(Fv::I64(s.parse().map_err(|_| syn("i64"))?))
             } else {
-                let v: f64 = src[sb..i].parse().map_err(|_| syn("f64"))?;
+                let v: f64 = s.parse().map_err(|_| syn("f64"))?;
                 Dc::Syntax.req(v.is_finite(), sp, "non-finite")?;
                 Tok::Lit(Fv::f64_or_null(v))
             }
@@ -271,31 +252,36 @@ fn is_bound(s: &str) -> bool {
 }
 
 fn forbid_fn(c: &str) -> Option<Dc> {
-    let rules = [
-        (Dc::NoArbitraryCode, ARBITRARY),
-        (Dc::Lag, F_LAG),
-        (Dc::NoGlobal, F_GLOB),
-        (Dc::Resample, F_RES),
-        (Dc::AsOf, F_ASOF),
-    ];
     if is_bound(c) {
         return Some(Dc::BarBoundary);
     }
-    rules.into_iter().find_map(|(d, l)| has(l, c).then_some(d))
+    const R: &[(Dc, &str)] = &[
+        (Dc::NoArbitraryCode, ARBITRARY),
+        (Dc::Lag, "lead shift future forward_return next_bar"),
+        (
+            Dc::NoGlobal,
+            "mean std stdev stddev var variance zscore min max median quantile percentile sum rank pca normalize scale demean corr cov global_mean global_std global_zscore",
+        ),
+        (
+            Dc::Resample,
+            "resample resample_open resample_live htf higher_timeframe timeframe",
+        ),
+        (
+            Dc::AsOf,
+            "join left_join merge merge_asof lookup fundamental",
+        ),
+    ];
+    R.iter().find_map(|&(d, l)| has(l, c).then_some(d))
 }
 
 fn roll_spec(c: &str) -> Option<(u8, i64)> {
-    Some(match c {
-        "rolling_mean" => (0, 1),
-        "rolling_std" => (1, 2),
-        "rolling_zscore" => (2, 2),
-        "rolling_min" => (3, 1),
-        "rolling_max" => (4, 1),
-        "rolling_sum" => (5, 1),
-        "rolling_ema" | "ema" => (6, 1),
-        "rolling_rma" | "rma" => (7, 1),
-        _ => return None,
-    })
+    const NAMES: &str = "rolling_mean rolling_std rolling_zscore rolling_min rolling_max rolling_sum rolling_ema rolling_rma";
+    let rk = match c {
+        "ema" => 6,
+        "rma" => 7,
+        _ => NAMES.split(' ').position(|w| w == c)? as u8,
+    };
+    Some((rk, 1 + i64::from(rk == 1 || rk == 2)))
 }
 
 fn prec(op: BinOp) -> u8 {
@@ -304,17 +290,15 @@ fn prec(op: BinOp) -> u8 {
         BinOp::And => 2,
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 3,
         BinOp::Add | BinOp::Sub => 4,
-        BinOp::Mul | BinOp::Div | BinOp::Rem => 5,
+        BinOp::Mul | BinOp::Div => 5,
     }
 }
 
 fn bin_kind(op: BinOp, lk: Fk, rk: Fk, sp: Span) -> Res<Fk> {
-    let bn = is_num(lk) && is_num(rk);
+    let (bn, ii) = (is_num(lk) && is_num(rk), lk == I64 && rk == I64);
     let (ok, out) = match op {
-        BinOp::Add | BinOp::Sub | BinOp::Mul => {
-            (bn, if lk == I64 && rk == I64 { I64 } else { F64 })
-        }
-        BinOp::Div | BinOp::Rem => (bn, F64),
+        BinOp::Add | BinOp::Sub | BinOp::Mul => (bn, if ii { I64 } else { F64 }),
+        BinOp::Div => (bn, F64),
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => (bn, Bool),
         BinOp::Eq | BinOp::Ne => (lk == rk || bn, Bool),
         BinOp::And | BinOp::Or => (lk == Bool && rk == Bool, Bool),
@@ -347,9 +331,7 @@ struct Comp<'a> {
     slots: usize,
     lets: BTreeSet<String>,
     env: BTreeMap<String, (usize, CausalType)>,
-    nodes: Vec<IrNode>,
-    univs: BTreeSet<String>,
-    asofs: BTreeSet<(String, String)>,
+    plan: CompiledPlan,
 }
 
 impl<'a> Comp<'a> {
@@ -380,10 +362,9 @@ impl<'a> Comp<'a> {
             Token(_, sp) => Dc::Syntax.err(sp, "ident"),
         }
     }
-    fn tick(&mut self, sp: Span, d: usize) -> Res<()> {
+    fn tick(&mut self, sp: Span, _d: usize) -> Res<()> {
         self.ast_n += 1;
-        let ok = d <= self.lim.max_ast_depth && self.ast_n <= self.lim.max_ast_nodes;
-        Dc::LimitExceeded.req(ok, sp, "AST limit")
+        Dc::LimitExceeded.req(self.ast_n <= self.lim.max_ast_nodes, sp, "AST limit")
     }
     fn slot(&mut self) -> usize {
         let id = self.slots;
@@ -392,8 +373,8 @@ impl<'a> Comp<'a> {
     }
     fn push(&mut self, op: IrOp, ty: CausalType, sp: Span) -> Val {
         let lit = matches!(op, IrOp::Literal(_));
-        let id = self.nodes.len();
-        self.nodes.push(IrNode { op, ty: ty.clone() });
+        let id = self.plan.nodes.len();
+        self.plan.nodes.push(IrNode { op, ty: ty.clone() });
         Val(VK::Node(id, ty, lit), sp)
     }
 
@@ -424,7 +405,7 @@ impl<'a> Comp<'a> {
     fn int(&self, v: Val, c: Dc, min: i64) -> Res<usize> {
         let lit = matches!(v.0, VK::Node(_, _, true));
         let (id, _, sp) = self.mat(v)?;
-        let IrOp::Literal(Fv::I64(k)) = self.nodes[id].op else {
+        let IrOp::Literal(Fv::I64(k)) = self.plan.nodes[id].op else {
             return c.err(sp, "const int");
         };
         let ok = lit && k >= min && k as usize <= self.lim.max_window;
@@ -435,7 +416,7 @@ impl<'a> Comp<'a> {
     fn name(&self, v: &Val, c: Dc) -> Res<String> {
         match &v.0 {
             VK::Ident(s) => Ok(s.clone()),
-            VK::Node(id, _, true) => match &self.nodes[*id].op {
+            VK::Node(id, _, true) => match &self.plan.nodes[*id].op {
                 IrOp::Literal(Fv::Tag(s)) => Ok(s.clone()),
                 _ => c.err(v.1, "name"),
             },
@@ -451,8 +432,8 @@ impl<'a> Comp<'a> {
             let dup = has(BAR_FIELDS, &n) || self.env.contains_key(&n);
             Dc::DuplicateBinding.req(!dup, nsp, "dup")?;
             self.sym(b'=')?;
-            let v = self.bp(1, 1)?;
-            let (id, ty, _) = self.mat(v)?;
+            let expr = self.bp(1, 1)?;
+            let (id, ty, _) = self.mat(expr)?;
             self.sym(b';')?;
             self.env.insert(n, (id, ty));
         }
@@ -465,34 +446,27 @@ impl<'a> Comp<'a> {
         Dc::Syntax.req(is_emit, self.cur().1, "emit")?;
         let es = self.bump().1;
         self.sym(b'{')?;
-        let (mut emits, mut warmup_bars) = (BTreeMap::new(), 0usize);
         while !matches!(self.cur().0, Tok::Sym(b'}') | Tok::Eof) {
             let (n, nsp) = self.ident()?;
-            Dc::DuplicateEmit.req(!emits.contains_key(&n), nsp, "dup")?;
+            Dc::DuplicateEmit.req(!self.plan.emits.contains_key(&n), nsp, "dup")?;
             self.sym(b':')?;
-            let v = self.bp(1, 1)?;
-            let (id, ty, _) = self.mat(v)?;
-            warmup_bars = warmup_bars.max(ty.warmup_bars);
-            emits.insert(n, (id, ty));
+            let expr = self.bp(1, 1)?;
+            let (id, ty, _) = self.mat(expr)?;
+            self.plan.warmup_bars = self.plan.warmup_bars.max(ty.warmup_bars);
+            self.plan.emits.insert(n, (id, ty));
             if !self.eat(b',') {
                 break;
             }
         }
-        Dc::Syntax.req(!emits.is_empty(), es, "empty emit")?;
+        Dc::Syntax.req(!self.plan.emits.is_empty(), es, "empty emit")?;
         self.sym(b'}')?;
         self.sym(b';')?;
         Dc::Syntax.req(self.cur().0 == Tok::Eof, self.cur().1, "trailing")?;
-        let (nodes, universes, asof_refs) = (self.nodes, self.univs, self.asofs);
-        Ok(CompiledPlan {
-            nodes,
-            emits,
-            warmup_bars,
-            universes,
-            asof_refs,
-        })
+        Ok(self.plan)
     }
 
     fn bp(&mut self, min: u8, d: usize) -> Res<Val> {
+        Dc::LimitExceeded.req(d <= self.lim.max_ast_depth, self.cur().1, "AST depth")?;
         let mut lhs = self.unary(d)?;
         while let Tok::Op(op) = self.cur().0 {
             let p = prec(op);
@@ -513,6 +487,7 @@ impl<'a> Comp<'a> {
     }
 
     fn unary(&mut self, d: usize) -> Res<Val> {
+        Dc::LimitExceeded.req(d <= self.lim.max_ast_depth, self.cur().1, "AST depth")?;
         let is_not = match &self.cur().0 {
             Tok::Op(BinOp::Sub) => false,
             Tok::Sym(b'!') => true,
@@ -528,7 +503,7 @@ impl<'a> Comp<'a> {
         if !is_not {
             Dc::TypeMismatch.req(is_num(t.value_kind), esp, "num")?;
             if lit
-                && let IrOp::Literal(Fv::I64(n)) = self.nodes[a].op
+                && let IrOp::Literal(Fv::I64(n)) = self.plan.nodes[a].op
                 && let Some(neg) = n.checked_neg()
             {
                 return Ok(self.push(IrOp::Literal(Fv::I64(neg)), cty(I64, 0, Single), sp));
@@ -657,12 +632,14 @@ impl<'a> Comp<'a> {
                 Dc::CrossSection.req(has_u, uv.1, "bad univ")?;
                 let (a, ty) = self.num(vs.remove(0))?;
                 let dom = merge_dom(&ty.domain, &CsDom(u.clone()), sp)?;
-                self.univs.insert(u.clone());
+                self.plan.universes.insert(u.clone());
                 let (op, w) = if c == "cs_neutralize" {
                     let (by, bt, _) = self.mat(vs.remove(0))?;
                     let _ = merge_dom(&dom, &bt.domain, sp)?;
-                    let w = ty.warmup_bars.max(bt.warmup_bars);
-                    (IrOp::CsNeutralize(a, by, bt.value_kind, u), w)
+                    (
+                        IrOp::CsNeutralize(a, by, bt.value_kind, u),
+                        ty.warmup_bars.max(bt.warmup_bars),
+                    )
                 } else {
                     (IrOp::CsStat(c == "cs_zscore", a, u), ty.warmup_bars)
                 };
@@ -675,10 +652,10 @@ impl<'a> Comp<'a> {
                 Dc::TypeMismatch.req(ct.value_kind == Bool, csp, "cond bool")?;
                 let k = if tt.value_kind == et.value_kind {
                     tt.value_kind
-                } else if is_num(tt.value_kind) && is_num(et.value_kind) {
-                    F64
                 } else {
-                    return Dc::TypeMismatch.err(sp, "branch mismatch");
+                    let ok = is_num(tt.value_kind) && is_num(et.value_kind);
+                    Dc::TypeMismatch.req(ok, sp, "branch")?;
+                    F64
                 };
                 let d = merge_dom(&merge_dom(&ct.domain, &tt.domain, sp)?, &et.domain, sp)?;
                 let w = ct.warmup_bars.max(tt.warmup_bars).max(et.warmup_bars);
@@ -692,23 +669,21 @@ impl<'a> Comp<'a> {
         let ok = (3..=4).contains(&args.len()) && args.iter().all(|a| a.0.is_none());
         Dc::Resample.req(ok, sp, "arity")?;
         let mut vs: Vec<Val> = args.into_iter().map(|a| a.1).collect();
+        let err = |s, m| CompileError::new(Dc::Resample, s, m);
         let agg = if vs.len() == 4 {
             let av = vs.pop().expect("agg");
             let nm = self.name(&av, Dc::Resample)?.to_ascii_lowercase();
-            let Some(i) = "last mean min max sum".split(' ').position(|s| s == nm) else {
-                return Dc::Resample.err(av.1, "bad agg");
-            };
-            i as u8
+            let pos = "last mean min max sum".split(' ').position(|s| s == nm);
+            pos.ok_or_else(|| err(av.1, "bad agg"))? as u8
         } else {
             0
         };
-        let err = |s, m| CompileError::new(Dc::Resample, s, m);
         let [av, fv, cv]: [Val; 3] = vs.try_into().map_err(|_| err(sp, "arity"))?;
         let (a, ty) = self.num(av)?;
-        let freq =
-            ResampleFreq::parse(&self.name(&fv, Dc::Resample)?).ok_or_else(|| err(fv.1, "freq"))?;
-        let cal = ResampleCalendar::parse(&self.name(&cv, Dc::Resample)?)
-            .ok_or_else(|| err(cv.1, "cal"))?;
+        let fnm = self.name(&fv, Dc::Resample)?;
+        let freq = ResampleFreq::parse(&fnm).ok_or_else(|| err(fv.1, "freq"))?;
+        let cnm = self.name(&cv, Dc::Resample)?;
+        let cal = ResampleCalendar::parse(&cnm).ok_or_else(|| err(cv.1, "cal"))?;
         let op = IrOp::ResampleClosed(a, freq, cal, agg, self.slot());
         Ok(self.push(op, cty(F64, ty.warmup_bars.max(1) + 1, ty.domain), sp))
     }
@@ -746,9 +721,11 @@ impl<'a> Comp<'a> {
         let kind = if tbl.fields.is_empty() {
             F64
         } else {
-            *tbl.fields.get(&fld).ok_or_else(|| err("field"))?
+            let k = *tbl.fields.get(&fld).ok_or_else(|| err("field"))?;
+            Dc::AsOf.req(matches!(k, F64 | Tag), sp, "unsupported asof kind")?;
+            k
         };
-        self.asofs.insert((src.clone(), fld.clone()));
+        self.plan.asof_refs.insert((src.clone(), fld.clone()));
         Ok(self.push(IrOp::AsOf(src, fld, kind), cty(kind, 1, Single), sp))
     }
 }
@@ -764,20 +741,16 @@ pub fn compile_plan(src: &str, cat: &CausalCatalog, lim: CompileLimits) -> Res<C
             _ => None,
         })
         .collect();
-    let (i, ast_n, slots) = (0, 0, 0);
-    let (env, nodes, univs, asofs) = Default::default();
-    let c = Comp {
+    Comp {
         toks,
-        i,
+        i: 0,
         cat,
         lim,
-        ast_n,
-        slots,
+        ast_n: 0,
+        slots: 0,
         lets,
-        env,
-        nodes,
-        univs,
-        asofs,
-    };
-    c.run()
+        env: BTreeMap::new(),
+        plan: CompiledPlan::default(),
+    }
+    .run()
 }

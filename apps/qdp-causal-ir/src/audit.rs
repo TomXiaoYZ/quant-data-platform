@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use qdp_core::{AsOfCtx, ClosedBar, ClosedBarInput, InstrumentId, TimestampUs};
+use qdp_core::{AsOfCtx, ClosedBar, ClosedBarInput, InstrumentId, PriceDomain, TimestampUs};
 use qdp_indicators::{CtxProvider, FieldValue as V, Indicator, IndicatorOutput, NoAsOf};
 
 use crate::error::{AuditAxis as Ax, AuditFailure};
@@ -68,13 +68,11 @@ impl CtxProvider for AsOfDataset {
 }
 
 struct FactView<'a>(&'a [FundamentalFact], TimestampUs);
-impl FactView<'_> {
-    fn lookup(&self, s: &str, f: &str) -> Option<&V> {
-        let it = self.0.iter();
-        it.filter(|x| x.source == s && x.field == f && x.available_at <= self.1)
-            .max_by_key(|x| x.available_at)
-            .map(|x| &x.value)
-    }
+fn fact_at<'a>(fs: &'a [FundamentalFact], s: &str, f: &str, cut: TimestampUs) -> Option<&'a V> {
+    let it = fs
+        .iter()
+        .filter(|x| x.source == s && x.field == f && x.available_at <= cut);
+    it.max_by_key(|x| x.available_at).map(|x| &x.value)
 }
 
 impl AsOfCtx for FactView<'_> {
@@ -82,10 +80,10 @@ impl AsOfCtx for FactView<'_> {
         self.1
     }
     fn get_asof_f64(&self, s: &str, f: &str) -> Option<f64> {
-        self.lookup(s, f).and_then(V::as_f64)
+        fact_at(self.0, s, f, self.1).and_then(V::as_f64)
     }
     fn get_asof_str(&self, s: &str, f: &str) -> Option<&str> {
-        match self.lookup(s, f) {
+        match fact_at(self.0, s, f, self.1) {
             Some(V::Tag(v)) => Some(v.as_str()),
             _ => None,
         }
@@ -227,11 +225,9 @@ impl ThreeAxisAuditor {
             }
             t.evaluate_asof(&c)
         };
-        let (o_p, o_e, o_d) = (
-            run(None),
-            run(Some(ds.probe.available_at)),
-            run(Some(ds.delayed_available_at)),
-        );
+        let o_p = run(None);
+        let o_e = run(Some(ds.probe.available_at));
+        let o_d = run(Some(ds.delayed_available_at));
         let mut checked = 0usize;
         for (i, bar) in ds.bars.iter().enumerate() {
             let fi = |m| (Ax::AsOf, t.name(), i, m);
@@ -248,10 +244,9 @@ impl ThreeAxisAuditor {
 
     pub fn audit_compiled(&self, ind: &CompiledIrIndicator, mode: AuditMode) -> Res<AuditReport> {
         let t0 = Instant::now();
-        let (nb, ni, ns, t0d) = if mode == AuditMode::Fast {
-            (100, 10, 36, 20)
-        } else {
-            (240, 20, 72, 25)
+        let (nb, ni, ns, t0d) = match mode {
+            AuditMode::Fast => (100, 10, 36, 20),
+            AuditMode::Full => (240, 20, 72, 25),
         };
         let all_ts: Vec<_> = (0..nb)
             .map(|i| TimestampUs(BASE_US + i as i64 * DAY_US))
@@ -283,7 +278,8 @@ impl ThreeAxisAuditor {
             value: V::f64_or_null(2.5),
         };
         let mut probe = f0.clone();
-        (probe.period_end, probe.available_at) = (t0_ts, TimestampUs(t0_ts.0 + 5 * DAY_US));
+        probe.period_end = t0_ts;
+        probe.available_at = TimestampUs(t0_ts.0 + 5 * DAY_US);
         probe.value = V::f64_or_null(9.75);
         let prior = vec![f0];
         let ds = AsOfDataset {
@@ -316,10 +312,12 @@ fn cmp_one(fi: Fi<'_>, bar: usize, exp: Option<&Out>, act: Option<&Out>) -> Res<
     }
     let (mut f, mut ev, mut av) = ("<out>".to_owned(), V::Null, V::Null);
     for k in e.fields.keys().chain(a.fields.keys()) {
-        let x = e.fields.get(k).cloned().unwrap_or(V::Null);
-        let y = a.fields.get(k).cloned().unwrap_or(V::Null);
+        let (x, y) = (
+            e.fields.get(k).unwrap_or(&V::Null),
+            a.fields.get(k).unwrap_or(&V::Null),
+        );
         if x != y {
-            (f, ev, av) = (k.clone(), x, y);
+            (f, ev, av) = (k.clone(), x.clone(), y.clone());
             break;
         }
     }
@@ -352,34 +350,30 @@ fn perturb_bars(bars: &[ClosedBar], cut: usize, rng: &mut Rng) -> Vec<ClosedBar>
     let (mut out, mut idx): (_, Vec<usize>) = (bars.to_vec(), (cut + 1..bars.len()).collect());
     rng.shuffle(&mut idx);
     for (dst, &si) in out[cut + 1..].iter_mut().zip(&idx) {
-        let (b, s, mut inp) = (bars[si], 0.5 + rng.unit(), **dst);
-        (inp.open, inp.close) = (b.open * s, b.close * s);
-        inp.high = (b.high * s).max(inp.open.max(inp.close));
-        inp.low = (b.low * s).min(inp.open.min(inp.close)).max(1e-6);
+        let (b, s, mut inp, dom) = (bars[si], 0.5 + rng.unit(), **dst, dst.price_domain());
+        let pos = dom == PriceDomain::PositiveOnly;
+        let shift = if pos { 0.0 } else { 0.25 + rng.unit() * 2.0 };
+        let floor = |x: f64| if pos { x.max(1e-6) } else { x };
+        (inp.open, inp.close) = (floor(b.open * s + shift), floor(b.close * s + shift));
+        inp.high = floor(b.high * s + shift).max(inp.open.max(inp.close));
+        inp.low = floor(b.low * s + shift).min(inp.open.min(inp.close));
         inp.volume = (b.volume * (0.5 + rng.unit())).max(0.0);
-        inp.mark_close = b.mark_close.map(|x| (x * s).max(1e-6));
+        inp.mark_close = b.mark_close.map(|x| floor(x * s + shift));
         inp.funding_rate = b.funding_rate.map(|x| x * (0.5 + rng.unit()));
-        if let Ok(nb) = ClosedBar::try_new_with_domain(inp, dst.price_domain()) {
-            *dst = nb;
-        }
+        *dst = ClosedBar::try_new_with_domain(inp, dom).expect("perturbed bar valid");
     }
     out
 }
 
 fn perturb_panel(panel: &CrossSectionPanel, mid: usize, rng: &mut Rng) -> CrossSectionPanel {
     let (mut p, t_mid) = (panel.clone(), panel.timestamps[mid]);
-    let mc = panel
-        .bars
-        .values()
+    let vs = panel.bars.values();
+    let mc = vs
         .filter_map(|s| s.get(&t_mid).map(|b| b.available_at))
         .max();
     let t_ev = TimestampUs(mc.unwrap_or(panel.timestamps[mid + 1]).0 + 1);
-    let mut act: Vec<_> = panel
-        .bars
-        .keys()
-        .copied()
-        .filter(|&i| panel.is_member_at(i, t_mid))
-        .collect();
+    let ks = panel.bars.keys().copied();
+    let mut act: Vec<_> = ks.filter(|&i| panel.is_member_at(i, t_mid)).collect();
     rng.shuffle(&mut act);
     let k = (act.len() * 30).div_ceil(100).max(1);
     for &inst in act.iter().take(k.min(act.len())) {

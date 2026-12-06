@@ -9,7 +9,9 @@ use qdp_core::{
     UsFedFilingCalendar, XnysCalendar,
 };
 use qdp_indicators::window::{Smoother, co_moments, moments};
-use qdp_indicators::{FieldKind, FieldValue as V, Indicator, IndicatorOutput, IndicatorSpecMeta};
+use qdp_indicators::{
+    CtxProvider, FieldKind, FieldValue as V, Indicator, IndicatorOutput, IndicatorSpecMeta,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -17,6 +19,7 @@ use crate::catalog::{ResampleCalendar, ResampleFreq};
 use crate::compiler::{BinOp, CompiledPlan, IrOp};
 
 pub type PanelOut = BTreeMap<InstrumentId, BTreeMap<TimestampUs, IndicatorOutput>>;
+const CS_CTX_SOURCE: &str = "__qdp_cs";
 
 fn canon(v: f64) -> Option<f64> {
     v.is_finite().then_some(v + 0.0)
@@ -29,57 +32,12 @@ fn as_f64(v: &V) -> Option<f64> {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ResampleState {
-    pub last_sealed: Option<f64>,
-    pub sealed_id: Option<i64>,
-    pub cur_id: Option<i64>,
-    pub cur_vals: Vec<f64>,
-}
-
-impl ResampleState {
-    fn seal(&mut self, agg: u8) {
-        let it = self.cur_vals.iter().copied();
-        let v = match agg {
-            0 => self.cur_vals.last().copied(),
-            1 => moments(it).map(|m| m.mean),
-            2 => it.reduce(f64::min),
-            3 => it.reduce(f64::max),
-            _ => (!self.cur_vals.is_empty()).then(|| it.sum()),
-        };
-        self.last_sealed = v.and_then(canon).or(self.last_sealed);
-        (self.cur_id, self.cur_vals) = (None, Vec::new());
-    }
-
-    fn step(
-        &mut self,
-        bid: i64,
-        end: TimestampUs,
-        bar: &ClosedBar,
-        val: Option<f64>,
-        agg: u8,
-    ) -> Option<f64> {
-        if self.cur_id.is_some_and(|p| p != bid) {
-            self.seal(agg);
-        }
-        if self.sealed_id != Some(bid) {
-            self.cur_id = Some(bid);
-            self.cur_vals.extend(val.and_then(canon));
-            if bar.close_time >= end {
-                self.seal(agg);
-                self.sealed_id = Some(bid);
-            }
-        }
-        self.last_sealed
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum NodeState {
     Ring(VecDeque<Option<f64>>),
     Smoother(Smoother),
     Expanding(u64, Option<f64>, f64, f64),
-    Resample(ResampleState),
+    Resample(Option<f64>, Option<i64>, Option<i64>, Vec<f64>),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -107,61 +65,51 @@ impl CompiledIrIndicator {
         &self.plan
     }
 
-    fn eval_node(
-        &self,
-        i: usize,
-        st: &mut CompiledIrState,
-        bar: &ClosedBar,
-        ctx: &dyn AsOfCtx,
-        r: &[V],
-    ) -> V {
+    fn eval(&self, i: usize, sl: &mut [NodeState], b: &ClosedBar, ctx: &dyn AsOfCtx, r: &[V]) -> V {
         let node = &self.plan.nodes[i];
         match &node.op {
             IrOp::Literal(v) => v.clone(),
             IrOp::BarField(bf) => V::from_opt_f64(match bf {
-                0 => Some(bar.open),
-                1 => Some(bar.high),
-                2 => Some(bar.low),
-                3 => Some(bar.close),
-                4 => Some(bar.volume),
-                5 => bar.mark_close,
-                _ => bar.funding_rate,
+                0 => Some(b.open),
+                1 => Some(b.high),
+                2 => Some(b.low),
+                3 => Some(b.close),
+                4 => Some(b.volume),
+                5 => b.mark_close,
+                _ => b.funding_rate,
             }),
             IrOp::Unary(false, a) => match &r[*a] {
                 V::I64(n) => n.checked_neg().map_or(V::Null, V::I64),
                 v => V::from_opt_f64(as_f64(v).map(|x| -x)),
             },
             IrOp::Unary(true, a) => match r[*a] {
-                V::Bool(b) => V::Bool(!b),
+                V::Bool(v) => V::Bool(!v),
                 _ => V::Null,
             },
             IrOp::Binary(op, l, ri) => eval_bin(*op, &r[*l], &r[*ri]),
             IrOp::IfElse(c, t, e) => match r[*c] {
-                V::Bool(b) => match (node.ty.value_kind, &r[if b { *t } else { *e }]) {
-                    (_, x) if x.is_null() => V::Null,
+                V::Bool(v) => match (node.ty.value_kind, &r[if v { *t } else { *e }]) {
                     (FieldKind::F64, V::I64(n)) => V::f64_or_null(*n as f64),
                     (_, x) => x.clone(),
                 },
                 _ => V::Null,
             },
             IrOp::Lag(..) | IrOp::Rolling(..) | IrOp::Expanding(..) | IrOp::ResampleClosed(..) => {
-                V::from_opt_f64(step_slot(&node.op, &mut st.slots, bar, r))
+                V::from_opt_f64(step_slot(&node.op, sl, b, r))
             }
             IrOp::AsOf(s, f, FieldKind::Tag) => ctx.get_asof_str(s, f).map_or(V::Null, V::tag),
-            IrOp::AsOf(s, f, _) => V::from_opt_f64(ctx.get_asof_f64(s, f)),
-            IrOp::CsStat(..) | IrOp::CsNeutralize(..) => V::Null,
+            IrOp::AsOf(s, f, FieldKind::F64) => V::from_opt_f64(ctx.get_asof_f64(s, f)),
+            IrOp::AsOf(..) => V::Null,
+            IrOp::CsStat(..) | IrOp::CsNeutralize(..) => eval_cs(&node.op, i, b, ctx, r),
         }
     }
 
-    fn emit_regs(&self, r: &[V]) -> IndicatorOutput {
-        let it = self.plan.emits.iter();
-        let fields = it.map(|(k, (i, _))| (k.clone(), r[*i].clone())).collect();
-        IndicatorOutput { fields }
-    }
-
-    pub fn evaluate_cross_section(&self, panel: &CrossSectionPanel) -> PanelOut {
-        let (mut states, mut outs, n) = (BTreeMap::new(), PanelOut::new(), self.plan.nodes.len());
+    pub fn panel_ctx_provider(&self, panel: &CrossSectionPanel) -> PanelCsCtx {
+        let (mut states, mut cs, n) = (BTreeMap::new(), BTreeMap::new(), self.plan.nodes.len());
         for &ts in &panel.timestamps {
+            if self.plan.universes.is_empty() {
+                break;
+            }
             let it = panel.bars.iter();
             let act: Vec<_> = it
                 .filter_map(|(&id, s)| s.get(&ts).map(|b| (id, b)))
@@ -176,8 +124,8 @@ impl CompiledIrIndicator {
             for idx in 0..n {
                 match &self.plan.nodes[idx].op {
                     IrOp::CsStat(z, a, u) => {
-                        let ids = pit_ids(&act, panel, u).into_iter();
-                        let mut m: Vec<_> = ids
+                        let it = pit_ids(&act, panel, u).into_iter();
+                        let mut m: Vec<_> = it
                             .filter_map(|i| as_f64(&regs[i][*a]).map(|v| (i, v)))
                             .collect();
                         cs_stat(*z, &mut m, &mut regs, idx);
@@ -188,16 +136,34 @@ impl CompiledIrIndicator {
                     _ => {
                         for (i, (id, bar)) in act.iter().enumerate() {
                             if let Some(st) = states.get_mut(id) {
-                                let ctx = PanelCtx(panel, *id, bar.available_at);
-                                regs[i][idx] = self.eval_node(idx, st, bar, &ctx, &regs[i]);
+                                let ctx = PanelCtx(panel, &cs, (*id, ts, bar.available_at));
+                                regs[i][idx] = self.eval(idx, &mut st.slots, bar, &ctx, &regs[i]);
                             }
                         }
+                        continue;
+                    }
+                }
+                for (i, &(id, _)) in act.iter().enumerate() {
+                    if let Some(v) = as_f64(&regs[i][idx]) {
+                        cs.insert((id, ts, idx), v);
                     }
                 }
             }
-            for (i, (id, _)) in act.iter().enumerate() {
-                let row = self.emit_regs(&regs[i]);
-                outs.entry(*id).or_default().insert(ts, row);
+        }
+        PanelCsCtx {
+            panel: panel.clone(),
+            cs,
+        }
+    }
+
+    pub fn evaluate_cross_section(&self, panel: &CrossSectionPanel) -> PanelOut {
+        let (p, mut outs) = (self.panel_ctx_provider(panel), PanelOut::new());
+        for (&id, s) in &panel.bars {
+            let (mut st, row) = (self.init_state(), outs.entry(id).or_default());
+            for &t in &panel.timestamps {
+                if let Some(b) = s.get(&t) {
+                    row.insert(t, self.update(&mut st, b, p.ctx_for(b).as_ref()));
+                }
             }
         }
         outs
@@ -210,27 +176,42 @@ impl Indicator for CompiledIrIndicator {
         &self.spec
     }
     fn init_state(&self) -> Self::State {
-        let slots = self
-            .plan
-            .nodes
-            .iter()
+        let it = self.plan.nodes.iter();
+        let slots = it
             .filter_map(|n| match n.op {
                 IrOp::Rolling(6 | 7, ..) => Some(NodeState::Smoother(Smoother::default())),
                 IrOp::Lag(..) | IrOp::Rolling(..) => Some(NodeState::Ring(VecDeque::new())),
                 IrOp::Expanding(..) => Some(NodeState::Expanding(0, None, 0.0, 0.0)),
-                IrOp::ResampleClosed(..) => Some(NodeState::Resample(ResampleState::default())),
+                IrOp::ResampleClosed(..) => Some(NodeState::Resample(None, None, None, Vec::new())),
                 _ => None,
             })
             .collect();
         CompiledIrState { slots }
     }
     fn update(&self, st: &mut Self::State, bar: &ClosedBar, ctx: &dyn AsOfCtx) -> IndicatorOutput {
-        let mut regs = vec![V::Null; self.plan.nodes.len()];
-        for i in 0..self.plan.nodes.len() {
-            regs[i] = self.eval_node(i, st, bar, ctx, &regs);
+        let mut r = vec![V::Null; self.plan.nodes.len()];
+        for i in 0..r.len() {
+            r[i] = self.eval(i, &mut st.slots, bar, ctx, &r);
         }
-        self.emit_regs(&regs)
+        let it = self.plan.emits.iter();
+        let fields = it.map(|(k, (i, _))| (k.clone(), r[*i].clone())).collect();
+        IndicatorOutput { fields }
     }
+}
+
+fn eval_cs(op: &IrOp, idx: usize, bar: &ClosedBar, ctx: &dyn AsOfCtx, r: &[V]) -> V {
+    if let Some(v) = ctx.get_asof_f64(CS_CTX_SOURCE, &idx.to_string()) {
+        return V::f64_or_null(v);
+    }
+    let (u, a, v) = match op {
+        IrOp::CsStat(false, a, u) => (u, *a, 0.5),
+        IrOp::CsNeutralize(a, by, bk, u) if *bk != FieldKind::F64 && !r[*by].is_null() => {
+            (u, *a, 0.0)
+        }
+        _ => return V::Null,
+    };
+    let ok = ctx.is_in_pit_universe(u, bar.instrument_id) && as_f64(&r[a]).is_some();
+    if ok { V::f64_or_null(v) } else { V::Null }
 }
 
 fn push_ring(buf: &mut VecDeque<Option<f64>>, v: Option<f64>, cap: usize) {
@@ -300,9 +281,32 @@ fn step_slot(op: &IrOp, slots: &mut [NodeState], bar: &ClosedBar, r: &[V]) -> Op
                 _ => None,
             }
         }
-        (IrOp::ResampleClosed(a, freq, cal, agg, _), NodeState::Resample(rs)) => {
+        (IrOp::ResampleClosed(a, freq, cal, agg, _), NodeState::Resample(ls, sid, cid, vs)) => {
             let (bid, end) = bucket_seal(bar.open_time, *freq, *cal);
-            rs.step(bid, end, bar, as_f64(&r[*a]), *agg)
+            let seal = |ls: &mut Option<f64>, cid: &mut Option<i64>, vs: &mut Vec<f64>| {
+                let it = vs.iter().copied();
+                let v = match agg {
+                    0 => vs.last().copied(),
+                    1 => moments(it).map(|m| m.mean),
+                    2 => it.reduce(f64::min),
+                    3 => it.reduce(f64::max),
+                    _ => (!vs.is_empty()).then(|| it.sum()),
+                };
+                *ls = v.and_then(canon).or(*ls);
+                (*cid, *vs) = (None, Vec::new());
+            };
+            if cid.is_some_and(|p| p != bid) {
+                seal(ls, cid, vs);
+            }
+            if *sid != Some(bid) {
+                *cid = Some(bid);
+                vs.extend(as_f64(&r[*a]));
+                if bar.close_time >= end {
+                    seal(ls, cid, vs);
+                    *sid = Some(bid);
+                }
+            }
+            *ls
         }
         _ => None,
     }
@@ -322,8 +326,27 @@ fn eval_bin(op: BinOp, l: &V, r: &V) -> V {
     }
     match op {
         BinOp::Eq | BinOp::Ne => {
-            let eq = as_f64(l).zip(as_f64(r)).map_or(l == r, |(a, b)| a == b);
+            let eq = match (l, r) {
+                (V::I64(a), V::I64(b)) => a == b,
+                _ => as_f64(l).zip(as_f64(r)).map_or(l == r, |(a, b)| a == b),
+            };
             V::Bool((op == BinOp::Eq) == eq)
+        }
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            let ord = match (l, r) {
+                (V::I64(a), V::I64(b)) => Some(a.cmp(b)),
+                _ => as_f64(l)
+                    .zip(as_f64(r))
+                    .and_then(|(a, b)| a.partial_cmp(&b)),
+            };
+            ord.map_or(V::Null, |o| {
+                V::Bool(match op {
+                    BinOp::Lt => o.is_lt(),
+                    BinOp::Le => o.is_le(),
+                    BinOp::Gt => o.is_gt(),
+                    _ => o.is_ge(),
+                })
+            })
         }
         BinOp::And | BinOp::Or => match (l, r) {
             (V::Bool(a), V::Bool(b)) => V::Bool(if op == BinOp::And { *a && *b } else { *a || *b }),
@@ -333,13 +356,7 @@ fn eval_bin(op: BinOp, l: &V, r: &V) -> V {
             BinOp::Add => V::f64_or_null(a + b),
             BinOp::Sub => V::f64_or_null(a - b),
             BinOp::Mul => V::f64_or_null(a * b),
-            BinOp::Div => V::from_opt_f64((b != 0.0).then(|| a / b)),
-            BinOp::Rem => V::from_opt_f64((b != 0.0).then(|| a % b)),
-            BinOp::Lt => V::Bool(a < b),
-            BinOp::Le => V::Bool(a <= b),
-            BinOp::Gt => V::Bool(a > b),
-            BinOp::Ge => V::Bool(a >= b),
-            _ => V::Null,
+            _ => V::from_opt_f64((b != 0.0).then(|| a / b)),
         }),
     }
 }
@@ -386,16 +403,18 @@ fn cs_stat(zscore: bool, m: &mut [(usize, f64)], r: &mut [Vec<V>], idx: usize) {
 
 fn cs_neut(ids: &[usize], a: usize, by: usize, bk: FieldKind, r: &mut [Vec<V>], idx: usize) {
     if bk == FieldKind::F64 {
-        let ps: Vec<_> = ids
-            .iter()
+        let it = ids.iter();
+        let ps: Vec<_> = it
             .filter_map(|&i| Some((i, as_f64(&r[i][by])?, as_f64(&r[i][a])?)))
             .collect();
         let co = co_moments(ps.iter().map(|&(_, x, y)| (x, y)));
         let Some((n, m2x, _, cxy)) = co.filter(|t| t.0 >= 2 && t.1 > 0.0) else {
             return;
         };
-        let mx = ps.iter().map(|p| p.1).sum::<f64>() / n as f64;
-        let my = ps.iter().map(|p| p.2).sum::<f64>() / n as f64;
+        let (mx, my) = (
+            ps.iter().map(|p| p.1).sum::<f64>() / n as f64,
+            ps.iter().map(|p| p.2).sum::<f64>() / n as f64,
+        );
         for (row, x, y) in ps {
             r[row][idx] = V::f64_or_null(y - (my + (cxy / m2x) * (x - mx)));
         }
@@ -428,16 +447,13 @@ fn last_sess_close(first: NaiveDate, last: NaiveDate, cal: ResampleCalendar) -> 
         ResampleCalendar::UsFedFiling => &UsFedFilingCalendar,
         ResampleCalendar::Crypto24x7 => &Crypto24x7Calendar,
     };
-    let mut cur = last;
-    while cur >= first {
-        if let Some((_, close, _)) = c.session_bounds(cur) {
-            return close;
-        }
-        let Some(p) = cur.pred_opt() else { break };
-        cur = p;
+    let mut days = 0..=(last - first).num_days().max(0);
+    if let Some(cl) = days.find_map(|d| c.session_bounds(last - Duration::days(d)).map(|x| x.1)) {
+        return cl;
     }
-    let sb = Crypto24x7Calendar.session_bounds(last);
-    sb.map_or(TimestampUs(0), |(_, c, _)| c)
+    Crypto24x7Calendar
+        .session_bounds(last)
+        .map_or(TimestampUs(0), |x| x.1)
 }
 
 fn bucket_seal(open: TimestampUs, freq: ResampleFreq, cal: ResampleCalendar) -> (i64, TimestampUs) {
@@ -461,18 +477,23 @@ fn bucket_seal(open: TimestampUs, freq: ResampleFreq, cal: ResampleCalendar) -> 
     match freq {
         ResampleFreq::Day1 => (i64::from(d.num_days_from_ce()), last_sess_close(d, d, cal)),
         ResampleFreq::Week1 => {
-            let iw = d.iso_week();
-            let mon = d - Duration::days(i64::from(d.weekday().num_days_from_monday()));
-            let key = i64::from(iw.year()) * 100 + i64::from(iw.week());
-            (key, last_sess_close(mon, mon + Duration::days(6), cal))
+            let (iw, wd) = (d.iso_week(), i64::from(d.weekday().num_days_from_monday()));
+            let mon = d - Duration::days(wd);
+            (
+                i64::from(iw.year()) * 100 + i64::from(iw.week()),
+                last_sess_close(mon, mon + Duration::days(6), cal),
+            )
         }
         _ => {
             let first = NaiveDate::from_ymd_opt(d.year(), d.month(), 1).unwrap_or(d);
             let ny = d.year() + i32::from(d.month() == 12);
-            let nm = NaiveDate::from_ymd_opt(ny, d.month() % 12 + 1, 1);
-            let last = nm.and_then(|x| x.pred_opt()).unwrap_or(d);
-            let key = i64::from(d.year()) * 16 + i64::from(d.month());
-            (key, last_sess_close(first, last, cal))
+            let last = NaiveDate::from_ymd_opt(ny, d.month() % 12 + 1, 1)
+                .and_then(|x| x.pred_opt())
+                .unwrap_or(d);
+            (
+                i64::from(d.year()) * 16 + i64::from(d.month()),
+                last_sess_close(first, last, cal),
+            )
         }
     }
 }
@@ -496,9 +517,8 @@ pub struct CrossSectionPanel {
 
 impl CrossSectionPanel {
     pub fn new(universe_id: impl Into<String>, timestamps: Vec<TimestampUs>) -> Self {
-        let universe_id = universe_id.into();
         Self {
-            universe_id,
+            universe_id: universe_id.into(),
             timestamps,
             ..Self::default()
         }
@@ -512,16 +532,9 @@ impl CrossSectionPanel {
     pub fn set_pit_member(&mut self, inst: InstrumentId, ts: TimestampUs, m: bool) {
         tl_put(self.pit_membership.entry(inst).or_default(), ts, m);
     }
-    pub fn insert_asof_str(
-        &mut self,
-        id: InstrumentId,
-        s: &str,
-        f: &str,
-        ts: TimestampUs,
-        v: &str,
-    ) {
+    pub fn insert_asof_str(&mut self, id: InstrumentId, s: &str, f: &str, t: TimestampUs, v: &str) {
         let key = (id, s.to_owned(), f.to_owned());
-        tl_put(self.asof.entry(key).or_default(), ts, V::tag(v));
+        tl_put(self.asof.entry(key).or_default(), t, V::tag(v));
     }
     pub fn is_member_at(&self, inst: InstrumentId, cut: TimestampUs) -> bool {
         let v = self.pit_membership.get(&inst).and_then(|l| tl_get(l, cut));
@@ -529,23 +542,46 @@ impl CrossSectionPanel {
     }
 }
 
-struct PanelCtx<'a>(&'a CrossSectionPanel, InstrumentId, TimestampUs);
+type CsMap = BTreeMap<(InstrumentId, TimestampUs, usize), f64>;
+
+#[derive(Debug, Clone)]
+pub struct PanelCsCtx {
+    panel: CrossSectionPanel,
+    cs: CsMap,
+}
+
+impl CtxProvider for PanelCsCtx {
+    fn ctx_for<'a>(&'a self, b: &ClosedBar) -> Box<dyn AsOfCtx + 'a> {
+        let key = (b.instrument_id, b.open_time, b.available_at);
+        Box::new(PanelCtx(&self.panel, &self.cs, key))
+    }
+}
+
+struct PanelCtx<'a>(
+    &'a CrossSectionPanel,
+    &'a CsMap,
+    (InstrumentId, TimestampUs, TimestampUs),
+);
 impl AsOfCtx for PanelCtx<'_> {
     fn cutoff_time(&self) -> TimestampUs {
-        self.2
+        self.2.2
     }
     fn get_asof_f64(&self, s: &str, f: &str) -> Option<f64> {
-        let key = (self.1, s.to_owned(), f.to_owned());
-        tl_get(self.0.asof.get(&key)?, self.2).and_then(V::as_f64)
+        if s == CS_CTX_SOURCE {
+            let key = (self.2.0, self.2.1, f.parse().ok()?);
+            return self.1.get(&key).copied();
+        }
+        let key = (self.2.0, s.to_owned(), f.to_owned());
+        tl_get(self.0.asof.get(&key)?, self.2.2).and_then(V::as_f64)
     }
     fn get_asof_str(&self, s: &str, f: &str) -> Option<&str> {
-        let key = (self.1, s.to_owned(), f.to_owned());
-        match tl_get(self.0.asof.get(&key)?, self.2) {
+        let key = (self.2.0, s.to_owned(), f.to_owned());
+        match tl_get(self.0.asof.get(&key)?, self.2.2) {
             Some(V::Tag(v)) => Some(v.as_str()),
             _ => None,
         }
     }
     fn is_in_pit_universe(&self, u: &str, inst: InstrumentId) -> bool {
-        u == self.0.universe_id && self.0.is_member_at(inst, self.2)
+        u == self.0.universe_id && self.0.is_member_at(inst, self.2.2)
     }
 }

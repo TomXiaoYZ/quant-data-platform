@@ -125,9 +125,13 @@ impl CausalCatalog {
         Ok(())
     }
     pub fn register_asof_table(&mut self, m: AsOfTableMeta) -> Result<(), CompileError> {
-        let ok = !m.table_fqn.trim().is_empty();
-        Dc::AsOf.req(ok, Span::default(), "empty fqn")?;
+        Dc::AsOf.req(!m.table_fqn.trim().is_empty(), Span::default(), "empty fqn")?;
         validate_disclosure_time_col(&m.pit_time_col, Span::default())?;
+        let ok = m
+            .fields
+            .values()
+            .all(|k| matches!(k, FieldKind::F64 | FieldKind::Tag));
+        Dc::AsOf.req(ok, Span::default(), "asof kind must be F64 or Tag")?;
         self.asof_tables.insert(m.table_fqn.clone(), m);
         Ok(())
     }

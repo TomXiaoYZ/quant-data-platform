@@ -14,7 +14,7 @@ pub use audit::{
 pub use catalog::{AsOfTableMeta, CausalCatalog, PitUniverseMeta, ResampleCalendar, ResampleFreq};
 pub use compiler::{CausalDomain, CausalType, CompileLimits, CompiledPlan, compile_plan};
 pub use error::{AuditAxis, AuditFailure, CompileError, DiagnosticCode, LineCol, Span};
-pub use runtime::{CompiledIrIndicator, CompiledIrState, CrossSectionPanel, PanelOut};
+pub use runtime::{CompiledIrIndicator, CompiledIrState, CrossSectionPanel, PanelCsCtx, PanelOut};
 
 pub fn compile(
     name: &str,
