@@ -11,7 +11,8 @@ use qdp_catalog::MigrationSet;
 pub use gate1::{
     AuditRunMeta, GATE1_MIN_ACTIVE_REBALANCES, GATE1_MIN_ELAPSED_DAYS, Gate1DiagnosticConfig,
     Gate1DiagnosticEvaluator, Gate1DiagnosticReport, Gate1Evaluator, Gate1FailureReason,
-    Gate1Input, Gate1PromotionCertificate, Gate1Verdict,
+    Gate1Input, Gate1PromotionCertificate, Gate1Verdict, SignedSandboxObservation,
+    SimulatedGate1Pass,
 };
 pub use ledger::{
     PaperVenueAuditRecord, ShadowForwardLedger, ShadowLedgerEntry, ShadowLedgerWrite,
@@ -20,7 +21,7 @@ pub use ledger::{
 pub use paper_sim::{
     CandidateSimReport, CandidateSummary, DriftAttribution, DriftBreakdown, DriftReturnSources,
     IntradayQuote, PaperSimConfig, PaperSimEngine, SignalDriftSummary, SimAttemptCommitment,
-    UnitNavPoint, compare_target_signals,
+    UnitNavPoint, canonical_bbo_digest, compare_target_signals,
 };
 pub use paper_venue::{
     DEFAULT_MAX_OBSERVATION_GAP_US, ExecutionMode, InMemorySandboxVenue, MarkStopOrder,

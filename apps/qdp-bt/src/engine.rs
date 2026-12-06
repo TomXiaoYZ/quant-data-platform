@@ -9,7 +9,7 @@ use ed25519_dalek::VerifyingKey;
 pub use qdp_access::{Clock, FixedClock, SystemClock};
 use qdp_access::{
     LedgerEntry, PendingLedgerWrite, TrialLedger, attested_bars_sha256, canonical_json_string,
-    returns_series_sha256, sha256_hex, timeline_sha256, trial_commitment_sha256,
+    is_sha256_hex, returns_series_sha256, sha256_hex, timeline_sha256, trial_commitment_sha256,
 };
 use qdp_core::TimestampUs;
 use rayon::prelude::*;
@@ -109,6 +109,34 @@ pub(crate) fn verify_receipt_core(
     rej(bars_sha == cov.bars_sha256, "bars_sha256 mismatch")?;
     let pub_r = r.to_public_receipt().map_err(re)?;
     Ok((pub_r.canonical_sha256().map_err(re)?, bars_sha))
+}
+pub async fn verify_slice_receipt(
+    (env, vk, now, l): (&ReceiptEnvelope, &VerifyingKey, i64, &TrialLedger),
+    (ws, fam, sym): (Uuid, &str, &str),
+    (lo, hi, rows, dig): (i64, i64, usize, &str),
+) -> Result<String, BE> {
+    let (r, c) = (&env.receipt, &env.receipt.claim);
+    r.verify_offline(vk)
+        .map_err(|e| BE::ReceiptGuard(e.to_string()))?;
+    check_not_expired(c, now)?;
+    let (Some(sha), Some(v)) = (r.ledger_entry_sha256.as_deref(), c.coverage.as_ref()) else {
+        return Err(BE::ReceiptGuard("missing sha/coverage".into()));
+    };
+    let mut ok = r.seq >= 1 && is_sha256_hex(sha) && c.workspace_id == ws && c.family_id == fam;
+    ok &= env.allow_holdout_ceremony == c.holdout_unlocked;
+    ok &= env.allow_holdout_ceremony || c.holdout_rows_exposed == 0;
+    ok &= v.bars_sha256 == dig && v.rows_scanned as usize >= rows;
+    ok &= v.symbols.iter().any(|s| s == sym) && v.delayed_availability_rows == 0;
+    let (lo_v, hi_v) = (v.min_event_time_us, v.max_event_time_us);
+    ok &= v.max_available_at_us <= hi_v && lo >= lo_v && hi <= hi_v;
+    let cut = c.effective_cutoff_us;
+    ok &= cut.is_none_or(|x| hi <= x && v.max_available_at_us <= x);
+    let pc = c.public_claim_sha256()?;
+    let ch = l.verify_ledger_chain(ws, fam).await?;
+    let hit = |e: &LedgerEntry| e.kind == "read_receipt" && e.seq == r.seq && e.entry_sha256 == sha;
+    ok &= ch.iter().any(|e| hit(e) && e.receipt_digests.contains(&pc));
+    rej(ok, "slice receipt unverified")?;
+    Ok(sha.to_owned())
 }
 /// Progressive tiered maintenance margin computation (Primitive 4).
 pub fn tiered_maintenance_margin(notional: f64, tiers: &[MarginTier]) -> Result<f64, BE> {
@@ -461,12 +489,15 @@ impl BacktestEngine {
         sm: (&str, AssetMode),
         ticks: &[MarketTick],
         receipt: &ReceiptEnvelope,
-        attempt_payload: Value,
+        config_digest_sha256: &str,
         batch_digest: &str,
         ledger: &TrialLedger,
         at: Option<TimestampUs>,
     ) -> Result<MeteredAccountingAuth, BE> {
-        bad(!trial_id.trim().is_empty(), "empty trial_id")?;
+        let ids = [family_id, candidate_id, trial_id];
+        let mut ok = ids.iter().all(|s| !s.trim().is_empty());
+        ok &= is_sha256_hex(config_digest_sha256) && is_sha256_hex(batch_digest);
+        bad(ok, "bad attempt args")?;
         let now = self.clock.now_us();
         let (r_pub, b_sha) =
             verify_receipt_core(receipt, &self.gate_vk, ws, family_id, sm, ticks, Some(now))?;
@@ -483,7 +514,12 @@ impl BacktestEngine {
             kind: "evaluation".into(),
             candidate_id: Some(candidate_id.to_owned()),
             verdict: None,
-            payload: attempt_payload,
+            payload: json!({
+                "source": "qdp-bt-forward", "phase": "bt_attempt", "trial_id": trial_id, "candidate_id": candidate_id,
+                "symbol": sm.0, "receipt_entry_sha256": r_sha, "receipt_public_sha256": r_pub, "bars_sha256": b_sha,
+                "config_digest_sha256": config_digest_sha256, "batch_digest": batch_digest, "steps": ticks.len(),
+                "holdout_rows_exposed": receipt.receipt.claim.holdout_rows_exposed,
+            }),
             receipt_digests: vec![r_pub.clone(), r_sha.clone()],
         };
         let (ins, prior) = ledger
@@ -498,8 +534,11 @@ impl BacktestEngine {
                 if let Some(a) = find_phase(ch, "bt_attempt", trial_id) {
                     let g = |k| a.payload.get(k).and_then(Value::as_str);
                     if g("batch_digest") != Some(batch_digest)
+                        || g("config_digest_sha256") != Some(config_digest_sha256)
                         || g("candidate_id") != Some(candidate_id)
                         || g("receipt_entry_sha256") != Some(r_sha.as_str())
+                        || g("receipt_public_sha256") != Some(r_pub.as_str())
+                        || g("bars_sha256") != Some(b_sha.as_str())
                     {
                         return Err(BE::IdempotencyConflict(trial_id.to_owned()));
                     }
@@ -682,7 +721,7 @@ pub fn validate_instrument_and_cash(
 /// Exact step-by-step cross-asset accounting kernel shared identically by `qdp-bt` and `qdp-sim`.
 /// External construction requires a [`MeteredAccountingAuth`] minted from verified `ReadReceiptV2`
 /// + `TrialLedger` `bt_attempt` persistence, preventing any cleanroom bypass.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct AccountingStepper {
     spec: crate::InstrumentSpec,
     col: Option<crate::YieldCollateral>,
@@ -700,6 +739,8 @@ pub struct AccountingStepper {
     liqs: Vec<LiquidationEvent>,
     authorized_ticks: Option<VecDeque<(i64, String)>>,
     active_tick: Option<(i64, String)>,
+    #[allow(clippy::type_complexity)]
+    cf_bind: (u8, Option<(Uuid, String, String)>, Option<(i64, String)>),
 }
 
 impl AccountingStepper {
@@ -725,6 +766,7 @@ impl AccountingStepper {
             liqs: Vec::new(),
             authorized_ticks: None,
             active_tick: None,
+            cf_bind: (0, None, None),
         })
     }
     pub fn from_authorized(
@@ -735,38 +777,39 @@ impl AccountingStepper {
     ) -> Result<Self, BE> {
         rej(spec.symbol == auth.symbol, "authorized symbol mismatch")?;
         let mut stp = Self::try_new(spec, cash, col)?;
+        stp.cf_bind.1 = Some((auth.workspace_id, auth.family_id, auth.candidate_id));
         stp.authorized_ticks = Some(auth.authorized_ticks);
         Ok(stp)
     }
     pub fn extend_authorization(&mut self, auth: MeteredAccountingAuth) -> Result<(), BE> {
-        rej(
-            self.spec.symbol == auth.symbol,
-            "authorized symbol mismatch",
-        )?;
+        let sc = (auth.workspace_id, auth.family_id, auth.candidate_id);
+        let ok = self.cf_bind.0 == 0 && self.spec.symbol == auth.symbol;
+        let same = self.cf_bind.1.as_ref().is_none_or(|s| *s == sc);
+        rej(ok && same, "scope")?;
+        self.cf_bind.1 = Some(sc);
         match &mut self.authorized_ticks {
             Some(q) => q.extend(auth.authorized_ticks),
             None => self.authorized_ticks = Some(auth.authorized_ticks),
         }
         Ok(())
     }
-    /// Clone a counterfactual accounting track bound to the exact same already-attested tick queue.
-    pub fn fork_counterfactual(&self, override_spec: crate::InstrumentSpec) -> Result<Self, BE> {
-        rej(
-            override_spec.symbol == self.spec.symbol,
-            "counterfactual symbol mismatch",
-        )?;
-        validate_instrument_and_cash(&override_spec, self.s[0].max(1.0), self.col.as_ref())?;
-        let mut cloned = self.clone();
-        cloned.spec = override_spec;
-        Ok(cloned)
+    pub fn fork_counterfactual(&self, ovr: crate::InstrumentSpec) -> Result<Self, BE> {
+        let ok = self.cf_bind.0 == 0 && self.cf_bind.1.is_some() && self.authorized_ticks.is_some();
+        rej(ok && ovr.symbol == self.spec.symbol, "cf requires auth")?;
+        validate_instrument_and_cash(&ovr, self.s[0].max(1.0), self.col.as_ref())?;
+        let mut cf = self.clone_head_without_history();
+        (cf.spec, cf.authorized_ticks, cf.cf_bind.0) = (ovr, Some(VecDeque::new()), 1);
+        Ok(cf)
     }
-    /// Sync newly extended metered tick queue from the primary stepper onto a counterfactual track.
-    pub fn sync_authorization_from(&mut self, source: &Self) -> Result<(), BE> {
-        rej(
-            self.spec.symbol == source.spec.symbol,
-            "counterfactual symbol mismatch",
-        )?;
-        self.authorized_ticks = source.authorized_ticks.clone();
+    pub fn arm_cf(&mut self, p: &Self, t: &MarketTick) -> Result<(), BE> {
+        let got = attested_bars_sha256(&[t.to_attested_bar(&self.spec.symbol)]);
+        let mut ok = (self.cf_bind.0, p.cf_bind.0) == (1, 0) && self.cf_bind.1.is_some();
+        ok &= self.cf_bind.1 == p.cf_bind.1 && p.cf_bind.2 == Some((t.timestamp_us, got.clone()));
+        let prev = self.cf_bind.2.as_ref();
+        ok &= prev.is_none_or(|(ts, _)| t.timestamp_us > *ts);
+        rej(ok, "cf not bound to primary tick")?;
+        self.authorized_ticks = Some(VecDeque::from([(t.timestamp_us, got)]));
+        self.cf_bind.0 = 2;
         Ok(())
     }
     pub fn spec(&self) -> &crate::InstrumentSpec {
@@ -820,6 +863,7 @@ impl AccountingStepper {
             liqs: Vec::new(),
             authorized_ticks: next_auth,
             active_tick: None,
+            cf_bind: self.cf_bind.clone(),
         }
     }
     /// O(1) transactional commit of a staged step created via [`Self::clone_head_without_history`].
@@ -840,6 +884,7 @@ impl AccountingStepper {
         self.last_fund = staged.last_fund;
         self.stops_hit = staged.stops_hit;
         self.bankrupt = staged.bankrupt;
+        self.cf_bind.2 = staged.cf_bind.2;
         self.steps.extend(staged.steps);
         self.navs.extend(staged.navs);
         self.returns.extend(staged.returns);
@@ -927,6 +972,7 @@ impl AccountingStepper {
         stop: Option<crate::ProtectiveStop>,
         cf: f64,
     ) -> Result<(f64, f64, f64, bool, bool), BE> {
+        rej(self.cf_bind.0 != 1, "cf track requires step_bound_cf")?;
         if let Some(q) = &mut self.authorized_ticks {
             let (exp_ts, exp_sha) = q.front().ok_or_else(|| {
                 BE::ReceiptGuard("no metered authorization remaining for tick".into())
@@ -1039,12 +1085,15 @@ impl AccountingStepper {
         bbo: Option<(f64, f64)>,
         funding_rate_override: Option<f64>,
     ) -> Result<StepSnapshot, BE> {
+        let ok = self.cf_bind.0 != 1 && (funding_rate_override.is_none() || self.cf_bind.0 == 2);
+        rej(ok, "use arm_cf")?;
+        self.cf_bind.0 = u8::from(self.cf_bind.0 != 0);
+        let got_sha = attested_bars_sha256(&[tick.to_attested_bar(&self.spec.symbol)]);
         if self.authorized_ticks.is_some() {
             let (exp_ts, exp_sha) = self
                 .active_tick
                 .take()
                 .ok_or_else(|| BE::ReceiptGuard("finish_bar without matching begin_bar".into()))?;
-            let got_sha = attested_bars_sha256(&[tick.to_attested_bar(&self.spec.symbol)]);
             rej(
                 tick.timestamp_us == exp_ts && got_sha == exp_sha,
                 "finish_bar tick diverged from authorized begin_bar tick",
@@ -1178,7 +1227,10 @@ impl AccountingStepper {
             bankrupt: self.bankrupt,
             bankruptcy_deficit: self.s[8],
         };
-        self.steps.push(snap.clone());
+        self.cf_bind.2 = Some((tick.timestamp_us, got_sha));
+        if self.cf_bind.0 == 0 {
+            self.steps.push(snap.clone());
+        }
         Ok(snap)
     }
     pub(crate) fn build_report(
@@ -1188,6 +1240,7 @@ impl AccountingStepper {
         receipt_sha256: String,
         attempt_ledger_entry_sha256: Option<String>,
     ) -> Result<BacktestReport, BE> {
+        rej(self.cf_bind.0 == 0, "cf cannot export report")?;
         let sharpe = compute_sharpe(&self.returns, cfg.periods_per_year);
         let fin = |x: &f64| x.is_finite();
         bad(

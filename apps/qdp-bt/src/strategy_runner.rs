@@ -8,7 +8,7 @@ use qdp_access::{
     PendingLedgerWrite, TrialLedger, canonical_json_string, is_sha256_hex, returns_series_sha256,
     sha256_hex, timeline_sha256, trial_commitment_sha256,
 };
-use qdp_core::{ClosedBar, InstrumentId, TimestampUs};
+use qdp_core::{ClosedBar, ClosedBarInput, InstrumentId, TimestampUs};
 use qdp_strategy::{
     DegradedSignal, DynStrategy, ExecutionPreference, GuardedDecisionCtx, PortfolioSnapshot,
     Strategy, TargetPortfolio, TargetUnits, TimedIndicatorOutput, erase_strategy,
@@ -98,6 +98,11 @@ pub struct FrozenBacktestBaseline {
     baseline_sha256: String,
 }
 
+pub fn target_trace_sha256(digests: &[String]) -> Result<String, BE> {
+    let v = json!({"domain": "qdp.target_trace.v1", "target_digests": digests});
+    Ok(sha256_hex(canonical_json_string(&v)?.as_bytes()))
+}
+
 fn baseline_hash(b: &BaselineBody) -> Result<String, BE> {
     let pre = json!({
         "domain": "qdp.frozen_backtest_baseline.v1",
@@ -168,6 +173,7 @@ impl FrozenBacktestBaseline {
         receipt_sha256: &str => &self.b.receipt_sha256,
         attempt_ledger_entry_sha256: &str => &self.b.attempt_ledger_entry_sha256,
         result_ledger_entry_sha256: &str => &self.b.result_ledger_entry_sha256,
+        returns_sha256: &str => &self.b.returns_sha256,
         returns: &[f64] => &self.b.returns,
         step_timestamps: &[i64] => &self.b.step_timestamps,
         targets: &[TargetPortfolio] => &self.b.targets,
@@ -190,6 +196,34 @@ impl FrozenBacktestBaseline {
     }
     pub fn target_at_decision_time(&self, dt: TimestampUs) -> Option<&TargetPortfolio> {
         self.b.targets.iter().find(|t| t.decision_time == dt)
+    }
+    pub async fn verify_against_ledger(&self, l: &TrialLedger) -> Result<(), BE> {
+        let (b, tl) = (&self.b, timeline_sha256(&self.b.step_timestamps));
+        let ch = l.verify_ledger_chain(b.workspace_id, &b.family_id).await?;
+        let tr = target_trace_sha256(&b.target_digests)?;
+        let get = |s: &str| {
+            ch.iter()
+                .find(|e| e.kind == "evaluation" && e.entry_sha256 == s)
+        };
+        let (as_, rs_) = (
+            &b.attempt_ledger_entry_sha256,
+            &b.result_ledger_entry_sha256,
+        );
+        let (Some(a), Some(r)) = (get(as_), get(rs_)) else {
+            return Err(BE::ReceiptGuard("missing bt ledger entry".into()));
+        };
+        let (ap, rp, sh) = (&a.payload, &r.payload, &b.strategy_spec_hash);
+        let mut ok = ap["phase"] == "bt_attempt" && ap["trial_id"] == b.trial_id;
+        ok &= ap["candidate_id"] == b.candidate_id && ap["strategy_spec_hash"] == *sh;
+        ok &= rp["source"] == "qdp-bt-strategy" && rp["phase"] == "bt_result";
+        ok &= rp["trial_id"] == b.trial_id && rp["candidate_id"] == b.candidate_id;
+        ok &= rp["strategy_spec_hash"] == *sh && rp["returns_sha256"] == b.returns_sha256;
+        ok &= rp["attempt_entry_sha256"] == *as_ && rp["receipt_public_sha256"] == b.receipt_sha256;
+        ok &= rp["timeline_sha256"] == tl && rp["target_trace_sha256"] == tr;
+        if !ok {
+            return Err(BE::ReceiptGuard("bt_result mismatch".into()));
+        }
+        Ok(())
     }
 }
 
@@ -303,6 +337,7 @@ pub struct CausalFrameScheduler {
     degraded: Vec<DegradedSignal>,
     pending_times: BTreeSet<TimestampUs>,
     last_decision_time: Option<TimestampUs>,
+    last_exec_time: Option<TimestampUs>,
 }
 
 impl CausalFrameScheduler {
@@ -315,28 +350,34 @@ impl CausalFrameScheduler {
     pub fn pending_count(&self) -> usize {
         self.pending_times.len()
     }
-    fn schedule_obs(&mut self, t_obs: TimestampUs, t_exec: TimestampUs) {
-        if self.last_decision_time.is_none_or(|prev| t_obs > prev) {
-            self.pending_times.insert(t_obs);
-        } else if self.last_decision_time.is_none_or(|prev| t_exec > prev) {
-            self.pending_times.insert(t_exec);
-        }
+    fn schedule_obs(&mut self, r: TimestampUs, o: TimestampUs, te: TimestampUs) -> TimestampUs {
+        let wm = self.last_decision_time.max(self.last_exec_time);
+        let late = wm.is_some_and(|w| r <= w) || r < o;
+        let eff = if late { te } else { r };
+        self.pending_times.insert(eff);
+        eff
     }
     pub fn ingest_and_drain_due(&mut self, f: &StrategyBarFrame) -> Vec<TimestampUs> {
-        let t_exec = TimestampUs(f.tick.timestamp_us);
+        let (o, t_exec) = (f.bar.open_time, TimestampUs(f.tick.timestamp_us));
         self.bars.push(f.bar);
-        self.schedule_obs(f.bar.close_time.max(f.bar.available_at), t_exec);
+        self.schedule_obs(f.bar.close_time.max(f.bar.available_at), o, t_exec);
         for b in &f.auxiliary_bars {
-            self.bars.push(*b);
-            self.schedule_obs(b.close_time.max(b.available_at), t_exec);
+            let eff = self.schedule_obs(b.close_time.max(b.available_at), o, t_exec);
+            let mut i: ClosedBarInput = **b;
+            i.available_at = b.available_at.max(eff);
+            self.bars
+                .push(ClosedBar::try_new_with_domain(i, b.price_domain()).unwrap_or(*b));
         }
         for ind in &f.indicators {
-            self.indicators.push(ind.clone());
-            self.schedule_obs(ind.as_of_time.max(ind.available_at), t_exec);
+            let eff = self.schedule_obs(ind.as_of_time.max(ind.available_at), o, t_exec);
+            let mut ni = ind.clone();
+            ni.available_at = ni.available_at.max(eff);
+            self.indicators.push(ni);
         }
         for deg in &f.degraded_signals {
-            self.degraded.push(*deg);
-            self.schedule_obs(deg.observed_at, t_exec);
+            let mut d = *deg;
+            d.observed_at = self.schedule_obs(deg.observed_at, o, t_exec);
+            self.degraded.push(d);
         }
         let mut due = Vec::new();
         while let Some(&next) = self.pending_times.first() {
@@ -349,6 +390,7 @@ impl CausalFrameScheduler {
                 due.push(next);
             }
         }
+        self.last_exec_time = Some(self.last_exec_time.map_or(t_exec, |p| p.max(t_exec)));
         due
     }
     pub fn build_ctx(
@@ -601,10 +643,7 @@ impl BacktestEngine {
             let mut latest_tgt: Option<TargetPortfolio> = None;
             for &dt in &due {
                 let pf = if dt.as_micros() < f.tick.timestamp_us {
-                    PortfolioSnapshot {
-                        as_of: pre_pf.as_of.min(dt),
-                        ..pre_pf.clone()
-                    }
+                    pre_pf.clone()
                 } else {
                     stp.portfolio_snapshot(req.instrument_id, dt, f.tick.mark_price)?
                 };
@@ -672,6 +711,7 @@ impl BacktestEngine {
             target_digests: digests,
             final_checkpoint,
         };
+        let trace_sha = target_trace_sha256(&out.target_digests)?;
         let rw = PendingLedgerWrite {
             kind: "evaluation".into(),
             candidate_id: Some(c.candidate_id.clone()),
@@ -682,7 +722,8 @@ impl BacktestEngine {
                 "attempt_entry_sha256": a_sha, "receipt_entry_sha256": r_sha,
                 "receipt_public_sha256": r_pub, "request_sha256": req_sha,
                 "returns_len": report.returns.len(), "returns_sha256": report.returns_sha256,
-                "timeline_sha256": timeline_sha256(&ts), "sharpe": report.sharpe,
+                "target_trace_sha256": trace_sha, "timeline_sha256": timeline_sha256(&ts),
+                "sharpe": report.sharpe,
                 "max_drawdown": report.max_drawdown, "final_unit_nav": report.final_unit_nav,
                 "bankrupt": report.bankrupt, "bankruptcy_deficit": report.bankruptcy_deficit,
                 "report": serde_json::to_value(&report)?, "strategy_output": serde_json::to_value(&out)?,

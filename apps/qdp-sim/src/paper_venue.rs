@@ -96,6 +96,12 @@ impl SandboxEndpoint {
     pub fn is_sandbox(&self) -> bool {
         self.is_sandbox
     }
+    pub fn is_remote_official_sandbox(&self) -> bool {
+        let host_ok = |h: &str| OFFICIAL_SANDBOX_HOSTS.contains(&h.to_ascii_lowercase().as_str());
+        Url::parse(&self.url)
+            .ok()
+            .is_some_and(|u| u.scheme() == "https" && u.host_str().is_some_and(host_ok))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1349,10 +1355,7 @@ impl PaperVenueRunner {
             let mut latest_tgt = None;
             for &dt in &due {
                 let pf = if dt.as_micros() < ts {
-                    PortfolioSnapshot {
-                        as_of: pre_pf.as_of.min(dt),
-                        ..pre_pf.clone()
-                    }
+                    pre_pf.clone()
                 } else {
                     make_pf(
                         inst,

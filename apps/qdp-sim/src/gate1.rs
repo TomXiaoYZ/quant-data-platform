@@ -3,16 +3,18 @@
 //! non-promotion diagnostic evaluator.
 
 use chrono::Utc;
-use qdp_access::{canonical_json_string, sha256_hex};
-use qdp_bt::FrozenBacktestBaseline;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use qdp_access::{TrialLedger, canonical_json_string, sha256_hex};
+use qdp_bt::{FrozenBacktestBaseline, strategy_runner::target_trace_sha256};
+use qdp_catalog::CatalogStore;
 use qdp_core::TimestampUs;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
-    ExecutionMode, PaperVenueAuditRecord, PaperVenueRunArtifact, ShadowForwardLedger, SimError,
-    compare_target_signals, norm_finite,
+    ExecutionMode, PaperVenueAuditRecord, PaperVenueRunArtifact, SandboxEndpoint,
+    ShadowForwardLedger, SimError, compare_target_signals, norm_finite,
 };
 
 pub const GATE1_MIN_ELAPSED_DAYS: f64 = 14.0;
@@ -124,6 +126,45 @@ pub struct AuditRunMeta {
     pub ended_at: TimestampUs,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignedSandboxObservation {
+    pub meta: AuditRunMeta,
+    pub gate1_input: Gate1Input,
+    pub target_trace_sha256: String,
+    pub artifact_sha256: String,
+    pub signature_hex: String,
+}
+impl SignedSandboxObservation {
+    fn bytes(&self) -> Result<Vec<u8>, SimError> {
+        let mut v = serde_json::to_value(self)?;
+        v.as_object_mut().map(|o| o.remove("signature_hex"));
+        let p = canonical_json_string(&v)?;
+        Ok([b"qdp.sandbox_observation.v1:".as_slice(), p.as_bytes()].concat())
+    }
+    pub fn sign(mut self, sk: &SigningKey) -> Result<Self, SimError> {
+        self.signature_hex = hex::encode(sk.sign(&self.bytes()?).to_bytes());
+        Ok(self)
+    }
+    pub fn verify(&self, vk: &VerifyingKey) -> Result<String, SimError> {
+        let e = || SimError::ReceiptGuard("bad obs sig".into());
+        let raw = hex::decode(&self.signature_hex).map_err(|_| e())?;
+        let arr: [u8; 64] = raw.try_into().map_err(|_| e())?;
+        let b = self.bytes()?;
+        vk.verify_strict(&b, &Signature::from_bytes(&arr))
+            .map_err(|_| e())?;
+        Ok(sha256_hex(&b))
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimulatedGate1Pass {
+    pub simulated_passed: bool,
+    pub is_promotion_eligible: bool,
+    pub stop_readback_rate: f64,
+    pub failure_reasons: Vec<Gate1FailureReason>,
+    #[serde(flatten)]
+    pub input: Gate1Input,
+}
+
 /// Hard, non-configurable official `Gate 1` promotion evaluator.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Gate1Evaluator;
@@ -133,13 +174,18 @@ impl Gate1Evaluator {
         Self
     }
 
-    pub fn evaluate_gate1_promotion(
+    async fn eval_core(
         &self,
+        db: &CatalogStore,
         baseline: &FrozenBacktestBaseline,
         artifact: &PaperVenueRunArtifact,
-    ) -> Result<Gate1Verdict, SimError> {
+        mut inp: Gate1Input,
+    ) -> Result<(Vec<Gate1FailureReason>, Gate1Input, f64), SimError> {
         use Gate1FailureReason as F;
-        let (mut fails, mut inp) = (Vec::new(), artifact.gate1_input().clone());
+        baseline
+            .verify_against_ledger(&TrialLedger::new(db.clone()))
+            .await?;
+        let mut fails = Vec::new();
         if artifact.execution_mode() != ExecutionMode::LiveSandboxBurnIn
             || !artifact.adapter_is_live_sandbox()
         {
@@ -228,14 +274,66 @@ impl Gate1Evaluator {
                 max_allowed: 0,
             });
         }
+        Ok((fails, inp, rate))
+    }
+
+    pub async fn evaluate_simulated(
+        &self,
+        db: &CatalogStore,
+        bl: &FrozenBacktestBaseline,
+        art: &PaperVenueRunArtifact,
+    ) -> Result<SimulatedGate1Pass, SimError> {
+        let (f, input, r) = self
+            .eval_core(db, bl, art, art.gate1_input().clone())
+            .await?;
+        Ok(SimulatedGate1Pass {
+            simulated_passed: f.is_empty(),
+            is_promotion_eligible: false,
+            stop_readback_rate: r,
+            failure_reasons: f,
+            input,
+        })
+    }
+
+    pub async fn evaluate_gate1_promotion(
+        &self,
+        db: &CatalogStore,
+        baseline: &FrozenBacktestBaseline,
+        artifact: &PaperVenueRunArtifact,
+        obs: &SignedSandboxObservation,
+        observer_vk: &VerifyingKey,
+    ) -> Result<Gate1Verdict, SimError> {
+        let wall_now = TimestampUs::from_datetime_utc(Utc::now());
+        let (obs_sha, m) = (obs.verify(observer_vk)?, &obs.meta);
+        let ep = SandboxEndpoint::parse(&m.sandbox_endpoint, true)?;
+        let a_ep = SandboxEndpoint::parse(artifact.sandbox_endpoint(), true)?;
+        if !ep.is_remote_official_sandbox() || ep != a_ep {
+            return Err(SimError::LiveEndpointRejected("remote sandbox".into()));
+        }
+        let (b, a, sh) = (baseline, artifact, &m.strategy_spec_hash);
+        let at = target_trace_sha256(a.target_digests())?;
+        let mut ok = !m.run_id.trim().is_empty() && m.workspace_id == b.workspace_id();
+        ok &= m.candidate_id == b.candidate_id() && m.venue_name == a.venue_name();
+        ok &= sh == b.strategy_spec_hash() && sh == a.strategy_spec_hash();
+        ok &= obs.artifact_sha256 == a.artifact_sha256() && obs.target_trace_sha256 == at;
+        ok &= obs.gate1_input == *a.gate1_input() && m.started_at == a.started_at();
+        ok &= m.ended_at == a.ended_at() && m.started_at <= m.ended_at && m.ended_at <= wall_now;
+        if !ok {
+            return Err(SimError::ReceiptGuard("obs/clock mismatch".into()));
+        }
+        let mut inp = a.gate1_input().clone();
+        let span = (m.ended_at.as_micros() - m.started_at.as_micros()) as f64 / 86_400_000_000.0;
+        inp.elapsed_days = norm_finite(inp.elapsed_days, "elapsed_days")?.min(span);
+        let (fails, inp, rate) = self.eval_core(db, b, a, inp).await?;
         let passed = fails.is_empty();
         let promotion_certificate = if passed {
             let pre = json!({
-                "domain": "qdp.gate1_promotion_certificate.v1",
+                "domain": "qdp.gate1_promotion_certificate.v2",
                 "workspace_id": baseline.workspace_id(), "candidate_id": baseline.candidate_id(),
                 "strategy_spec_hash": baseline.strategy_spec_hash(),
                 "baseline_sha256": baseline.baseline_sha256(),
                 "artifact_sha256": artifact.artifact_sha256(),
+                "observation_sha256": obs_sha, "issued_at_us": wall_now.as_micros(),
             });
             Some(Gate1PromotionCertificate {
                 workspace_id: baseline.workspace_id(),
@@ -257,28 +355,34 @@ impl Gate1Evaluator {
         })
     }
 
+    pub async fn issue_gate1_promotion_certificate(
+        &self,
+        db: &CatalogStore,
+        bl: &FrozenBacktestBaseline,
+        art: &PaperVenueRunArtifact,
+        obs: &SignedSandboxObservation,
+        vk: &VerifyingKey,
+    ) -> Result<Gate1PromotionCertificate, SimError> {
+        let v = self.evaluate_gate1_promotion(db, bl, art, obs, vk).await?;
+        v.promotion_certificate
+            .ok_or_else(|| SimError::ReceiptGuard(format!("{:?}", v.failure_reasons)))
+    }
+
     pub async fn evaluate_and_persist_promotion(
         &self,
+        db: &CatalogStore,
         ledger: &ShadowForwardLedger,
-        run_id: impl Into<String>,
         baseline: &FrozenBacktestBaseline,
         artifact: &PaperVenueRunArtifact,
-        recorded_at: Option<TimestampUs>,
+        obs: &SignedSandboxObservation,
+        vk: &VerifyingKey,
     ) -> Result<Gate1Verdict, SimError> {
-        let verdict = self.evaluate_gate1_promotion(baseline, artifact)?;
+        let (b, a) = (baseline, artifact);
+        let verdict = self.evaluate_gate1_promotion(db, b, a, obs, vk).await?;
         let rec = PaperVenueAuditRecord {
-            meta: AuditRunMeta {
-                run_id: run_id.into(),
-                workspace_id: baseline.workspace_id(),
-                candidate_id: baseline.candidate_id().to_owned(),
-                strategy_spec_hash: artifact.strategy_spec_hash().to_owned(),
-                venue_name: artifact.venue_name().to_owned(),
-                sandbox_endpoint: artifact.sandbox_endpoint().to_owned(),
-                started_at: artifact.started_at(),
-                ended_at: artifact.ended_at(),
-            },
+            meta: obs.meta.clone(),
             verdict: verdict.clone(),
-            recorded_at: recorded_at.unwrap_or_else(|| TimestampUs::from_datetime_utc(Utc::now())),
+            recorded_at: TimestampUs::from_datetime_utc(Utc::now()),
         };
         ledger.record_audit_run(&rec).await?;
         Ok(verdict)
