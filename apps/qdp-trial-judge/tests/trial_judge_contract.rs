@@ -107,6 +107,7 @@ async fn setup_gateway_and_bars(
             f(3, "available_at", PrimitiveType::Timestamptz),
             f(4, "close", PrimitiveType::Double),
             f(5, "timestamp_us", PrimitiveType::Timestamptz),
+            f(6, "funding_rate", PrimitiveType::Double),
         ])
         .build()
         .expect("schema");
@@ -137,25 +138,37 @@ async fn setup_gateway_and_bars(
     // 120 pre-holdout deterministic bars whose 1x long unit returns closely track an incumbent-like
     // cycle, plus 2 post-holdout bars that ClipBarrierExec MUST physically drop.
     let n = 120usize;
-    let (mut ids, mut syms, mut tss, mut closes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut ids, mut syms, mut tss, mut evs, mut closes, mut frs) = (
+        vec![0_i64],
+        vec!["BTC-PERP"],
+        vec![Some(BASE_US + BAR_US)],
+        vec![Some(BASE_US)],
+        vec![100.0_f64],
+        vec![0.001_f64],
+    );
     let mut px = 100.0_f64;
     for i in 0..n {
         let a = 2.0 * std::f64::consts::PI * (i as f64) / (n as f64);
         if i > 0 {
             px *= 1.0 + 0.008 + 0.015 * (2.0 * a).sin();
         }
+        let ts = BASE_US + ((i + 1) as i64) * BAR_US;
         ids.push((i + 1) as i64);
         syms.push("BTC-PERP");
-        tss.push(Some(BASE_US + ((i + 1) as i64) * BAR_US));
+        tss.push(Some(ts));
+        evs.push(Some(ts));
         closes.push(px);
+        frs.push(0.0);
     }
     for j in 1..=2 {
+        let ts = HOLDOUT_US + (j as i64) * BAR_US;
         ids.push((n + j) as i64);
         syms.push("BTC-PERP");
-        tss.push(Some(HOLDOUT_US + (j as i64) * BAR_US));
+        tss.push(Some(ts));
+        evs.push(Some(ts));
         closes.push(999_999.0);
+        frs.push(0.0);
     }
-    let evs: Vec<Option<i64>> = tss.iter().map(|t| t.map(|v| v - BAR_US)).collect();
     let batch = RecordBatch::try_new(
         arrow_schema(&schema).expect("arrow schema"),
         vec![
@@ -164,6 +177,7 @@ async fn setup_gateway_and_bars(
             Arc::new(TimestampMicrosecondArray::from(tss).with_timezone("+00:00")),
             Arc::new(Float64Array::from(closes)),
             Arc::new(TimestampMicrosecondArray::from(evs).with_timezone("+00:00")),
+            Arc::new(Float64Array::from(frs)),
         ],
     )
     .expect("batch");
@@ -198,7 +212,7 @@ async fn setup_gateway_and_bars(
     let (rcpt, bars) = gw
         .export_attested_bars(
             &req,
-            "SELECT id, symbol, available_at, close FROM market.bars_m3 ORDER BY id",
+            "SELECT * FROM market.bars_m3 WHERE id > 0 ORDER BY id",
         )
         .await
         .expect("export attested bars");
@@ -412,27 +426,29 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         let mut req2 = AccessRequestContext::new("secret-principal-alice", WS, "fam-tamper-c1");
         req2.now_us = Some(NOW_US);
         let (rcpt_2, bars_2) = gw
-            .export_attested_bars(&req2, "SELECT id, symbol, available_at, close FROM market.bars_m3 WHERE id <= 2 ORDER BY id")
+            .export_attested_bars(&req2, "SELECT * FROM market.bars_m3 WHERE id BETWEEN 1 AND 2 ORDER BY id")
             .await
             .expect("2-bar export");
         assert_eq!(bars_2.len(), 2);
-        // Delayed per-bar availability (`available_at > timestamp_us`) must be attested and rejected by qdp-bt!
+        // Delayed per-bar availability (`available_at > timestamp_us` on id=0) must be attested and rejected by qdp-bt!
         let (rcpt_del, bars_del) = gw
-            .export_attested_bars(&req2, "SELECT id, symbol, timestamp_us, available_at, close FROM market.bars_m3 WHERE id <= 3 ORDER BY id")
+            .export_attested_bars(&req2, "SELECT * FROM market.bars_m3 WHERE id = 0")
             .await
             .expect("delayed export");
-        assert_eq!(rcpt_del.claim.coverage.as_ref().expect("cov").delayed_availability_rows, 3);
+        assert_eq!(rcpt_del.claim.coverage.as_ref().expect("cov").delayed_availability_rows, 1);
         assert!(matches!(
             bt.run(&bt_request("fam-tamper-c1", "cand-delayed", rcpt_del, &bars_del), &ledger, None).await,
             Err(qdp_bt::BacktestError::ReceiptGuard(_))
         ));
-        // Omitting, transforming, cross-aliasing, wildcard-replacing, or CTE-wrapping timestamp columns must fail closed.
+        // Omitting authoritative columns (`available_at`/`timestamp_us`/`funding_rate`), transforming, cross-aliasing, wildcard-replacing, table-aliasing, or CTE-wrapping must fail closed.
         for bad_sql in [
-            "SELECT id, symbol, close FROM market.bars_m3 WHERE id <= 3 ORDER BY id",
-            "SELECT id, symbol, available_at - INTERVAL '8 hour' AS available_at, close FROM market.bars_m3 WHERE id <= 3",
-            "SELECT id, symbol, available_at AS timestamp_us, available_at, close FROM market.bars_m3 WHERE id <= 3",
-            "SELECT * REPLACE (available_at AS timestamp_us) FROM market.bars_m3 WHERE id <= 3",
-            "SELECT symbol, close, available_at, source_available_at FROM market.bars_m3 AS b(id, symbol, source_available_at, close, available_at)",
+            "SELECT id, symbol, close FROM market.bars_m3 WHERE id > 0 ORDER BY id",
+            "SELECT id, symbol, timestamp_us, available_at, close FROM market.bars_m3 WHERE id > 0 ORDER BY id",
+            "SELECT id, symbol, available_at, close, funding_rate FROM market.bars_m3 WHERE id = 0",
+            "SELECT id, symbol, available_at - INTERVAL '8 hour' AS available_at, close, timestamp_us, funding_rate FROM market.bars_m3 WHERE id BETWEEN 1 AND 3",
+            "SELECT id, symbol, available_at AS timestamp_us, available_at, close, funding_rate FROM market.bars_m3 WHERE id BETWEEN 1 AND 3",
+            "SELECT * REPLACE (available_at AS timestamp_us) FROM market.bars_m3 WHERE id BETWEEN 1 AND 3",
+            "SELECT symbol, close, available_at, source_available_at, funding_rate FROM market.bars_m3 AS b(id, symbol, source_available_at, close, available_at, funding_rate)",
             "WITH s AS (SELECT id, symbol, available_at - INTERVAL '8 hour' AS available_at, close FROM market.bars_m3) SELECT * FROM s",
         ] {
             assert!(gw.export_attested_bars(&req2, bad_sql).await.is_err(), "must reject `{bad_sql}`");
@@ -453,7 +469,7 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         let mut req_other = AccessRequestContext::new("secret-principal-alice", WS, fam);
         req_other.now_us = Some(NOW_US);
         let (rcpt_other, _) = gw
-            .export_attested_bars(&req_other, "SELECT id, symbol, available_at, close FROM market.bars_m3 ORDER BY id")
+            .export_attested_bars(&req_other, "SELECT * FROM market.bars_m3 WHERE id > 0 ORDER BY id")
             .await
             .expect("second receipt");
         judge
@@ -521,8 +537,8 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         let fam_pen = "fam-penalty";
         let mut rp = AccessRequestContext::new("secret-principal-alice", WS, fam_pen);
         rp.now_us = Some(NOW_US);
-        let (r_used, b_used) = gw.export_attested_bars(&rp, "SELECT id, symbol, available_at, close FROM market.bars_m3 ORDER BY id").await.expect("r1");
-        let (_r_hidden, _) = gw.export_attested_bars(&rp, "SELECT id, symbol, available_at, close FROM market.bars_m3 ORDER BY id").await.expect("r_hidden");
+        let (r_used, b_used) = gw.export_attested_bars(&rp, "SELECT * FROM market.bars_m3 WHERE id > 0 ORDER BY id").await.expect("r1");
+        let (_r_hidden, _) = gw.export_attested_bars(&rp, "SELECT * FROM market.bars_m3 WHERE id > 0 ORDER BY id").await.expect("r_hidden");
         bt.record_attempt(&bt_request(fam_pen, "cand-abandoned", r_used.clone(), &b_used), &ledger, None).await.expect("abandoned attempt");
         restarted.record_external_evaluation((WS, fam_pen, "cand-pen-eval"), &survivor_alpha, &ReceiptAttestation::from(r_used.clone()), false, None).await.expect("eval");
 
@@ -553,7 +569,7 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         let fam_bk = "fam-bankrupt-align";
         let mut rbk = AccessRequestContext::new("secret-principal-alice", WS, fam_bk);
         rbk.now_us = Some(NOW_US);
-        let (rcpt_bk, bars_bk) = gw.export_attested_bars(&rbk, "SELECT id, symbol, available_at, close FROM market.bars_m3 ORDER BY id").await.expect("r_bk");
+        let (rcpt_bk, bars_bk) = gw.export_attested_bars(&rbk, "SELECT * FROM market.bars_m3 WHERE id > 0 ORDER BY id").await.expect("r_bk");
         let mut bk_req = bt_request(fam_bk, "cand-early-bankrupt", rcpt_bk.clone(), &bars_bk);
         bk_req.config.initial_cash = 200.0;
         bk_req.instrument.bankruptcy_fee_rate = 0.25;
@@ -587,8 +603,8 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         let fam_short = "fam-short-bt-sibling";
         let mut rs = AccessRequestContext::new("secret-principal-alice", WS, fam_short);
         rs.now_us = Some(NOW_US);
-        let (rcpt_s2, bars_s2) = gw.export_attested_bars(&rs, "SELECT id, symbol, available_at, close FROM market.bars_m3 WHERE id <= 2 ORDER BY id").await.expect("r_s2");
-        let (rcpt_s120, bars_s120) = gw.export_attested_bars(&rs, "SELECT id, symbol, available_at, close FROM market.bars_m3 ORDER BY id").await.expect("r_s120");
+        let (rcpt_s2, bars_s2) = gw.export_attested_bars(&rs, "SELECT * FROM market.bars_m3 WHERE id BETWEEN 1 AND 2 ORDER BY id").await.expect("r_s2");
+        let (rcpt_s120, bars_s120) = gw.export_attested_bars(&rs, "SELECT * FROM market.bars_m3 WHERE id > 0 ORDER BY id").await.expect("r_s120");
         let rep_s2 = bt.run(&bt_request(fam_short, "cand-short-2bar", rcpt_s2.clone(), &bars_s2), &ledger, None).await.expect("2bar");
         let rep_s120 = bt.run(&bt_request(fam_short, "cand-full-120bar", rcpt_s120.clone(), &bars_s120), &ledger, None).await.expect("120bar");
         assert!(matches!(
@@ -626,8 +642,8 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         let fam_tl = "fam-disjoint-timeline";
         let mut rtl = AccessRequestContext::new("secret-principal-alice", WS, fam_tl);
         rtl.now_us = Some(NOW_US);
-        let (r_w1, b_w1) = gw.export_attested_bars(&rtl, "SELECT id, symbol, available_at, close FROM market.bars_m3 WHERE id <= 60 ORDER BY id").await.expect("w1");
-        let (r_w2, b_w2) = gw.export_attested_bars(&rtl, "SELECT id, symbol, available_at, close FROM market.bars_m3 WHERE id > 60 ORDER BY id").await.expect("w2");
+        let (r_w1, b_w1) = gw.export_attested_bars(&rtl, "SELECT * FROM market.bars_m3 WHERE id BETWEEN 1 AND 60 ORDER BY id").await.expect("w1");
+        let (r_w2, b_w2) = gw.export_attested_bars(&rtl, "SELECT * FROM market.bars_m3 WHERE id > 60 ORDER BY id").await.expect("w2");
         let rep_w1 = bt.run(&bt_request(fam_tl, "cand-w1", r_w1.clone(), &b_w1), &ledger, None).await.expect("rw1");
         let rep_w2 = bt.run(&bt_request(fam_tl, "cand-w2", r_w2, &b_w2), &ledger, None).await.expect("rw2");
         assert_eq!((rep_w1.returns.len(), rep_w2.returns.len()), (60, 60));
@@ -644,7 +660,7 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         let fam_const = "fam-const-sibling";
         let mut rco = AccessRequestContext::new("secret-principal-alice", WS, fam_const);
         rco.now_us = Some(NOW_US);
-        let (rcpt_co, _) = gw.export_attested_bars(&rco, "SELECT id, symbol, available_at, close FROM market.bars_m3 ORDER BY id").await.expect("r_co");
+        let (rcpt_co, _) = gw.export_attested_bars(&rco, "SELECT * FROM market.bars_m3 WHERE id > 0 ORDER BY id").await.expect("r_co");
         let const_nz = vec![0.001_f64; 120];
         let att_co = ReceiptAttestation::from(rcpt_co);
         restarted.record_external_evaluation((WS, fam_const, "cand-const-nz"), &const_nz, &att_co, false, Some(TimestampUs::from_micros(NOW_US + 12))).await.expect("const eval");
@@ -673,7 +689,7 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         for (f, ts_off) in [(fam_dup_a, 16), (fam_dup_b, 17)] {
             let mut rf = AccessRequestContext::new("secret-principal-alice", WS, f);
             rf.now_us = Some(NOW_US);
-            let (rcpt_f, _) = gw.export_attested_bars(&rf, "SELECT id, symbol, available_at, close FROM market.bars_m3 ORDER BY id").await.expect("r_dup");
+            let (rcpt_f, _) = gw.export_attested_bars(&rf, "SELECT * FROM market.bars_m3 WHERE id > 0 ORDER BY id").await.expect("r_dup");
             let att_f = ReceiptAttestation::from(rcpt_f);
             restarted.record_external_evaluation((WS, f, "cand-shared-id"), &surv_rep.returns, &att_f, false, Some(TimestampUs::from_micros(NOW_US + ts_off))).await.expect("ext dup");
             let out_f = restarted.judge_candidate(CandidateEvaluationInput {

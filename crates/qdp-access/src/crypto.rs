@@ -267,6 +267,8 @@ pub struct MarketSliceCoverage {
     pub max_available_at_us: i64,
     #[serde(default)]
     pub delayed_availability_rows: u64,
+    #[serde(default)]
+    pub funding_attested: bool,
     pub rows_scanned: u64,
     pub bars_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

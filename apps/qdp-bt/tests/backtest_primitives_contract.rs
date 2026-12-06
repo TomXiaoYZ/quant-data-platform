@@ -82,6 +82,7 @@ async fn issue_receipt(
         max_event_time_us: ticks.last().map_or(BASE_TS, |t| t.timestamp_us),
         max_available_at_us: ticks.last().map_or(BASE_TS, |t| t.timestamp_us),
         delayed_availability_rows: 0,
+        funding_attested: true,
         rows_scanned: ticks.len() as u64,
         bars_sha256: attested_bars_sha256(&bars),
         timeline_sha256: None,
@@ -684,6 +685,23 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
             1e-9,
             "stop fills on trade_price",
         );
+        // Unattested funding_rate must be rejected for LinearPerp.
+        let mut nf_r = issue_std(&ledger, &gate_key, sym, &base_ticks, cut, now).await;
+        nf_r.claim.coverage.as_mut().expect("cov").funding_attested = false;
+        let nf_r = ReadReceiptV2::sign(nf_r.claim, nf_r.seq, nf_r.ledger_entry_sha256, &gate_key)
+            .expect("s");
+        let nf_req = mk_req(
+            "cand-no-funding",
+            perp_spec(one_tier.clone()),
+            nf_r,
+            false,
+            base_ticks.clone(),
+            vec![vec![]; base_ticks.len()],
+        );
+        assert!(matches!(
+            engine.run(&nf_req, &ledger, ts_now).await,
+            Err(BacktestError::ReceiptGuard(_))
+        ));
 
         // --- HIGH 6: Gap-down insolvency + bankruptcy-fee wipeout + post-bankruptcy reopen blocked ---
         let mut bk_spec = perp_spec(one_tier.clone());
@@ -820,8 +838,8 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
                 .filter(|e| e.payload.get("phase").and_then(|v| v.as_str()) == Some(p))
                 .count()
         };
-        assert_eq!(chain.len(), 30);
-        assert_eq!(chain.iter().filter(|e| e.kind == "read_receipt").count(), 8);
+        assert_eq!(chain.len(), 31);
+        assert_eq!(chain.iter().filter(|e| e.kind == "read_receipt").count(), 9);
         assert_eq!((phase("bt_attempt"), phase("bt_result")), (11, 11));
     })
     .await;

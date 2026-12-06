@@ -226,7 +226,9 @@ struct AuditLog {
     unl: bool,
     met: bool,
     pit_cols: BTreeSet<String>,
+    req_cols: BTreeSet<String>,
 }
+const BAR_COLS: &str = "timestamp_us close_time_us trade_high trade_low high low mark_price mark_close mark_high mark_low funding_rate";
 #[derive(Debug, Clone)]
 pub struct AccessGateway(
     pub(crate) CatalogStore,
@@ -613,13 +615,19 @@ impl AccessGateway {
         let pit_col = (log.pit_cols.len() == 1)
             .then(|| log.pit_cols.iter().next().cloned())
             .flatten()
-            .filter(|c| !log.cols.is_empty() && log.cols.values().all(|cs| cs.contains(c)))
+            .filter(|_| {
+                !log.cols.is_empty()
+                    && log
+                        .cols
+                        .values()
+                        .all(|cs| log.req_cols.iter().all(|r| cs.contains(r)))
+            })
             .ok_or_else(|| {
-                AE::InvalidArgument("export requires authoritative PIT column".into())
+                AE::InvalidArgument("export must project all authoritative bar/PIT columns".into())
             })?;
         log.met = true;
         let (bars, cov, exposed) =
-            extract_attested_bars(&batches, &pit_col, self.2.holdout_cutoff_us)?;
+            extract_attested_bars(&batches, &pit_col, &log.req_cols, self.2.holdout_cutoff_us)?;
         let pred = normalize_predicate_sha256(sql);
         let receipt = self.record(req, log, pred, now, exposed, Some(cov)).await?;
         Ok((receipt, bars))
@@ -1041,6 +1049,13 @@ impl TableProvider for GuardedTable {
             g.unl |= self.2.1;
             g.met |= !matches!(own.access_class, AccessClass::Open);
             g.pit_cols.insert(own.pit_time_col.clone());
+            g.req_cols.insert(own.pit_time_col.clone());
+            g.req_cols.extend(
+                BAR_COLS
+                    .split(' ')
+                    .filter(|c| sc.index_of(c).is_ok())
+                    .map(str::to_owned),
+            );
             if let Some(c) = self.2.0 {
                 g.cut = Some(g.cut.map_or(c, |x| x.min(c)));
             }
@@ -1382,20 +1397,24 @@ fn col_f64(b: &RecordBatch, name: &str, r: usize) -> Res<Option<f64>> {
 fn extract_attested_bars(
     batches: &[RecordBatch],
     pit_col: &str,
+    req_cols: &BTreeSet<String>,
     holdout_cutoff_us: Option<i64>,
 ) -> Res<(Vec<AttestedBar>, MarketSliceCoverage, u64)> {
     let (mut bars, mut syms, mut exp, mut delayed) = (Vec::new(), BTreeSet::new(), 0u64, 0u64);
-    let (mut min_ev, mut max_ev, mut max_av) = (i64::MAX, i64::MIN, i64::MIN);
+    let (mut min_ev, mut max_ev, mut max_av, mut fund_ok) = (i64::MAX, i64::MIN, i64::MIN, true);
     for b in batches {
         let sc = b.schema();
-        let n_av = sc
-            .fields()
-            .iter()
-            .filter(|f| f.name().eq_ignore_ascii_case(pit_col))
-            .count();
-        if n_av != 1 {
-            return Err(AE::InvalidArgument(format!("unique `{pit_col}` required")));
+        for rc in req_cols {
+            let n = sc
+                .fields()
+                .iter()
+                .filter(|f| f.name().eq_ignore_ascii_case(rc))
+                .count();
+            if n != 1 {
+                return Err(AE::InvalidArgument(format!("unique `{rc}` required")));
+            }
         }
+        fund_ok &= sc.index_of("funding_rate").is_ok();
         let ev_c = ["timestamp_us", "close_time_us"]
             .into_iter()
             .find(|c| sc.index_of(c).is_ok())
@@ -1406,12 +1425,12 @@ fn extract_attested_bars(
                 col_ts_us(b, ev_c, r)?,
                 col_ts_us(b, pit_col, r)?,
             );
-            let tp = col_f64(b, "trade_price", r)?
-                .or(col_f64(b, "close", r)?)
+            let f2 = |c1, c2| -> Res<Option<f64>> { Ok(col_f64(b, c1, r)?.or(col_f64(b, c2, r)?)) };
+            let tp = f2("trade_price", "close")?
                 .ok_or_else(|| AE::InvalidArgument("missing trade_price/close".into()))?;
-            let mp = col_f64(b, "mark_price", r)?
-                .or(col_f64(b, "mark_close", r)?)
-                .unwrap_or(tp);
+            let mp = f2("mark_price", "mark_close")?.unwrap_or(tp);
+            let fr = col_f64(b, "funding_rate", r)?;
+            fund_ok &= fr.is_some();
             syms.insert(sym.clone());
             (min_ev, max_ev, max_av) = (min_ev.min(ev), max_ev.max(ev), max_av.max(av));
             exp += u64::from(holdout_cutoff_us.is_some_and(|c| av > c));
@@ -1420,16 +1439,12 @@ fn extract_attested_bars(
                 symbol: sym,
                 timestamp_us: ev,
                 trade_price: tp,
-                trade_high: col_f64(b, "trade_high", r)?
-                    .or(col_f64(b, "high", r)?)
-                    .unwrap_or(tp),
-                trade_low: col_f64(b, "trade_low", r)?
-                    .or(col_f64(b, "low", r)?)
-                    .unwrap_or(tp),
+                trade_high: f2("trade_high", "high")?.unwrap_or(tp),
+                trade_low: f2("trade_low", "low")?.unwrap_or(tp),
                 mark_price: mp,
                 mark_high: col_f64(b, "mark_high", r)?.unwrap_or(mp),
                 mark_low: col_f64(b, "mark_low", r)?.unwrap_or(mp),
-                funding_rate: col_f64(b, "funding_rate", r)?.unwrap_or(0.0),
+                funding_rate: fr.unwrap_or(0.0),
             });
         }
     }
@@ -1443,6 +1458,7 @@ fn extract_attested_bars(
         max_event_time_us: max_ev,
         max_available_at_us: max_av,
         delayed_availability_rows: delayed,
+        funding_attested: fund_ok,
         rows_scanned: bars.len() as u64,
         bars_sha256: attested_bars_sha256(&bars),
         timeline_sha256: Some(timeline_sha256(&ts_list)),

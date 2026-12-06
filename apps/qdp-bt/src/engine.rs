@@ -52,7 +52,7 @@ pub fn verify_receipt_guard(
     gate_vk: &VerifyingKey,
     ws: Uuid,
     fam: &str,
-    sym: &str,
+    (sym, mode): (&str, AssetMode),
     ticks: &[MarketTick],
     now: i64,
 ) -> Result<(String, String), BE> {
@@ -61,22 +61,25 @@ pub fn verify_receipt_guard(
     r.verify_offline(gate_vk).map_err(re)?;
     rej(r.seq >= 1 && r.ledger_entry_sha256.is_some(), "unmetered")?;
     rej(c.workspace_id == ws && c.family_id == fam, "scope mismatch")?;
-    let valid_t =
-        c.issued_at_us <= c.expires_at_us && (c.issued_at_us..=c.expires_at_us).contains(&now);
-    rej(valid_t, "expired")?;
     rej(
-        if env.allow_holdout_ceremony {
-            c.holdout_unlocked
-        } else {
-            c.holdout_rows_exposed == 0 && !c.holdout_unlocked
-        },
-        "holdout policy violation",
+        c.issued_at_us <= c.expires_at_us && (c.issued_at_us..=c.expires_at_us).contains(&now),
+        "expired",
     )?;
+    let ho_ok = if env.allow_holdout_ceremony {
+        c.holdout_unlocked
+    } else {
+        c.holdout_rows_exposed == 0 && !c.holdout_unlocked
+    };
+    rej(ho_ok, "holdout policy violation")?;
     let cov = c
         .coverage
         .as_ref()
         .ok_or_else(|| BE::ReceiptGuard("missing coverage".into()))?;
     rej(cov.symbols.iter().any(|s| s == sym), "symbol not covered")?;
+    rej(
+        mode != AssetMode::LinearPerp || cov.funding_attested,
+        "unattested perp funding",
+    )?;
     let (Some(first), Some(last)) = (ticks.first(), ticks.last()) else {
         return Err(BE::InvalidInput("empty ticks".into()));
     };
@@ -87,20 +90,11 @@ pub fn verify_receipt_guard(
         && c.effective_cutoff_us
             .is_none_or(|cut| last.timestamp_us <= cut && cov.max_available_at_us <= cut);
     rej(in_w, "tick window exceeds coverage/availability/cutoff")?;
-    let bars_sha = attested_bars_sha256(
-        &ticks
-            .iter()
-            .map(|t| t.to_attested_bar(sym))
-            .collect::<Vec<_>>(),
-    );
+    let bars: Vec<_> = ticks.iter().map(|t| t.to_attested_bar(sym)).collect();
+    let bars_sha = attested_bars_sha256(&bars);
     rej(bars_sha == cov.bars_sha256, "bars_sha256 mismatch")?;
-    Ok((
-        r.to_public_receipt()
-            .map_err(re)?
-            .canonical_sha256()
-            .map_err(re)?,
-        bars_sha,
-    ))
+    let pub_r = r.to_public_receipt().map_err(re)?;
+    Ok((pub_r.canonical_sha256().map_err(re)?, bars_sha))
 }
 /// Progressive tiered maintenance margin computation (Primitive 4).
 pub fn tiered_maintenance_margin(notional: f64, tiers: &[MarginTier]) -> Result<f64, BE> {
@@ -248,7 +242,7 @@ impl BacktestEngine {
             &self.gate_vk,
             c.workspace_id,
             &c.family_id,
-            &req.instrument.symbol,
+            (&req.instrument.symbol, req.instrument.mode),
             &req.ticks,
             self.clock.now_us(),
         )?;
