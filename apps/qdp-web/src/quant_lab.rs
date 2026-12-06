@@ -18,8 +18,9 @@ use axum::{
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use futures::TryStreamExt;
 use qdp_access::{
-    AccessError, AccessGateway, AccessRequestContext, AttestedBar, HoldoutUnlockToken, LedgerEntry,
-    ReadReceiptV2, canonical_json_string, is_sha256_hex, sha256_hex, timeline_sha256,
+    AccessError, AccessGateway, AccessRequestContext, AttestedBar, AttestedOhlcvBar,
+    HoldoutUnlockToken, LedgerEntry, ReadReceiptV2, canonical_json_string, is_sha256_hex,
+    sha256_hex, timeline_sha256,
 };
 use qdp_api::{
     ExtensionHealth, PreviewSqlError, RouteExtension, collect_preview_rows, merge_holdout_cutoff,
@@ -42,10 +43,10 @@ use qdp_indicators::{
     CtxProvider, FieldKind, FieldValue, Indicator, MIN_EQUIVALENCE_BARS, NoAsOf,
     check_checkpoint_equivalence, erase, random_split_pairs,
 };
-use qdp_query::SnapshotSelector;
 use qdp_trial_judge::{
-    CandidateEvaluationInput, JudgeConfig, JudgeError, LORD_CONTROLLER_FAMILY_ID, LordPlusPlus,
-    ProofBundle, ReceiptAttestation, TrialJudge, TrialVerdict, verify_proof_bundle,
+    CandidateEvaluationInput, DsrMetrics, JudgeConfig, JudgeError, JudgeOutcome,
+    LORD_CONTROLLER_FAMILY_ID, LordPlusPlus, LordSummary, ProofBundle, ReceiptAttestation,
+    TrialJudge, TrialVerdict, evaluate_orthogonal_gate, verify_proof_bundle,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -434,17 +435,6 @@ impl QuantLabState {
         m.get(&format!("{}.{ns}.{t}", self.config.catalog_name))
             .or_else(|| m.get(&format!("{ns}.{t}")))
     }
-    fn owner_fqn<'a>(
-        &self,
-        m: &'a BTreeMap<String, TableOwner>,
-        raw: &str,
-    ) -> Option<&'a TableOwner> {
-        m.get(raw).or_else(|| {
-            self.parse_fqn(raw)
-                .ok()
-                .and_then(|(n, t)| self.owner_of(m, &n, &t))
-        })
-    }
     fn visible(o: Option<&TableOwner>, auth: bool) -> bool {
         let cls = o.map(|x| x.access_class);
         matches!(cls, Some(AccessClass::Open | AccessClass::Metered))
@@ -651,9 +641,15 @@ async fn ide_catalog(State(st): St, h: HeaderMap) -> JRes {
         });
         tables.push(json!({ "table_fqn": format!("{}.{ns}.{name}", st.config.catalog_name), "namespace": ns, "table_name": name, "access_class": o.access_class.as_str(), "license_class": o.license_class.as_str(), "pit_time_col": o.pit_time_col, "current_snapshot_id": snap, "schema": schema }));
     }
-    let inds = query_indicator_rows(&st, st.config.workspace_id).await?;
+    let inds = if auth {
+        query_indicator_rows(&st, st.config.workspace_id).await?
+    } else {
+        return ok_json(
+            json!({ "catalog_name": st.config.catalog_name, "authenticated": false, "tables": tables }),
+        );
+    };
     ok_json(
-        json!({ "catalog_name": st.config.catalog_name, "workspace_id": st.config.workspace_id, "authenticated": auth, "holdout_cutoff_us": st.config.holdout_cutoff_us, "tables": tables, "indicators": inds }),
+        json!({ "catalog_name": st.config.catalog_name, "workspace_id": st.config.workspace_id, "authenticated": true, "holdout_cutoff_us": st.config.holdout_cutoff_us, "tables": tables, "indicators": inds }),
     )
 }
 
@@ -674,8 +670,8 @@ async fn sql_execute(State(st): St, h: HeaderMap, Json(b): Json<SqlExecReq>) -> 
     let sql = vcode("sql", &b.sql, MAX_SQL_BYTES)?;
     let lim = vlimit(b.limit, 100)?;
     let ws = parse_ws(b.workspace_id.as_deref(), st.config.workspace_id)?;
-    let owners = st.owners().await?;
-    validate_preview_sql(sql, |t| st.owner_fqn(&owners, t), true).map_err(|e| match e {
+    let vr = validate_preview_sql(&st.gateway, sql, true).await;
+    vr.map_err(|e| match e {
         PreviewSqlError::InvalidSql(m) => bad(m),
         PreviewSqlError::ForbiddenTable(m) | PreviewSqlError::AnalyticsNotAllowed(m) => fob(m),
     })?;
@@ -1309,7 +1305,7 @@ async fn query_indicator_rows(st: &QuantLabState, ws: Uuid) -> Res<Vec<Value>> {
 }
 
 async fn list_indicators(State(st): St, h: HeaderMap) -> JRes {
-    let _ = st.auth_opt(&h)?;
+    let _ = st.require_auth(&h)?;
     let inds = query_indicator_rows(&st, st.config.workspace_id).await?;
     ok_json(json!({ "workspace_id": st.config.workspace_id, "indicators": inds }))
 }
@@ -1336,62 +1332,61 @@ pub(crate) struct BacktestRunReq {
     pub ticks: Option<Vec<MarketTick>>,
 }
 
-fn projected_has(rcpt: &ReadReceiptV2, names: &[&str]) -> bool {
-    let has = |cols: &Vec<String>| {
-        cols.iter()
-            .any(|c| names.iter().any(|n| c.eq_ignore_ascii_case(n)))
-    };
-    rcpt.claim.projected_columns.values().any(has)
+async fn ledger_nn(st: &QuantLabState, r: &ReadReceiptV2) -> Res<BarFieldSet> {
+    let sha = r.ledger_entry_sha256.as_deref();
+    let sha = sha.ok_or_else(|| fob("missing sha"))?;
+    let psha = r.claim.public_claim_sha256().acc()?;
+    let ch = chain_of(st, r.claim.workspace_id, &r.claim.family_id).await?;
+    let e = ch.iter().find(|x| {
+        x.kind == "read_receipt"
+            && x.seq == r.seq
+            && x.entry_sha256 == sha
+            && x.receipt_digests.contains(&psha)
+    });
+    let p = &e.ok_or_else(|| fob("receipt missing"))?.payload;
+    let nn = jstr_vec(p, "non_null_bar_fields");
+    Ok(BarFieldSet(std::array::from_fn(|i| {
+        i == 3 || nn.iter().any(|x| x == FIELD_NAMES[i])
+    })))
 }
 
-async fn load_pinned_ohlcv(
+fn recover_verdict(
     st: &QuantLabState,
-    fqn: &str,
-    (ns, name, pit, sym): (&str, &str, &str, &str),
-    rcpt: &ReadReceiptV2,
-    bars: &[AttestedBar],
-) -> Res<Option<(Vec<RawBarRow>, BarFieldSet)>> {
-    let q = "SELECT metadata_location FROM iceberg_tables WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3";
-    let loc: Option<(Option<String>,)> = sql_opt!(&st.store, q, &st.config.catalog_name, ns, name);
-    let Some(loc) = loc.and_then(|(x,)| x).filter(|s| !s.trim().is_empty()) else {
-        return Ok(None);
-    };
-    let sel = rcpt
-        .claim
-        .snapshot_ids
-        .get(fqn)
-        .copied()
-        .flatten()
-        .map_or(SnapshotSelector::Main, SnapshotSelector::SnapshotId);
-    let eng = st.gateway.query_engine();
-    let Ok(tp) = eng.iceberg_table_provider(fqn, &loc, &sel).await else {
-        return Ok(None);
-    };
-    let ctx = eng.new_session();
-    if ctx.register_table("pinned_bars", tp).is_err() {
-        return Ok(None);
-    }
-    let sql = format!("SELECT * FROM pinned_bars WHERE symbol = '{sym}' ORDER BY {pit} ASC");
-    let mut stream = eng.execute_sql(&ctx, &sql, None).await.int()?;
-    let (eff, mut rows) = (
-        rcpt.claim.effective_cutoff_us,
-        Vec::with_capacity(bars.len()),
-    );
-    while let Some(res) = stream.try_next().await.transpose() {
-        let b = res.int()?;
-        for r in 0..b.num_rows() {
-            if let Some(row) = row_from_batch(&b, pit, r)
-                && eff.is_none_or(|c| row.av <= c)
-            {
-                rows.push(row);
-            }
-        }
-    }
-    if rows.len() != bars.len() || rows.iter().zip(bars).any(|(m, b)| m.ts != b.timestamp_us) {
-        return Ok(None);
-    }
-    let cov = BarFieldSet::from_rows(&rows);
-    Ok(Some((rows, cov)))
+    ch: &[LedgerEntry],
+    vi: usize,
+    (rcpt, rep, inc): (&ReadReceiptV2, &qdp_bt::BacktestReport, &[Vec<f64>]),
+) -> Res<JudgeOutcome> {
+    let (ve, p, cfg) = (&ch[vi], &ch[vi].payload, &st.config.judge_config.orthogonal);
+    let rlen = p["candidate_returns_len"].as_u64() == Some(rep.returns.len() as u64);
+    let rsha = jstr(p, "candidate_returns_sha256") == Some(&rep.returns_sha256);
+    chk_conf(rlen && rsha, "verdict mismatch")?;
+    let verdict: TrialVerdict = serde_json::from_value(p["verdict"].clone()).int()?;
+    let stats: DsrMetrics = serde_json::from_value(p["stats"].clone()).int()?;
+    let lord: LordSummary = serde_json::from_value(p["lord"].clone()).int()?;
+    let red = p["orthogonal_redundant"].as_bool().unwrap_or(false);
+    let cer = p["allow_holdout_ceremony"].as_bool().unwrap_or(false);
+    let ev_o = || evaluate_orthogonal_gate(&rep.returns, inc, None, cfg).int();
+    let ortho = (!inc.is_empty()).then(ev_o).transpose()?;
+    let ok_o = ortho.as_ref().is_some_and(|o| o.redundant) == red;
+    chk_conf(ok_o, "orthogonal diverged")?;
+    let it = ch[..=vi].iter().map(LedgerEntry::to_public_proof);
+    let pch: Vec<_> = it.collect::<Result<_, _>>().acc()?;
+    let (gvk, jvk) = (st.gate_verifying_key(), st.judge_verifying_key());
+    let mut bv = json!({ "schema": "qdp-proof-bundle-v1", "workspace_id": ve.workspace_id, "family_id": ve.family_id, "candidate_id": rep.candidate_id, "candidate_trial_id": rep.trial_id, "candidate_returns_len": rep.returns.len(), "candidate_returns_sha256": rep.returns_sha256, "allow_holdout_ceremony": cer, "ledger_head_sha256": pch[0].entry_sha256, "ledger_tail_sha256": ve.entry_sha256, "ledger_chain": pch, "receipts": [rcpt.to_public_receipt().acc()?], "gate_verifying_key_hex": hex::encode(gvk.to_bytes()), "judge_verifying_key_hex": hex::encode(jvk.to_bytes()), "stats_summary": stats, "lord_summary": lord, "orthogonal_summary": ortho, "verdict": verdict });
+    let c = canonical_json_string(&bv).int()?;
+    let sb = [b"qdp.proof_bundle.v1:".as_slice(), c.as_bytes()].concat();
+    let sig = st.config.judge_signing_key.sign(&sb);
+    bv["judge_signature_hex"] = json!(hex::encode(sig.to_bytes()));
+    let pb: ProofBundle = serde_json::from_value(bv).int()?;
+    verify_proof_bundle(&pb, &gvk, &jvk).map_err(|e| conf(e.to_string()))?;
+    Ok(JudgeOutcome {
+        verdict,
+        verdict_entry: ve.clone(),
+        stats,
+        lord,
+        orthogonal: ortho,
+        proof_bundle: pb,
+    })
 }
 
 /// Strictly causal 1-bar lagged target builder (`HIGH 5`): bar `t` signals apply at `t + 1` (`t = 0` -> `0.0`).
@@ -1652,7 +1647,6 @@ pub(crate) async fn evaluate_backtest_trial(
         resolve_session_family(b.nl_session_id.as_deref(), b.family_id.as_deref())?
     };
     let (req_fqn, pit) = st.resolve_table(&b.table_fqn, auth).await?;
-    let (ns, tname) = st.parse_fqn(&b.table_fqn)?;
     let (rcpt, bars, pinned) = match (b.receipt, b.ticks) {
         (Some(r), Some(ts)) => {
             validate_supplied_receipt(st, &r, &ts, (principal, ws, &fam, &req_fqn, auth)).await?;
@@ -1665,9 +1659,15 @@ pub(crate) async fn evaluate_backtest_trial(
             let mut ctx = AccessRequestContext::new(principal, ws, &fam);
             ctx.as_of_cutoff_us = st.cutoff(None);
             let q = format!("SELECT * FROM {req_fqn} WHERE symbol = '{sym}' ORDER BY {pit} ASC");
-            let (r, bs) = st.gateway.export_attested_bars(&ctx, &q).await.acc()?;
-            let ohlcv = load_pinned_ohlcv(st, &req_fqn, (&ns, &tname, &pit, sym), &r, &bs).await?;
-            (r, bs, ohlcv)
+            let (r, ohlcv) = st.gateway.export_market_ohlcv_bars(&ctx, &q).await.acc()?;
+            let bs: Vec<_> = ohlcv.iter().map(|x| x.0.clone()).collect();
+            let to_r = |AttestedOhlcvBar(b, av, open_ts, f)| RawBarRow {
+                ts: b.timestamp_us,
+                av,
+                open_ts,
+                f,
+            };
+            (r, bs, Some(ohlcv.into_iter().map(to_r).collect::<Vec<_>>()))
         }
     };
     chk_bad(bars.len() >= 4, "at least 4 attested bars required")?;
@@ -1676,22 +1676,15 @@ pub(crate) async fn evaluate_backtest_trial(
         .coverage
         .as_ref()
         .ok_or_else(|| fob("receipt missing coverage"))?;
-    let avail = BarFieldSet([
-        pinned.as_ref().is_some_and(|(_, c)| c.0[0]),
-        pinned.as_ref().map_or_else(
-            || projected_has(&rcpt, &["high", "trade_high"]),
-            |(_, c)| c.0[1],
-        ),
-        pinned.as_ref().map_or_else(
-            || projected_has(&rcpt, &["low", "trade_low"]),
-            |(_, c)| c.0[2],
-        ),
-        true,
-        pinned.as_ref().is_some_and(|(_, c)| c.0[4]),
-        cov.mark_attested,
-        cov.funding_attested,
-        pinned.as_ref().is_some_and(|(_, c)| c.0[7]),
-    ]);
+    let lnn = ledger_nn(st, &rcpt).await?;
+    let rc = pinned.as_deref().map(BarFieldSet::from_rows);
+    let avail = BarFieldSet(std::array::from_fn(|i| match i {
+        0 | 4 | 7 => rc.is_some_and(|c| lnn.0[i] && c.0[i]),
+        1 | 2 => lnn.0[i] && rc.is_none_or(|c| c.0[i]),
+        3 => true,
+        5 => lnn.0[5] && cov.mark_attested,
+        _ => lnn.0[6] && cov.funding_attested,
+    }));
     let missing = req_fields.missing_from(&avail);
     if !missing.is_empty() {
         return Err(cov_err(missing, "backtest trial"));
@@ -1702,7 +1695,7 @@ pub(crate) async fn evaluate_backtest_trial(
         None => cov.funding_attested && cov.mark_attested,
         Some(o) => return Err(bad(format!("invalid asset_mode: {o}"))),
     };
-    let pinned_sl = pinned.as_ref().map(|(r, _)| r.as_slice());
+    let pinned_sl = pinned.as_deref();
     let mf_ok = (cov.mark_attested, cov.funding_attested);
     let targets = build_targets(
         &bars,
@@ -1778,6 +1771,18 @@ pub(crate) async fn evaluate_backtest_trial(
         loop {
             attempt += 1;
             let ch = chain_of(st, ws, &fam).await?;
+            let is_v = |e: &LedgerEntry| {
+                e.kind == "verdict"
+                    && e.candidate_id.as_deref() == Some(cand)
+                    && jstr(&e.payload, "candidate_trial_id") == Some(&rep.trial_id)
+            };
+            if let Some(vi) = ch.iter().position(is_v) {
+                let pq = "SELECT 1 FROM lineage_edges WHERE workspace_id = $1 AND src_kind = 'trial' AND src_id = $2 AND dst_kind = 'trial' AND dst_id = $3 AND relation = 'trial_provenance'";
+                let has: Option<(i32,)> =
+                    ws_opt!(&st.store, pq, ws, &ch[vi].entry_sha256, &rep.trial_id);
+                chk_conf(has.is_none(), "candidate already adjudicated")?;
+                break recover_verdict(st, &ch, vi, (&rcpt, &rep, &inc_rets))?;
+            }
             let mut fam_rets: Vec<Vec<f64>> = ch.iter().filter_map(bt_returns).collect();
             if fam_rets.is_empty() {
                 fam_rets.push(rep.returns.clone());
@@ -1863,7 +1868,7 @@ async fn backtest_run(State(st): St, h: HeaderMap, Json(b): Json<BacktestRunReq>
 }
 
 async fn list_families(State(st): St, h: HeaderMap) -> JRes {
-    let _ = st.auth_opt(&h)?;
+    let _ = st.require_auth(&h)?;
     let ws = st.config.workspace_id;
     let q = "SELECT family_id, COUNT(*) FROM access_trial_ledger WHERE workspace_id = $1 AND family_id <> $2 GROUP BY family_id ORDER BY family_id ASC";
     let fams: Vec<(String, i64)> = ws_all!(&st.store, q, ws, LORD_CONTROLLER_FAMILY_ID);
@@ -1887,7 +1892,7 @@ async fn list_families(State(st): St, h: HeaderMap) -> JRes {
 }
 
 async fn get_family_ledger(State(st): St, h: HeaderMap, Path(fid): Path<String>) -> JRes {
-    let _ = st.auth_opt(&h)?;
+    let _ = st.require_auth(&h)?;
     let (fam, ws) = (vtext("family_id", &fid, 128)?, st.config.workspace_id);
     let ch = chain_of(&st, ws, fam).await?;
     let entries: Vec<Value> = ch.iter().map(|e| json!({ "seq": e.seq, "kind": e.kind, "phase": e.payload.get("phase"), "candidate_id": e.candidate_id, "verdict": e.verdict, "entry_sha256": e.entry_sha256, "prev_sha256": e.prev_sha256, "recorded_at": e.recorded_at, "stats": e.payload.get("stats"), "lord": e.payload.get("lord") })).collect();
@@ -2064,7 +2069,7 @@ async fn freeze_promotion(State(st): St, h: HeaderMap, Json(b): Json<FreezePromo
 }
 
 async fn list_promotions(State(st): St, h: HeaderMap) -> JRes {
-    let _ = st.auth_opt(&h)?;
+    let _ = st.require_auth(&h)?;
     let (ws, mut pkgs) = (st.config.workspace_id, Vec::new());
     let q = "SELECT package_sha256, package_id, strategy_id, strategy_code_sha256, config_sha256, indicator_hashes_json, trial_verdict_sha256, lifecycle_stage, offline_ed25519_sig, package_payload_json, created_at FROM promotion_packages WHERE workspace_id = $1 ORDER BY created_at DESC";
     with_backend!(&st.store, |p, c| {
@@ -2119,6 +2124,6 @@ pub(crate) fn verify_proof_payload(st: &QuantLabState, body: VerifyProofReq) -> 
 }
 
 async fn verify_proof_http(State(st): St, h: HeaderMap, Json(b): Json<VerifyProofReq>) -> JRes {
-    let _ = st.auth_opt(&h)?;
+    let _ = st.require_auth(&h)?;
     ok_json(verify_proof_payload(&st, b)?)
 }

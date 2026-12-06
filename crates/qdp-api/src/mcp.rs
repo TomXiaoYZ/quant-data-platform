@@ -8,12 +8,10 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::TryStreamExt;
-use qdp_access::{AccessError, AccessRequestContext, HoldoutUnlockToken};
-use qdp_catalog::{AccessClass, TableOwner};
+use qdp_access::{AccessError, AccessGateway, AccessRequestContext, HoldoutUnlockToken};
 use qdp_core::LicenseClass;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
@@ -243,8 +241,7 @@ async fn run_preview(
         return Ok(tool_err("Authentication required"));
     };
     let sql = ot("sql", &a.sql)?.ok_or_else(|| McpErr::Params("missing `sql`".into()))?;
-    let owners = st.owner_map().await?;
-    if let Err(e) = validate_preview_sql(sql, |t| st.owner_fqn(&owners, t), true) {
+    if let Err(e) = validate_preview_sql(&st.gateway, sql, true).await {
         return Ok(tool_err(e.to_string()));
     }
     let ws = match ot("workspace_id", &a.workspace_id)? {
@@ -344,253 +341,20 @@ pub enum PreviewSqlError {
     AnalyticsNotAllowed(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum SqlTok {
-    Ident(String, bool),
-    P(u8),
-}
-
-const CLAUSE_END: &str = "WHERE GROUP HAVING ORDER LIMIT OFFSET FETCH UNION INTERSECT EXCEPT \
-    WINDOW QUALIFY JOIN INNER LEFT RIGHT FULL CROSS NATURAL SEMI ANTI ON USING FOR INTO SET VALUES";
-const BANNED_KWS: &str = "WITH GROUP HAVING QUALIFY WINDOW OVER DISTINCT UNION INTERSECT EXCEPT \
-    ROLLUP CUBE GROUPING PIVOT UNPIVOT LATERAL WITHIN FILTER";
-const ALLOWED_CALLS: &str = "SELECT FROM WHERE AND OR NOT IN BY BETWEEN LIKE ILIKE CASE WHEN THEN \
-    ELSE ABS ROUND FLOOR CEIL CEILING COALESCE NULLIF CAST TRY_CAST LOWER UPPER TRIM LTRIM RTRIM \
-    LENGTH CHAR_LENGTH SUBSTRING SUBSTR EXTRACT DATE_TRUNC TO_TIMESTAMP TO_TIMESTAMP_MICROS \
-    TO_TIMESTAMP_MILLIS TO_TIMESTAMP_SECONDS DECIMAL NUMERIC VARCHAR CHAR TIMESTAMP";
-
-fn has_word(list: &str, w: &str) -> bool {
-    list.split_whitespace().any(|k| k.eq_ignore_ascii_case(w))
-}
-fn is_kw(t: Option<&SqlTok>, kw: &str) -> bool {
-    matches!(t, Some(SqlTok::Ident(s, false)) if s.eq_ignore_ascii_case(kw))
-}
-fn is_clause_end(t: &SqlTok) -> bool {
-    matches!(t, SqlTok::P(b')' | b';'))
-        || matches!(t, SqlTok::Ident(s, false) if has_word(CLAUSE_END, s))
-}
-fn skip_parens(toks: &[SqlTok], mut i: usize) -> usize {
-    if toks.get(i) != Some(&SqlTok::P(b'(')) {
-        return i;
-    }
-    let mut d = 0usize;
-    while i < toks.len() {
-        d = match toks[i] {
-            SqlTok::P(b'(') => d + 1,
-            SqlTok::P(b')') if d <= 1 => return i + 1,
-            SqlTok::P(b')') => d - 1,
-            _ => d,
-        };
-        i += 1;
-    }
-    i
-}
-fn scan_quoted(b: &[u8], mut i: usize, q: u8, esc: bool) -> Option<usize> {
-    while i < b.len() {
-        if esc && b[i] == b'\\' && i + 1 < b.len() {
-            i += 2;
-        } else if b[i] == q {
-            i += 1;
-            if b.get(i) != Some(&q) {
-                return Some(i);
-            }
-            i += 1;
-        } else {
-            i += 1;
-        }
-    }
-    None
-}
-fn tokenize_sql(sql: &str) -> Result<Vec<SqlTok>, PreviewSqlError> {
-    let (b, mut i, mut out) = (sql.as_bytes(), 0, Vec::new());
-    let err = |m: &str| PreviewSqlError::InvalidSql(m.into());
-    while i < b.len() {
-        match b[i] {
-            c if c.is_ascii_whitespace() => i += 1,
-            b'-' if b.get(i + 1) == Some(&b'-') => {
-                i = b[i..]
-                    .iter()
-                    .position(|&c| c == b'\n')
-                    .map_or(b.len(), |o| i + o);
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                (i, _) = (i + 2, 0);
-                let mut d = 1usize;
-                while i < b.len() && d > 0 {
-                    match (b[i], b.get(i + 1).copied()) {
-                        (b'/', Some(b'*')) => (d, i) = (d + 1, i + 2),
-                        (b'*', Some(b'/')) => (d, i) = (d - 1, i + 2),
-                        _ => i += 1,
-                    }
-                }
-                if d > 0 {
-                    return Err(err("unterminated block comment"));
-                }
-            }
-            b'\'' => {
-                i = scan_quoted(b, i + 1, b'\'', false)
-                    .ok_or_else(|| err("unterminated string"))?;
-                out.push(SqlTok::P(0));
-            }
-            b'$' => {
-                let s0 = i;
-                i += 1;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                    i += 1;
-                }
-                if b.get(i) == Some(&b'$') {
-                    let tag = &sql[s0..=i];
-                    i += 1
-                        + sql[i + 1..]
-                            .find(tag)
-                            .ok_or_else(|| err("unterminated $ string"))?
-                        + tag.len();
-                }
-                out.push(SqlTok::P(0));
-            }
-            q @ (b'"' | b'`') => {
-                let end =
-                    scan_quoted(b, i + 1, q, false).ok_or_else(|| err("unterminated ident"))?;
-                let raw = &sql[i + 1..end - 1];
-                let unq = if q == b'"' {
-                    raw.replace("\"\"", "\"")
-                } else {
-                    raw.replace("``", "`")
-                };
-                out.push(SqlTok::Ident(unq, true));
-                i = end;
-            }
-            c @ (b'(' | b')' | b',' | b'.' | b';') => {
-                out.push(SqlTok::P(c));
-                i += 1;
-            }
-            c if c.is_ascii_alphabetic() || c == b'_' => {
-                let s0 = i;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'$')) {
-                    i += 1;
-                }
-                if sql[s0..i].eq_ignore_ascii_case("E") && b.get(i) == Some(&b'\'') {
-                    i = scan_quoted(b, i + 1, b'\'', true)
-                        .ok_or_else(|| err("unterminated E string"))?;
-                    out.push(SqlTok::P(0));
-                } else {
-                    out.push(SqlTok::Ident(sql[s0..i].to_owned(), false));
-                }
-            }
-            _ => {
-                out.push(SqlTok::P(0));
-                i += 1;
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Shared research preview SQL guard (`HIGH 3` + `HIGH 8`): validates read-only SQL, checks table
-/// visibility for every referenced table, and restricts `metered`/`protected` tables to raw row sampling.
-pub fn validate_preview_sql<'a>(
+/// Shared research preview SQL guard: delegates to DataFusion `LogicalPlan` auditing in [`AccessGateway`].
+pub async fn validate_preview_sql(
+    gw: &AccessGateway,
     sql: &str,
-    lookup_owner: impl Fn(&str) -> Option<&'a TableOwner>,
     auth: bool,
 ) -> Result<Vec<String>, PreviewSqlError> {
-    qdp_query::validate_read_only_sql(sql)
-        .map_err(|e| PreviewSqlError::InvalidSql(e.to_string()))?;
-    let toks = tokenize_sql(sql)?;
-    let (mut ctes, mut tables, mut fn_from) = (BTreeSet::new(), Vec::new(), Vec::<bool>::new());
-    let (mut has_join, mut has_multi, mut sel_cnt, mut k) = (false, false, 0usize, 0usize);
-    while k < toks.len() {
-        if !is_kw(toks.get(k), "WITH") {
-            k += 1;
-            continue;
-        }
-        k += 1 + usize::from(is_kw(toks.get(k + 1), "RECURSIVE"));
-        while let Some(SqlTok::Ident(n, _)) = toks.get(k) {
-            ctes.insert(n.to_ascii_lowercase());
-            k = skip_parens(&toks, k + 1);
-            if !is_kw(toks.get(k), "AS") {
-                break;
+    use PreviewSqlError as P;
+    gw.validate_preview_sql(sql, auth)
+        .await
+        .map_err(|e| match e {
+            AccessError::PermissionDenied(m) if m.contains("Preview SQL") => {
+                P::AnalyticsNotAllowed(m)
             }
-            k += 1;
-            k += usize::from(is_kw(toks.get(k), "NOT"));
-            k += usize::from(is_kw(toks.get(k), "MATERIALIZED"));
-            k = skip_parens(&toks, k);
-            if toks.get(k) == Some(&SqlTok::P(b',')) {
-                k += 1;
-            } else {
-                break;
-            }
-        }
-    }
-    for (i, tok) in toks.iter().enumerate() {
-        match tok {
-            SqlTok::P(b'(') => fn_from.push(i > 0 && matches!(toks.get(i - 1), Some(SqlTok::Ident(w, false)) if has_word("EXTRACT TRIM SUBSTRING OVERLAY POSITION", w))),
-            SqlTok::P(b')') => { fn_from.pop(); }
-            SqlTok::Ident(w, false) if w.eq_ignore_ascii_case("SELECT") => sel_cnt += 1,
-            SqlTok::Ident(w, false) if (w.eq_ignore_ascii_case("FROM") && !fn_from.last().copied().unwrap_or(false)) || w.eq_ignore_ascii_case("JOIN") => {
-                let is_join = w.eq_ignore_ascii_case("JOIN");
-                has_join |= is_join;
-                let (mut j, mut nfac) = (i + 1, 0usize);
-                while j < toks.len() && !is_clause_end(&toks[j]) {
-                    if is_kw(toks.get(j), "LATERAL") || is_kw(toks.get(j), "ONLY") { j += 1; continue; }
-                    nfac += 1;
-                    if toks.get(j) == Some(&SqlTok::P(b'(')) {
-                        if is_kw(toks.get(j + 1), "SELECT") || is_kw(toks.get(j + 1), "WITH") { j = skip_parens(&toks, j); } else { j += 1; continue; }
-                    } else if let Some(SqlTok::Ident(first, _)) = toks.get(j) {
-                        let mut parts = vec![first.as_str()];
-                        j += 1;
-                        while toks.get(j) == Some(&SqlTok::P(b'.')) && let Some(SqlTok::Ident(p, _)) = toks.get(j + 1) { parts.push(p.as_str()); j += 2; }
-                        if toks.get(j) == Some(&SqlTok::P(b'(')) { return Err(PreviewSqlError::InvalidSql("table functions not permitted".into())); }
-                        if !(parts.len() == 1 && ctes.contains(&parts[0].to_ascii_lowercase())) { tables.push(parts.join(".")); }
-                    } else { return Err(PreviewSqlError::InvalidSql("unsupported table reference".into())); }
-                    if is_kw(toks.get(j), "AS") { j += 1 + usize::from(matches!(toks.get(j + 1), Some(SqlTok::Ident(..)))); }
-                    else if matches!(toks.get(j), Some(SqlTok::Ident(..))) && !is_clause_end(&toks[j]) { j += 1; }
-                    j = skip_parens(&toks, j);
-                    if !is_join && toks.get(j) == Some(&SqlTok::P(b',')) { j += 1; } else { break; }
-                }
-                if nfac == 0 { return Err(PreviewSqlError::InvalidSql("empty FROM/JOIN clause".into())); }
-                has_multi |= !is_join && nfac > 1;
-            }
-            _ => {}
-        }
-    }
-    let mut guarded = false;
-    for tbl in &tables {
-        let own = lookup_owner(tbl);
-        if !PlatformState::is_visible(own, auth) {
-            return Err(PreviewSqlError::ForbiddenTable(format!(
-                "Table `{tbl}` denied"
-            )));
-        }
-        let ac = own.map(|o| o.access_class);
-        guarded |= matches!(ac, Some(AccessClass::Metered | AccessClass::Protected));
-    }
-    if !guarded {
-        return Ok(tables);
-    }
-    let rej = |why: &str| {
-        Err(PreviewSqlError::AnalyticsNotAllowed(format!(
-            "Preview SQL on metered/protected tables only permits raw row sampling; {why} is blocked. Use /ext/quant-lab/backtests/run or MCP backtest.evaluate_trial."
-        )))
-    };
-    if has_join || has_multi {
-        return rej("JOIN / multi-table");
-    }
-    if sel_cnt > 1 {
-        return rej("subquery / CTE");
-    }
-    for (idx, t) in toks.iter().enumerate() {
-        let SqlTok::Ident(w, quoted) = t else {
-            continue;
-        };
-        if !quoted && has_word(BANNED_KWS, w) {
-            return rej(&format!("clause `{}`", w.to_ascii_uppercase()));
-        }
-        if toks.get(idx + 1) == Some(&SqlTok::P(b'(')) {
-            let qualified = idx > 0 && toks.get(idx - 1) == Some(&SqlTok::P(b'.'));
-            if *quoted || qualified || !has_word(ALLOWED_CALLS, w) {
-                return rej(&format!("function `{}(...)`", w.to_ascii_uppercase()));
-            }
-        }
-    }
-    Ok(tables)
+            AccessError::PermissionDenied(m) | AccessError::UnownedTable(m) => P::ForbiddenTable(m),
+            o => P::InvalidSql(o.to_string()),
+        })
 }

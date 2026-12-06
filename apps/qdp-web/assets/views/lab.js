@@ -7,7 +7,7 @@ import {
 const SVG_NS = "http://www.w3.org/2000/svg";
 const num4 = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 4, maximumFractionDigits: 4 });
 const num2 = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-let lastCompletedRun = null;
+const completedRunsBySession = new Map();
 const verdictBadge = (v) => v === "SURVIVOR" ? badge("ok", "SURVIVOR 放行", "shield") : v === "REDUNDANT_WITH_INCUMBENT" ? badge("warn", "REDUNDANT 冗余拦截", "warn") : badge("danger", v || "REJECTED 驳回", "danger");
 
 function renderNavSpark(navs) {
@@ -122,7 +122,7 @@ export async function renderLabView(root, isCurrent = () => true, signal) {
         try {
           const indHashes = Array.isArray(run.indicator_hashes) ? run.indicator_hashes : (run.indicator_spec_hash ? [run.indicator_spec_hash] : []);
           const pkg = await apiPost("/ext/quant-lab/promotions/freeze", { strategy_id: run.strategy_id || run.backtest.candidate_id, indicator_spec_hashes: indHashes, strategy_code_sha256: run.strategy_code_sha256, config_sha256: run.config_sha256, proof_bundle: run.proof_bundle });
-          lastCompletedRun = null; openPromotionModal(pkg, run.trust_anchors, ev.currentTarget); await refreshCurrentView();
+          completedRunsBySession.delete(sessionId); openPromotionModal(pkg, run.trust_anchors, ev.currentTarget); await refreshCurrentView();
         } catch (err) { btFeedback.replaceChildren(errorBanner("冻结晋级包失败", err.message)); freezeBtn.disabled = false; freezeBtn.textContent = "组装并冻结 PromotionPackage"; }
       },
     });
@@ -143,8 +143,9 @@ export async function renderLabView(root, isCurrent = () => true, signal) {
       const indObj = usedIndHash ? indicators.find((x) => x.spec_hash === usedIndHash) : null;
       const reqSessionId = usedIndHash ? (indObj?.nl_session_id || undefined) : sessionId;
       const res = await apiPost("/ext/quant-lab/backtests/run", { nl_session_id: reqSessionId, candidate_id: candInput.value.trim() || "cand-web", table_fqn: tblSel.value, symbol: symInput.value.trim() || "BTC-PERP", strategy_preset: isInd ? "indicator_signal" : sv, indicator_spec_hash: usedIndHash || undefined });
-      lastCompletedRun = { ...res, indicator_spec_hash: res.indicator_spec_hash || usedIndHash };
-      renderVerdictCard(lastCompletedRun); announce(`受控回测完成，裁决：${res.verdict}`); await refreshCurrentView();
+      const completed = { ...res, indicator_spec_hash: res.indicator_spec_hash || usedIndHash };
+      completedRunsBySession.set(sessionId, completed);
+      renderVerdictCard(completed); announce(`受控回测完成，裁决：${res.verdict}`); await refreshCurrentView();
     } catch (err) { btFeedback.replaceChildren(errorBanner("受控回测或洁净室审判失败", err.message)); }
     finally { runBtBtn.disabled = false; runBtBtn.lastChild.textContent = "执行受控回测与审判"; }
   });
@@ -175,7 +176,7 @@ export async function renderLabView(root, isCurrent = () => true, signal) {
       ))),
     )) : stateBox("尚无冻结晋级包", "通过 SURVIVOR 裁决的候选策略可在此组装冻结为 PromotionPackage 并导出离线 Ed25519 待签名载荷。"),
   );
-  renderVerdictCard(lastCompletedRun);
+  renderVerdictCard(completedRunsBySession.get(sessionId));
   root.replaceChildren(head, summaryBand, el("div", { class: "lab-grid" }, el("div", { class: "ide-col" }, launcherPanel, verdictPanel), el("div", { class: "ide-col" }, ledgerPanel, promoPanel)));
   if (!families.length) { ledgerBody.replaceChildren(stateBox("尚无试验族账本记录", "运行受控回测后，MeteredTrialLedger 哈希链条目将实时呈现于此。")); return; }
   try {

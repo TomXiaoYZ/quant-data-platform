@@ -886,6 +886,244 @@ async fn concurrent_register_freeze_and_family_adjudication_dual_backend() {
     .await;
 }
 
+async fn seed_nullable_hl_table(store: &CatalogStore, dir: &Path, fqn: &str) {
+    let wh = format!("file://{}/wh", dir.canonicalize().expect("canon").display());
+    let comm = SqlLakeCommitter::from_pool(store.pool().clone(), "qdp", &wh);
+    let f = |id, n, t| Arc::new(NestedField::optional(id, n, Type::Primitive(t)));
+    let schema = IceSchema::builder()
+        .with_fields([
+            f(1, "id", PrimitiveType::Long),
+            f(2, "symbol", PrimitiveType::String),
+            f(3, "available_at", PrimitiveType::Timestamptz),
+            f(4, "timestamp_us", PrimitiveType::Timestamptz),
+            f(5, "open", PrimitiveType::Double),
+            f(6, "high", PrimitiveType::Double),
+            f(7, "low", PrimitiveType::Double),
+            f(8, "close", PrimitiveType::Double),
+            f(9, "volume", PrimitiveType::Double),
+            f(10, "mark_close", PrimitiveType::Double),
+            f(11, "mark_high", PrimitiveType::Double),
+            f(12, "mark_low", PrimitiveType::Double),
+            f(13, "funding_rate", PrimitiveType::Double),
+        ])
+        .build()
+        .expect("schema");
+    store
+        .register_table_owner(&TableOwner {
+            table_fqn: fqn.into(),
+            table_owner: "qdp-worker".into(),
+            access_class: AccessClass::Metered,
+            pit_time_col: "available_at".into(),
+            license_class: LicenseClass::SyntheticPublic,
+        })
+        .await
+        .expect("owner");
+    comm.create_table_with_sort_order(
+        WriterRole::Worker,
+        fqn,
+        schema.clone(),
+        &[],
+        SortOrder::unsorted_order(),
+        BTreeMap::new(),
+    )
+    .await
+    .expect("create");
+    let (_, meta) = comm.load_table(fqn).await.expect("load");
+    let (mut ids, mut syms, mut avs, mut tss) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut opens, mut highs, mut lows, mut closes, mut vols) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut mc, mut mh, mut ml, mut fr) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut px = 50_000.0_f64;
+    for i in 0..PRE_BARS {
+        let open = px;
+        px = (px * (1.003 + 0.004 * ((i as f64) / 7.0).sin())).max(1.0);
+        let ts = BASE_US + ((i + 1) as i64) * BAR_US;
+        let (hi, lo) = (open.max(px) * 1.005, open.min(px) * 0.995);
+        ids.push((i + 1) as i64);
+        syms.push("BTC-PERP");
+        avs.push(Some(ts));
+        tss.push(Some(ts));
+        opens.push(Some(open));
+        highs.push((i != 10).then_some(hi));
+        lows.push((i != 10).then_some(lo));
+        closes.push(Some(px));
+        vols.push(Some(1_000.0));
+        mc.push(Some(px));
+        mh.push(Some(hi));
+        ml.push(Some(lo));
+        fr.push(Some(0.0001));
+    }
+    let batch = RecordBatch::try_new(
+        arrow_schema(&schema).expect("arrow"),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(syms)),
+            Arc::new(TimestampMicrosecondArray::from(avs).with_timezone("+00:00")),
+            Arc::new(TimestampMicrosecondArray::from(tss).with_timezone("+00:00")),
+            Arc::new(Float64Array::from(opens)),
+            Arc::new(Float64Array::from(highs)),
+            Arc::new(Float64Array::from(lows)),
+            Arc::new(Float64Array::from(closes)),
+            Arc::new(Float64Array::from(vols)),
+            Arc::new(Float64Array::from(mc)),
+            Arc::new(Float64Array::from(mh)),
+            Arc::new(Float64Array::from(ml)),
+            Arc::new(Float64Array::from(fr)),
+        ],
+    )
+    .expect("batch");
+    let df = write_data_file(&meta, &batch, &ParquetWriteOptions::default())
+        .await
+        .expect("df");
+    comm.commit(
+        WriterRole::Worker,
+        fqn,
+        CommitOp::FastAppend {
+            branch: "main".into(),
+            added_files: vec![df],
+            properties_patch: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("commit");
+}
+
+#[tokio::test]
+async fn single_gateway_scan_blocks_nullable_high_low_and_cte_shadow_preview_and_anonymous_leaks() {
+    on_every_backend("m34b_single_scan_plan_auth", async |store| {
+        let tmp = TempDir::new().expect("tmp");
+        seed_table_with_opts(store, tmp.path(), "market.bars_m3", AccessClass::Metered, None, 999_999.0).await;
+        seed_table_with_opts(store, tmp.path(), "public.shadow_bars", AccessClass::Metered, None, 888_888.0).await;
+        seed_table_with_opts(store, tmp.path(), "public.open_bars", AccessClass::Open, None, 777_777.0).await;
+        seed_table_with_opts(store, tmp.path(), "secret.alpha_bars", AccessClass::Protected, None, 666_666.0).await;
+        seed_nullable_hl_table(store, tmp.path(), "market.nullable_hl_bars").await;
+        let (res, gw) = make_gw(store, tmp.path(), Some(HOLDOUT_US));
+        let srv = spawn_quant_server(store, tmp.path(), res, gw.clone(), 0, HOLDOUT_US).await;
+        let (base, cli) = (srv.base_url(), Client::new());
+
+        // 1. HIGH 1 & HIGH 2: Nullable high/low rejected with 422 on BOTH server-fetch and supplied receipt+ticks;
+        //    close-only succeeds with a single guarded gateway scan and ledger non_null_bar_fields proof.
+        let fam_null = format!("fam-null-{}", Uuid::new_v4());
+        let r_hl = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&json!({"family_id":&fam_null,"candidate_id":"hl-bad","table_fqn":"qdp.market.nullable_hl_bars","symbol":"BTC-PERP","dsl_source":"emit { r: high - low };"})).send().await.expect("hl");
+        assert_eq!(r_hl.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let j_hl: Value = r_hl.json().await.expect("j");
+        assert_eq!(j_hl["error"]["type"], "InsufficientCoverage");
+        let mf = j_hl["error"]["missing_fields"].to_string();
+        assert!(mf.contains("high") && mf.contains("low"), "{j_hl}");
+
+        let fam_ok = format!("fam-single-{}", Uuid::new_v4());
+        let b0 = gw.query_engine().metrics_snapshot();
+        let mut bctx = AccessRequestContext::new("researcher", WS, format!("base-{}", Uuid::new_v4()));
+        bctx.as_of_cutoff_us = Some(HOLDOUT_US);
+        let _ = gw.export_market_ohlcv_bars(&bctx, "SELECT * FROM qdp.market.nullable_hl_bars WHERE symbol = 'BTC-PERP' ORDER BY available_at ASC").await.expect("base");
+        let single_kept = gw.query_engine().metrics_snapshot().delta_since(&b0).data_files_kept;
+        let m0 = gw.query_engine().metrics_snapshot();
+        let r_cl = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&json!({"family_id":&fam_ok,"candidate_id":"cl-ok","table_fqn":"qdp.market.nullable_hl_bars","symbol":"BTC-PERP","dsl_source":"emit { m: ema(close, 5) };"})).send().await.expect("cl");
+        assert_eq!(r_cl.status(), StatusCode::OK);
+        let dm = gw.query_engine().metrics_snapshot().delta_since(&m0);
+        assert_eq!(dm.data_files_kept, single_kept, "must match single gateway scan (zero secondary scan): {dm:?}");
+        let ch_ok = gw.ledger().verify_ledger_chain(WS, &fam_ok).await.expect("ch");
+        let reads: Vec<_> = ch_ok.iter().filter(|e| e.kind == "read_receipt").collect();
+        assert_eq!(reads.len(), 1);
+        let nn_s = reads[0].payload["non_null_bar_fields"].to_string();
+        assert!(nn_s.contains("close") && !nn_s.contains("high") && !nn_s.contains("low"), "{nn_s}");
+
+        // Supplied (receipt, ticks) from nullable table MUST also reject high - low with 422, while allowing close
+        let fam_sup = format!("fam-sup-{}", Uuid::new_v4());
+        let mut ctx = AccessRequestContext::new("researcher", WS, &fam_sup);
+        ctx.as_of_cutoff_us = Some(HOLDOUT_US);
+        let (rcpt_n, bars_n) = gw.export_attested_bars(&ctx, "SELECT * FROM qdp.market.nullable_hl_bars WHERE symbol = 'BTC-PERP' ORDER BY available_at ASC").await.expect("exp");
+        let ticks_n: Vec<MarketTick> = bars_n.iter().map(MarketTick::from_attested_bar).collect();
+        let sup_hl = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&json!({"family_id":&fam_sup,"candidate_id":"sup-hl","table_fqn":"qdp.market.nullable_hl_bars","symbol":"BTC-PERP","dsl_source":"emit { r: high - low };","receipt":&rcpt_n,"ticks":&ticks_n})).send().await.expect("shl");
+        assert_eq!(sup_hl.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let sup_cl = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&json!({"family_id":&fam_sup,"candidate_id":"sup-cl","table_fqn":"qdp.market.nullable_hl_bars","symbol":"BTC-PERP","dsl_source":"emit { m: ema(close, 5) };","receipt":&rcpt_n,"ticks":&ticks_n})).send().await.expect("scl");
+        assert_eq!(sup_cl.status(), StatusCode::OK);
+
+        // Full non-null table passes high - low with exactly 1 gateway scan
+        let fam_full = format!("fam-full-{}", Uuid::new_v4());
+        let m1 = gw.query_engine().metrics_snapshot();
+        let r_full = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&json!({"family_id":&fam_full,"candidate_id":"full-hl","table_fqn":"qdp.market.bars_m3","symbol":"BTC-PERP","dsl_source":"emit { r: high - low };"})).send().await.expect("rf");
+        assert_eq!(r_full.status(), StatusCode::OK);
+        assert_eq!(gw.query_engine().metrics_snapshot().delta_since(&m1).data_files_kept, single_kept);
+
+        // 2. HIGH 3: Non-recursive CTE shadowing a physical metered table MUST be blocked (403 REST + isError MCP)
+        for bad_sql in [
+            "WITH shadow_bars AS (SELECT AVG(close) AS a FROM shadow_bars) SELECT * FROM shadow_bars",
+            "WITH bars_m3 AS (SELECT AVG(close) AS a FROM qdp.market.bars_m3) SELECT * FROM bars_m3",
+            "WITH c AS (SELECT close FROM shadow_bars) SELECT AVG(close) FROM c",
+            "SELECT close FROM qdp.public.open_bars WHERE close > (SELECT AVG(close) FROM shadow_bars)",
+        ] {
+            let r1 = cli.post(format!("{base}/ext/quant-lab/sql/execute")).bearer_auth(TOKEN).json(&json!({"sql": bad_sql})).send().await.expect("r1");
+            assert_eq!(r1.status(), StatusCode::FORBIDDEN, "REST must block CTE shadow `{bad_sql}`");
+            let r2: Value = cli.post(format!("{base}/mcp")).bearer_auth(TOKEN).json(&json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"preview_query","arguments":{"sql":bad_sql}}})).send().await.expect("r2").json().await.expect("j");
+            assert_eq!(r2["result"]["isError"], true, "MCP must block CTE shadow `{bad_sql}`");
+        }
+        // Positive controls: raw sampling on shadow_bars & CTE agg on open_bars still succeed
+        let ok_raw = cli.post(format!("{base}/ext/quant-lab/sql/execute")).bearer_auth(TOKEN).json(&json!({"sql":"SELECT symbol, available_at, close FROM shadow_bars ORDER BY available_at DESC LIMIT 5"})).send().await.expect("ok");
+        assert_eq!(ok_raw.status(), StatusCode::OK);
+        let ok_open_cte = cli.post(format!("{base}/ext/quant-lab/sql/execute")).bearer_auth(TOKEN).json(&json!({"sql":"WITH open_bars AS (SELECT AVG(close) AS a FROM open_bars) SELECT * FROM open_bars"})).send().await.expect("oc");
+        assert_eq!(ok_open_cte.status(), StatusCode::OK);
+
+        // 3. HIGH 4: Anonymous access to research artifacts returns 401 and /catalog strips all research fields
+        let sid = Uuid::new_v4().to_string();
+        let canary_prompt = "SECRET_ALPHA_HYPOTHESIS_CANARY_M34B";
+        let reg: Value = cli.post(format!("{base}/ext/quant-lab/indicators/register")).bearer_auth(TOKEN).json(&json!({"indicator_id":"secret_ind","dsl_source":VALID_DSL,"nl_session_id":&sid,"nl_prompt_raw":canary_prompt})).send().await.expect("reg").json().await.expect("j");
+        let sh = reg["spec_hash"].as_str().expect("sh").to_owned();
+        let bt_s: Value = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&json!({"nl_session_id":&sid,"candidate_id":"cand-sec","strategy_id":"strat-sec","table_fqn":"qdp.market.bars_m3","symbol":"BTC-PERP","indicator_spec_hash":&sh})).send().await.expect("bs").json().await.expect("j");
+        assert_eq!(bt_s["verdict"], "SURVIVOR");
+        let fam_s = format!("nl-session-{sid}");
+        for url in [
+            format!("{base}/ext/quant-lab/indicators"),
+            format!("{base}/ext/quant-lab/ledger/families"),
+            format!("{base}/ext/quant-lab/ledger/families/{fam_s}"),
+            format!("{base}/ext/quant-lab/promotions"),
+        ] {
+            assert_eq!(cli.get(&url).send().await.expect("u").status(), StatusCode::UNAUTHORIZED, "anon GET {url}");
+            assert_eq!(cli.get(&url).bearer_auth("bad-token").send().await.expect("u2").status(), StatusCode::UNAUTHORIZED, "bad token GET {url}");
+            assert_eq!(cli.get(&url).bearer_auth(TOKEN).send().await.expect("u3").status(), StatusCode::OK, "auth GET {url}");
+        }
+        assert_eq!(cli.post(format!("{base}/ext/quant-lab/cleanroom/verify-proof")).json(&json!({"proof_bundle":bt_s["proof_bundle"]})).send().await.expect("vp").status(), StatusCode::UNAUTHORIZED);
+        let vp_ok: Value = cli.post(format!("{base}/ext/quant-lab/cleanroom/verify-proof")).bearer_auth(TOKEN).json(&json!({"proof_bundle":bt_s["proof_bundle"]})).send().await.expect("vp2").json().await.expect("j");
+        assert_eq!(vp_ok["valid"], true);
+        let anon_cat: Value = cli.get(format!("{base}/ext/quant-lab/catalog")).send().await.expect("ac").json().await.expect("j");
+        assert_eq!(anon_cat["authenticated"], false);
+        assert!(anon_cat.get("indicators").is_none(), "anon catalog must strip indicators: {anon_cat}");
+        let anon_s = anon_cat.to_string();
+        for leak in [canary_prompt, "rolling_zscore", &sh, &sid, "alpha_bars"] {
+            assert!(!anon_s.contains(leak), "anon catalog leaked `{leak}`: {anon_s}");
+        }
+
+        // 4. MEDIUM 1: Committed verdict missing trial_provenance recovers idempotently (200, 0 LORD++ double-spend) and freezes cleanly
+        let fam_rec = format!("fam-rec-{}", Uuid::new_v4());
+        let mut rctx = AccessRequestContext::new("researcher", WS, &fam_rec);
+        rctx.as_of_cutoff_us = Some(HOLDOUT_US);
+        let (rcpt_r, bars_r) = gw.export_attested_bars(&rctx, "SELECT * FROM qdp.market.bars_m3 WHERE symbol = 'BTC-PERP' ORDER BY available_at ASC").await.expect("er");
+        let ticks_r: Vec<MarketTick> = bars_r.iter().map(MarketTick::from_attested_bar).collect();
+        let rec_body = json!({"family_id":&fam_rec,"candidate_id":"rec-cand","strategy_id":"rec-strat","trial_id":"rec-trial-1","table_fqn":"qdp.market.bars_m3","symbol":"BTC-PERP","strategy_preset":"buy_and_hold","receipt":&rcpt_r,"ticks":&ticks_r});
+        let first: Value = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&rec_body).send().await.expect("f1").json().await.expect("j");
+        assert_eq!(first["verdict"], "SURVIVOR");
+        let ctrl_before = store.query_i64("SELECT COUNT(*) FROM access_trial_ledger WHERE family_id = '__qdp_lord_controller__'").await.expect("cb");
+        let vsha = first["verdict_entry_sha256"].as_str().expect("vsha");
+        store.execute_sql(&format!("DELETE FROM lineage_edges WHERE relation = 'trial_provenance' AND src_id = '{vsha}'")).await.expect("del prov");
+        assert_eq!(cli.post(format!("{base}/ext/quant-lab/promotions/freeze")).bearer_auth(TOKEN).json(&json!({"strategy_id":"rec-strat","indicator_spec_hashes":[],"proof_bundle":first["proof_bundle"]})).send().await.expect("f409").status(), StatusCode::CONFLICT);
+        let rec_resp = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&rec_body).send().await.expect("rr");
+        assert_eq!(rec_resp.status(), StatusCode::OK, "recovery must return 200");
+        let rec_j: Value = rec_resp.json().await.expect("rj");
+        assert_eq!(rec_j["verdict_entry_sha256"], first["verdict_entry_sha256"]);
+        assert_eq!(rec_j["lord"]["step"], first["lord"]["step"]);
+        assert_eq!(rec_j["lord"]["wealth_after"], first["lord"]["wealth_after"]);
+        let ctrl_after = store.query_i64("SELECT COUNT(*) FROM access_trial_ledger WHERE family_id = '__qdp_lord_controller__'").await.expect("ca");
+        assert_eq!(ctrl_before, ctrl_after, "LORD++ controller must not double-spend on recovery");
+        let frz_rec = cli.post(format!("{base}/ext/quant-lab/promotions/freeze")).bearer_auth(TOKEN).json(&json!({"strategy_id":"rec-strat","indicator_spec_hashes":[],"strategy_code_sha256":rec_j["strategy_code_sha256"],"config_sha256":rec_j["config_sha256"],"proof_bundle":rec_j["proof_bundle"]})).send().await.expect("frz");
+        assert_eq!(frz_rec.status(), StatusCode::OK);
+        // Once provenance is restored, re-submitting the completed trial_id still returns 409 Conflict
+        assert_eq!(cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&rec_body).send().await.expect("d409").status(), StatusCode::CONFLICT);
+
+        srv.shutdown().await;
+    })
+    .await;
+}
+
 /// Visual 2x browser verification harness (no-op unless `QDP_QUANT_DEMO_MODE` is set).
 #[tokio::test]
 async fn serve_quant_visual_demo() {
