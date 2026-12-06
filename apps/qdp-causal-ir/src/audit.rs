@@ -17,7 +17,6 @@ pub enum AuditMode {
     Fast,
     Full,
 }
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuditReport {
     pub indicator: String,
@@ -27,22 +26,18 @@ pub struct AuditReport {
     pub survivorship_instruments_checked: usize,
     pub asof_window_bars_checked: usize,
 }
-
 pub trait TemporalTarget: Send + Sync {
     fn name(&self) -> &str;
     fn evaluate_series(&self, bars: &[ClosedBar], ctx: &dyn CtxProvider) -> Vec<IndicatorOutput>;
 }
-
 pub trait CrossSectionTarget: Send + Sync {
     fn name(&self) -> &str;
     fn evaluate_panel(&self, panel: &CrossSectionPanel) -> PanelOut;
 }
-
 pub trait AsOfTarget: Send + Sync {
     fn name(&self) -> &str;
     fn evaluate_asof(&self, dataset: &AsOfDataset) -> Vec<IndicatorOutput>;
 }
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct FundamentalFact {
     pub source: String,
@@ -51,7 +46,6 @@ pub struct FundamentalFact {
     pub available_at: TimestampUs,
     pub value: V,
 }
-
 #[derive(Debug, Clone)]
 pub struct AsOfDataset {
     pub bars: Vec<ClosedBar>,
@@ -60,7 +54,6 @@ pub struct AsOfDataset {
     pub probe: FundamentalFact,
     pub delayed_available_at: TimestampUs,
 }
-
 impl CtxProvider for AsOfDataset {
     fn ctx_for<'a>(&'a self, bar: &ClosedBar) -> Box<dyn AsOfCtx + 'a> {
         Box::new(FactView(&self.active_facts, bar.available_at))
@@ -351,12 +344,13 @@ fn perturb_bars(bars: &[ClosedBar], cut: usize, rng: &mut Rng) -> Vec<ClosedBar>
         (inp.open, inp.close) = (floor(b.open * s + shift), floor(b.close * s + shift));
         inp.high = floor(b.high * s + shift).max(inp.open.max(inp.close));
         inp.low = floor(b.low * s + shift).min(inp.open.min(inp.close));
-        inp.volume = (b.volume * (0.5 + rng.unit())).max(0.0);
+        inp.volume = b.volume * (0.5 + rng.unit()) + 0.25 + rng.unit();
         inp.turnover = b
             .turnover
             .map(|x| x * (0.5 + rng.unit()) + 0.25 + rng.unit());
         inp.mark_close = b.mark_close.map(|x| floor(x * s + shift));
-        inp.funding_rate = b.funding_rate.map(|x| x * (0.5 + rng.unit()));
+        let fs = (0.5 + rng.unit(), 1e-4 * (1.0 + rng.unit()));
+        inp.funding_rate = b.funding_rate.map(|x| x * fs.0 + fs.1);
         *dst = ClosedBar::try_new_with_domain(inp, dom).expect("perturbed bar valid");
     }
     out

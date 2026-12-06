@@ -965,10 +965,10 @@ fn review_regressions_fold_depth_asof_i64_and_signed_domain() {
                 high: 101.0,
                 low: 99.0,
                 close: 100.0,
-                volume: 50.0,
+                volume: 0.0,
                 turnover: Some(5_000.0),
                 mark_close: None,
-                funding_rate: None,
+                funding_rate: Some(0.0),
             })
             .expect("valid bar")
         })
@@ -982,4 +982,109 @@ fn review_regressions_fold_depth_asof_i64_and_signed_domain() {
         )
         .expect_err("Axis 1 must catch next-bar turnover peek on constant-turnover series");
     assert_eq!(tv_leak.code, "E_AUDIT_TEMPORAL_LEAK");
+
+    // 9. Axis 1 perturbs zero-valued volume and funding_rate too.
+    struct PeekFieldL2(bool);
+    impl TemporalTarget for PeekFieldL2 {
+        fn name(&self) -> &str {
+            if self.0 { "peek_vol" } else { "peek_fund" }
+        }
+        fn evaluate_series(&self, bars: &[ClosedBar], _: &dyn CtxProvider) -> Vec<IndicatorOutput> {
+            (0..bars.len())
+                .map(|i| {
+                    let b = bars.get(i + 1).unwrap_or(&bars[i]);
+                    let v = if self.0 {
+                        Some(b.volume)
+                    } else {
+                        b.funding_rate
+                    };
+                    IndicatorOutput::new().with_f64("x", v)
+                })
+                .collect()
+        }
+    }
+    for is_vol in [true, false] {
+        let e = auditor
+            .audit_temporal(
+                &PeekFieldL2(is_vol),
+                &const_tv_bars,
+                &NoAsOf,
+                AuditMode::Fast,
+            )
+            .expect_err("Axis 1 must catch zero-volume / zero-funding future peek");
+        assert_eq!(e.code, "E_AUDIT_TEMPORAL_LEAK");
+    }
+
+    // 10. Resumed cross-sectional backfill using `panel_ctx_provider_from_checkpoints` on an
+    //     incremental panel matches uninterrupted full-history execution for `cs_rank(lag(close, 1))`.
+    let lag_cs = compile(
+        "lag_cs",
+        r#"emit { r: cs_rank(lag(close, 1), "us_eq_pit") };"#,
+        &cat,
+    )
+    .expect("compile lag_cs");
+    let full_lag = lag_cs.evaluate_cross_section(&panel);
+    let dyn_lag = erase(lag_cs.clone());
+    let mut p1 = CrossSectionPanel::new("us_eq_pit", ts[..2].to_vec());
+    let mut p2 = CrossSectionPanel::new("us_eq_pit", ts[2..].to_vec());
+    for &id in panel.bars.keys() {
+        p1.set_pit_member(id, ts[0], true);
+        p2.set_pit_member(id, ts[0], true);
+    }
+    for &b in &first {
+        p1.insert_bar(b);
+    }
+    for &b in &second {
+        p2.insert_bar(b);
+    }
+    let b1 = BackfillRunner::new(dyn_lag.as_ref(), &lag_cs.panel_ctx_provider(&p1))
+        .run(&first, &BTreeMap::new())
+        .expect("batch 1");
+    let prov2 = lag_cs
+        .panel_ctx_provider_from_checkpoints(&p2, &b1.checkpoints)
+        .expect("resume provider from checkpoints");
+    let b2 = BackfillRunner::new(dyn_lag.as_ref(), &prov2)
+        .run(&second, &b1.checkpoints)
+        .expect("batch 2");
+    for row in b1.rows.iter().chain(b2.rows.iter()) {
+        assert_eq!(row.output, full_lag[&row.instrument_id][&row.open_time]);
+    }
+
+    // 11. `resample_closed` clears sealed value to Null when a subsequent bucket seals with all Nulls.
+    let rs_ind = compile(
+        "rs_null",
+        r#"emit { m: resample_closed(mark_close, "5m", "CRYPTO_24X7") };"#,
+        &cat,
+    )
+    .expect("compile rs_null");
+    let mut rs_st = rs_ind.init_state();
+    let mk_rs = |m0: i64, m1: i64, mc: Option<f64>| {
+        ClosedBar::try_new(ClosedBarInput {
+            instrument_id: signed_id,
+            open_time: TimestampUs(t0.0 + m0 * 60_000_000),
+            close_time: TimestampUs(t0.0 + m1 * 60_000_000),
+            available_at: TimestampUs(t0.0 + m1 * 60_000_000),
+            open: 10.0,
+            high: 10.0,
+            low: 10.0,
+            close: 10.0,
+            volume: 1.0,
+            turnover: None,
+            mark_close: mc,
+            funding_rate: None,
+        })
+        .expect("rs bar")
+    };
+    let rs_bars = [
+        mk_rs(0, 5, Some(10.0)), // Bucket 0 seals with 10.0
+        mk_rs(5, 7, None),       // Bucket 1 unsealed -> still 10.0
+        mk_rs(7, 10, None),      // Bucket 1 seals with all Nulls -> clears to Null!
+    ];
+    let rs_outs: Vec<_> = rs_bars
+        .iter()
+        .map(|b| rs_ind.update(&mut rs_st, b, NoAsOf.ctx_for(b).as_ref()))
+        .collect();
+    assert_eq!(rs_outs[0].get("m"), Some(&FieldValue::f64_or_null(10.0)));
+    assert_eq!(rs_outs[1].get("m"), Some(&FieldValue::f64_or_null(10.0)));
+    assert_eq!(rs_outs[2].get("m"), Some(&FieldValue::Null));
 }

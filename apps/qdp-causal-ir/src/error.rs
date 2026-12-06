@@ -10,7 +10,6 @@ pub struct LineCol {
     pub line: usize,
     pub col: usize,
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Span {
     pub start_byte: usize,
@@ -18,7 +17,6 @@ pub struct Span {
     pub start: LineCol,
     pub end: LineCol,
 }
-
 impl Span {
     pub const fn merge(self, o: Self) -> Self {
         let (start_byte, end_byte, start, end) = (self.start_byte, o.end_byte, self.start, o.end);
@@ -30,7 +28,6 @@ impl Span {
         }
     }
 }
-
 impl fmt::Display for Span {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (a, b) = (self.start, self.end);
@@ -116,7 +113,6 @@ pub enum AuditAxis {
     Survivorship,
     AsOf,
 }
-
 impl AuditAxis {
     pub const fn code_str(self) -> &'static str {
         match self {
@@ -126,7 +122,6 @@ impl AuditAxis {
         }
     }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("[{code}] {indicator} cut={cutpoint} bar={bar_index} field={field}: {detail}")]
 pub struct AuditFailure {

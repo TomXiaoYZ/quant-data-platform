@@ -10,7 +10,8 @@ use qdp_core::{
 };
 use qdp_indicators::window::{Smoother, co_moments, moments};
 use qdp_indicators::{
-    CtxProvider, FieldKind, FieldValue as V, Indicator, IndicatorOutput, IndicatorSpecMeta,
+    CtxProvider, FieldKind, FieldValue as V, Indicator, IndicatorError, IndicatorOutput,
+    IndicatorSpecMeta, decode_checkpoint,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -104,7 +105,24 @@ impl CompiledIrIndicator {
     }
 
     pub fn panel_ctx_provider(&self, panel: &CrossSectionPanel) -> PanelCsCtx {
+        self.build_panel_ctx(panel, BTreeMap::new())
+    }
+    pub fn panel_ctx_provider_from_checkpoints(
+        &self,
+        panel: &CrossSectionPanel,
+        ckpts: &BTreeMap<InstrumentId, Vec<u8>>,
+    ) -> Result<PanelCsCtx, IndicatorError> {
         let mut st = BTreeMap::new();
+        for (&id, bytes) in ckpts {
+            st.insert(id, decode_checkpoint(&self.spec, bytes)?);
+        }
+        Ok(self.build_panel_ctx(panel, st))
+    }
+    fn build_panel_ctx(
+        &self,
+        panel: &CrossSectionPanel,
+        mut st: BTreeMap<InstrumentId, CompiledIrState>,
+    ) -> PanelCsCtx {
         let (mut cs, n) = (BTreeMap::new(), self.plan.nodes.len());
         for &ts in &panel.timestamps {
             if self.plan.universes.is_empty() {
@@ -281,7 +299,7 @@ fn step_slot(op: &IrOp, slots: &mut [NodeState], bar: &ClosedBar, r: &[V]) -> Op
                     3 => it.reduce(f64::max),
                     _ => (!vs.is_empty()).then(|| it.sum()),
                 };
-                *ls = v.and_then(canon).or(*ls);
+                *ls = v.and_then(canon);
                 (*cid, *vs) = (None, Vec::new());
             };
             if cid.is_some_and(|p| p != bid) {

@@ -25,7 +25,6 @@ pub struct PitUniverseMeta {
     pub effective_to_col: String,
     pub available_at_col: String,
 }
-
 impl PitUniverseMeta {
     pub fn new(id: impl Into<String>) -> Self {
         Self {
@@ -36,14 +35,12 @@ impl PitUniverseMeta {
         }
     }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AsOfTableMeta {
     pub table_fqn: String,
     pub pit_time_col: String,
     pub fields: BTreeMap<String, FieldKind>,
 }
-
 impl AsOfTableMeta {
     pub fn new(fqn: impl Into<String>, col: impl Into<String>) -> Self {
         let (table_fqn, pit_time_col) = (fqn.into(), col.into());
@@ -69,7 +66,6 @@ pub enum ResampleFreq {
     Week1,
     Month1,
 }
-
 impl ResampleFreq {
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s.trim() {
@@ -91,7 +87,6 @@ pub enum ResampleCalendar {
     UsFedFiling,
     Crypto24x7,
 }
-
 impl ResampleCalendar {
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s.trim().to_ascii_uppercase().as_str() {
