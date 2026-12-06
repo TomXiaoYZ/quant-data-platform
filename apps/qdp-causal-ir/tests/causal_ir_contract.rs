@@ -4,6 +4,13 @@
 //! 3. Three-axis dynamic causal invariance auditor (`fast` < 150 ms & `full`) + poisoned L2 traps.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// Contract tests run one at a time so sibling audits do not skew the wall-clock budgets.
+fn serial() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 use chrono::{Datelike, Duration, NaiveDate, TimeZone, Utc};
 use qdp_catalog::{AccessClass, TableOwner};
@@ -98,6 +105,7 @@ fn assert_rejected(src: &str, catalog: &CausalCatalog, expected_code: &str, labe
 
 #[test]
 fn static_typechecker_blocks_all_six_lookahead_classes_with_exact_codes() {
+    let _serial = serial();
     let cat = demo_catalog();
 
     // 1. T-Lag (negative lag, lead, zero diff/pct_change, non-constant lag)
@@ -371,6 +379,7 @@ fn xnys_daily_bars(inst: InstrumentId, count: usize) -> Vec<ClosedBar> {
 
 #[test]
 fn compiled_ast_executes_on_fold_kernel_and_passes_checkpoint_equivalence() {
+    let _serial = serial();
     let cat = demo_catalog();
     let src = r#"
         // Composite causal indicator covering lag, rolling, smoothing, expanding,
@@ -958,6 +967,7 @@ impl AsOfTarget for PoisonedPeriodEndAsOfL2 {
 
 #[test]
 fn three_axis_invariance_auditor_catches_poisoned_l2_indicators_and_fast_mode_under_150ms() {
+    let _serial = serial();
     let cat = demo_catalog();
     let src = r#"
         let mom = pct_change(close, 5);
@@ -1221,6 +1231,7 @@ fn three_axis_invariance_auditor_catches_poisoned_l2_indicators_and_fast_mode_un
 
 #[test]
 fn cross_section_rank_zscore_and_neutralize_match_exact_pit_math() {
+    let _serial = serial();
     let cat = demo_catalog();
     let src = r#"
         let sector = asof(meta.sector);
@@ -1286,6 +1297,7 @@ fn cross_section_rank_zscore_and_neutralize_match_exact_pit_math() {
 
 #[test]
 fn review_regressions_fold_depth_asof_i64_and_signed_domain() {
+    let _serial = serial();
     let cat = demo_catalog();
 
     // 1. Cross-sectional IR executes through the single shared `Indicator::update` fold kernel
@@ -1653,6 +1665,7 @@ fn day_ts(d: i64) -> TimestampUs {
 
 #[test]
 fn overlapping_bars_and_expired_pit_exclusions_preserve_bitemporal_causality() {
+    let _serial = serial();
     let cat = demo_catalog();
     let src = r#"emit { l1: lag(close, 1), s3: rolling_sum(close, 3), r: cs_rank(lag(close, 1), "us_eq_pit") };"#;
     let ind = compile("overlap", src, &cat).expect("compile overlap");
@@ -1871,6 +1884,7 @@ impl AsOfTarget for ExpiringFresh {
 
 #[test]
 fn auditor_rejects_unaligned_or_off_universe_outputs_and_allows_expiring_causal_signals() {
+    let _serial = serial();
     let auditor = ThreeAxisAuditor::default();
     let ts: Vec<_> = (0..50).map(day_ts).collect();
     // Axis 2: only `A` is active; a constant row for never-member `Z` is not coverage.
@@ -1991,6 +2005,7 @@ fn auditor_rejects_unaligned_or_off_universe_outputs_and_allows_expiring_causal_
 
 #[test]
 fn fast_mode_stays_under_150ms_for_252_bar_rolling_window() {
+    let _serial = serial();
     let cat = demo_catalog();
     let ind = compile("rm252", "emit { m: rolling_mean(close, 252) };", &cat).expect("rm252");
     let auditor = ThreeAxisAuditor::default();
@@ -2008,6 +2023,7 @@ fn fast_mode_stays_under_150ms_for_252_bar_rolling_window() {
 
 #[test]
 fn intraday_pit_membership_changes_take_effect_at_bar_close_cross_section() {
+    let _serial = serial();
     let cat = demo_catalog();
     let src = r#"
         let r = cs_rank(close, "us_eq_pit");
@@ -2108,6 +2124,7 @@ fn intraday_pit_membership_changes_take_effect_at_bar_close_cross_section() {
 
 #[test]
 fn axis1_prefix_cutoff_resists_late_disclosed_decoy_bar_metadata_leak() {
+    let _serial = serial();
     struct MetaKeyLeak(u8);
     impl CrossSectionTarget for MetaKeyLeak {
         fn name(&self) -> &str {
@@ -2174,6 +2191,7 @@ fn axis1_prefix_cutoff_resists_late_disclosed_decoy_bar_metadata_leak() {
 
 #[test]
 fn axis1_prefix_preserves_past_scheduled_timestamps_under_late_disclosure() {
+    let _serial = serial();
     struct PrevSchedClose(bool);
     impl CrossSectionTarget for PrevSchedClose {
         fn name(&self) -> &str {
@@ -2274,6 +2292,7 @@ impl CrossSectionTarget for Q2PeekLastEps {
 
 #[test]
 fn fast_mode_covers_interior_quartile_asof_branches_under_budget() {
+    let _serial = serial();
     let (cat, auditor) = (demo_catalog(), ThreeAxisAuditor::default());
     let q2 = |other: &str| {
         format!(
@@ -2334,6 +2353,7 @@ impl CrossSectionTarget for PeekLastEarnings {
 
 #[test]
 fn multi_asof_staggered_probes_catch_gated_second_field_and_canceling_leaks() {
+    let _serial = serial();
     let (mut cat, auditor) = (demo_catalog(), ThreeAxisAuditor::default());
     cat.register_asof_table(
         AsOfTableMeta::new("earnings", "available_at")
