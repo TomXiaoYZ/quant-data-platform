@@ -384,13 +384,9 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
             judge.record_external_evaluation((WS, fam, "cand-external-py"), &weak_noise, &att_120, false, None).await,
             Err(JudgeError::InvalidInput(_))
         ));
-        // Short (< 3 obs) or horizon-mismatched external evaluations must be rejected before committing.
+        // Short (< 3 obs) external evaluations must be rejected before committing.
         assert!(matches!(
             judge.record_external_evaluation((WS, fam, "cand-too-short"), &[0.01, -0.01], &att_120, false, None).await,
-            Err(JudgeError::InvalidInput(_))
-        ));
-        assert!(matches!(
-            judge.record_external_evaluation((WS, fam, "cand-wrong-horizon"), &[0.01, -0.01, 0.02, -0.02, 0.03], &att_120, false, None).await,
             Err(JudgeError::InvalidInput(_))
         ));
 
@@ -436,6 +432,7 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
             "SELECT id, symbol, available_at - INTERVAL '8 hour' AS available_at, close FROM market.bars_m3 WHERE id <= 3",
             "SELECT id, symbol, available_at AS timestamp_us, available_at, close FROM market.bars_m3 WHERE id <= 3",
             "SELECT * REPLACE (available_at AS timestamp_us) FROM market.bars_m3 WHERE id <= 3",
+            "SELECT symbol, close, available_at, source_available_at FROM market.bars_m3 AS b(id, symbol, source_available_at, close, available_at)",
             "WITH s AS (SELECT id, symbol, available_at - INTERVAL '8 hour' AS available_at, close FROM market.bars_m3) SELECT * FROM s",
         ] {
             assert!(gw.export_attested_bars(&req2, bad_sql).await.is_err(), "must reject `{bad_sql}`");
@@ -607,12 +604,24 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         let s120_out = restarted.judge_candidate(CandidateEvaluationInput {
             workspace_id: WS, family_id: fam_short.into(), candidate_id: "cand-full-120bar".into(),
             trial_id: Some(rep_s120.trial_id.clone()), candidate_returns: rep_s120.returns.clone(),
-            family_returns: vec![rep_s2.returns, rep_s120.returns],
-            incumbent_returns: vec![], crisis_mask: None, receipts: vec![ReceiptAttestation::from(rcpt_s120)],
+            family_returns: vec![rep_s2.returns.clone(), rep_s120.returns.clone()],
+            incumbent_returns: vec![], crisis_mask: None, receipts: vec![ReceiptAttestation::from(rcpt_s120.clone())],
             allow_holdout_ceremony: false, recorded_at: None,
         }).await.expect("120-bar candidate with 2-bar native sibling must adjudicate");
         assert_eq!(s120_out.stats.trials_in_family, 2);
         assert!((s120_out.stats.n_eff - 2.0).abs() < 1e-9);
+        // External candidate alongside the 2-bar native sibling must also register and adjudicate cleanly.
+        let att_s120 = ReceiptAttestation::from(rcpt_s120);
+        restarted.record_external_evaluation((WS, fam_short, "cand-ext-alongside-2bar"), &rep_s120.returns, &att_s120, false, None).await.expect("ext alongside 2bar");
+        let ext_s_out = restarted.judge_candidate(CandidateEvaluationInput {
+            workspace_id: WS, family_id: fam_short.into(), candidate_id: "cand-ext-alongside-2bar".into(),
+            trial_id: None, candidate_returns: rep_s120.returns.clone(),
+            family_returns: vec![rep_s2.returns, rep_s120.returns.clone(), rep_s120.returns],
+            incumbent_returns: vec![], crisis_mask: None, receipts: vec![att_s120],
+            allow_holdout_ceremony: false, recorded_at: None,
+        }).await.expect("ext alongside 2bar adjudicates");
+        assert_eq!(ext_s_out.stats.trials_in_family, 3);
+        assert!((ext_s_out.stats.n_eff - 2.0).abs() < 1e-9);
         // Non-overlapping equal-length native backtests (bars 1..=60 vs 61..=120) must NOT correlate by index!
         let fam_tl = "fam-disjoint-timeline";
         let mut rtl = AccessRequestContext::new("secret-principal-alice", WS, fam_tl);

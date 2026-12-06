@@ -1314,9 +1314,14 @@ fn validate_attested_bar_sql(sql: &str) -> Res<()> {
         && sel.distinct.is_none()
         && sel.having.is_none()
         && sel.qualify.is_none()
+        && sel.lateral_views.is_empty()
         && sel.from.len() == 1
         && sel.from[0].joins.is_empty()
-        && matches!(sel.from[0].relation, TableFactor::Table { .. })
+        && matches!(
+            &sel.from[0].relation,
+            TableFactor::Table { alias, args: None, .. }
+                if alias.as_ref().is_none_or(|a| a.columns.is_empty())
+        )
         && matches!(&sel.group_by, GroupByExpr::Expressions(v, _) if v.is_empty());
     let has = plain
         && sel.projection.iter().try_fold(false, |acc, it| match it {

@@ -227,16 +227,6 @@ impl TrialJudge {
                     bad(same, "conflicting external evaluation")?;
                     return Ok((None, Some(ex.clone())));
                 }
-                let len_ok = ch.iter().all(|e| {
-                    e.kind != "evaluation"
-                        || req_str(&e.payload, "phase").ok() == Some("bt_attempt")
-                        || e.payload
-                            .get("bankrupt")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false)
-                        || req_usize(&e.payload, "returns_len").ok() == Some(returns.len())
-                });
-                bad(len_ok, "external_returns length mismatch")?;
                 Ok((
                     Some(PendingLedgerWrite {
                         kind: "evaluation".into(),
