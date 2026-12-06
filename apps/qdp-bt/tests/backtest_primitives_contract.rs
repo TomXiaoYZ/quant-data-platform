@@ -1050,3 +1050,115 @@ async fn idempotent_backtest_retry_preserves_trial_count_and_rejects_modified_pa
     })
     .await;
 }
+
+#[tokio::test]
+async fn completed_idempotent_backtest_recovers_across_receipt_expiry_without_recomputing() {
+    on_every_backend("idem_expiry", async |store| {
+        let ledger = TrialLedger::new(store.clone());
+        let gate_key = SigningKey::from_bytes(&[15u8; 32]);
+        let now = BASE_TS + 5 * DAY_US;
+        let engine =
+            BacktestEngine::with_clock(gate_key.verifying_key(), Arc::new(FixedClock(now)));
+        let ts = Some(TimestampUs::from_micros(now));
+        let sym = "BTC-USDT-PERP";
+        let ticks = vec![
+            tick(BASE_TS, 100.0, 100.0, 100.0, 100.0, 0.0),
+            tick(BASE_TS + HOUR_US, 105.0, 105.0, 104.0, 104.0, 0.0),
+            tick(BASE_TS + 2 * HOUR_US, 108.0, 109.0, 107.0, 108.0, 0.0),
+        ];
+        let rcpt = issue_std(
+            &ledger,
+            &gate_key,
+            sym,
+            &ticks,
+            Some(BASE_TS + 10 * DAY_US),
+            now,
+        )
+        .await;
+        let exp_plus_1 = rcpt.claim.expires_at_us + 1;
+        let one_tier = vec![MarginTier {
+            max_notional: f64::INFINITY,
+            mmr: 0.01,
+        }];
+        let req = BacktestRequest {
+            config: BacktestConfig {
+                workspace_id: WS,
+                family_id: FAM.into(),
+                candidate_id: "cand-expiry-ok".into(),
+                trial_id: None,
+                initial_cash: 100_000.0,
+                collateral: None,
+                periods_per_year: 252.0,
+            },
+            instrument: perp_spec(one_tier),
+            receipt: ReceiptEnvelope {
+                receipt: rcpt,
+                allow_holdout_ceremony: false,
+            },
+            ticks,
+            sleeve_targets: vec![vec![slv("a", 1.0, true)]; 3],
+            protective_stops: vec![],
+            cash_flows: vec![],
+        };
+        let r1 = engine.run(&req, &ledger, ts).await.expect("initial run");
+        // Also record an incomplete attempt before expiry (no bt_result committed).
+        let mut inc_req = req.clone();
+        inc_req.config.candidate_id = "cand-incomplete".into();
+        inc_req.config.trial_id = Some("bt-incomplete".into());
+        engine
+            .record_attempt(&inc_req, &ledger, ts)
+            .await
+            .expect("attempt");
+        let n_before = ledger.list_entries(WS, FAM).await.expect("list").len();
+        assert_eq!(
+            n_before, 4,
+            "1 read + 1 completed pair + 1 incomplete attempt"
+        );
+
+        // Advance trusted clock to 1us past receipt expiry: completed request recovers directly!
+        let expired_engine =
+            BacktestEngine::with_clock(gate_key.verifying_key(), Arc::new(FixedClock(exp_plus_1)));
+        let mut req_tid = req.clone();
+        req_tid.config.trial_id = Some(r1.trial_id.clone());
+        for rq in [&req, &req_tid] {
+            let rec = expired_engine
+                .run(rq, &ledger, ts)
+                .await
+                .expect("recover post-expiry");
+            assert_eq!(
+                rec, r1,
+                "recovered report must match original committed report exactly"
+            );
+        }
+        assert_eq!(
+            ledger.list_entries(WS, FAM).await.expect("list").len(),
+            n_before
+        );
+
+        // Fresh unexecuted request AND incomplete attempt MUST still fail closed with expired.
+        let mut fresh = req.clone();
+        fresh.config.initial_cash = 100_001.0;
+        for rej_req in [&fresh, &inc_req] {
+            let err = expired_engine
+                .run(rej_req, &ledger, ts)
+                .await
+                .expect_err("must reject expired");
+            assert!(
+                matches!(err, BacktestError::ReceiptGuard(ref m) if m == "expired"),
+                "{err:?}"
+            );
+        }
+        // Conflicting payload on completed trial_id still fails closed with IdempotencyConflict.
+        let mut conflict = req_tid.clone();
+        conflict.config.initial_cash = 100_001.0;
+        assert!(matches!(
+            expired_engine.run(&conflict, &ledger, ts).await,
+            Err(BacktestError::IdempotencyConflict(ref t)) if t == &r1.trial_id
+        ));
+        assert_eq!(
+            ledger.list_entries(WS, FAM).await.expect("list").len(),
+            n_before
+        );
+    })
+    .await;
+}

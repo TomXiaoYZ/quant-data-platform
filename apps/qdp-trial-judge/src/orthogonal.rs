@@ -7,12 +7,10 @@ use crate::{
 };
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{ToPrimitive, Zero};
+use num_traits::{Signed, ToPrimitive, Zero};
 use serde::{Deserialize, Serialize};
 const Q_SCALE: i128 = 1_000_000_000;
 const MAX_SCALED_ABS: f64 = 1e18;
-/// Residual energy below this ratio is 1e-9 grid quantization noise of a collinear clone, not alpha.
-const RESIDUAL_FLOOR: f64 = 1e-12;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OrthogonalGateConfig {
     pub max_crisis_corr: f64,
@@ -63,15 +61,43 @@ fn dot(a: &[BigRational], b: &[BigRational]) -> BigRational {
 fn max_abs(s: &[f64]) -> f64 {
     s.iter().fold(0.0_f64, |m, &v| m.max(v.abs()))
 }
-/// Exact power-of-two scaling; two half-steps keep 2^±e finite up to e = 1074.
+/// Exact power-of-two scaling to `(0.5, 1.0]`; two half-steps keep `2^±e` finite up to `e = 1074`.
 fn scale_pow2(s: &[f64], scale: f64) -> Vec<f64> {
-    let e = if scale > 0.0 && !(1e-3..=1e6).contains(&scale) {
+    let e = if scale > 0.0 {
         scale.log2().ceil() as i32
     } else {
         0
     };
     let (h1, h2) = (2.0_f64.powi(-(e / 2)), 2.0_f64.powi(-(e - e / 2)));
     s.iter().map(|&x| x * h1 * h2).collect()
+}
+fn residual_annualized_sharpe(r_perp: &[BigRational], periods_per_year: f64) -> Result<f64, JE> {
+    let t = r_perp.len();
+    let mean =
+        r_perp.iter().cloned().sum::<BigRational>() / BigRational::from_integer(BigInt::from(t));
+    let devs: Vec<BigRational> = r_perp.iter().map(|r| r - &mean).collect();
+    let max_d = devs.iter().fold(BigRational::zero(), |m, d| m.max(d.abs()));
+    if max_d.is_zero() {
+        return Err(JE::InvalidInput(
+            "degenerate zero-variance return series".into(),
+        ));
+    }
+    let to_fin = |r: BigRational| {
+        r.to_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| JE::InvalidInput("non-finite orthogonal residual".into()))
+    };
+    let z: Vec<f64> = devs
+        .iter()
+        .map(|d| to_fin(d / &max_d))
+        .collect::<Result<_, _>>()?;
+    let mu_d = to_fin(mean / max_d)?;
+    let m2: f64 = z.iter().map(|&v| v * v).sum();
+    let sr = (mu_d / (m2 / ((t - 1) as f64)).sqrt()) * periods_per_year.sqrt();
+    if !sr.is_finite() {
+        return Err(JE::InvalidInput("non-finite orthogonal residual".into()));
+    }
+    Ok(sr)
 }
 fn norm_series(s: &[f64]) -> Result<Vec<f64>, JE> {
     let sm = max_abs(s);
@@ -199,11 +225,12 @@ pub fn evaluate_orthogonal_gate(
     } else {
         (&pe / &ce).to_f64().unwrap_or(0.0).clamp(0.0, 1.0)
     };
-    let pf: Vec<f64> = r_perp.iter().map(|r| r.to_f64().unwrap_or(0.0)).collect();
-    let ortho_sr = if pe.is_zero() || ratio <= RESIDUAL_FLOOR {
+    let tol = BigRational::new(BigInt::from(1 + basis.len()), BigInt::from(Q_SCALE));
+    let ortho_sr = if pe.is_zero() || pe <= BigRational::from_integer(BigInt::from(t)) * &tol * &tol
+    {
         0.0
     } else {
-        sample_sharpe_moments(&pf)?.0 * cfg.periods_per_year.sqrt()
+        residual_annualized_sharpe(&r_perp, cfg.periods_per_year)?
     };
     let c_idx = crisis_indices(&incs_c, crisis_mask, cfg.crisis_quantile)?;
     let cc: Vec<f64> = c_idx.iter().map(|&i| cand[i]).collect();

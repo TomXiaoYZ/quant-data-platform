@@ -290,9 +290,9 @@ impl TrialJudge {
             returns_series_sha256(&input.candidate_returns),
         );
         let (cfg, init_lord) = (&self.config, (self.lord.w0(), self.lord.alpha_target()));
-        let (fam_chain, verdict_entry, _, core) = self
+        let (verdict_entry, _, (core, bundle)) = self
             .ledger
-            .commit_with_controller::<_, Core, JE>(
+            .commit_with_controller::<_, _, Core, _, JE>(
                 input.workspace_id,
                 &input.family_id,
                 LORD_CONTROLLER_FAMILY_ID,
@@ -305,10 +305,40 @@ impl TrialJudge {
                         ((clen, &csha), cfg, init_lord),
                     )
                 },
+                |fch, ve, core| {
+                    let b = self.build_signed_bundle(
+                        fch,
+                        ve,
+                        (&input, &pub_receipts, clen, &csha),
+                        &core,
+                    )?;
+                    Ok((core, b))
+                },
             )
             .await?;
-        let (tid, stats, lord_sum, next_lord, ortho, verdict) = core;
+        let (_, stats, lord_sum, next_lord, ortho, verdict) = core;
         self.lord = next_lord;
+        Ok(JudgeOutcome {
+            verdict,
+            verdict_entry,
+            stats,
+            lord: lord_sum,
+            orthogonal: ortho,
+            proof_bundle: bundle,
+        })
+    }
+    fn build_signed_bundle(
+        &self,
+        fam_chain: &[LedgerEntry],
+        ve: &LedgerEntry,
+        (inp, pub_receipts, clen, csha): (
+            &CandidateEvaluationInput,
+            &[PublicReadReceipt],
+            usize,
+            &str,
+        ),
+        (tid, stats, lord_sum, _, ortho, verdict): &Core,
+    ) -> Result<ProofBundle, JE> {
         let pub_chain: Vec<_> = fam_chain
             .iter()
             .map(LedgerEntry::to_public_proof)
@@ -319,23 +349,23 @@ impl TrialJudge {
             .ok_or_else(|| JE::BundleVerification("empty".into()))?;
         let mut bundle = ProofBundle {
             schema: PROOF_BUNDLE_SCHEMA.into(),
-            workspace_id: input.workspace_id,
-            family_id: input.family_id,
-            candidate_id: input.candidate_id,
-            candidate_trial_id: tid,
+            workspace_id: inp.workspace_id,
+            family_id: inp.family_id.clone(),
+            candidate_id: inp.candidate_id.clone(),
+            candidate_trial_id: tid.clone(),
             candidate_returns_len: clen,
-            candidate_returns_sha256: csha,
-            allow_holdout_ceremony: input.allow_holdout_ceremony,
+            candidate_returns_sha256: csha.into(),
+            allow_holdout_ceremony: inp.allow_holdout_ceremony,
             ledger_head_sha256: head,
-            ledger_tail_sha256: verdict_entry.entry_sha256.clone(),
+            ledger_tail_sha256: ve.entry_sha256.clone(),
             ledger_chain: pub_chain,
-            receipts: pub_receipts,
+            receipts: pub_receipts.to_vec(),
             gate_verifying_key_hex: hex::encode(self.gate_vk.to_bytes()),
             judge_verifying_key_hex: hex::encode(self.judge_verifying_key().to_bytes()),
             stats_summary: stats.clone(),
             lord_summary: lord_sum.clone(),
             orthogonal_summary: ortho.clone(),
-            verdict,
+            verdict: *verdict,
             judge_signature_hex: String::new(),
         };
         bundle.judge_signature_hex = hex::encode(
@@ -343,14 +373,8 @@ impl TrialJudge {
                 .sign(&proof_bundle_signing_bytes(&bundle)?)
                 .to_bytes(),
         );
-        Ok(JudgeOutcome {
-            verdict,
-            verdict_entry,
-            stats,
-            lord: lord_sum,
-            orthogonal: ortho,
-            proof_bundle: bundle,
-        })
+        verify_proof_bundle(&bundle, &self.gate_vk, &self.judge_verifying_key())?;
+        Ok(bundle)
     }
 }
 fn adjudicate_tx(
@@ -475,11 +499,24 @@ fn reconstruct_lord(ctrl: &[LedgerEntry], w0_def: f64, alpha_def: f64) -> Result
 }
 fn parse_family_trials(ch: &[LedgerEntry]) -> Result<(Vec<CommittedTrial>, usize), JE> {
     let (mut reads, mut ref_r, mut done_bt) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let (mut legacy_reads, mut legacy_evals) = (BTreeSet::new(), 0usize);
     let mut bt_att: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut done = Vec::new();
     for e in ch {
         if e.kind == "read_receipt" {
             reads.insert(e.entry_sha256.clone());
+            if e.hash_scheme()? == LedgerHashScheme::V1LegacyAttested {
+                legacy_reads.insert(e.entry_sha256.clone());
+            }
+        } else if e.kind == "evaluation" && e.hash_scheme()? == LedgerHashScheme::V1LegacyAttested {
+            legacy_evals += 1;
+            if let Some(r) = e
+                .receipt_digests
+                .iter()
+                .find(|d| legacy_reads.contains(*d) && !ref_r.contains(*d))
+            {
+                ref_r.insert(r.clone());
+            }
         } else if e.kind == "evaluation" {
             let (phase, tid, cid, r_sha) = (
                 req_str(&e.payload, "phase")?,
@@ -522,7 +559,7 @@ fn parse_family_trials(ch: &[LedgerEntry]) -> Result<(Vec<CommittedTrial>, usize
     }
     let ab = bt_att.keys().filter(|id| !done_bt.contains(*id)).count();
     let ur = reads.iter().filter(|sha| !ref_r.contains(*sha)).count();
-    Ok((done, ab + ur))
+    Ok((done, ab + ur + legacy_evals))
 }
 fn match_candidate_trial<'a>(
     done: &'a [CommittedTrial],

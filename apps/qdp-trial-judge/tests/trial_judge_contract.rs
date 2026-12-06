@@ -1403,3 +1403,131 @@ async fn orthogonal_extreme_scale_invariance_and_canonical_file_byte_integrity()
     })
     .await;
 }
+
+#[tokio::test]
+async fn proof_projection_failure_leaves_zero_verdict_and_legacy_evaluation_upgrades() {
+    on_every_backend("m3_3c_atomic_legacy", async |store| {
+        let (gate_key, judge_key) = (signing_key(51), signing_key(52));
+        let ledger = TrialLedger::new(store.clone());
+        let ins_v1 = async |fam: &str, seq: i64, prev: Option<&str>, kind: &str, payload: Value, dg: Vec<String>| {
+            let mut e = qdp_access::LedgerEntry {
+                entry_sha256: String::new(),
+                prev_sha256: prev.map(str::to_owned),
+                workspace_id: WS,
+                family_id: fam.into(),
+                seq,
+                kind: kind.into(),
+                candidate_id: None,
+                verdict: None,
+                payload,
+                receipt_digests: dg,
+                recorded_at: "2023-12-01T00:00:00.000000Z".into(),
+            };
+            e.entry_sha256 = e.compute_legacy_entry_sha256().expect("v1 sha");
+            let prev_sql = e.prev_sha256.as_deref().map_or("NULL".into(), |p| format!("'{p}'"));
+            let dg_json = serde_json::to_string(&e.receipt_digests).expect("dg");
+            store.execute_sql(&format!(
+                "INSERT INTO access_trial_ledger (entry_sha256, prev_sha256, workspace_id, family_id, seq, kind, candidate_id, verdict, payload_json, receipt_digests_json, recorded_at) \
+                 VALUES ('{}', {prev_sql}, '{WS}', '{fam}', {seq}, '{kind}', NULL, NULL, '{}', '{dg_json}', '{}')",
+                e.entry_sha256, canonical_json(&e.payload), e.recorded_at
+            )).await.expect("ins v1");
+            e.entry_sha256
+        };
+
+        // HIGH 1: uppercase hex digest on legacy v1 read fails public projection BEFORE DB commit
+        // leaving 0 verdict rows and LORD++ step strictly at 0 across retries.
+        let fam_up = "fam-upper-atomic";
+        ins_v1(fam_up, 1, None, "read_receipt", json!({"sql": "SELECT legacy_upper"}), vec!["B".repeat(64)]).await;
+        let (_l0, gw0, rcpt0, bars0) = seed_bars(store, &gate_key, fam_up, "market.bars_upper", 1).await;
+        let bt = BacktestEngine::with_clock(gate_key.verifying_key(), Arc::new(FixedClock(NOW_US + 10)));
+        let rep0 = bt.run(&bt_request(fam_up, "cand-upper", rcpt0.clone(), &bars0), &gw0.ledger(), None).await.expect("bt");
+        let mut judge0 = TrialJudge::new(gw0.ledger(), gate_key.verifying_key(), judge_key.clone(), JudgeConfig::default(), LordPlusPlus::default());
+        for attempt in 0..2 {
+            let err = judge0.judge_candidate(CandidateEvaluationInput {
+                workspace_id: WS, family_id: fam_up.into(), candidate_id: "cand-upper".into(),
+                trial_id: Some(rep0.trial_id.clone()), candidate_returns: rep0.returns.clone(),
+                family_returns: vec![rep0.returns.clone()], incumbent_returns: vec![], crisis_mask: None,
+                receipts: vec![ReceiptAttestation::from(rcpt0.clone())], allow_holdout_ceremony: false, recorded_at: None,
+            }).await.expect_err("uppercase legacy digest must fail projection");
+            assert!(err.to_string().contains("receipt_digests must be 64 lowercase hex"), "attempt {attempt}: {err}");
+            let verdicts = ledger.list_entries(WS, fam_up).await.expect("fam").into_iter().filter(|e| e.kind == "verdict").count();
+            assert_eq!(verdicts, 0, "verdict must not be committed on projection failure");
+            assert_eq!(judge0.load_lord_state(WS).await.expect("lord").step(), 0, "LORD++ step must stay 0");
+            assert!(ledger.list_entries(WS, qdp_trial_judge::LORD_CONTROLLER_FAMILY_ID).await.expect("ctrl").is_empty());
+        }
+
+        // HIGH 2: families with valid legacy v1 read + legacy v1 evaluation upgrade cleanly (both linked and unlinked).
+        let (gh, jh) = (hex::encode(gate_key.verifying_key().to_bytes()), hex::encode(judge_key.verifying_key().to_bytes()));
+        let dir = TempDir::new().expect("tmp");
+        for (fam, tbl, linked, exp_m) in [
+            ("fam-v1-eval-linked", "market.bars_v1_link", true, 2usize),
+            ("fam-v1-eval-unlinked", "market.bars_v1_unlk", false, 3usize),
+        ] {
+            let r1 = ins_v1(fam, 1, None, "read_receipt", json!({"principal": "legacy-desk-secret"}), vec!["b".repeat(64)]).await;
+            let eval_dg = if linked { vec![r1.clone()] } else { vec!["a".repeat(64)] };
+            ins_v1(fam, 2, Some(&r1), "evaluation", json!({"legacy": true, "score": 1.25}), eval_dg).await;
+            let (rcpt, out) = bt_and_judge(store, (&gate_key, &judge_key), fam, tbl).await;
+            assert_eq!(rcpt.seq, 3);
+            assert_eq!(out.stats.trials_in_family, exp_m, "{fam} M mismatch");
+            let raw = proof_bundle_canonical_bytes(&out.proof_bundle).expect("canon");
+            let text = String::from_utf8(raw.clone()).expect("utf8");
+            for secret in ["legacy-desk-secret", "\"legacy\"", "\"score\"", "1.25"] {
+                assert!(!text.contains(secret), "{fam} leaked `{secret}`");
+            }
+            assert_eq!(
+                out.proof_bundle.ledger_chain.iter().filter(|e| e.hash_scheme == LedgerHashScheme::V1LegacyAttested).count(),
+                2
+            );
+            let bp = dir.path().join(format!("{fam}.json"));
+            std::fs::write(&bp, &raw).expect("write");
+            let ok = run_qdp_verify(&["verify", bp.to_str().expect("p"), "--gate-pubkey", &gh, "--judge-pubkey", &jh]);
+            assert_eq!(ok.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&ok.stderr));
+        }
+    })
+    .await;
+}
+
+#[test]
+fn orthogonal_gate_preserves_small_exact_residual_sharpe_while_rejecting_scaled_clones() {
+    let cfg = OrthogonalGateConfig::default();
+    let inc = vec![-0.5, 0.5, -0.5, 0.5];
+    let cand: Vec<f64> = inc
+        .iter()
+        .zip([1e-7, 1e-7, 2e-7, 2e-7])
+        .map(|(x, d)| x + d)
+        .collect();
+    let res = evaluate_orthogonal_gate(&cand, std::slice::from_ref(&inc), None, &cfg).expect("ok");
+    let expected_sr = 1.5 * 3.0_f64.sqrt() * 252.0_f64.sqrt();
+    assert!(res.exact_orthogonality_verified);
+    assert!(
+        !res.redundant,
+        "small exact orthogonal alpha must not be flagged redundant: {res:?}"
+    );
+    assert!(
+        (res.orthogonal_sharpe_delta - expected_sr).abs() < 1e-5,
+        "expected ~{expected_sr:.6}, got {:.6}",
+        res.orthogonal_sharpe_delta
+    );
+    // Original, 1e-10, and 1e308 scaled clones must still be rejected as redundant with 0 residual Sharpe.
+    let b = vec![0.3, 1.0, -1.2, 0.1, 0.9, -0.4, 0.6, -1.1];
+    let clone_cases: [(Vec<f64>, Vec<f64>); 5] = [
+        (inc.iter().map(|x| x * 2.0).collect(), inc.clone()),
+        (inc.iter().map(|x| x * 1e-10).collect(), inc.clone()),
+        (
+            inc.iter().map(|x| x * 1e308).collect(),
+            inc.iter().map(|x| x * 1e308).collect(),
+        ),
+        (b.iter().map(|x| x * 1.25 * 1e-10).collect(), b.clone()),
+        (
+            b.iter().map(|x| x * 1.25 * 1e308).collect(),
+            b.iter().map(|x| x * 1e308).collect(),
+        ),
+    ];
+    for (i, (c_vec, i_vec)) in clone_cases.into_iter().enumerate() {
+        let g = evaluate_orthogonal_gate(&c_vec, &[i_vec], None, &cfg).expect("clone");
+        assert!(
+            g.redundant && g.orthogonal_sharpe_delta == 0.0,
+            "clone case {i}: {g:?}"
+        );
+    }
+}

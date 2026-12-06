@@ -92,16 +92,22 @@ impl LedgerEntry {
     pub fn payload_sha256(&self) -> Res<String> {
         Ok(sha256_hex(canonical_json_string(&self.payload)?.as_bytes()))
     }
+    pub fn hash_scheme(&self) -> Res<LedgerHashScheme> {
+        if self.entry_sha256 == self.compute_entry_sha256()? {
+            Ok(LedgerHashScheme::V2PayloadCommit)
+        } else if is_legacy_v1_eligible(self)
+            && self.entry_sha256 == self.compute_legacy_entry_sha256()?
+        {
+            Ok(LedgerHashScheme::V1LegacyAttested)
+        } else {
+            Err(AE::LedgerIntegrity(format!("broken at seq {}", self.seq)))
+        }
+    }
     /// Public projection; never carries payload plaintext. Rejects non-canonical receipt digests.
     pub fn to_public_proof(&self) -> Res<PublicLedgerProofEntry> {
         check_digests(&self.receipt_digests)?;
         let mut p = self.public_v2()?;
-        if p.compute_entry_sha256()? != self.entry_sha256
-            && is_legacy_v1_eligible(self)
-            && self.compute_legacy_entry_sha256()? == self.entry_sha256
-        {
-            p.hash_scheme = LedgerHashScheme::V1LegacyAttested;
-        }
+        p.hash_scheme = self.hash_scheme()?;
         Ok(p)
     }
     fn public_v2(&self) -> Res<PublicLedgerProofEntry> {
@@ -364,20 +370,22 @@ impl TrialLedger {
             Ok((ins_e, out))
         })
     }
-    /// Atomically verify `fam` + workspace `ctrl_fam` and append both entries in one transaction.
-    pub async fn commit_with_controller<F, T, E>(
+    /// Atomically verify `fam` + workspace `ctrl_fam`, run `before_commit`, and commit both entries.
+    pub async fn commit_with_controller<F, G, T, U, E>(
         &self,
         ws: Uuid,
         fam: &str,
         ctrl_fam: &str,
         at: Option<TimestampUs>,
         decide: F,
-    ) -> Result<(Vec<LedgerEntry>, LedgerEntry, LedgerEntry, T), E>
+        before_commit: G,
+    ) -> Result<(LedgerEntry, LedgerEntry, U), E>
     where
         F: FnOnce(
             &[LedgerEntry],
             &[LedgerEntry],
         ) -> Result<(PendingLedgerWrite, PendingLedgerWrite, T), E>,
+        G: FnOnce(&[LedgerEntry], &LedgerEntry, T) -> Result<U, E>,
         E: From<AE>,
     {
         if fam == ctrl_fam {
@@ -411,11 +419,12 @@ impl TrialLedger {
                 cw.receipt_digests.push(fe.entry_sha256.clone());
             }
             let ce = mk_entry(ws, ctrl_fam, &cch, cw, rec)?;
+            fch.push(fe.clone());
+            let finalized = before_commit(&fch, &fe, out)?;
             put_tx!(tx, &ins, fe, ws, ts, pg, c);
             put_tx!(tx, &ins, ce, ws, ts, pg, c);
             tx.commit().await.map_err(AE::from)?;
-            fch.push(fe.clone());
-            Ok((fch, fe, ce, out))
+            Ok((fe, ce, finalized))
         })
     }
     pub async fn list_entries(&self, ws: Uuid, fam: &str) -> Res<Vec<LedgerEntry>> {
