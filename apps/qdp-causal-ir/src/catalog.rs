@@ -76,6 +76,15 @@ impl ResampleFreq {
             _ => return None,
         })
     }
+    pub(crate) const fn step_us(self) -> i64 {
+        match self {
+            Self::Min5 => 300_000_000,
+            Self::Min15 => 900_000_000,
+            Self::Hour1 => 3_600_000_000,
+            Self::Hour4 => 14_400_000_000,
+            _ => 0,
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResampleCalendar {

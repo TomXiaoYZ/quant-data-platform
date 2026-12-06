@@ -164,18 +164,13 @@ impl CompiledPlan {
         }
         enc(&mut o, &[], &[self.universe_bindings.len() as u64], &[]);
         for (id, m) in &self.universe_bindings {
-            enc(
-                &mut o,
-                &[],
-                &[],
-                &[
-                    id,
-                    &m.universe_id,
-                    &m.effective_from_col,
-                    &m.effective_to_col,
-                    &m.available_at_col,
-                ],
-            );
+            enc(&mut o, &[], &[], &[id, &m.universe_id]);
+            let cols = [
+                &*m.effective_from_col,
+                &*m.effective_to_col,
+                &*m.available_at_col,
+            ];
+            enc(&mut o, &[], &[], &cols);
         }
         enc(&mut o, &[], &[self.asof_bindings.len() as u64], &[]);
         for ((s, f), (col, k)) in &self.asof_bindings {
@@ -323,10 +318,6 @@ fn is_bound(s: &str) -> bool {
     let l = s.to_ascii_lowercase();
     BOUND_PRE.split(' ').any(|p| l.starts_with(p)) || has(BOUND_EX, &l)
 }
-const BAD_GLOB: &str = "mean std stdev stddev var variance zscore min max median quantile percentile sum rank pca normalize scale demean corr cov global_mean global_std global_zscore";
-const BAD_RS: &str = "resample resample_open resample_live htf higher_timeframe timeframe";
-const BAD_ASOF: &str = "join left_join merge merge_asof lookup fundamental";
-
 fn forbid_fn(c: &str) -> Option<Dc> {
     if is_bound(c) {
         return Some(Dc::BarBoundary);
@@ -334,9 +325,18 @@ fn forbid_fn(c: &str) -> Option<Dc> {
     const R: &[(Dc, &str)] = &[
         (Dc::NoArbitraryCode, ARBITRARY),
         (Dc::Lag, "lead shift future forward_return next_bar"),
-        (Dc::NoGlobal, BAD_GLOB),
-        (Dc::Resample, BAD_RS),
-        (Dc::AsOf, BAD_ASOF),
+        (
+            Dc::NoGlobal,
+            "mean std stdev stddev var variance zscore min max median quantile percentile sum rank pca normalize scale demean corr cov global_mean global_std global_zscore",
+        ),
+        (
+            Dc::Resample,
+            "resample resample_open resample_live htf higher_timeframe timeframe",
+        ),
+        (
+            Dc::AsOf,
+            "join left_join merge merge_asof lookup fundamental",
+        ),
     ];
     R.iter().find_map(|&(d, l)| has(l, c).then_some(d))
 }
@@ -490,11 +490,8 @@ impl<'a> Comp<'a> {
             self.bump();
             let (n, nsp) = self.ident()?;
             Dc::NoArbitraryCode.req(!has(ARBITRARY, &n), nsp, "code")?;
-            Dc::DuplicateBinding.req(
-                !has(BAR_FIELDS, &n) && !self.env.contains_key(&n),
-                nsp,
-                "dup",
-            )?;
+            let dup = has(BAR_FIELDS, &n) || self.env.contains_key(&n);
+            Dc::DuplicateBinding.req(!dup, nsp, "dup")?;
             self.sym(b'=')?;
             let expr = self.bp(1, 1)?;
             let (id, ty, _) = self.mat(expr)?;
@@ -506,11 +503,8 @@ impl<'a> Comp<'a> {
         {
             return Dc::NoArbitraryCode.err(self.cur().1, "code");
         }
-        Dc::Syntax.req(
-            matches!(&self.cur().0, Tok::Ident(w) if w == "emit"),
-            self.cur().1,
-            "emit",
-        )?;
+        let is_emit = matches!(&self.cur().0, Tok::Ident(w) if w == "emit");
+        Dc::Syntax.req(is_emit, self.cur().1, "emit")?;
         let es = self.bump().1;
         self.sym(b'{')?;
         while !matches!(self.cur().0, Tok::Sym(b'}') | Tok::Eof) {
@@ -683,12 +677,8 @@ impl<'a> Comp<'a> {
                 let [av] = take(args, Dc::NoGlobal, sp)?;
                 let ((a, ty), std) = (self.num(av)?, c == "expanding_std");
                 let (op, nd) = (IrOp::Expanding(std, a, self.slot()), self.dep(a, None));
-                self.push(
-                    op,
-                    cty(F64, ty.warmup_bars.max(1) + usize::from(std), ty.domain),
-                    sp,
-                    nd,
-                )
+                let t = cty(F64, ty.warmup_bars.max(1) + usize::from(std), ty.domain);
+                self.push(op, t, sp, nd)
             }
             "cs_rank" | "cs_zscore" | "cs_neutralize" => {
                 let n = 2 + usize::from(c == "cs_neutralize");
@@ -706,18 +696,12 @@ impl<'a> Comp<'a> {
                 let (op, w, nd) = if c == "cs_neutralize" {
                     let (by, bt, _) = self.mat(vs.remove(0))?;
                     let _ = merge_dom(&dom, &bt.domain, sp)?;
+                    let w = ty.warmup_bars.max(bt.warmup_bars);
                     let op = IrOp::CsNeutralize(a, by, bt.value_kind, u);
-                    (
-                        op,
-                        ty.warmup_bars.max(bt.warmup_bars),
-                        self.dep(a, Some(by)),
-                    )
+                    (op, w, self.dep(a, Some(by)))
                 } else {
-                    (
-                        IrOp::CsStat(c == "cs_zscore", a, u),
-                        ty.warmup_bars,
-                        self.dep(a, None),
-                    )
+                    let op = IrOp::CsStat(c == "cs_zscore", a, u);
+                    (op, ty.warmup_bars, self.dep(a, None))
                 };
                 self.push(op, cty(F64, w, dom), sp, nd)
             }
@@ -729,11 +713,8 @@ impl<'a> Comp<'a> {
                 let k = if tt.value_kind == et.value_kind {
                     tt.value_kind
                 } else {
-                    Dc::TypeMismatch.req(
-                        is_num(tt.value_kind) && is_num(et.value_kind),
-                        sp,
-                        "branch",
-                    )?;
+                    let ok = is_num(tt.value_kind) && is_num(et.value_kind);
+                    Dc::TypeMismatch.req(ok, sp, "branch")?;
                     F64
                 };
                 let d = merge_dom(&merge_dom(&ct.domain, &tt.domain, sp)?, &et.domain, sp)?;
@@ -763,11 +744,12 @@ impl<'a> Comp<'a> {
             ResampleFreq::parse(&self.name(&fv, Dc::Resample)?).ok_or_else(|| err(fv.1, "freq"))?;
         let cal = ResampleCalendar::parse(&self.name(&cv, Dc::Resample)?)
             .ok_or_else(|| err(cv.1, "cal"))?;
-        let (op, nd) = (
-            IrOp::ResampleClosed(a, freq, cal, agg, self.slot()),
+        let op = IrOp::ResampleClosed(a, freq, cal, agg, self.slot());
+        let (t, nd) = (
+            cty(F64, ty.warmup_bars.max(1) + 1, ty.domain),
             self.dep(a, None),
         );
-        self.push(op, cty(F64, ty.warmup_bars.max(1) + 1, ty.domain), sp, nd)
+        self.push(op, t, sp, nd)
     }
     fn check_asof(&mut self, args: Vec<Arg>, sp: Span) -> Res<Val> {
         let (mut pos, mut join_on) = (Vec::new(), None);
@@ -809,11 +791,8 @@ impl<'a> Comp<'a> {
     }
 }
 pub fn compile_plan(src: &str, cat: &CausalCatalog, lim: CompileLimits) -> Res<CompiledPlan> {
-    Dc::LimitExceeded.req(
-        src.len() <= lim.max_source_bytes,
-        span_of(src, 0, 0),
-        "too large",
-    )?;
+    let ok = src.len() <= lim.max_source_bytes;
+    Dc::LimitExceeded.req(ok, span_of(src, 0, 0), "too large")?;
     let toks = tokenize(src)?;
     let lets = toks
         .windows(2)

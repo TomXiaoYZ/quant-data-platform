@@ -1173,6 +1173,21 @@ fn three_axis_invariance_auditor_catches_poisoned_l2_indicators_and_fast_mode_un
         .expect("multi-type cross-section AsOf must pass Fast audit");
     assert!(m_rep.elapsed_ms < 150.0);
     assert!(m_rep.asof_window_bars_checked >= 35);
+    // Intraday & exchange-calendar resample plans must pass audit_compiled with aligned fixtures.
+    for (nm, code) in [
+        (
+            "rs_5m_a",
+            r#"emit { x: resample_closed(close, "5m", "CRYPTO_24X7") };"#,
+        ),
+        (
+            "rs_xnys_a",
+            r#"emit { x: resample_closed(close, "1D", "XNYS") };"#,
+        ),
+    ] {
+        let ind = compile(nm, code, &cat).expect(nm);
+        let r = auditor.audit_compiled(&ind, AuditMode::Fast).expect(nm);
+        assert!(r.elapsed_ms < 150.0);
+    }
 }
 
 #[test]
@@ -1399,21 +1414,8 @@ fn review_regressions_fold_depth_asof_i64_and_signed_domain() {
         p.set_pit_member(a_id, t0, true);
         p.set_pit_member(b_id, t0, true);
         let mk = |id, av_min: i64, px| {
-            ClosedBar::try_new(ClosedBarInput {
-                instrument_id: id,
-                open_time: t0,
-                close_time: TimestampUs(t0.0 + av_min * 60_000_000),
-                available_at: TimestampUs(t0.0 + av_min * 60_000_000),
-                open: px,
-                high: px,
-                low: px,
-                close: px,
-                volume: 100.0,
-                turnover: Some(5_000.0),
-                mark_close: None,
-                funding_rate: None,
-            })
-            .expect("bar")
+            let c = TimestampUs(t0.0 + av_min * 60_000_000);
+            mk_bar(id, t0, c, c, px, 100.0)
         };
         p.insert_bar(mk(a_id, 20, 10.0));
         p.insert_bar(mk(b_id, 60, b_close));
@@ -1432,6 +1434,19 @@ fn review_regressions_fold_depth_asof_i64_and_signed_domain() {
     assert_eq!(
         out_lo[&b_id][&t0].get("r"),
         Some(&FieldValue::f64_or_null(0.0))
+    );
+    // Nested cross-section with staggered availability evaluates inner ops at each common cutoff.
+    let nested_cs = compile(
+        "nested_cs",
+        r#"emit { r: cs_rank(cs_rank(close, "us_eq_pit"), "us_eq_pit") };"#,
+        &cat,
+    )
+    .expect("nested_cs");
+    let n_hi = nested_cs.evaluate_cross_section(&p_hi);
+    assert_eq!(n_hi[&a_id][&t0].get("r"), Some(&FieldValue::Null));
+    assert_eq!(
+        n_hi[&b_id][&t0].get("r"),
+        Some(&FieldValue::f64_or_null(1.0))
     );
 
     // 7. Catalog-resolved execution semantics change `spec_hash` even for identical IR source.
