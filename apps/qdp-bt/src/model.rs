@@ -23,15 +23,15 @@ impl MarginTier {
             .as_array()
             .ok_or_else(|| bad("margin_tiers_json must be array"))?;
         arr.iter()
-            .map(|item| {
-                let max_notional = match item.get("max_notional") {
+            .map(|it| {
+                let max_notional = match it.get("max_notional") {
                     Some(Value::Null) => f64::INFINITY,
                     Some(v) => v
                         .as_f64()
                         .ok_or_else(|| bad("max_notional must be numeric"))?,
                     None => return Err(bad("missing max_notional")),
                 };
-                let mmr = item
+                let mmr = it
                     .get("mmr")
                     .and_then(Value::as_f64)
                     .ok_or_else(|| bad("missing mmr"))?;

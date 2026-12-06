@@ -460,7 +460,7 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         verify_proof_bundle(&out_surv.proof_bundle, &gate_key.verifying_key(), &judge_key.verifying_key()).expect("verify survivor");
 
         // HIGH 3 (Restart): fresh TrialJudge instance MUST inherit persisted LORD++ step=1 & exact wealth!
-        let restarted = TrialJudge::new(
+        let mut restarted = TrialJudge::new(
             ledger.clone(), gate_key.verifying_key(), judge_key.clone(),
             JudgeConfig::default(), LordPlusPlus::default(),
         );
@@ -518,6 +518,40 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         steps.sort_unstable();
         assert_eq!(steps, vec![3, 4], "cross-family concurrent LORD++ steps must be strictly sequential");
         assert_eq!(restarted.load_lord_state(WS).await.expect("final lord").step(), 4);
+
+        // Bankrupt sibling alignment: an early-bankrupt qdp-bt trial (truncated returns) must NOT brick
+        // adjudication of surviving candidates in the same family, and must still penalize trials_in_family / N_eff.
+        let fam_bk = "fam-bankrupt-align";
+        let mut rbk = AccessRequestContext::new("secret-principal-alice", WS, fam_bk);
+        rbk.now_us = Some(NOW_US);
+        let (rcpt_bk, bars_bk) = gw.export_attested_bars(&rbk, "SELECT id, symbol, available_at, close FROM market.bars_m3 ORDER BY id").await.expect("r_bk");
+        let mut bk_req = bt_request(fam_bk, "cand-early-bankrupt", rcpt_bk.clone(), &bars_bk);
+        bk_req.config.initial_cash = 200.0;
+        bk_req.instrument.bankruptcy_fee_rate = 0.25;
+        bk_req.sleeve_targets = (0..bars_bk.len())
+            .map(|_| vec![qdp_bt::SleeveTarget { sleeve_id: "s1".into(), target_qty: -50.0, is_maker: false }])
+            .collect();
+        let bk_rep = bt.run_and_record(&bk_req, &ledger, Some(TimestampUs::from_micros(NOW_US + 9))).await.expect("bankrupt bt");
+        assert!(bk_rep.bankrupt && bk_rep.returns.len() < bars_bk.len(), "bankrupt trial must terminate early");
+        let surv_rep = bt.run_and_record(&bt_request(fam_bk, "cand-surviving", rcpt_bk.clone(), &bars_bk), &ledger, Some(TimestampUs::from_micros(NOW_US + 10))).await.expect("surviving bt");
+        assert!(!surv_rep.bankrupt && surv_rep.returns.len() == bars_bk.len());
+        // Omitting the bankrupt sibling OR zero-padding it must still be rejected.
+        let mk_bk_in = |pool: Vec<Vec<f64>>| CandidateEvaluationInput {
+            workspace_id: WS, family_id: fam_bk.into(), candidate_id: "cand-surviving".into(),
+            trial_id: Some(surv_rep.trial_id.clone()), candidate_returns: surv_rep.returns.clone(),
+            family_returns: pool, incumbent_returns: vec![], crisis_mask: None,
+            receipts: vec![ReceiptAttestation::from(rcpt_bk.clone())],
+            allow_holdout_ceremony: false, recorded_at: Some(TimestampUs::from_micros(NOW_US + 11)),
+        };
+        assert!(restarted.judge_candidate(mk_bk_in(vec![surv_rep.returns.clone()])).await.is_err());
+        let mut padded = bk_rep.returns.clone();
+        padded.resize(bars_bk.len(), 0.0);
+        assert!(restarted.judge_candidate(mk_bk_in(vec![surv_rep.returns.clone(), padded])).await.is_err());
+        // Supplying exact committed returns (full surviving + truncated bankrupt) adjudicates cleanly!
+        let bk_out = restarted.judge_candidate(mk_bk_in(vec![surv_rep.returns.clone(), bk_rep.returns.clone()])).await.expect("surviving trial with bankrupt sibling must adjudicate");
+        assert_eq!(bk_out.stats.trials_in_family, 2);
+        assert!((bk_out.stats.n_eff - 2.0).abs() < 1e-9);
+        verify_proof_bundle(&bk_out.proof_bundle, &gate_key.verifying_key(), &judge_key.verifying_key()).expect("bundle verifies");
     })
     .await;
 }

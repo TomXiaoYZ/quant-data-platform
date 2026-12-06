@@ -124,16 +124,15 @@ pub fn tiered_maintenance_margin(notional: f64, tiers: &[MarginTier]) -> Result<
 }
 fn validate_inputs(req: &BacktestRequest) -> Result<(), BE> {
     let (s, c, ticks) = (&req.instrument, &req.config, &req.ticks);
-    let iv = [
-        s.contract_size,
-        s.bankruptcy_fee_rate,
-        s.maker_fee_rate,
-        s.taker_fee_rate,
-        s.half_spread_bps,
-        s.slippage_bps,
-    ];
+    let f = |xs: &[f64]| xs.iter().all(|v| v.is_finite());
     bad(
-        iv.into_iter().all(f64::is_finite) && s.contract_size > 0.0,
+        f(&[
+            s.contract_size,
+            s.bankruptcy_fee_rate,
+            s.maker_fee_rate,
+            s.taker_fee_rate,
+        ]) && f(&[s.half_spread_bps, s.slippage_bps])
+            && s.contract_size > 0.0,
         "bad instrument",
     )?;
     let f_ok = match s.mode {
@@ -143,17 +142,10 @@ fn validate_inputs(req: &BacktestRequest) -> Result<(), BE> {
     bad(f_ok && !ticks.is_empty(), "bad funding_interval_h or ticks")?;
     let mut prev: Option<i64> = None;
     for t in ticks {
-        let tv = [
-            t.trade_price,
-            t.trade_high,
-            t.trade_low,
-            t.mark_price,
-            t.mark_high,
-            t.mark_low,
-            t.funding_rate,
-        ];
         bad(
-            prev.is_none_or(|p| t.timestamp_us > p) && tv.into_iter().all(f64::is_finite),
+            prev.is_none_or(|p| t.timestamp_us > p)
+                && f(&[t.trade_price, t.trade_high, t.trade_low, t.mark_price])
+                && f(&[t.mark_high, t.mark_low, t.funding_rate]),
             "bad tick",
         )?;
         prev = Some(t.timestamp_us);
@@ -198,9 +190,7 @@ pub struct BacktestEngine {
 }
 impl std::fmt::Debug for BacktestEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BacktestEngine")
-            .field("gate_vk", &self.gate_vk.to_bytes())
-            .finish()
+        f.write_str("BacktestEngine")
     }
 }
 impl BacktestEngine {
@@ -251,32 +241,40 @@ impl BacktestEngine {
     async fn pre_record_attempt(
         &self,
         req: &BacktestRequest,
-        r_pub: &str,
-        b_sha: &str,
         ledger: &TrialLedger,
         at: Option<TimestampUs>,
-    ) -> Result<(String, String), BE> {
+    ) -> Result<(String, String, String), BE> {
+        validate_inputs(req)?;
+        let c = &req.config;
+        let (r_pub, b_sha) = verify_receipt_guard(
+            &req.receipt,
+            &self.gate_vk,
+            c.workspace_id,
+            &c.family_id,
+            &req.instrument.symbol,
+            &req.ticks,
+            self.clock.now_us(),
+        )?;
         let r_sha = Self::receipt_entry_sha(req)?;
         let (r_seq, pc_sha) = (
             req.receipt.receipt.seq,
             req.receipt.receipt.claim.public_claim_sha256()?,
         );
-        let tid = req
-            .config
+        let tid = c
             .trial_id
             .clone()
             .unwrap_or_else(|| Uuid::now_v7().to_string());
         bad(!tid.trim().is_empty(), "empty trial_id")?;
         let in_dig = sha256_hex(
             canonical_json_string(&json!({
-                "candidate_id": req.config.candidate_id, "symbol": req.instrument.symbol,
+                "candidate_id": c.candidate_id, "symbol": req.instrument.symbol,
                 "bars_sha256": b_sha, "receipt_public_sha256": r_pub, "steps": req.ticks.len(),
             }))?
             .as_bytes(),
         );
         let payload = json!({
             "source": "qdp-bt", "phase": "bt_attempt", "trial_id": tid,
-            "candidate_id": req.config.candidate_id, "receipt_entry_sha256": r_sha,
+            "candidate_id": c.candidate_id, "receipt_entry_sha256": r_sha,
             "receipt_public_sha256": r_pub, "bars_sha256": b_sha, "input_digest": in_dig,
             "steps": req.ticks.len(), "holdout_rows_exposed": req.receipt.receipt.claim.holdout_rows_exposed,
         });
@@ -285,7 +283,7 @@ impl BacktestEngine {
             req,
             at,
             payload,
-            vec![r_pub.into(), r_sha.clone()],
+            vec![r_pub.clone(), r_sha.clone()],
             |ch| {
                 let on = ch.iter().any(|e| {
                     e.kind == "read_receipt"
@@ -302,7 +300,7 @@ impl BacktestEngine {
             },
         )
         .await?;
-        Ok((tid, sha))
+        Ok((tid, r_pub, sha))
     }
     async fn record_result(
         &self,
@@ -348,28 +346,14 @@ impl BacktestEngine {
         )
         .await
     }
-    fn validate_and_guard(&self, req: &BacktestRequest) -> Result<(String, String), BE> {
-        validate_inputs(req)?;
-        let c = &req.config;
-        verify_receipt_guard(
-            &req.receipt,
-            &self.gate_vk,
-            c.workspace_id,
-            &c.family_id,
-            &req.instrument.symbol,
-            &req.ticks,
-            self.clock.now_us(),
-        )
-    }
     pub async fn record_attempt(
         &self,
         req: &BacktestRequest,
         ledger: &TrialLedger,
         at: Option<TimestampUs>,
     ) -> Result<(String, String), BE> {
-        let (r_sha, b_sha) = self.validate_and_guard(req)?;
-        self.pre_record_attempt(req, &r_sha, &b_sha, ledger, at)
-            .await
+        let (tid, _, sha) = self.pre_record_attempt(req, ledger, at).await?;
+        Ok((tid, sha))
     }
     pub async fn run(
         &self,
@@ -399,10 +383,7 @@ impl BacktestEngine {
     ) -> Result<Vec<BacktestReport>, BE> {
         let mut prep = Vec::with_capacity(reqs.len());
         for req in reqs {
-            let (r_sha, b_sha) = self.validate_and_guard(req)?;
-            let (tid, a_sha) = self
-                .pre_record_attempt(req, &r_sha, &b_sha, ledger, at)
-                .await?;
+            let (tid, r_sha, a_sha) = self.pre_record_attempt(req, ledger, at).await?;
             prep.push((req, tid, r_sha, a_sha));
         }
         let mut reps: Vec<BacktestReport> = prep
@@ -658,10 +639,11 @@ impl BacktestEngine {
                 bankruptcy_deficit: deficit,
             });
         }
-        let sharpe = compute_sharpe(&returns, req.config.periods_per_year);
-        let final_equity = steps.last().map_or(init_eq, |s| s.total_equity);
-        let final_unit_nav = navs.last().copied().unwrap_or(1.0);
-        let returns_sha256 = returns_series_sha256(&returns);
+        let ret_sha = returns_series_sha256(&returns);
+        let (final_equity, final_unit_nav) = (
+            steps.last().map_or(init_eq, |s| s.total_equity),
+            navs.last().copied().unwrap_or(1.0),
+        );
         Ok(BacktestReport {
             workspace_id: req.config.workspace_id,
             family_id: req.config.family_id.clone(),
@@ -671,15 +653,15 @@ impl BacktestEngine {
             attempt_ledger_entry_sha256,
             result_ledger_entry_sha256: None,
             ledger_entry_sha256: None,
-            returns_sha256,
+            returns_sha256: ret_sha,
             steps,
             unit_nav_series: navs,
+            sharpe: compute_sharpe(&returns, req.config.periods_per_year),
             returns,
             final_equity,
             final_unit_nav,
             bankrupt,
             bankruptcy_deficit: deficit,
-            sharpe,
             max_drawdown: max_dd,
             breached_25pct_dd: max_dd <= -0.25,
             breached_35pct_dd: max_dd <= -0.35,

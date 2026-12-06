@@ -86,8 +86,19 @@ impl LedgerEntry {
             recorded_at: self.recorded_at.clone(),
         })
     }
+    pub fn compute_legacy_entry_sha256(&self) -> Res<String> {
+        let mut v = serde_json::to_value(self)?;
+        if let Some(o) = v.as_object_mut() {
+            o.remove("entry_sha256");
+        }
+        Ok(sha256_hex(canonical_json_string(&v)?.as_bytes()))
+    }
     pub fn compute_entry_sha256(&self) -> Res<String> {
         self.to_public_proof()?.compute_entry_sha256()
+    }
+    pub fn verify_entry_sha256(&self) -> Res<bool> {
+        Ok(self.entry_sha256 == self.compute_entry_sha256()?
+            || self.entry_sha256 == self.compute_legacy_entry_sha256()?)
     }
 }
 #[derive(Debug, Clone)]
@@ -102,7 +113,7 @@ fn verify_entries(entries: &[LedgerEntry]) -> Res<()> {
     let mut prev: Option<String> = None;
     for (i, e) in entries.iter().enumerate() {
         let exp = i64::try_from(i + 1).map_err(|_| AE::LedgerIntegrity("seq".into()))?;
-        if e.seq != exp || e.prev_sha256 != prev || e.compute_entry_sha256()? != e.entry_sha256 {
+        if e.seq != exp || e.prev_sha256 != prev || !e.verify_entry_sha256()? {
             return Err(AE::LedgerIntegrity(format!("broken at seq {}", e.seq)));
         }
         prev = Some(e.entry_sha256.clone());

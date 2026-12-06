@@ -713,6 +713,48 @@ print("PY_LEDGER_OK")
         let out = Command::new("python3").args(["-c", py, path.to_str().expect("p")]).output().expect("py");
         assert!(out.status.success(), "py failed: {}", String::from_utf8_lossy(&out.stderr));
 
+        // Legacy v1 persisted ledger hash backwards compatibility + mixed v1->v2 chain + tamper check.
+        let leg_ts = qdp_core::TimestampUs::from_micros(1_735_689_600_000_000);
+        let leg_rec = "2025-01-01T00:00:00.000000Z".to_owned();
+        let mut leg = qdp_access::LedgerEntry {
+            entry_sha256: String::new(),
+            prev_sha256: None,
+            workspace_id: WS,
+            family_id: "fam-legacy-v1".into(),
+            seq: 1,
+            kind: "evaluation".into(),
+            candidate_id: None,
+            verdict: None,
+            payload: serde_json::json!({"legacy": true, "score": 1.25}),
+            receipt_digests: vec!["a".repeat(64)],
+            recorded_at: leg_rec,
+        };
+        leg.entry_sha256 = leg.compute_legacy_entry_sha256().expect("legacy sha");
+        assert_ne!(leg.entry_sha256, leg.compute_entry_sha256().expect("v2 sha"));
+        let ins_legacy = format!(
+            "INSERT INTO access_trial_ledger \
+             (entry_sha256, prev_sha256, workspace_id, family_id, seq, kind, candidate_id, verdict, payload_json, receipt_digests_json, recorded_at) \
+             VALUES ('{}', NULL, '{}', 'fam-legacy-v1', 1, 'evaluation', NULL, NULL, '{{\"legacy\":true,\"score\":1.25}}', '[\"{}\"]', '{}')",
+            leg.entry_sha256, WS, "a".repeat(64), leg.recorded_at
+        );
+        store.execute_sql(&ins_legacy).await.expect("insert legacy v1 entry");
+        let v1_only = gw.ledger().verify_ledger_chain(WS, "fam-legacy-v1").await.expect("legacy v1 entry must verify");
+        assert_eq!(v1_only.len(), 1);
+        let v2_next = gw.ledger().append((WS, "fam-legacy-v1", "evaluation"), serde_json::json!({"v": 2}), vec![], Some(leg_ts)).await.expect("append v2 on v1");
+        assert_eq!(v2_next.prev_sha256.as_deref(), Some(leg.entry_sha256.as_str()));
+        assert_eq!(gw.ledger().verify_ledger_chain(WS, "fam-legacy-v1").await.expect("mixed v1->v2 chain verifies").len(), 2);
+        let mut bad_leg = leg.clone();
+        bad_leg.family_id = "fam-legacy-tampered".into();
+        let bad_sha = bad_leg.compute_legacy_entry_sha256().expect("bad legacy sha");
+        let ins_tampered = format!(
+            "INSERT INTO access_trial_ledger \
+             (entry_sha256, prev_sha256, workspace_id, family_id, seq, kind, candidate_id, verdict, payload_json, receipt_digests_json, recorded_at) \
+             VALUES ('{}', NULL, '{}', 'fam-legacy-tampered', 1, 'evaluation', NULL, NULL, '{{\"legacy\":true,\"score\":9.99}}', '[\"{}\"]', '{}')",
+            bad_sha, WS, "a".repeat(64), leg.recorded_at
+        );
+        store.execute_sql(&ins_tampered).await.expect("insert tampered legacy row");
+        assert!(gw.ledger().verify_ledger_chain(WS, "fam-legacy-tampered").await.is_err(), "tampered legacy row must fail verification");
+
         // Ledger-first fail-closed: ledger failure blocks receipt & ticket issuance.
         let bd = TempDir::new().expect("bd");
         let bs = CatalogStore::connect(&format!("sqlite://{}?mode=rwc", bd.path().join("b.db").display())).await.expect("s");

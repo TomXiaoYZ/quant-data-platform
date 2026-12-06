@@ -134,7 +134,7 @@ fn verdict_payload_val(
         "orthogonal_redundant": red, "allow_holdout_ceremony": cer,
     })
 }
-struct CommittedTrial(String, String, String, usize, String);
+struct CommittedTrial(String, String, String, usize, String, bool);
 type Core = (
     String,
     DsrMetrics,
@@ -189,7 +189,11 @@ impl TrialJudge {
     ) -> Result<LedgerEntry, JE> {
         bad(fam != LORD_CONTROLLER_FAMILY_ID, "reserved family_id")?;
         validate_finite_series(returns, "external_returns")?;
-        let pr = validate_read_receipt(&att.receipt, &self.gate_vk, ws, fam, cer)?;
+        let pr = att
+            .receipt
+            .to_public_receipt()
+            .map_err(|e| JE::ReceiptRejected(e.to_string()))?;
+        validate_public_receipt(&pr, &self.gate_vk, ws, fam, cer)?;
         let re = |e: qdp_access::AccessError| JE::ReceiptRejected(e.to_string());
         let r_sha = pr
             .ledger_entry_sha256
@@ -267,8 +271,9 @@ impl TrialJudge {
         let (mut pub_receipts, mut base_digests) =
             (Vec::with_capacity(input.receipts.len()), Vec::new());
         for att in &input.receipts {
-            let pr = validate_read_receipt(
-                &att.receipt,
+            let pr = att.receipt.to_public_receipt().map_err(re)?;
+            validate_public_receipt(
+                &pr,
                 &self.gate_vk,
                 input.workspace_id,
                 &input.family_id,
@@ -379,17 +384,23 @@ fn adjudicate_tx(
             "receipt missing from chain",
         )?;
     }
+    bad(
+        fch.iter()
+            .all(|e| e.compute_entry_sha256().is_ok_and(|h| h == e.entry_sha256)),
+        "legacy ledger entry cannot be exported in ProofBundle",
+    )?;
     let (done, uncom) = parse_family_trials(fch)?;
     let m = match_candidate_trial(&done, cid, inp.trial_id.as_deref(), clen, csha)?;
     let own = prs
         .iter()
         .any(|r| r.ledger_entry_sha256.as_deref() == Some(m.2.as_str()));
     rej(own, "candidate must supply its own committed read_receipt")?;
-    verify_family_pool_parity(&inp.family_returns, &done, clen, csha)?;
+    let (fam_aligned, bk_pen) =
+        partition_family_pool(&inp.family_returns, &done, (clen, csha, m.5))?;
     let stats = compute_psr_dsr_with_penalty(
         &inp.candidate_returns,
-        &inp.family_returns,
-        uncom,
+        &fam_aligned,
+        uncom + bk_pen,
         cfg.dsr_threshold,
     )?;
     let mut lord = reconstruct_lord(cch, w0, alpha)?;
@@ -442,21 +453,19 @@ fn has_read(ch: &[LedgerEntry], seq: i64, sha: &str, csha: &str) -> bool {
             && e.receipt_digests.iter().any(|d| d == csha)
     })
 }
-fn req_str<'a>(v: &'a Value, k: &str) -> Result<&'a str, JE> {
+fn req_v<'a, T>(v: &'a Value, k: &str, f: impl FnOnce(&'a Value) -> Option<T>) -> Result<T, JE> {
     v.get(k)
-        .and_then(Value::as_str)
+        .and_then(f)
         .ok_or_else(|| JE::InvalidInput(format!("missing `{k}`")))
+}
+fn req_str<'a>(v: &'a Value, k: &str) -> Result<&'a str, JE> {
+    req_v(v, k, Value::as_str)
 }
 fn req_usize(v: &Value, k: &str) -> Result<usize, JE> {
-    v.get(k)
-        .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .ok_or_else(|| JE::InvalidInput(format!("missing `{k}`")))
+    req_v(v, k, |x| x.as_u64().and_then(|n| usize::try_from(n).ok()))
 }
 fn req_f64(v: &Value, k: &str) -> Result<f64, JE> {
-    v.get(k)
-        .and_then(Value::as_f64)
-        .ok_or_else(|| JE::InvalidInput(format!("missing `{k}`")))
+    req_v(v, k, Value::as_f64)
 }
 fn reconstruct_lord(ctrl: &[LedgerEntry], w0_def: f64, alpha_def: f64) -> Result<LordPlusPlus, JE> {
     if ctrl.is_empty() {
@@ -514,12 +523,18 @@ fn parse_family_trials(ch: &[LedgerEntry]) -> Result<(Vec<CommittedTrial>, usize
                     )?;
                     done_bt.insert(tid.clone());
                 }
+                let bk = phase == "bt_result"
+                    && e.payload
+                        .get("bankrupt")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                 done.push(CommittedTrial(
                     tid,
                     cid,
                     r_sha,
                     req_usize(&e.payload, "returns_len")?,
                     req_str(&e.payload, "returns_sha256")?.to_owned(),
+                    bk,
                 ));
             }
             _ => return Err(JE::InvalidInput("unsupported evaluation phase".into())),
@@ -545,28 +560,41 @@ fn match_candidate_trial<'a>(
         .find(|t| t.3 == len && t.4 == sha)
         .ok_or_else(|| JE::InvalidInput("candidate returns mismatch committed ledger".into()))
 }
-fn verify_family_pool_parity(
+fn partition_family_pool(
     fam: &[Vec<f64>],
     done: &[CommittedTrial],
-    clen: usize,
-    csha: &str,
-) -> Result<(), JE> {
+    (clen, csha, cbk): (usize, &str, bool),
+) -> Result<(Vec<Vec<f64>>, usize), JE> {
     bad(
         fam.len() == done.len(),
         "family_returns count != committed trials",
     )?;
-    let (mut sup, mut rec): (BTreeMap<_, usize>, BTreeMap<_, usize>) =
-        (BTreeMap::new(), BTreeMap::new());
+    let mut sup: BTreeMap<(usize, String), Vec<&[f64]>> = BTreeMap::new();
     for s in fam {
-        *sup.entry((s.len(), returns_series_sha256(s))).or_insert(0) += 1;
-    }
-    for t in done {
-        *rec.entry((t.3, t.4.clone())).or_insert(0) += 1;
+        validate_finite_series(s, "family_returns")?;
+        sup.entry((s.len(), returns_series_sha256(s)))
+            .or_default()
+            .push(s);
     }
     bad(
-        sup.contains_key(&(clen, csha.to_owned())) && sup == rec,
-        "family_returns multiset mismatch",
-    )
+        sup.contains_key(&(clen, csha.to_owned())),
+        "candidate missing from family_returns",
+    )?;
+    let (mut aligned, mut bk_pen) = (Vec::with_capacity(done.len()), 0usize);
+    for t in done {
+        let s = sup
+            .get_mut(&(t.3, t.4.clone()))
+            .and_then(Vec::pop)
+            .ok_or_else(|| JE::InvalidInput("family_returns multiset mismatch".into()))?;
+        if t.3 == clen {
+            aligned.push(s.to_vec());
+        } else if t.5 || cbk {
+            bk_pen += 1;
+        } else {
+            return Err(JE::InvalidInput("series length mismatch".into()));
+        }
+    }
+    Ok((aligned, bk_pen))
 }
 fn decide_verdict(dsr: bool, lord: bool, red: bool) -> TrialVerdict {
     if red {
@@ -576,19 +604,6 @@ fn decide_verdict(dsr: bool, lord: bool, red: bool) -> TrialVerdict {
     } else {
         TrialVerdict::Rejected
     }
-}
-fn validate_read_receipt(
-    r: &ReadReceiptV2,
-    vk: &VerifyingKey,
-    ws: Uuid,
-    fam: &str,
-    cer: bool,
-) -> Result<PublicReadReceipt, JE> {
-    let pr = r
-        .to_public_receipt()
-        .map_err(|e| JE::ReceiptRejected(e.to_string()))?;
-    validate_public_receipt(&pr, vk, ws, fam, cer)?;
-    Ok(pr)
 }
 fn validate_public_receipt(
     pr: &PublicReadReceipt,
@@ -671,13 +686,12 @@ pub fn verify_proof_bundle(
         head.entry_sha256 == b.ledger_head_sha256 && tail.entry_sha256 == b.ledger_tail_sha256,
         "head/tail mismatch",
     )?;
-    let (red, cid, tid, clen, csha) = (
+    let (red, cid, tid) = (
         b.orthogonal_summary.as_ref().is_some_and(|o| o.redundant),
         b.candidate_id.as_str(),
         b.candidate_trial_id.as_str(),
-        b.candidate_returns_len,
-        b.candidate_returns_sha256.as_str(),
     );
+    let (clen, csha) = (b.candidate_returns_len, b.candidate_returns_sha256.as_str());
     let vp = verdict_payload_val(
         (cid, tid, clen, csha),
         b.verdict,
@@ -687,26 +701,24 @@ pub fn verify_proof_bundle(
     );
     let exp_v_sha = sha256_hex(canonical_json_string(&vp)?.as_bytes());
     let commit = trial_commitment_sha256(tid, cid, clen, csha);
-    let v_cnt = b
-        .ledger_chain
-        .iter()
-        .filter(|e| e.kind == "verdict" && e.candidate_id.as_deref() == Some(cid))
-        .count();
+    let has_c = |e: &&PublicLedgerProofEntry, k: &str| {
+        e.kind == k && e.candidate_id.as_deref() == Some(cid)
+    };
     let tail_ok = tail.kind == "verdict"
         && tail.candidate_id.as_deref() == Some(cid)
         && tail.verdict.as_deref() == Some(b.verdict.as_str())
         && tail.payload_sha256 == exp_v_sha
         && tail.receipt_digests.contains(&commit)
-        && v_cnt == 1;
+        && b.ledger_chain
+            .iter()
+            .filter(|e| has_c(e, "verdict"))
+            .count()
+            == 1;
     bver(tail_ok, "tail verdict mismatch")?;
     let ev = b
         .ledger_chain
         .iter()
-        .find(|e| {
-            e.kind == "evaluation"
-                && e.candidate_id.as_deref() == Some(cid)
-                && e.receipt_digests.contains(&commit)
-        })
+        .find(|e| has_c(e, "evaluation") && e.receipt_digests.contains(&commit))
         .ok_or_else(|| bv("missing committed evaluation"))?;
     bver(!b.receipts.is_empty(), "missing PublicReadReceipt")?;
     let mut linked = false;
@@ -742,25 +754,22 @@ pub fn verify_proof_bundle(
     }
     bver(linked, "evaluation unlinked to verified receipt")?;
     let (s, l) = (&b.stats_summary, &b.lord_summary);
-    let fin = [
+    let ok = [
         s.n_eff,
         s.sharpe,
         s.skewness,
         s.kurtosis,
         s.expected_max_sharpe,
         s.psr,
-        s.dsr,
     ]
     .into_iter()
-    .chain([
-        s.p_value,
-        s.dsr_threshold,
-        l.alpha_t,
-        l.p_value,
-        l.wealth_after,
-    ])
-    .all(f64::is_finite);
-    let ok = fin
+    .all(f64::is_finite)
+        && s.dsr.is_finite()
+        && s.p_value.is_finite()
+        && s.dsr_threshold.is_finite()
+        && l.alpha_t.is_finite()
+        && l.p_value.is_finite()
+        && l.wealth_after.is_finite()
         && s.trials_in_family > 0
         && s.n_eff >= 1.0
         && s.n_eff <= s.trials_in_family as f64 + 1e-9
