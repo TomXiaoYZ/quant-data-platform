@@ -170,6 +170,29 @@ fn slv(id: &str, q: f64, m: bool) -> SleeveTarget {
     }
 }
 
+async fn issue_std(
+    ledger: &TrialLedger,
+    sk: &SigningKey,
+    sym: &str,
+    ticks: &[MarketTick],
+    cut: Option<i64>,
+    now: i64,
+) -> ReadReceiptV2 {
+    issue_receipt(
+        Some(ledger),
+        sk,
+        sym,
+        ticks,
+        cut,
+        false,
+        0,
+        now - 10,
+        now + DAY_US,
+        true,
+    )
+    .await
+}
+
 #[tokio::test]
 async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting() {
     on_every_backend("primitives", async |store| {
@@ -526,19 +549,7 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
             tick(BASE_TS, 50.0, 50.0, 50.0, 50.0, 0.05),
             tick(BASE_TS + 8 * HOUR_US, 55.0, 55.0, 55.0, 55.0, 0.05),
         ];
-        let spot_rcpt = issue_receipt(
-            Some(&ledger),
-            &gate_key,
-            sym,
-            &spot_ticks,
-            cut,
-            false,
-            0,
-            now - 10,
-            now + DAY_US,
-            true,
-        )
-        .await;
+        let spot_rcpt = issue_std(&ledger, &gate_key, sym, &spot_ticks, cut, now).await;
         let mut req_spot = mk_req(
             "cand-spot",
             spot_spec,
@@ -551,6 +562,50 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
         let rep_spot = engine.run(&req_spot, &ledger, ts_now).await.expect("spot");
         assert_close(rep_spot.total_funding_pnl, 0.0, 1e-12, "spot zero funding");
         assert_close(rep_spot.final_equity, 10_100.0, 1e-9, "spot PnL");
+
+        // Negative-price (`PriceDomain::Signed`) instrument: slippage & fees must strictly cost cash, never credit it.
+        let mut neg_spec = perp_spec(vec![]);
+        (
+            neg_spec.mode,
+            neg_spec.contract_size,
+            neg_spec.funding_interval_h,
+        ) = (AssetMode::Spot, 1.0, 0);
+        (
+            neg_spec.taker_fee_rate,
+            neg_spec.half_spread_bps,
+            neg_spec.slippage_bps,
+        ) = (0.01, 0.0, 100.0);
+        let neg_ticks = vec![
+            tick(BASE_TS, -10.0, -10.0, -10.0, -10.0, 0.0),
+            tick(BASE_TS + HOUR_US, -10.0, -10.0, -10.0, -10.0, 0.0),
+        ];
+        let neg_rcpt = issue_std(&ledger, &gate_key, sym, &neg_ticks, cut, now).await;
+        let mut req_neg = mk_req(
+            "cand-neg-price",
+            neg_spec,
+            neg_rcpt,
+            false,
+            neg_ticks,
+            vec![vec![slv("n", 1.0, false)], vec![slv("n", 0.0, false)]],
+        );
+        req_neg.config.initial_cash = 100.0;
+        let rep_neg = engine
+            .run(&req_neg, &ledger, ts_now)
+            .await
+            .expect("neg price");
+        // Buy at -9.9 (slip cost 0.1, fee 0.099); sell at -10.1 (slip cost 0.1, fee 0.101) => total cost 0.40.
+        assert_close(
+            rep_neg.total_fees_paid,
+            0.20,
+            1e-12,
+            "neg price fees positive",
+        );
+        assert_close(
+            rep_neg.final_equity,
+            99.60,
+            1e-12,
+            "neg price slip + fee reduces equity",
+        );
 
         // --- Primitive 3 (Dual-Track Anti-Wick & Gap-Aware Stop) + Primitive 4 (Tiered MMR Liquidation) ---
         let tiers = MarginTier::parse_json(&json!([
@@ -572,19 +627,7 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
             tick(BASE_TS + 2 * HOUR_US, 990.0, 990.0, 980.0, 300.0, 0.0),
             tick(BASE_TS + 3 * HOUR_US, 970.0, 972.0, 970.0, 970.0, 0.0),
         ];
-        let p34_rcpt = issue_receipt(
-            Some(&ledger),
-            &gate_key,
-            sym,
-            &p34_ticks,
-            cut,
-            false,
-            0,
-            now - 10,
-            now + DAY_US,
-            true,
-        )
-        .await;
+        let p34_rcpt = issue_std(&ledger, &gate_key, sym, &p34_ticks, cut, now).await;
         let mut req_p34 = mk_req(
             "cand-p34",
             liq_spec,
@@ -719,19 +762,7 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
             tick(BASE_TS + HOUR_US, 100.0, 100.0, 100.0, 100.0, 0.0),
             tick(BASE_TS + 2 * HOUR_US, 90.2, 90.2, 90.2, 90.2, 0.0),
         ];
-        let bfee_rcpt = issue_receipt(
-            Some(&ledger),
-            &gate_key,
-            sym,
-            &bfee_ticks,
-            cut,
-            false,
-            0,
-            now - 10,
-            now + DAY_US,
-            true,
-        )
-        .await;
+        let bfee_rcpt = issue_std(&ledger, &gate_key, sym, &bfee_ticks, cut, now).await;
         let mut req_bfee = mk_req(
             "cand-bankrupt-fee",
             bk_spec,
@@ -762,19 +793,7 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
             tick(BASE_TS + DAY_US, 100.0, 100.0, 100.0, 100.0, 0.0),
             tick(BASE_TS + 2 * DAY_US, 100.0, 100.0, 100.0, 100.0, 0.0),
         ];
-        let p57_rcpt = issue_receipt(
-            Some(&ledger),
-            &gate_key,
-            sym,
-            &p57_ticks,
-            cut,
-            false,
-            0,
-            now - 10,
-            now + DAY_US,
-            true,
-        )
-        .await;
+        let p57_rcpt = issue_std(&ledger, &gate_key, sym, &p57_ticks, cut, now).await;
         let mut req_p57 = mk_req(
             "cand-p57",
             yield_spec,
@@ -856,22 +875,22 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
             .verify_ledger_chain(WS, FAM)
             .await
             .expect("verify chain");
-        // 6 on-chain read_receipts + 9 runs * 2 (bt_attempt + bt_result) = 24 entries.
-        assert_eq!(chain.len(), 24);
-        assert_eq!(chain.iter().filter(|e| e.kind == "read_receipt").count(), 6);
+        // 7 on-chain read_receipts + 10 runs * 2 (bt_attempt + bt_result) = 27 entries.
+        assert_eq!(chain.len(), 27);
+        assert_eq!(chain.iter().filter(|e| e.kind == "read_receipt").count(), 7);
         assert_eq!(
             chain
                 .iter()
                 .filter(|e| e.payload.get("phase").and_then(|v| v.as_str()) == Some("bt_attempt"))
                 .count(),
-            9
+            10
         );
         assert_eq!(
             chain
                 .iter()
                 .filter(|e| e.payload.get("phase").and_then(|v| v.as_str()) == Some("bt_result"))
                 .count(),
-            9
+            10
         );
     })
     .await;

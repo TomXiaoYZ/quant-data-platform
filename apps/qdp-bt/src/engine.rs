@@ -449,12 +449,12 @@ impl BacktestEngine {
          -> Result<bool, BE> {
             let (cash, pos, net_tr) = st;
             let eq = *cash + eff_c(col) + *pos * cs * (chk - ref_m);
-            let notional = pos.abs() * cs * chk;
+            let notional = pos.abs() * cs * chk.abs();
             let mm = tiered_maintenance_margin(notional, &spec.margin_tiers)?;
             if eq >= mm {
                 return Ok(false);
             }
-            let px = tick.trade_price * (1.0 - pos.signum() * slip);
+            let px = tick.trade_price - pos.signum() * tick.trade_price.abs() * slip;
             let bfee = notional * spec.bankruptcy_fee_rate;
             (*cash, tot_bfee) = (*cash + *pos * cs * (px - ref_m) - bfee, tot_bfee + bfee);
             liqs.push(LiquidationEvent {
@@ -497,7 +497,7 @@ impl BacktestEngine {
                                 && !stop.is_long_stop_below
                                 && tick.mark_high >= stop.trigger_mark_price);
                         let beyond = hit && spec.mode == AssetMode::LinearPerp && {
-                            let sn = pos_qty.abs() * cs * stop.trigger_mark_price;
+                            let sn = pos_qty.abs() * cs * stop.trigger_mark_price.abs();
                             cash + eff_c(&col)
                                 + pos_qty * cs * (stop.trigger_mark_price - prev_mark)
                                 < tiered_maintenance_margin(sn, &spec.margin_tiers)?
@@ -506,8 +506,8 @@ impl BacktestEngine {
                             let cq = -pos_qty;
                             let (tp, trig) = (tick.trade_price, stop.trigger_mark_price);
                             let base = [tp.max(trig), tp.min(trig)][usize::from(pos_qty > 0.0)];
-                            let px = base * (1.0 + cq.signum() * slip);
-                            let fee = cq.abs() * cs * px * spec.taker_fee_rate;
+                            let px = base + cq.signum() * base.abs() * slip;
+                            let fee = cq.abs() * cs * px.abs() * spec.taker_fee_rate;
                             cash += pos_qty * cs * (px - prev_mark) - fee;
                             (fee_paid, tot_fees, net_tr, pos_qty, stop_step, stops_hit) = (
                                 fee_paid + fee,
@@ -554,10 +554,10 @@ impl BacktestEngine {
                     }
                     let dq = tgt - pos_qty;
                     if dq.abs() > QTY_EPS {
-                        let px =
-                            tick.trade_price * (1.0 + dq.signum() * if taker { slip } else { 0.0 });
+                        let px = tick.trade_price
+                            + dq.signum() * tick.trade_price.abs() * if taker { slip } else { 0.0 };
                         let rate = [spec.maker_fee_rate, spec.taker_fee_rate][usize::from(taker)];
-                        let fee = dq.abs() * cs * px * rate;
+                        let fee = dq.abs() * cs * px.abs() * rate;
                         cash += dq * cs * (tick.mark_price - px) - fee;
                         (fee_paid, tot_fees, net_tr, pos_qty) =
                             (fee_paid + fee, tot_fees + fee, net_tr + dq, tgt);
@@ -569,7 +569,7 @@ impl BacktestEngine {
                     && last_fund != Some(tick.timestamp_us)
                     && pos_qty.abs() > QTY_EPS
                 {
-                    f_cf = -pos_qty * cs * tick.mark_price * tick.funding_rate;
+                    f_cf = -pos_qty * cs * tick.mark_price.abs() * tick.funding_rate;
                     (cash, tot_fund, last_fund) =
                         (cash + f_cf, tot_fund + f_cf, Some(tick.timestamp_us));
                 }
