@@ -115,7 +115,13 @@ pub(crate) fn verify_receipt_core(
 }
 pub(crate) fn verify_slice_on_chain(
     (env, vk, now, ch): (&ReceiptEnvelope, &VerifyingKey, Option<i64>, &[LedgerEntry]),
-    (ws, fam, sym, req_cols, allow_del): (Uuid, &str, Option<&str>, &[&[&str]], bool),
+    (ws, fam, sym, req_cols, [allow_del, trial_ho]): (
+        Uuid,
+        &str,
+        Option<&str>,
+        &[&[&str]],
+        [bool; 2],
+    ),
     (w, rows, dig): ([i64; 3], usize, &str),
 ) -> Result<String, BE> {
     let (r, c) = (&env.receipt, &env.receipt.claim);
@@ -124,8 +130,9 @@ pub(crate) fn verify_slice_on_chain(
     now.map_or(Ok(()), |t| check_not_expired(c, t))?;
     let sha = r.ledger_entry_sha256.as_deref().unwrap_or("");
     let mut ok = r.seq >= 1 && is_sha256_hex(sha) && c.workspace_id == ws && c.family_id == fam;
-    let ho = env.allow_holdout_ceremony;
-    let h_ok = ho == c.holdout_unlocked && (ho || c.holdout_rows_exposed == 0);
+    let ho_ok =
+        (trial_ho && c.holdout_unlocked) || (!c.holdout_unlocked && c.holdout_rows_exposed == 0);
+    let h_ok = env.allow_holdout_ceremony == trial_ho && ho_ok;
     let cs = &c.projected_columns;
     let has = |ks: &[&str]| cs.values().flatten().any(|k| ks.contains(&k.as_str()));
     ok &= h_ok && !c.table_fqns.is_empty() && req_cols.iter().all(|ks| has(ks));
@@ -149,16 +156,25 @@ pub(crate) fn verify_slice_on_chain(
     rej(ok, "slice receipt unverified")?;
     Ok(sha.to_owned())
 }
+pub(crate) fn aggregate_holdout_rows_exposed(p: &ReceiptEnvelope, ex: &[&ReceiptEnvelope]) -> u64 {
+    let mut m = BTreeMap::new();
+    for r in std::iter::once(p).chain(ex.iter().copied()) {
+        if let Some(s) = r.receipt.ledger_entry_sha256.as_deref() {
+            m.entry(s).or_insert(r.receipt.claim.holdout_rows_exposed);
+        }
+    }
+    m.values().copied().fold(0u64, u64::saturating_add)
+}
 pub async fn verify_slice_receipt(
     (env, vk, now, l): (&ReceiptEnvelope, &VerifyingKey, i64, &TrialLedger),
-    (ws, fam, sym): (Uuid, &str, &str),
+    (ws, fam, sym, ho): (Uuid, &str, &str, bool),
     (lo, hi, rows, dig): (i64, i64, usize, &str),
 ) -> Result<String, BE> {
     let ch = l.verify_ledger_chain(ws, fam).await?;
     let c: &[&[&str]] = &[&["symbol"], &["bid", "bid_price"], &["ask", "ask_price"]];
     let (k, s) = (
         (env, vk, Some(now), &ch[..]),
-        (ws, fam, Some(sym), c, false),
+        (ws, fam, Some(sym), c, [false, ho]),
     );
     verify_slice_on_chain(k, s, ([lo, hi, i64::MIN], rows, dig))
 }
@@ -524,6 +540,20 @@ impl BacktestEngine {
         ledger: &TrialLedger,
         at: Option<TimestampUs>,
     ) -> Result<MeteredAccountingAuth, BE> {
+        let sc = (ws, family_id, candidate_id, trial_id);
+        let dg = (config_digest_sha256, batch_digest);
+        self.authorize_forward_attempt_with_inputs(sc, (sm, ticks), (receipt, &[]), dg, ledger, at)
+            .await
+    }
+    pub async fn authorize_forward_attempt_with_inputs(
+        &self,
+        (ws, family_id, candidate_id, trial_id): (Uuid, &str, &str, &str),
+        (sm, ticks): ((&str, AssetMode), &[MarketTick]),
+        (receipt, ex): (&ReceiptEnvelope, &[&ReceiptEnvelope]),
+        (config_digest_sha256, batch_digest): (&str, &str),
+        ledger: &TrialLedger,
+        at: Option<TimestampUs>,
+    ) -> Result<MeteredAccountingAuth, BE> {
         let ids = [family_id, candidate_id, trial_id];
         let mut ok = ids.iter().all(|s| !s.trim().is_empty());
         ok &= is_sha256_hex(config_digest_sha256) && is_sha256_hex(batch_digest);
@@ -536,6 +566,14 @@ impl BacktestEngine {
             .ledger_entry_sha256
             .clone()
             .ok_or_else(|| BE::ReceiptGuard("missing ledger_entry_sha256".into()))?;
+        let mut in_shas = Vec::with_capacity(ex.len());
+        for e in ex {
+            let same = e.allow_holdout_ceremony == receipt.allow_holdout_ceremony;
+            rej(same, "holdout policy")?;
+            let s = e.receipt.ledger_entry_sha256.clone();
+            in_shas.push(s.ok_or_else(|| BE::ReceiptGuard("missing input sha".into()))?);
+        }
+        let ho_exp = aggregate_holdout_rows_exposed(receipt, ex);
         let (r_seq, pc_sha) = (
             receipt.receipt.seq,
             receipt.receipt.claim.public_claim_sha256()?,
@@ -547,8 +585,9 @@ impl BacktestEngine {
             payload: json!({
                 "source": "qdp-bt-forward", "phase": "bt_attempt", "trial_id": trial_id, "candidate_id": candidate_id,
                 "symbol": sm.0, "receipt_entry_sha256": r_sha, "receipt_public_sha256": r_pub, "bars_sha256": b_sha,
+                "input_receipt_entry_sha256s": in_shas,
                 "config_digest_sha256": config_digest_sha256, "batch_digest": batch_digest, "steps": ticks.len(),
-                "holdout_rows_exposed": receipt.receipt.claim.holdout_rows_exposed,
+                "holdout_rows_exposed": ho_exp,
             }),
             receipt_digests: vec![r_pub.clone(), r_sha.clone()],
         };
@@ -869,7 +908,7 @@ impl AccountingStepper {
         let ok = self.cf_bind.0 == 0 && self.cf_bind.1.is_some() && self.authorized_ticks.is_some();
         rej(ok && ovr.symbol == self.spec.symbol, "cf requires auth")?;
         validate_instrument_and_cash(&ovr, self.s[0].max(1.0), self.col.as_ref())?;
-        let mut cf = self.clone_head_without_history();
+        let mut cf = self.clone_head_without_history()?;
         (cf.spec, cf.authorized_ticks, cf.cf_bind.0, cf.staged_from) =
             (ovr, Some(VecDeque::new()), 1, None);
         Ok(cf)
@@ -916,21 +955,29 @@ impl AccountingStepper {
         self.bankrupt
     }
     /// O(1) snapshot of the mutable accounting head without copying accumulated history vectors.
-    pub fn clone_head_without_history(&self) -> Self {
+    pub fn clone_head_without_history(&self) -> Result<Self, BE> {
+        self.clone_head_inner(false)
+    }
+    pub fn clone_cf_head(&self) -> Result<Self, BE> {
+        self.clone_head_inner(true)
+    }
+    fn clone_head_inner(&self, cf: bool) -> Result<Self, BE> {
+        let ok = self.active_tick.is_none() && self.cf_bind.0 == u8::from(cf);
+        rej(ok, "unsettled/cf")?;
         let exp_tick = self
             .authorized_ticks
             .as_ref()
             .and_then(|q| q.front().cloned());
-        let next_auth = self
-            .authorized_ticks
-            .as_ref()
-            .map(|_| exp_tick.clone().into_iter().collect());
+        let next_auth = if cf {
+            Some(VecDeque::new())
+        } else {
+            self.authorized_ticks
+                .as_ref()
+                .map(|_| exp_tick.clone().into_iter().collect())
+        };
         let (id, d, n) = (self.stepper_id, self.cf_bind.2.clone(), self.steps.len());
-        let sm = self
-            .active_tick
-            .is_none()
-            .then_some(StagedMeta(id, d, n, exp_tick));
-        Self {
+        let sm = (!cf).then_some(StagedMeta(id, d, n, exp_tick));
+        Ok(Self {
             spec: self.spec.clone(),
             col: self.col.clone(),
             s: self.s,
@@ -948,7 +995,7 @@ impl AccountingStepper {
             cf_bind: self.cf_bind.clone(),
             stepper_id: NEXT_PRIMARY_ID.fetch_add(1, Ordering::Relaxed),
             staged_from: sm,
-        }
+        })
     }
     pub fn validate_head_from(&self, staged: &Self) -> Result<(), BE> {
         rej(self.active_tick.is_none(), "receiver has unfinished bar")?;

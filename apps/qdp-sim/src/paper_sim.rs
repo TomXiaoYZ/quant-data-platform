@@ -384,10 +384,12 @@ impl CounterfactualTracks {
             (stp.fork_counterfactual(fill_spec)?, None),
         ]))
     }
-    fn clone_heads(&self) -> Self {
-        Self(std::array::from_fn(|i| {
-            (self.0[i].0.clone_head_without_history(), self.0[i].1)
-        }))
+    fn clone_heads(&self) -> Result<Self, SimError> {
+        Ok(Self([
+            (self.0[0].0.clone_cf_head()?, self.0[0].1),
+            (self.0[1].0.clone_cf_head()?, self.0[1].1),
+            (self.0[2].0.clone_cf_head()?, self.0[2].1),
+        ]))
     }
 }
 
@@ -668,7 +670,8 @@ impl PaperSimEngine {
             }
         }
         let vk_c = (&self.gate_vk, Some(self.clock.now_us()), trial_ledger);
-        let sc_i = (self.cfg.workspace_id, self.cfg.family_id.as_str());
+        let trial_ho = receipt.allow_holdout_ceremony;
+        let sc_i = (self.cfg.workspace_id, self.cfg.family_id.as_str(), trial_ho);
         let sym = &self.cfg.instrument.symbol;
         let map_e = |e| match e {
             BacktestError::ReceiptGuard(m) => SimError::ReceiptGuard(m),
@@ -684,7 +687,12 @@ impl PaperSimEngine {
                 return Err(SimError::ReceiptGuard("BBO batch mismatch".into()));
             }
             let a = (&b.3, &self.gate_vk, self.clock.now_us(), trial_ledger);
-            let sc = (self.cfg.workspace_id, self.cfg.family_id.as_str(), sym);
+            let sc = (
+                self.cfg.workspace_id,
+                self.cfg.family_id.as_str(),
+                sym,
+                trial_ho,
+            );
             (
                 verify_slice_receipt(a, sc, (lo, hi, b.2.len(), &dig)).await?,
                 dig,
@@ -692,6 +700,8 @@ impl PaperSimEngine {
         } else {
             (String::new(), String::new())
         };
+        let mut ex_rcpts = inputs.active_envelopes(&in_shas);
+        ex_rcpts.extend(bbo.map(|b| &b.3));
         let (mut per_bar_cfs, mut per_bar_bbos, mut cf_bits, mut q_bits) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for f in frames {
@@ -770,20 +780,20 @@ impl PaperSimEngine {
                 self.cfg.initial_cash,
                 self.cfg.collateral.as_ref(),
             )?;
+            let (cfg, rc) = (&self.cfg, (receipt, ex_rcpts.as_slice()));
+            let sc = (
+                cfg.workspace_id,
+                cfg.family_id.as_str(),
+                s.id.as_str(),
+                tid.as_str(),
+            );
+            let mk = (
+                (cfg.instrument.symbol.as_str(), cfg.instrument.mode),
+                ticks.as_slice(),
+            );
+            let dg = (cfg_dig.as_str(), batch_digest.as_str());
             let auth = auth_engine
-                .authorize_forward_attempt(
-                    self.cfg.workspace_id,
-                    &self.cfg.family_id,
-                    &s.id,
-                    &tid,
-                    (&self.cfg.instrument.symbol, self.cfg.instrument.mode),
-                    &ticks,
-                    receipt,
-                    &cfg_dig,
-                    &batch_digest,
-                    trial_ledger,
-                    at,
-                )
+                .authorize_forward_attempt_with_inputs(sc, mk, rc, dg, trial_ledger, at)
                 .await
                 .map_err(|e| match e {
                     BacktestError::ReceiptGuard(m) => SimError::ReceiptGuard(m),
@@ -936,7 +946,7 @@ impl PaperSimEngine {
                     cp(s.strat.as_ref(), &s.st)?,
                     cp(s.strat.as_ref(), &s.theo_st)?,
                     cp(s.strat.as_ref(), &s.fill_st)?,
-                    base_stp.clone_head_without_history(),
+                    base_stp.clone_head_without_history()?,
                     s.mon.clone(),
                 );
                 let pre_as_of = TimestampUs(prev_tick_ts.unwrap_or(f.bar.open_time.as_micros()));
@@ -992,7 +1002,7 @@ impl PaperSimEngine {
                             && !tracks.0.iter().any(|(t, _)| t.is_bankrupt()) =>
                     {
                         let ts = f.tick.timestamp_us;
-                        let (mut cf_t, bf) = (tracks.clone_heads(), bl.funding_at_ts(ts));
+                        let (mut cf_t, bf) = (tracks.clone_heads()?, bl.funding_at_ts(ts));
                         let bl_idx = bl.step_timestamps().binary_search(&ts).ok();
                         let aligned_r_l0 = bl_idx.and_then(|idx| {
                             (idx.checked_sub(1).map(|i| bl.step_timestamps()[i]) == prev_tick_ts)

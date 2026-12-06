@@ -334,7 +334,17 @@ impl AccessGateway {
         sql: &str,
         r: Option<(i64, i64)>,
     ) -> Res<(ReadReceiptV2, Vec<crate::AttestedInputRow>)> {
-        let f = |b: &[RecordBatch], p: &str, h| crate::bbo::extract_attested_input_rows(b, r, p, h);
+        let f = |b: &[_], p: &str, h| crate::bbo::extract_attested_input_rows(b, r, p, h, None);
+        self.export_slice(req, sql, f).await
+    }
+    pub async fn export_attested_input_rows_with_domain(
+        &self,
+        req: &Req,
+        sql: &str,
+        r: Option<(i64, i64)>,
+        d: qdp_core::PriceDomain,
+    ) -> Res<(ReadReceiptV2, Vec<crate::AttestedInputRow>)> {
+        let f = |b: &[_], p: &str, h| crate::bbo::extract_attested_input_rows(b, r, p, h, Some(d));
         self.export_slice(req, sql, f).await
     }
     pub fn authenticate_bearer(&self, tok: &str) -> Res<String> {

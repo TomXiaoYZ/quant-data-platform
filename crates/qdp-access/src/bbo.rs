@@ -6,6 +6,7 @@ use crate::ledger::is_sha256_hex;
 use arrow::array::TimestampMicrosecondArray as TsArr;
 use arrow::array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType as DT, TimeUnit as TU};
+use qdp_core::PriceDomain;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -136,7 +137,7 @@ pub(crate) fn extract_attested_bbo_quotes(
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AttestedInputRow {
-    Bar(i64, [i64; 3], [f64; 5], [Option<f64>; 3]),
+    Bar(i64, [i64; 3], [f64; 5], [Option<f64>; 3], PriceDomain),
     Indicator(i64, [i64; 2], String, String),
 }
 pub fn attested_input_rows_sha256(xs: &[AttestedInputRow]) -> Res<String> {
@@ -144,11 +145,19 @@ pub fn attested_input_rows_sha256(xs: &[AttestedInputRow]) -> Res<String> {
     let mut rows = Vec::with_capacity(xs.len());
     for r in xs {
         let s = match r {
-            AttestedInputRow::Bar(id, t, o, p) => {
+            AttestedInputRow::Bar(id, t, o, p, dom) => {
                 let fin = o.iter().chain(p.iter().flatten()).all(|v| v.is_finite());
-                let ok = fin && o[4] >= 0.0 && p[0].is_none_or(|v| v >= 0.0);
+                let pos = *dom == PriceDomain::Signed
+                    || (o[0..4].iter().all(|v| *v > 0.0) && p[1].is_none_or(|v| v > 0.0));
+                let env = o[2] <= o[0].min(o[3]) && o[1] >= o[0].max(o[3]);
+                let ok = fin && pos && env && o[4] >= 0.0 && p[0].is_none_or(|v| v >= 0.0);
                 chk(ok && t[0] <= t[1] && t[1] <= t[2], "bar")?;
-                serde_json::json!(["b", id, t, o.map(nz), p.map(|x| x.map(nz))]).to_string()
+                let ds = if *dom == PriceDomain::Signed {
+                    "signed"
+                } else {
+                    "positive_only"
+                };
+                serde_json::json!(["b", id, t, o.map(nz), p.map(|x| x.map(nz)), ds]).to_string()
             }
             AttestedInputRow::Indicator(id, t, sh, od) => {
                 let ok = t[0] <= t[1] && is_sha256_hex(sh) && is_sha256_hex(od);
@@ -159,7 +168,7 @@ pub fn attested_input_rows_sha256(xs: &[AttestedInputRow]) -> Res<String> {
         rows.push(s);
     }
     rows.sort();
-    let v = serde_json::json!({"domain": "qdp.attested_inputs.v1", "rows": rows});
+    let v = serde_json::json!({"domain": "qdp.attested_inputs.v2", "rows": rows});
     Ok(sha256_hex(canonical_json_string(&v)?.as_bytes()))
 }
 pub(crate) fn extract_attested_input_rows(
@@ -167,6 +176,7 @@ pub(crate) fn extract_attested_input_rows(
     rg: Option<(i64, i64)>,
     pit: &str,
     ho: Option<i64>,
+    dom: Option<PriceDomain>,
 ) -> Res<(Vec<AttestedInputRow>, MarketSliceCoverage, u64)> {
     chk(rg.is_none_or(|(a, z)| a <= z), "range")?;
     let (mut out, mut syms, mut ts) = (Vec::new(), BTreeSet::new(), Vec::new());
@@ -200,8 +210,19 @@ pub(crate) fn extract_attested_input_rows(
                 let f = |n| f_at(b, &[n], r);
                 let ohlcv = [f("open")?, f("high")?, f("low")?, f("close")?, f("volume")?];
                 let opt = [of("turnover")?, of("mark_close")?, of("funding_rate")?];
+                let rd = if b.schema().index_of("price_domain").is_ok() {
+                    let pd = match sa("price_domain")?.as_str() {
+                        "positive_only" => PriceDomain::PositiveOnly,
+                        "signed" => PriceDomain::Signed,
+                        _ => return Err(AE::InvalidArgument("price_domain".into())),
+                    };
+                    chk(dom.is_none_or(|d| d == pd), "price_domain")?;
+                    pd
+                } else {
+                    dom.unwrap_or(PriceDomain::PositiveOnly)
+                };
                 fm = [fm[0] && opt[2].is_some(), fm[1] && opt[1].is_some()];
-                (ct, AttestedInputRow::Bar(iid, [ot, ct, av], ohlcv, opt))
+                (ct, AttestedInputRow::Bar(iid, [ot, ct, av], ohlcv, opt, rd))
             };
             chk(rg.is_none_or(|(a, z)| et >= a && et <= z), "range")?;
             w = [w[0].min(et), w[1].max(et), w[2].max(av)];

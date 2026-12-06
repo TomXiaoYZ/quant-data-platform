@@ -19,7 +19,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::engine::{QTY_EPS, US_PER_HOUR, verify_receipt_core, verify_slice_on_chain};
+use crate::engine::{
+    QTY_EPS, US_PER_HOUR, aggregate_holdout_rows_exposed, verify_receipt_core,
+    verify_slice_on_chain,
+};
 use crate::{
     AccountingStepper, AssetMode, BacktestConfig, BacktestEngine, BacktestError as BE,
     BacktestReport, CashFlowEvent, InstrumentSpec, MarketTick, ProtectiveStop, ReceiptEnvelope,
@@ -50,6 +53,15 @@ pub struct StrategyInputReceipts {
     pub indicators: Option<ReceiptEnvelope>,
 }
 
+impl StrategyInputReceipts {
+    pub fn active_envelopes(&self, shas: &[String; 3]) -> Vec<&ReceiptEnvelope> {
+        let rs = [&self.primary_bars, &self.auxiliary_bars, &self.indicators];
+        shas.iter()
+            .zip(rs)
+            .filter_map(|(s, r)| r.as_ref().filter(|_| !s.is_empty()))
+            .collect()
+    }
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StrategyBacktestRequest {
     pub config: BacktestConfig,
@@ -66,7 +78,7 @@ pub fn closed_bar_to_attested(b: &ClosedBar) -> AttestedInputRow {
     let t = [b.open_time.0, b.close_time.0, b.available_at.0];
     let o = [b.open, b.high, b.low, b.close, b.volume];
     let p = [b.turnover, b.mark_close, b.funding_rate];
-    AttestedInputRow::Bar(b.instrument_id.0, t, o, p)
+    AttestedInputRow::Bar(b.instrument_id.0, t, o, p, b.price_domain())
 }
 pub fn timed_indicator_to_attested(x: &TimedIndicatorOutput) -> AttestedInputRow {
     let (t, d) = ([x.as_of_time.0, x.available_at.0], x.output.digest_hex());
@@ -76,7 +88,7 @@ pub async fn verify_strategy_input_receipts(
     fs: &[StrategyBarFrame],
     sym: &str,
     (vk, now, ledger): (&VerifyingKey, Option<i64>, &TrialLedger),
-    (ws, fam): (Uuid, &str),
+    (ws, fam, trial_ho): (Uuid, &str, bool),
     ins: &StrategyInputReceipts,
 ) -> Result<[String; 3], BE> {
     let ch = ledger.verify_ledger_chain(ws, fam).await?;
@@ -103,14 +115,15 @@ pub async fn verify_strategy_input_receipts(
         let mut w = [i64::MAX, i64::MIN, i64::MIN];
         for r in &rows {
             let (t, a) = match r {
-                AttestedInputRow::Bar(_, t, _, _) => (t[1], t[2]),
+                AttestedInputRow::Bar(_, t, _, _, _) => (t[1], t[2]),
                 AttestedInputRow::Indicator(_, t, _, _) => (t[0], t[1]),
             };
             w = [w[0].min(t), w[1].max(t), w[2].max(a)];
         }
         let d = attested_input_rows_sha256(&rows)?;
         let k = (e, vk, now, &ch[..]);
-        out[i] = verify_slice_on_chain(k, (ws, fam, rs, cs, true), (w, rows.len(), &d))?;
+        out[i] =
+            verify_slice_on_chain(k, (ws, fam, rs, cs, [true, trial_ho]), (w, rows.len(), &d))?;
     }
     Ok(out)
 }
@@ -623,7 +636,11 @@ impl BacktestEngine {
             None,
         )?;
         let vk_ctx = (&self.gate_vk, None, ledger);
-        let scope = (c.workspace_id, c.family_id.as_str());
+        let scope = (
+            c.workspace_id,
+            c.family_id.as_str(),
+            req.receipt.allow_holdout_ceremony,
+        );
         let in_shas =
             verify_strategy_input_receipts(&req.frames, sm.0, vk_ctx, scope, &req.input_receipts)
                 .await?;
@@ -660,22 +677,16 @@ impl BacktestEngine {
         };
         bad(!tid.trim().is_empty(), "empty trial_id")?;
 
+        let ex = req.input_receipts.active_envelopes(&in_shas);
+        let ho_exp = aggregate_holdout_rows_exposed(&req.receipt, &ex);
         let ap = json!({
             "source": "qdp-bt-strategy", "phase": "bt_attempt", "trial_id": tid,
             "candidate_id": c.candidate_id, "strategy_spec_hash": spec_hash,
             "receipt_entry_sha256": r_sha, "receipt_public_sha256": r_pub,
             "input_receipt_entry_sha256s": in_shas,
             "bars_sha256": b_sha, "request_sha256": req_sha, "steps": ticks.len(),
-            "holdout_rows_exposed": req.receipt.receipt.claim.holdout_rows_exposed,
+            "holdout_rows_exposed": ho_exp,
         });
-        let ir = &req.input_receipts;
-        let irs = [&ir.primary_bars, &ir.auxiliary_bars, &ir.indicators];
-        let mut ex = Vec::new();
-        for (s, r) in in_shas.iter().zip(irs) {
-            if let Some(e) = r.as_ref().filter(|_| !s.is_empty()) {
-                ex.push(e);
-            }
-        }
         let rc = (&req.receipt, ex.as_slice());
         let (a_sha, prior_res) = self
             .commit_attempt_raw(c, rc, (&tid, &req_sha, &r_pub), ap, ledger, at)

@@ -19,9 +19,9 @@ use async_trait::async_trait;
 use datafusion::datasource::MemTable;
 use ed25519_dalek::SigningKey;
 use qdp_access::{
-    AccessGateway, AccessRequestContext, AttestedInputRow, GatewayConfig, MarketSliceCoverage,
-    ReadReceiptClaim, ReadReceiptV2, TrialLedger, attested_bars_sha256, attested_input_rows_sha256,
-    canonical_json_string, sha256_hex,
+    AccessGateway, AccessRequestContext, AttestedInputRow, GatewayConfig, HoldoutUnlockToken,
+    MarketSliceCoverage, ReadReceiptClaim, ReadReceiptV2, TrialLedger, attested_bars_sha256,
+    attested_input_rows_sha256, canonical_json_string, sha256_hex,
 };
 use qdp_bt::engine::{accounting_config_digest_sha256, verify_slice_receipt};
 use qdp_bt::{
@@ -54,7 +54,8 @@ use qdp_strategy::{
     erase_strategy,
 };
 use qdp_trial_judge::{
-    CandidateEvaluationInput, JudgeConfig, LordPlusPlus, ReceiptAttestation, TrialJudge,
+    CandidateEvaluationInput, JudgeConfig, JudgeError, LordPlusPlus, ReceiptAttestation,
+    TrialJudge, verify_proof_bundle,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -440,7 +441,7 @@ async fn issue_inputs(
         let mut w = [i64::MAX, i64::MIN, i64::MIN];
         for r in &rows {
             let (t, a) = match r {
-                AttestedInputRow::Bar(_, t, _, _) => (t[1], t[2]),
+                AttestedInputRow::Bar(_, t, _, _, _) => (t[1], t[2]),
                 AttestedInputRow::Indicator(_, t, _, _) => (t[0], t[1]),
             };
             w = [w[0].min(t), w[1].max(t), w[2].max(a)];
@@ -2746,7 +2747,7 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         let bbo_ok = GuardedBboBatch::export_from_gateway(&gw_bbo, &bbo_req, bbo_sql, &spec.symbol, inst, None, false).await.expect("gw bbo ok");
         assert!(verify_slice_receipt(
             (&ReceiptEnvelope { receipt: plain_r, allow_holdout_ceremony: false }, &gate_sk.verifying_key(), q_now, &tl),
-            (WS, FAM, &spec.symbol),
+            (WS, FAM, &spec.symbol, false),
             (q_frames[0].tick.timestamp_us, q_frames[3].tick.timestamp_us, quotes.len(), bbo_ok.digest_sha256()),
         ).await.is_err());
         assert!(gw_bbo.export_market_bbo_quotes(&bbo_req, bbo_sql, "ETH-USDT-PERP", None).await.is_err());
@@ -3047,12 +3048,13 @@ async fn apply_head_from_rejects_foreign_or_stale_primary_and_rebind_without_bas
         }
         let (mut stp_a, stp_a_dup, stp_b) = (stps.remove(0), stps.remove(0), stps.remove(0));
         // 1) Cross-trial, same-trial 2nd instance, counterfactual, and unstaged primary -> rejected with zero mutation.
-        let cl = |s: &AccountingStepper| s.clone_head_without_history();
+        let cl = |s: &AccountingStepper| s.clone_head_without_history().expect("clone");
         let (mut st_b, mut st_a2) = (cl(&stp_b), cl(&stp_a_dup));
         step1(&mut st_b, &ticks[0], 2.0);
         step1(&mut st_a2, &ticks[0], 3.0);
         let mut cf_a = stp_a.fork_counterfactual(spec.clone()).expect("cf");
-        for bad_h in [st_b, st_a2, cl(&cf_a), stp_b] {
+        assert!(matches!(cf_a.clone_head_without_history(), Err(BacktestError::ReceiptGuard(_))));
+        for bad_h in [st_b, st_a2, stp_b] {
             rej(stp_a.apply_head_from(bad_h));
         }
         assert_eq!(stp_a.position_qty(), 0.0);
@@ -3070,18 +3072,14 @@ async fn apply_head_from_rejects_foreign_or_stale_primary_and_rebind_without_bas
             (stp_a.total_equity(), stp_a.position_qty(), stp_a.unit_nav()),
             snap0
         );
-        // 2b) Receiver with active_tick (unfinished ticks[1]) MUST reject staged validate/apply with zero mutation.
+        // 2b) Receiver with active_tick (unfinished ticks[1]) MUST reject clone_head_without_history AND staged validate/apply with zero mutation.
         let mut st_pre1 = cl(&stp_a);
         step1(&mut st_pre1, &ticks[1], 1.5);
         let open1 = stp_a.begin_bar(&ticks[1], None, 0.0).expect("begin 1");
         let dbg_mid = format!("{stp_a:?}");
-        let (mut st_mid, mut st_mid_after) = (cl(&stp_a), cl(&stp_a));
-        step1(&mut st_mid, &ticks[2], 2.0);
-        step1(&mut st_mid_after, &ticks[2], 2.0);
+        assert!(matches!(stp_a.clone_head_without_history(), Err(BacktestError::ReceiptGuard(_))));
         rej(stp_a.validate_head_from(&st_pre1));
         rej(stp_a.apply_head_from(st_pre1));
-        rej(stp_a.validate_head_from(&st_mid));
-        rej(stp_a.apply_head_from(st_mid));
         assert_eq!(format!("{stp_a:?}"), dbg_mid);
         let slv1 = qdp_bt::SleeveTarget {
             sleeve_id: "s".into(),
@@ -3091,8 +3089,6 @@ async fn apply_head_from_rejects_foreign_or_stale_primary_and_rebind_without_bas
         stp_a
             .finish_bar(&ticks[1], open1, &[slv1])
             .expect("finish 1");
-        rej(stp_a.validate_head_from(&st_mid_after));
-        rej(stp_a.apply_head_from(st_mid_after));
         let mut st_ok2 = cl(&stp_a);
         step1(&mut st_ok2, &ticks[2], 5_000_000.0);
         stp_a.validate_head_from(&st_ok2).expect("valid tick 2");
@@ -3298,6 +3294,224 @@ async fn apply_head_from_rejects_foreign_or_stale_primary_and_rebind_without_bas
         assert!(!real_v.passed && real_v.failure_reasons.iter().any(|r| matches!(r, Gate1FailureReason::InsufficientDuration { .. })));
         assert!(!real_v.failure_reasons.contains(&Gate1FailureReason::ReplayOnlyNotLiveBurnIn));
         assert!(!real_v.failure_reasons.iter().any(|r| matches!(r, Gate1FailureReason::NonZeroL1SignalDrift { .. })));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn multi_input_receipts_aggregate_holdout_count_as_single_trial_bind_price_domain_and_block_unsettled_clone()
+ {
+    on_every_backend("m4_1d_closure", async |store| {
+        let inst = InstrumentId::from_canonical_key("sandbox:BTC-USDT-PERP");
+        let spec = perp_spec();
+        let tl = TrialLedger::new(store.clone());
+        let (gate_sk, judge_sk) = (SigningKey::from_bytes(&[61u8; 32]), SigningKey::from_bytes(&[62u8; 32]));
+        let mut rich = build_frames(inst, 8);
+        let li = rich.len() - 1;
+        let now = rich[li].tick.timestamp_us + 20_000_000;
+        let ho_cut = rich[li].bar.close_time.0 + 1_000_000; // primary bars <= ho_cut (0 holdout rows)
+        let aux_ts = TimestampUs(ho_cut + 2_000_000); // aux + ind > ho_cut (1 holdout row each)
+        let aux_in = ClosedBarInput { instrument_id: InstrumentId(88), available_at: aux_ts, ..*rich[li].bar };
+        let aux_pos = ClosedBar::try_new_with_domain(aux_in, PriceDomain::PositiveOnly).expect("aux pos");
+        let aux_sig = ClosedBar::try_new_with_domain(aux_in, PriceDomain::Signed).expect("aux sig");
+        // (3) PriceDomain MUST distinguish canonical digests even with identical values/timestamps.
+        assert_ne!(
+            attested_input_rows_sha256(&[closed_bar_to_attested(&aux_pos)]).expect("d pos"),
+            attested_input_rows_sha256(&[closed_bar_to_attested(&aux_sig)]).expect("d sig"),
+        );
+        let ind_out = IndicatorOutput::new().with("ema", FieldValue::F64(1025.0));
+        let r3_ct = rich[li].bar.close_time;
+        rich[li].auxiliary_bars.push(aux_pos);
+        rich[li].indicators.push(TimedIndicatorOutput {
+            instrument_id: inst, spec_hash: "5".repeat(64),
+            as_of_time: r3_ct, available_at: aux_ts, output: ind_out.clone(),
+        });
+        let tmp_gw = TempDir::new().expect("tmp");
+        let qe = QueryEngine::try_new(QueryEngineConfig::with_spill_dir(tmp_gw.path().join("spill")), ObjectStoreResolver::new()).expect("qe");
+        let mut gw_cfg = GatewayConfig::new("qdp", gate_sk.clone(), [41u8; 32]);
+        gw_cfg.holdout_cutoff_us = Some(ho_cut);
+        let gw = AccessGateway::new(store.clone(), qe, gw_cfg).with_clock(Arc::new(FixedClock(now)));
+        let ts_dt = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let mk_ts = |xs: Vec<i64>| Arc::new(TimestampMicrosecondArray::from_iter_values(xs).with_timezone("UTC"));
+        let flds = |xs: &[(&str, DataType, bool)]| Arc::new(ArrowSchema::new(xs.iter().map(|(n, d, b)| Field::new(*n, d.clone(), *b)).collect::<Vec<_>>()));
+        let b_sc = flds(&[
+            ("symbol", DataType::Utf8, false), ("instrument_id", DataType::Int64, false),
+            ("open_time_us", ts_dt.clone(), false), ("close_time_us", ts_dt.clone(), false),
+            ("available_at_us", ts_dt.clone(), false), ("open", DataType::Float64, false),
+            ("high", DataType::Float64, false), ("low", DataType::Float64, false),
+            ("close", DataType::Float64, false), ("volume", DataType::Float64, false),
+            ("turnover", DataType::Float64, true), ("mark_close", DataType::Float64, true),
+            ("funding_rate", DataType::Float64, true), ("price_domain", DataType::Utf8, false),
+        ]);
+        let mk_bar = |syms: Vec<&str>, bs: &[ClosedBar], doms: Vec<&str>| {
+            let fa = |g: fn(&ClosedBar) -> f64| Arc::new(Float64Array::from_iter_values(bs.iter().map(g)));
+            let oa = |g: fn(&ClosedBar) -> Option<f64>| Arc::new(Float64Array::from_iter(bs.iter().map(g)));
+            RecordBatch::try_new(b_sc.clone(), vec![
+                Arc::new(StringArray::from(syms)), Arc::new(Int64Array::from_iter_values(bs.iter().map(|b| b.instrument_id.0))),
+                mk_ts(bs.iter().map(|b| b.open_time.0).collect()), mk_ts(bs.iter().map(|b| b.close_time.0).collect()),
+                mk_ts(bs.iter().map(|b| b.available_at.0).collect()),
+                fa(|b| b.open), fa(|b| b.high), fa(|b| b.low), fa(|b| b.close), fa(|b| b.volume),
+                oa(|b| b.turnover), oa(|b| b.mark_close), oa(|b| b.funding_rate), Arc::new(StringArray::from(doms)),
+            ]).expect("rb")
+        };
+        let isc = flds(&[
+            ("symbol", DataType::Utf8, false), ("instrument_id", DataType::Int64, false),
+            ("spec_hash", DataType::Utf8, false), ("as_of_time_us", ts_dt.clone(), false),
+            ("available_at_us", ts_dt, false), ("output_sha256", DataType::Utf8, false),
+        ]);
+        let pri_bs: Vec<_> = rich.iter().map(|f| f.bar).collect();
+        let neg_bar = ClosedBar::try_new_with_domain(ClosedBarInput { open: -5.0, high: -4.0, low: -6.0, close: -5.0, mark_close: Some(-5.0), ..aux_in }, PriceDomain::Signed).expect("neg");
+        let irb = RecordBatch::try_new(isc.clone(), vec![
+            Arc::new(StringArray::from(vec![spec.symbol.as_str()])), Arc::new(Int64Array::from_iter_values([inst.0])),
+            Arc::new(StringArray::from(vec!["5".repeat(64)])), mk_ts(vec![r3_ct.0]), mk_ts(vec![aux_ts.0]),
+            Arc::new(StringArray::from(vec![ind_out.digest_hex()])),
+        ]).expect("irb");
+        let tbls = [
+            ("qdp.silver.m41d_pri", AccessClass::Protected, b_sc.clone(), mk_bar(vec![&spec.symbol; rich.len()], &pri_bs, vec!["positive_only"; rich.len()])),
+            ("qdp.silver.m41d_aux", AccessClass::Protected, b_sc.clone(), mk_bar(vec!["AUX-88"], &[aux_pos], vec!["positive_only"])),
+            ("qdp.silver.m41d_aux_sig", AccessClass::Protected, b_sc.clone(), mk_bar(vec!["AUX-88"], &[aux_sig], vec!["signed"])),
+            ("qdp.silver.m41d_neg", AccessClass::Metered, b_sc.clone(), mk_bar(vec!["NEG-1"], &[neg_bar], vec!["signed"])),
+            ("qdp.silver.m41d_ind", AccessClass::Protected, isc.clone(), irb),
+        ];
+        for (fqn, cls, sc, rb) in tbls {
+            store.register_table_owner(&TableOwner { table_fqn: fqn.into(), table_owner: "qdp-worker".into(), access_class: cls, pit_time_col: "available_at_us".into(), license_class: LicenseClass::SyntheticPublic }).await.expect("own");
+            gw.register_extra_table(fqn, Arc::new(MemTable::try_new(sc, vec![vec![rb]]).expect("mt")));
+        }
+        let b_sel = "SELECT symbol, instrument_id, open_time_us, close_time_us, available_at_us, open, high, low, close, volume, turnover, mark_close, funding_rate, price_domain FROM";
+        let i_sel = "SELECT symbol, instrument_id, spec_hash, as_of_time_us, available_at_us, output_sha256 FROM";
+        let eng = BacktestEngine::with_clock(gate_sk.verifying_key(), Arc::new(FixedClock(now)));
+        let spy_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let spy_s = erase_strategy(CashAuditStrat { spec: StrategySpec::new("m41d-spy", 1, vec![inst], vec![], BTreeMap::new()), log: spy_log.clone(), inst });
+        let act_s = erase_strategy(DualMaFundingStrategy::try_new(base_strategy_cfg(inst, "m41d-dm", 2, 3)).expect("dm"));
+        let mk_tick_r = |fam: &str, unl: bool| {
+            let (tl_c, sk_c, sym, fs) = (tl.clone(), gate_sk.clone(), spec.symbol.clone(), rich.clone());
+            let fam_s = fam.to_owned();
+            async move {
+                let ticks: Vec<_> = fs.iter().map(|f| f.tick.clone()).collect();
+                let bars: Vec<_> = ticks.iter().map(|t| t.to_attested_bar(&sym)).collect();
+                let last_ts = ticks.last().expect("l").timestamp_us;
+                let claim = ReadReceiptClaim {
+                    workspace_id: WS, family_id: fam_s.clone(), principal: "quant-researcher".into(),
+                    table_fqns: vec!["qdp.silver.m41d_pri".into()],
+                    snapshot_ids: BTreeMap::from([("qdp.silver.m41d_pri".into(), Some(1))]),
+                    files_digest: "a".repeat(64),
+                    projected_columns: BTreeMap::from([("qdp.silver.m41d_pri".into(), vec!["available_at".into(), "close".into()])]),
+                    normalized_predicate_sha256: sha256_hex(b"m41d"), effective_cutoff_us: Some(now),
+                    holdout_unlocked: unl, policy_version: "qdp-access-policy-v1".into(),
+                    issued_at_us: now - 1_000, expires_at_us: now + DAY_US, holdout_rows_exposed: 0,
+                    coverage: Some(MarketSliceCoverage {
+                        symbols: vec![sym], min_event_time_us: ticks[0].timestamp_us, max_event_time_us: last_ts,
+                        max_available_at_us: last_ts, delayed_availability_rows: 0, funding_attested: true,
+                        mark_attested: true, rows_scanned: bars.len() as u64, bars_sha256: attested_bars_sha256(&bars), timeline_sha256: None,
+                    }),
+                };
+                let val = serde_json::to_value(&claim).expect("val");
+                let dg = vec![sha256_hex(canonical_json_string(&val).expect("c").as_bytes()), claim.public_claim_sha256().expect("pc")];
+                let e = tl_c.append((WS, fam_s.as_str(), "read_receipt"), val, dg, Some(TimestampUs(now - 1_000))).await.expect("app");
+                ReadReceiptV2::sign(claim, e.seq, Some(e.entry_sha256), &sk_c).expect("sign")
+            }
+        };
+        let mk_req = |fam: &str, cid: &str, r: ReadReceiptV2, ho: bool, ins: StrategyInputReceipts, fs: Vec<StrategyBarFrame>| StrategyBacktestRequest {
+            config: BacktestConfig { workspace_id: WS, family_id: fam.into(), candidate_id: cid.into(), trial_id: None, initial_cash: 100_000.0, collateral: None, periods_per_year: 252.0 },
+            instrument_id: inst, instrument: spec.clone(), receipt: ReceiptEnvelope { receipt: r, allow_holdout_ceremony: ho }, input_receipts: ins, frames: fs, cash_flows: vec![],
+        };
+
+        // (1) HIGH #47: Holdout policy enforcement + deduplicated holdout_rows_exposed aggregation + PriceDomain swap rejection.
+        let fam_ho = "fam-m41d-ho";
+        let tok_ho = HoldoutUnlockToken::issue(&gate_sk, "quant-researcher", WS, vec!["qdp.silver.m41d_pri".into(), "qdp.silver.m41d_aux".into(), "qdp.silver.m41d_aux_sig".into(), "qdp.silver.m41d_ind".into()], (BASE_TS, now + DAY_US), "oos-cer").expect("tok");
+        let mut g_ho = AccessRequestContext::new("quant-researcher", WS, fam_ho);
+        (g_ho.as_of_cutoff_us, g_ho.unlock_token) = (Some(now), Some(tok_ho));
+        let (pr_ho, _) = gw.export_attested_input_rows(&g_ho, &format!("{b_sel} qdp.silver.m41d_pri"), None).await.expect("pr ho");
+        let (ar_ho, _) = gw.export_attested_input_rows(&g_ho, &format!("{b_sel} qdp.silver.m41d_aux"), None).await.expect("ar ho");
+        let (ar_sig, _) = gw.export_attested_input_rows_with_domain(&g_ho, &format!("{b_sel} qdp.silver.m41d_aux_sig"), None, PriceDomain::Signed).await.expect("ar sig");
+        let (ir_ho, _) = gw.export_attested_input_rows(&g_ho, &format!("{i_sel} qdp.silver.m41d_ind"), None).await.expect("ir ho");
+        assert!(gw.export_attested_input_rows_with_domain(&g_ho, &format!("{b_sel} qdp.silver.m41d_neg"), None, PriceDomain::PositiveOnly).await.is_err());
+        assert_eq!((pr_ho.claim.holdout_rows_exposed, ar_ho.claim.holdout_rows_exposed, ir_ho.claim.holdout_rows_exposed), (0, 1, 1));
+        let tick_no_ho = mk_tick_r(fam_ho, false).await;
+        let tick_ho = mk_tick_r(fam_ho, true).await;
+        let mk_in = |ho_a: bool, ar: &ReadReceiptV2| StrategyInputReceipts {
+            primary_bars: Some(ReceiptEnvelope { receipt: pr_ho.clone(), allow_holdout_ceremony: ho_a }),
+            auxiliary_bars: Some(ReceiptEnvelope { receipt: ar.clone(), allow_holdout_ceremony: ho_a }),
+            indicators: Some(ReceiptEnvelope { receipt: ir_ho.clone(), allow_holdout_ceremony: ho_a }),
+        };
+        let mut sim_ho = PaperSimEngine::with_clock(PaperSimConfig { workspace_id: WS, family_id: fam_ho.into(), arena_id: "m41d-ho".into(), instrument_id: inst, instrument: spec.clone(), initial_cash: 100_000.0, collateral: None, lot_size: None }, gate_sk.verifying_key(), Arc::new(FixedClock(now))).expect("sim");
+        sim_ho.register_candidate("c-ho", spy_s.clone()).expect("reg");
+        // Aux ceremony override or holdout_rows_exposed > 0 when trial allow_holdout_ceremony = false MUST reject with 0 callbacks!
+        for ins_bad in [mk_in(true, &ar_ho), mk_in(false, &ar_ho)] {
+            assert!(matches!(eng.run_dyn_strategy(spy_s.as_ref(), &mk_req(fam_ho, "ho-bad", tick_no_ho.clone(), false, ins_bad.clone(), rich.clone()), &tl, Some(TimestampUs(now))).await, Err(BacktestError::ReceiptGuard(_))));
+            assert!(matches!(sim_ho.authorize_batch_with_inputs(&rich, &[], None, &ins_bad, &ReceiptEnvelope { receipt: tick_no_ho.clone(), allow_holdout_ceremony: false }, &tl, Some(TimestampUs(now))).await, Err(SimError::ReceiptGuard(_))));
+        }
+        // PriceDomain swap (Signed aux bar against PositiveOnly receipt) MUST reject before callback on BT & Paper-Sim!
+        let mut rich_sig = rich.clone();
+        rich_sig[li].auxiliary_bars[0] = aux_sig;
+        let ins_ho_pos = mk_in(true, &ar_ho);
+        assert!(matches!(eng.run_dyn_strategy(spy_s.as_ref(), &mk_req(fam_ho, "dom-bad", tick_ho.clone(), true, ins_ho_pos.clone(), rich_sig.clone()), &tl, Some(TimestampUs(now))).await, Err(BacktestError::ReceiptGuard(_))));
+        assert!(matches!(sim_ho.authorize_batch_with_inputs(&rich_sig, &[], None, &ins_ho_pos, &ReceiptEnvelope { receipt: tick_ho.clone(), allow_holdout_ceremony: true }, &tl, Some(TimestampUs(now))).await, Err(SimError::ReceiptGuard(_))));
+        assert!(spy_log.lock().expect("log").is_empty());
+        // Positive holdout ceremony with Signed aux bar matching Signed receipt succeeds; bt_attempt.holdout_rows_exposed == 2 (0 + 0 + 1 + 1)!
+        let ins_ho_sig = mk_in(true, &ar_sig);
+        let ho_out = eng.run_dyn_strategy(act_s.as_ref(), &mk_req(fam_ho, "ho-ok", tick_ho.clone(), true, ins_ho_sig, rich_sig), &tl, Some(TimestampUs(now))).await.expect("ho ok");
+        let ch_ho = tl.verify_ledger_chain(WS, fam_ho).await.expect("ch ho");
+        let att_ho = ch_ho.iter().find(|e| e.kind == "evaluation" && e.payload.get("phase").and_then(|v| v.as_str()) == Some("bt_attempt") && e.payload.get("candidate_id").and_then(|v| v.as_str()) == Some("ho-ok")).expect("att ho");
+        assert_eq!(att_ho.payload.get("holdout_rows_exposed").and_then(|v| v.as_u64()), Some(2));
+        // TrialJudge rejects holdout-exposed trial when allow_holdout_ceremony = false, and accepts with ceremony = true!
+        let mut judge = TrialJudge::new(tl.clone(), gate_sk.verifying_key(), judge_sk.clone(), JudgeConfig::default(), LordPlusPlus::new(0.025, 0.05).expect("lord"));
+        let ho_rcpts = vec![ReceiptAttestation::from(tick_ho.clone()), ReceiptAttestation::from(pr_ho), ReceiptAttestation::from(ar_sig), ReceiptAttestation::from(ir_ho)];
+        assert!(matches!(judge.judge_candidate(CandidateEvaluationInput { workspace_id: WS, family_id: fam_ho.into(), candidate_id: "ho-ok".into(), trial_id: Some(ho_out.report.trial_id.clone()), candidate_returns: ho_out.report.returns.clone(), family_returns: vec![ho_out.report.returns.clone()], incumbent_returns: vec![], crisis_mask: None, receipts: ho_rcpts.clone(), allow_holdout_ceremony: false, recorded_at: Some(TimestampUs(now + 1)) }).await, Err(JudgeError::ReceiptRejected(_))));
+        let j_ho = judge.judge_candidate(CandidateEvaluationInput { workspace_id: WS, family_id: fam_ho.into(), candidate_id: "ho-ok".into(), trial_id: Some(ho_out.report.trial_id.clone()), candidate_returns: ho_out.report.returns.clone(), family_returns: vec![ho_out.report.returns.clone()], incumbent_returns: vec![], crisis_mask: None, receipts: ho_rcpts, allow_holdout_ceremony: true, recorded_at: Some(TimestampUs(now + 2)) }).await.expect("judge ho ok");
+        assert!(j_ho.proof_bundle.allow_holdout_ceremony);
+        verify_proof_bundle(&j_ho.proof_bundle, &gate_sk.verifying_key(), &judge.judge_verifying_key()).expect("verify ho bundle");
+
+        // (2) MEDIUM 1 #47: 1 backtest using 4 receipts -> trials_in_family == 1; + 1 stray unreferenced 5th receipt -> trials_in_family == 2!
+        let mut gw_no_ho_cfg = GatewayConfig::new("qdp", gate_sk.clone(), [42u8; 32]);
+        gw_no_ho_cfg.holdout_cutoff_us = Some(now + DAY_US);
+        let qe2 = QueryEngine::try_new(QueryEngineConfig::with_spill_dir(tmp_gw.path().join("spill2")), ObjectStoreResolver::new()).expect("qe2");
+        let gw2 = AccessGateway::new(store.clone(), qe2, gw_no_ho_cfg).with_clock(Arc::new(FixedClock(now)));
+        for (fqn, sc, rb) in [("qdp.silver.m41d_c_pri", b_sc.clone(), mk_bar(vec![&spec.symbol; rich.len()], &pri_bs, vec!["positive_only"; rich.len()])), ("qdp.silver.m41d_c_aux", b_sc.clone(), mk_bar(vec!["AUX-88"], &[aux_pos], vec!["positive_only"])), ("qdp.silver.m41d_c_ind", isc, RecordBatch::try_new(flds(&[("symbol", DataType::Utf8, false), ("instrument_id", DataType::Int64, false), ("spec_hash", DataType::Utf8, false), ("as_of_time_us", DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), false), ("available_at_us", DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), false), ("output_sha256", DataType::Utf8, false)]), vec![Arc::new(StringArray::from(vec![spec.symbol.as_str()])), Arc::new(Int64Array::from_iter_values([inst.0])), Arc::new(StringArray::from(vec!["5".repeat(64)])), mk_ts(vec![r3_ct.0]), mk_ts(vec![aux_ts.0]), Arc::new(StringArray::from(vec![ind_out.digest_hex()]))]).expect("i2"))] {
+            store.register_table_owner(&TableOwner { table_fqn: fqn.into(), table_owner: "qdp-worker".into(), access_class: AccessClass::Metered, pit_time_col: "available_at_us".into(), license_class: LicenseClass::SyntheticPublic }).await.expect("own2");
+            gw2.register_extra_table(fqn, Arc::new(MemTable::try_new(sc, vec![vec![rb]]).expect("mt2")));
+        }
+        for (fam_c, add_stray, exp_trials) in [("fam-m41d-1trial", false, 1usize), ("fam-m41d-2trials", true, 2usize)] {
+            let mut g_c = AccessRequestContext::new("quant-researcher", WS, fam_c);
+            g_c.as_of_cutoff_us = Some(now);
+            let (r_p, _) = gw2.export_attested_input_rows(&g_c, &format!("{b_sel} qdp.silver.m41d_c_pri"), None).await.expect("p");
+            let (r_a, _) = gw2.export_attested_input_rows(&g_c, &format!("{b_sel} qdp.silver.m41d_c_aux"), None).await.expect("a");
+            let (r_i, _) = gw2.export_attested_input_rows(&g_c, &format!("{i_sel} qdp.silver.m41d_c_ind"), None).await.expect("i");
+            let r_t = mk_tick_r(fam_c, false).await;
+            if add_stray {
+                let _ = gw2.export_attested_input_rows(&g_c, &format!("{b_sel} qdp.silver.m41d_c_pri"), None).await.expect("stray 5th");
+            }
+            let ins_c = StrategyInputReceipts {
+                primary_bars: Some(ReceiptEnvelope { receipt: r_p.clone(), allow_holdout_ceremony: false }),
+                auxiliary_bars: Some(ReceiptEnvelope { receipt: r_a.clone(), allow_holdout_ceremony: false }),
+                indicators: Some(ReceiptEnvelope { receipt: r_i.clone(), allow_holdout_ceremony: false }),
+            };
+            let out_c = eng.run_dyn_strategy(act_s.as_ref(), &mk_req(fam_c, "cand-1", r_t.clone(), false, ins_c, rich.clone()), &tl, Some(TimestampUs(now))).await.expect("bt c");
+            let j_c = judge.judge_candidate(CandidateEvaluationInput { workspace_id: WS, family_id: fam_c.into(), candidate_id: "cand-1".into(), trial_id: Some(out_c.report.trial_id.clone()), candidate_returns: out_c.report.returns.clone(), family_returns: vec![out_c.report.returns.clone()], incumbent_returns: vec![], crisis_mask: None, receipts: vec![ReceiptAttestation::from(r_t), ReceiptAttestation::from(r_p), ReceiptAttestation::from(r_a), ReceiptAttestation::from(r_i)], allow_holdout_ceremony: false, recorded_at: Some(TimestampUs(now + 10)) }).await.expect("judge c");
+            assert_eq!(j_c.stats.trials_in_family, exp_trials);
+            verify_proof_bundle(&j_c.proof_bundle, &gate_sk.verifying_key(), &judge.judge_verifying_key()).expect("verify c");
+        }
+
+        // (4) MEDIUM 3: clone_head_without_history directly rejects unsettled active_tick (and cf stepper) before any copy is produced!
+        let fam_cl = "fam-m41d-clone";
+        let ticks: Vec<_> = rich.iter().map(|f| f.tick.clone()).collect();
+        let r_cl = mk_tick_r(fam_cl, false).await;
+        let cfg_dig = accounting_config_digest_sha256(&spec, 100_000.0, None).expect("dig");
+        let auth = eng.authorize_forward_attempt(WS, fam_cl, "c-cl", "t-cl", (&spec.symbol, spec.mode), &ticks, &ReceiptEnvelope { receipt: r_cl, allow_holdout_ceremony: false }, &cfg_dig, &sha256_hex(b"cl"), &tl, Some(TimestampUs(now))).await.expect("auth cl");
+        let mut stp = AccountingStepper::from_authorized(spec.clone(), 100_000.0, None, auth).expect("stp");
+        let cf = stp.fork_counterfactual(spec).expect("cf");
+        assert!(matches!(cf.clone_head_without_history(), Err(BacktestError::ReceiptGuard(_))));
+        let o0 = stp.begin_bar(&ticks[0], None, 0.0).expect("b0");
+        stp.finish_bar(&ticks[0], o0, &[]).expect("f0");
+        let o1 = stp.begin_bar(&ticks[1], None, 0.0).expect("b1");
+        let snap_mid = format!("{stp:?}");
+        assert!(matches!(stp.clone_head_without_history(), Err(BacktestError::ReceiptGuard(_))));
+        assert_eq!(format!("{stp:?}"), snap_mid);
+        stp.finish_bar(&ticks[1], o1, &[]).expect("f1");
+        let mut st2 = stp.clone_head_without_history().expect("clone after finish_bar");
+        let o2 = st2.begin_bar(&ticks[2], None, 0.0).expect("b2");
+        st2.finish_bar(&ticks[2], o2, &[]).expect("f2");
+        stp.apply_head_from(st2).expect("apply tick 2");
     })
     .await;
 }
