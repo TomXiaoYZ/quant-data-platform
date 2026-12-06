@@ -670,38 +670,38 @@ impl PaperSimEngine {
             }
         }
         let vk_c = (&self.gate_vk, Some(self.clock.now_us()), trial_ledger);
-        let trial_ho = receipt.allow_holdout_ceremony;
-        let sc_i = (self.cfg.workspace_id, self.cfg.family_id.as_str(), trial_ho);
-        let sym = &self.cfg.instrument.symbol;
+        let (ws, fam) = (self.cfg.workspace_id, self.cfg.family_id.as_str());
+        let (ho, sym) = (
+            receipt.allow_holdout_ceremony,
+            self.cfg.instrument.symbol.as_str(),
+        );
         let map_e = |e| match e {
             BacktestError::ReceiptGuard(m) => SimError::ReceiptGuard(m),
             o => SimError::Backtest(o),
         };
-        let in_shas = verify_strategy_input_receipts(frames, sym, vk_c, sc_i, inputs)
+        let in_shas = verify_strategy_input_receipts(frames, sym, vk_c, (ws, fam, ho), inputs)
             .await
             .map_err(map_e)?;
         let (bbo_r_sha, bbo_dig) = if let Some(b) = bbo {
-            let sym = self.cfg.instrument.symbol.as_str();
             let dig = canonical_bbo_digest(sym, &b.2)?;
             if b.0 != sym || b.1 != self.cfg.instrument_id || b.2.is_empty() || dig != b.4 {
                 return Err(SimError::ReceiptGuard("BBO batch mismatch".into()));
             }
             let a = (&b.3, &self.gate_vk, self.clock.now_us(), trial_ledger);
-            let sc = (
-                self.cfg.workspace_id,
-                self.cfg.family_id.as_str(),
-                sym,
-                trial_ho,
-            );
             (
-                verify_slice_receipt(a, sc, (lo, hi, b.2.len(), &dig)).await?,
+                verify_slice_receipt(a, (ws, fam, sym, ho), (lo, hi, b.2.len(), &dig)).await?,
                 dig,
             )
         } else {
             (String::new(), String::new())
         };
-        let mut ex_rcpts = inputs.active_envelopes(&in_shas);
-        ex_rcpts.extend(bbo.map(|b| &b.3));
+        let (ir, mut ex_rcpts) = (inputs, bbo.map(|b| &b.3).into_iter().collect::<Vec<_>>());
+        let rs = [&ir.primary_bars, &ir.auxiliary_bars, &ir.indicators];
+        for (s, r) in in_shas.iter().zip(rs) {
+            if let Some(e) = r.as_ref().filter(|_| !s.is_empty()) {
+                ex_rcpts.push(e);
+            }
+        }
         let (mut per_bar_cfs, mut per_bar_bbos, mut cf_bits, mut q_bits) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for f in frames {
@@ -780,18 +780,12 @@ impl PaperSimEngine {
                 self.cfg.initial_cash,
                 self.cfg.collateral.as_ref(),
             )?;
-            let (cfg, rc) = (&self.cfg, (receipt, ex_rcpts.as_slice()));
-            let sc = (
-                cfg.workspace_id,
-                cfg.family_id.as_str(),
-                s.id.as_str(),
-                tid.as_str(),
+            let sc = (ws, fam, s.id.as_str(), tid.as_str());
+            let mk = ((sym, self.cfg.instrument.mode), ticks.as_slice());
+            let (rc, dg) = (
+                (receipt, ex_rcpts.as_slice()),
+                (cfg_dig.as_str(), batch_digest.as_str()),
             );
-            let mk = (
-                (cfg.instrument.symbol.as_str(), cfg.instrument.mode),
-                ticks.as_slice(),
-            );
-            let dg = (cfg_dig.as_str(), batch_digest.as_str());
             let auth = auth_engine
                 .authorize_forward_attempt_with_inputs(sc, mk, rc, dg, trial_ledger, at)
                 .await

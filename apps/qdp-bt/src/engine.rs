@@ -113,15 +113,13 @@ pub(crate) fn verify_receipt_core(
     let pub_r = r.to_public_receipt().map_err(re)?;
     Ok((pub_r.canonical_sha256().map_err(re)?, bars_sha))
 }
+fn has_read(ch: &[LedgerEntry], sq: i64, sh: &str, pc: &String) -> bool {
+    let hit = |e: &LedgerEntry| e.kind == "read_receipt" && e.seq == sq && e.entry_sha256 == sh;
+    ch.iter().any(|e| hit(e) && e.receipt_digests.contains(pc))
+}
 pub(crate) fn verify_slice_on_chain(
     (env, vk, now, ch): (&ReceiptEnvelope, &VerifyingKey, Option<i64>, &[LedgerEntry]),
-    (ws, fam, sym, req_cols, [allow_del, trial_ho]): (
-        Uuid,
-        &str,
-        Option<&str>,
-        &[&[&str]],
-        [bool; 2],
-    ),
+    (ws, fam, sym, req_cols, [allow_del, ho]): (Uuid, &str, Option<&str>, &[&[&str]], [bool; 2]),
     (w, rows, dig): ([i64; 3], usize, &str),
 ) -> Result<String, BE> {
     let (r, c) = (&env.receipt, &env.receipt.claim);
@@ -130,9 +128,8 @@ pub(crate) fn verify_slice_on_chain(
     now.map_or(Ok(()), |t| check_not_expired(c, t))?;
     let sha = r.ledger_entry_sha256.as_deref().unwrap_or("");
     let mut ok = r.seq >= 1 && is_sha256_hex(sha) && c.workspace_id == ws && c.family_id == fam;
-    let ho_ok =
-        (trial_ho && c.holdout_unlocked) || (!c.holdout_unlocked && c.holdout_rows_exposed == 0);
-    let h_ok = env.allow_holdout_ceremony == trial_ho && ho_ok;
+    let ho_ok = (ho && c.holdout_unlocked) || (!c.holdout_unlocked && c.holdout_rows_exposed == 0);
+    let h_ok = env.allow_holdout_ceremony == ho && ho_ok;
     let cs = &c.projected_columns;
     let has = |ks: &[&str]| cs.values().flatten().any(|k| ks.contains(&k.as_str()));
     ok &= h_ok && !c.table_fqns.is_empty() && req_cols.iter().all(|ks| has(ks));
@@ -566,13 +563,26 @@ impl BacktestEngine {
             .ledger_entry_sha256
             .clone()
             .ok_or_else(|| BE::ReceiptGuard("missing ledger_entry_sha256".into()))?;
-        let mut in_shas = Vec::with_capacity(ex.len());
+        let (mut ex_chk, ho) = (Vec::with_capacity(ex.len()), receipt.allow_holdout_ceremony);
         for e in ex {
-            let same = e.allow_holdout_ceremony == receipt.allow_holdout_ceremony;
-            rej(same, "holdout policy")?;
-            let s = e.receipt.ledger_entry_sha256.clone();
-            in_shas.push(s.ok_or_else(|| BE::ReceiptGuard("missing input sha".into()))?);
+            let (er, ec) = (&e.receipt, &e.receipt.claim);
+            let ve = |x: qdp_access::AccessError| BE::ReceiptGuard(x.to_string());
+            er.verify_offline(&self.gate_vk).map_err(ve)?;
+            check_not_expired(ec, now)?;
+            let s = er.ledger_entry_sha256.as_deref().unwrap_or("");
+            let ho_ok = (ho && ec.holdout_unlocked)
+                || (!ec.holdout_unlocked && ec.holdout_rows_exposed == 0);
+            let ok = er.seq >= 1
+                && is_sha256_hex(s)
+                && ec.workspace_id == ws
+                && ec.family_id == family_id;
+            rej(
+                ok && e.allow_holdout_ceremony == ho && ho_ok,
+                "extra receipt",
+            )?;
+            ex_chk.push((er.seq, s.to_owned(), ec.public_claim_sha256()?));
         }
+        let in_shas: Vec<_> = ex_chk.iter().map(|(_, s, _)| s.clone()).collect();
         let ho_exp = aggregate_holdout_rows_exposed(receipt, ex);
         let (r_seq, pc_sha) = (
             receipt.receipt.seq,
@@ -593,12 +603,8 @@ impl BacktestEngine {
         };
         let (ins, prior) = ledger
             .append_checked::<_, Option<String>, BE>(ws, family_id, at, |ch| {
-                let on = ch.iter().any(|e| {
-                    e.kind == "read_receipt"
-                        && e.seq == r_seq
-                        && e.entry_sha256 == r_sha
-                        && e.receipt_digests.contains(&pc_sha)
-                });
+                let on = has_read(ch, r_seq, &r_sha, &pc_sha)
+                    && ex_chk.iter().all(|(sq, sh, pc)| has_read(ch, *sq, sh, pc));
                 rej(on, "receipt not on chain")?;
                 if let Some(a) = find_phase(ch, "bt_attempt", trial_id) {
                     let g = |k| a.payload.get(k).and_then(Value::as_str);

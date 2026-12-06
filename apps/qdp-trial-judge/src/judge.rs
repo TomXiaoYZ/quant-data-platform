@@ -413,10 +413,8 @@ fn adjudicate_tx(
         .iter()
         .any(|r| r.ledger_entry_sha256.as_deref() == Some(m.receipt_sha.as_str()));
     rej(own, "candidate must supply its own committed read_receipt")?;
-    rej(
-        inp.allow_holdout_ceremony || m.holdout_rows_exposed == 0,
-        "ho",
-    )?;
+    let ho_ok = inp.allow_holdout_ceremony || m.holdout_rows_exposed == 0;
+    rej(ho_ok, "holdout policy")?;
     let (fam_aligned, other_pen) = partition_family_pool(&inp.family_returns, &done, m)?;
     let stats = compute_psr_dsr_with_penalty(
         &inp.candidate_returns,

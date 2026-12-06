@@ -53,15 +53,6 @@ pub struct StrategyInputReceipts {
     pub indicators: Option<ReceiptEnvelope>,
 }
 
-impl StrategyInputReceipts {
-    pub fn active_envelopes(&self, shas: &[String; 3]) -> Vec<&ReceiptEnvelope> {
-        let rs = [&self.primary_bars, &self.auxiliary_bars, &self.indicators];
-        shas.iter()
-            .zip(rs)
-            .filter_map(|(s, r)| r.as_ref().filter(|_| !s.is_empty()))
-            .collect()
-    }
-}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StrategyBacktestRequest {
     pub config: BacktestConfig,
@@ -677,16 +668,23 @@ impl BacktestEngine {
         };
         bad(!tid.trim().is_empty(), "empty trial_id")?;
 
-        let ex = req.input_receipts.active_envelopes(&in_shas);
-        let ho_exp = aggregate_holdout_rows_exposed(&req.receipt, &ex);
-        let ap = json!({
+        let mut ap = json!({
             "source": "qdp-bt-strategy", "phase": "bt_attempt", "trial_id": tid,
             "candidate_id": c.candidate_id, "strategy_spec_hash": spec_hash,
             "receipt_entry_sha256": r_sha, "receipt_public_sha256": r_pub,
             "input_receipt_entry_sha256s": in_shas,
             "bars_sha256": b_sha, "request_sha256": req_sha, "steps": ticks.len(),
-            "holdout_rows_exposed": ho_exp,
+            "holdout_rows_exposed": req.receipt.receipt.claim.holdout_rows_exposed,
         });
+        let ir = &req.input_receipts;
+        let irs = [&ir.primary_bars, &ir.auxiliary_bars, &ir.indicators];
+        let mut ex = Vec::new();
+        for (s, r) in in_shas.iter().zip(irs) {
+            if let Some(e) = r.as_ref().filter(|_| !s.is_empty()) {
+                ex.push(e);
+            }
+        }
+        ap["holdout_rows_exposed"] = json!(aggregate_holdout_rows_exposed(&req.receipt, &ex));
         let rc = (&req.receipt, ex.as_slice());
         let (a_sha, prior_res) = self
             .commit_attempt_raw(c, rc, (&tid, &req_sha, &r_pub), ap, ledger, at)

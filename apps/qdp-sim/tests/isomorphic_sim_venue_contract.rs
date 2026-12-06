@@ -3497,7 +3497,13 @@ async fn multi_input_receipts_aggregate_holdout_count_as_single_trial_bind_price
         let ticks: Vec<_> = rich.iter().map(|f| f.tick.clone()).collect();
         let r_cl = mk_tick_r(fam_cl, false).await;
         let cfg_dig = accounting_config_digest_sha256(&spec, 100_000.0, None).expect("dig");
-        let auth = eng.authorize_forward_attempt(WS, fam_cl, "c-cl", "t-cl", (&spec.symbol, spec.mode), &ticks, &ReceiptEnvelope { receipt: r_cl, allow_holdout_ceremony: false }, &cfg_dig, &sha256_hex(b"cl"), &tl, Some(TimestampUs(now))).await.expect("auth cl");
+        let mut forged_ex = ar_ho.clone();
+        forged_ex.claim.holdout_rows_exposed = 0;
+        let forged_env = ReceiptEnvelope { receipt: forged_ex, allow_holdout_ceremony: false };
+        let pri_env = ReceiptEnvelope { receipt: r_cl, allow_holdout_ceremony: false };
+        assert!(matches!(eng.authorize_forward_attempt_with_inputs((WS, fam_cl, "c-cl", "t-forged-ex"), ((&spec.symbol, spec.mode), &ticks), (&pri_env, &[&forged_env]), (&cfg_dig, &sha256_hex(b"cl-bad")), &tl, Some(TimestampUs(now))).await, Err(BacktestError::ReceiptGuard(_))));
+        assert!(!tl.verify_ledger_chain(WS, fam_cl).await.expect("ch").iter().any(|e| e.kind == "evaluation"));
+        let auth = eng.authorize_forward_attempt(WS, fam_cl, "c-cl", "t-cl", (&spec.symbol, spec.mode), &ticks, &pri_env, &cfg_dig, &sha256_hex(b"cl"), &tl, Some(TimestampUs(now))).await.expect("auth cl");
         let mut stp = AccountingStepper::from_authorized(spec.clone(), 100_000.0, None, auth).expect("stp");
         let cf = stp.fork_counterfactual(spec).expect("cf");
         assert!(matches!(cf.clone_head_without_history(), Err(BacktestError::ReceiptGuard(_))));
