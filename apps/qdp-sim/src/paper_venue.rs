@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use qdp_bt::{StrategyBarFrame, build_frame_ctx, frame_decision_time};
+use qdp_bt::{
+    AssetMode, StrategyBarFrame, build_frame_ctx, frame_bar_matches_tick, frame_decision_time,
+};
 use qdp_core::{InstrumentId, TimestampUs};
 use qdp_strategy::{DynStrategy, PortfolioSnapshot, StopLossHint, TargetPortfolio};
 use rust_decimal::Decimal;
@@ -18,6 +20,7 @@ use url::Url;
 use crate::{Gate1Input, SimError, compare_target_signals, norm_finite};
 
 const QTY_EPS: f64 = 1e-12;
+const US_PER_HOUR: i64 = 3_600_000_000;
 const MAX_PAGES: usize = 10_000;
 
 /// Validated sandbox-only endpoint: rejects live/production URLs, credentials, and `is_sandbox=false`.
@@ -68,6 +71,8 @@ impl SandboxEndpoint {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VenueRules {
     pub symbol: String,
+    pub mode: AssetMode,
+    pub funding_interval_h: u8,
     pub contract_size: f64,
     pub lot_size: f64,
     pub min_notional: f64,
@@ -478,9 +483,14 @@ impl PaperVenueRunner {
         if !adapter.endpoint().is_sandbox() {
             return Err(SimError::LiveEndpointRejected("not sandbox".into()));
         }
+        let funding_ok = match config.rules.mode {
+            AssetMode::Spot => config.rules.funding_interval_h == 0,
+            AssetMode::LinearPerp => matches!(config.rules.funding_interval_h, 1 | 2 | 4 | 8),
+        };
         if config.page_size == 0
             || config.rules.lot_size <= 0.0
             || config.rules.contract_size <= 0.0
+            || !funding_ok
         {
             return Err(SimError::InvalidInput("invalid PaperVenueConfig".into()));
         }
@@ -509,11 +519,17 @@ impl PaperVenueRunner {
             self.config.page_size,
             &self.config.rules,
         );
+        let fs = i64::from(r.funding_interval_h) * US_PER_HOUR;
+        let chk_fund = r.mode == AssetMode::LinearPerp && fs > 0;
         let mut prev_ts: Option<i64> = None;
         for f in frames {
+            let gap_ok = !chk_fund
+                || prev_ts
+                    .is_none_or(|p| (f.tick.timestamp_us - 1).div_euclid(fs) <= p.div_euclid(fs));
             if f.bar.instrument_id != inst
-                || f.bar.close_time.as_micros() != f.tick.timestamp_us
+                || !frame_bar_matches_tick(f, r.mode)
                 || prev_ts.is_some_and(|p| f.tick.timestamp_us <= p)
+                || !gap_ok
             {
                 return Err(SimError::InvalidInput(
                     "invalid replay frame sequence".into(),
@@ -527,6 +543,7 @@ impl PaperVenueRunner {
             0.0_f64,
             frames[0].tick.mark_price,
         );
+        let mut last_fund: Option<i64> = None;
         let mut active_stop: Option<(f64, StopLossHint)> = None;
         let (mut fills, mut s_exp, mut s_ok) = (0usize, 0usize, 0usize);
         let (mut s_fails, mut diffs, mut targets, mut digests) = (
@@ -584,6 +601,15 @@ impl PaperVenueRunner {
                     - ack.fee_paid;
                 pos = norm_finite(pos + ack.signed_qty, "pos")?;
                 (fills, changed) = (fills + 1, true);
+            }
+            if chk_fund
+                && f.tick.timestamp_us.rem_euclid(fs) == 0
+                && last_fund != Some(f.tick.timestamp_us)
+                && pos.abs() > QTY_EPS
+            {
+                let f_cf = -pos * r.contract_size * f.tick.mark_price.abs() * f.tick.funding_rate;
+                cash = norm_finite(cash + f_cf, "cash")?;
+                last_fund = Some(f.tick.timestamp_us);
             }
             if pos.abs() <= QTY_EPS {
                 if changed || active_stop.is_some() {

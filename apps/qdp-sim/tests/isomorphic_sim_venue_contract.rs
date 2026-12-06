@@ -32,6 +32,9 @@ use qdp_strategy::{
     PortfolioSnapshot, Strategy, StrategySpec, TargetPortfolio, erase_strategy,
 };
 use qdp_trial_judge::watchdog::TelescopeSnapshot;
+use qdp_trial_judge::{
+    CandidateEvaluationInput, JudgeConfig, LordPlusPlus, ReceiptAttestation, TrialJudge,
+};
 use serde_json::json;
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -105,6 +108,8 @@ fn perp_spec() -> InstrumentSpec {
 fn venue_rules() -> VenueRules {
     VenueRules {
         symbol: "BTC-USDT-PERP".into(),
+        mode: AssetMode::LinearPerp,
+        funding_interval_h: 8,
         contract_size: 1.0,
         lot_size: 0.25,
         min_notional: 50.0,
@@ -397,7 +402,7 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
             .authorize_batch(
                 &frames,
                 &ReceiptEnvelope {
-                    receipt,
+                    receipt: receipt.clone(),
                     allow_holdout_ceremony: false,
                 },
                 &trial_ledger,
@@ -406,6 +411,62 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
             .await
             .expect("authorize paper-sim batch");
         assert_eq!(sim_commit.frames_authorized, frames.len());
+        assert_eq!(sim_commit.candidate_attempt_sha256s.len(), 20);
+
+        // Paper-Sim commitments must remain 100% compatible with TrialJudge on the same family.
+        let judge_key = SigningKey::from_bytes(&[11u8; 32]);
+        let mut judge = TrialJudge::new(
+            trial_ledger.clone(),
+            gate_key.verifying_key(),
+            judge_key,
+            JudgeConfig::default(),
+            LordPlusPlus::new(0.025, 0.05).expect("lord"),
+        );
+        let judged = judge
+            .judge_candidate(CandidateEvaluationInput {
+                workspace_id: WS,
+                family_id: FAM.into(),
+                candidate_id: "cand-00".into(),
+                trial_id: Some(bt_out.report.trial_id.clone()),
+                candidate_returns: bt_out.report.returns.clone(),
+                family_returns: vec![bt_out.report.returns.clone()],
+                incumbent_returns: Vec::new(),
+                crisis_mask: None,
+                receipts: vec![ReceiptAttestation::from(receipt)],
+                allow_holdout_ceremony: false,
+                recorded_at: Some(TimestampUs(now + 10)),
+            })
+            .await
+            .expect("judge compatible with paper-sim attempts");
+        assert!(judged.stats.trials_in_family >= 21);
+
+        // Tampering strategy-visible bar/degraded fields while keeping tick identical is rejected.
+        let mut tampered_frame = frames[0].clone();
+        tampered_frame.degraded = true;
+        assert!(matches!(
+            sim.on_closed_bar(&tampered_frame, 0.0, None),
+            Err(SimError::ReceiptGuard(_))
+        ));
+
+        // Failed parallel step (e.g. non-finite telescope) is atomic and leaves 0 partial advances.
+        let bad_tele = BTreeMap::from([(
+            "cand-00".into(),
+            TelescopeSnapshot {
+                r_l0: f64::NAN,
+                r_obs_bt: 0.0,
+                r_live_wt_theo: 0.0,
+                r_real_fill_theo_carry: 0.0,
+                r_live: 0.0,
+            },
+        )]);
+        assert!(sim.on_closed_bar(&frames[0], 0.0, Some(&bad_tele)).is_err());
+        assert_eq!(
+            sim.query_candidate_report("cand-00")
+                .expect("r")
+                .unit_nav_series
+                .len(),
+            0
+        );
 
         for (idx, frame) in frames.iter().enumerate() {
             // Broadcast intraday MarkPrice / BBO before each sealed bar close.
@@ -577,6 +638,96 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
         .expect("cmp bt venue");
         assert!(bt_vs_sim.l1_zero && bt_vs_sim.digest_mismatches == 0);
         assert!(bt_vs_venue.l1_zero && bt_vs_venue.digest_mismatches == 0);
+
+        // Equity-dependent strategy across perp funding boundaries stays bit-exact between qdp-bt and Paper-Venue.
+        struct EqSizingStrat(StrategySpec, InstrumentId);
+        impl Strategy for EqSizingStrat {
+            type State = u64;
+            fn spec(&self) -> &StrategySpec {
+                &self.0
+            }
+            fn init_state(&self) -> u64 {
+                0
+            }
+            fn on_bar(&self, st: &mut u64, ctx: &dyn DecisionCtx) -> TargetPortfolio {
+                *st += 1;
+                let mut t = TargetPortfolio::new(ctx.decision_time());
+                // Quantity proportional to portfolio total_equity so any missing funding diverges immediately.
+                let q = (ctx.portfolio().total_equity / 100_000.0).clamp(0.0, 5.0);
+                let _ = t.set_sleeve_qty(self.1, "eq", q, ExecutionPreference::Maker);
+                t
+            }
+        }
+        let eq_strat = erase_strategy(EqSizingStrat(
+            StrategySpec::new("eq-fund-parity", 1, vec![inst], vec![], BTreeMap::new()),
+            inst,
+        ));
+        let zero_spec = InstrumentSpec {
+            maker_fee_rate: 0.0,
+            taker_fee_rate: 0.0,
+            half_spread_bps: 0.0,
+            slippage_bps: 0.0,
+            ..spec.clone()
+        };
+        let zero_rules = VenueRules {
+            lot_size: 1e-9,
+            min_notional: 0.0,
+            maker_fee_rate: 0.0,
+            taker_fee_rate: 0.0,
+            half_spread_bps: 0.0,
+            slippage_bps: 0.0,
+            ..venue_rules()
+        };
+        let eq_frames = &frames[..12];
+        let eq_rcpt =
+            issue_receipt(&trial_ledger, &gate_key, &zero_spec.symbol, eq_frames, now).await;
+        let eq_bt = bt_engine
+            .run_dyn_strategy(
+                eq_strat.as_ref(),
+                &StrategyBacktestRequest {
+                    config: BacktestConfig {
+                        workspace_id: WS,
+                        family_id: FAM.into(),
+                        candidate_id: "eq-parity".into(),
+                        trial_id: None,
+                        initial_cash: 100_000.0,
+                        collateral: None,
+                        periods_per_year: 2190.0,
+                    },
+                    instrument_id: inst,
+                    instrument: zero_spec,
+                    receipt: ReceiptEnvelope {
+                        receipt: eq_rcpt,
+                        allow_holdout_ceremony: false,
+                    },
+                    frames: eq_frames.to_vec(),
+                    cash_flows: Vec::new(),
+                },
+                &trial_ledger,
+                Some(TimestampUs(now + 20)),
+            )
+            .await
+            .expect("eq bt");
+        let eq_venue = Arc::new(InMemorySandboxVenue::new(
+            "zero-fee-sbx",
+            SandboxEndpoint::parse("memory://sandbox/eq", true).expect("ep"),
+            zero_rules.clone(),
+            SandboxFaults::default(),
+        ));
+        let eq_pv = PaperVenueRunner::new(
+            PaperVenueConfig {
+                instrument_id: inst,
+                rules: zero_rules,
+                initial_cash: 100_000.0,
+                page_size: 4,
+            },
+            eq_venue,
+        )
+        .expect("eq pv")
+        .run_replay(eq_strat.as_ref(), eq_frames, Some(&eq_bt.targets))
+        .await
+        .expect("eq pv run");
+        assert!(eq_pv.gate1_input.max_abs_l1_drift < 1e-12);
     })
     .await;
 }

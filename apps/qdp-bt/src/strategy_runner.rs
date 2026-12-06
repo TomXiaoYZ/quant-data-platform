@@ -59,6 +59,24 @@ pub fn frame_decision_time(f: &StrategyBarFrame) -> TimestampUs {
     f.bar.close_time.max(f.bar.available_at)
 }
 
+/// Verify overlapping strategy-visible `ClosedBar` fields match the receipt-attested `MarketTick`.
+pub fn frame_bar_matches_tick(f: &StrategyBarFrame, mode: AssetMode) -> bool {
+    f.bar.close_time.as_micros() == f.tick.timestamp_us
+        && f.bar.close == f.tick.trade_price
+        && f.bar.high == f.tick.trade_high
+        && f.bar.low == f.tick.trade_low
+        && match mode {
+            AssetMode::LinearPerp => {
+                f.bar.mark_close == Some(f.tick.mark_price)
+                    && f.bar.funding_rate == Some(f.tick.funding_rate)
+            }
+            AssetMode::Spot => {
+                f.bar.mark_close.is_none_or(|m| m == f.tick.mark_price)
+                    && f.bar.funding_rate.is_none_or(|r| r == f.tick.funding_rate)
+            }
+        }
+}
+
 pub fn build_frame_ctx(
     inst: InstrumentId,
     pf: PortfolioSnapshot,
@@ -145,7 +163,7 @@ fn validate_frames(req: &StrategyBacktestRequest) -> Result<Vec<MarketTick>, BE>
                 .is_none_or(|p: i64| (f.tick.timestamp_us - 1).div_euclid(fs) <= p.div_euclid(fs));
         bad(
             f.bar.instrument_id == req.instrument_id
-                && f.bar.close_time.as_micros() == f.tick.timestamp_us
+                && frame_bar_matches_tick(f, req.instrument.mode)
                 && prev.is_none_or(|p| f.tick.timestamp_us > p)
                 && gap_ok,
             "bad frames",

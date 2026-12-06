@@ -312,9 +312,21 @@ fn target_portfolio_is_deterministic_across_insertion_orders_and_nets_sleeves() 
         &mut cfg_a.fast_indicator_hash,
         &mut cfg_a.slow_indicator_hash,
     );
-    let strat_b = DualMaFundingStrategy::try_new(cfg_a).expect("strat_b");
+    let strat_b = DualMaFundingStrategy::try_new(cfg_a.clone()).expect("strat_b");
     assert_ne!(
         qdp_strategy::Strategy::spec(&strat_a).spec_hash(),
         qdp_strategy::Strategy::spec(&strat_b).spec_hash()
+    );
+
+    // Parameters differing below 12 decimal places must still yield distinct spec hashes.
+    let mut cfg_p1 = cfg_a.clone();
+    cfg_p1.max_abs_funding_rate = 0.0008000000001;
+    let mut cfg_p2 = cfg_a;
+    cfg_p2.max_abs_funding_rate = 0.0008000000002;
+    let sp1 = DualMaFundingStrategy::try_new(cfg_p1).expect("p1");
+    let sp2 = DualMaFundingStrategy::try_new(cfg_p2).expect("p2");
+    assert_ne!(
+        qdp_strategy::Strategy::spec(&sp1).spec_hash(),
+        qdp_strategy::Strategy::spec(&sp2).spec_hash()
     );
 }

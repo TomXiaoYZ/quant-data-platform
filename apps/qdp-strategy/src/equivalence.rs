@@ -173,8 +173,12 @@ pub struct DualMaFundingStrategy {
     slow_ema: Ema,
 }
 
+fn lossless_f64_param(v: f64) -> String {
+    format!("{v:?}#0x{:016x}", v.to_bits())
+}
+
 impl DualMaFundingStrategy {
-    pub fn try_new(c: DualMaFundingConfig) -> Result<Self, SE> {
+    pub fn try_new(mut c: DualMaFundingConfig) -> Result<Self, SE> {
         let inv = |p, r: &str| SE::InvalidParameter {
             param: p,
             reason: r.into(),
@@ -193,6 +197,12 @@ impl DualMaFundingStrategy {
         if mf < 0.0 || tq <= 0.0 || cq < 0.0 || !(0.0 < sl && sl < 1.0) {
             return Err(inv("bounds", "invalid"));
         }
+        (
+            c.max_abs_funding_rate,
+            c.trend_qty,
+            c.carry_qty,
+            c.stop_loss_pct,
+        ) = (mf, tq, cq, sl);
         let inds: Vec<_> = c
             .fast_indicator_hash
             .iter()
@@ -202,10 +212,10 @@ impl DualMaFundingStrategy {
         let params = BTreeMap::from([
             ("fast_period".into(), c.fast_period.to_string()),
             ("slow_period".into(), c.slow_period.to_string()),
-            ("max_abs_funding_rate".into(), format!("{mf:.12}")),
-            ("trend_qty".into(), format!("{tq:.12}")),
-            ("carry_qty".into(), format!("{cq:.12}")),
-            ("stop_loss_pct".into(), format!("{sl:.12}")),
+            ("max_abs_funding_rate".into(), lossless_f64_param(mf)),
+            ("trend_qty".into(), lossless_f64_param(tq)),
+            ("carry_qty".into(), lossless_f64_param(cq)),
+            ("stop_loss_pct".into(), lossless_f64_param(sl)),
             (
                 "fast_indicator_hash".into(),
                 c.fast_indicator_hash
