@@ -1341,59 +1341,64 @@ async fn ledger_nn(st: &QSt, r: &ReadReceiptV2) -> Res<BarFieldSet> {
 
 type JRow = (SqlJson<Value>,);
 type BtRep = qdp_bt::BacktestReport;
-type RecIn<'a> = (&'a ReadReceiptV2, &'a BtRep, &'a str, &'a str);
+type IntentChk<'a> = ([&'a str; 5], &'a [String]);
+type ParsedIntent = (String, Vec<String>, String, Option<OrthogonalGateResult>);
+type RecIn<'a> = (&'a ReadReceiptV2, &'a BtRep, IntentChk<'a>);
 type RecOut = (JudgeOutcome, String, Vec<String>);
 type QSt = QuantLabState;
 const EDGE_Q: &str = "SELECT metadata_json FROM lineage_edges WHERE workspace_id=$1 AND src_kind='trial' AND src_id=$2 AND dst_kind='trial' AND dst_id=$3 AND relation=$4";
 fn jdec<T: serde::de::DeserializeOwned>(v: &Value, k: &str) -> Res<T> {
     serde_json::from_value(v[k].clone()).int()
 }
+fn csha(v: &Value) -> Res<String> {
+    Ok(sha256_hex(canonical_json_string(v).int()?.as_bytes()))
+}
 
-async fn save_intent(st: &QSt, ws: Uuid, k: [&str; 5], it: &Value) -> Res<bool> {
-    let ([fam, cand, bsha, tid, id], lk) = (k, format!("qdp.intent:{ws}:{}", k[0]));
-    let pg = matches!(st.store.pool(), CatalogPool::Postgres(_));
-    let vq = "SELECT payload_json FROM access_trial_ledger WHERE workspace_id=$1 AND family_id=$2 AND kind='verdict' AND candidate_id=$3";
-    let iq = "INSERT INTO lineage_edges (workspace_id,src_kind,src_id,dst_kind,dst_id,relation,run_id,metadata_json) VALUES ($1,'trial',$2,'trial',$3,'trial_intent',$4,$5) ON CONFLICT (workspace_id,src_kind,src_id,dst_kind,dst_id,relation) DO UPDATE SET metadata_json=EXCLUDED.metadata_json";
-    let res: Result<Res<bool>, sqlx::Error> = with_backend!(&st.store, |p, c| {
+fn verify_intent(st: &QSt, it: &Value, (f, ih): IntentChk<'_>) -> Res<ParsedIntent> {
+    let [id, strat, cfg, bsha, rsha] = f;
+    verify_provenance(&st.judge_verifying_key(), it)?;
+    let ok = jstr(it, "schema") == Some("qdp.trial_intent.v1")
+        && jstr(it, "intent_id_sha256") == Some(id)
+        && jstr(it, "strategy_id") == Some(strat)
+        && jstr(it, "config_sha256") == Some(cfg)
+        && jstr(it, "bt_result_entry_sha256") == Some(bsha)
+        && jstr(it, "returns_sha256") == Some(rsha)
+        && jstr_vec(it, "indicator_hashes") == ih;
+    chk_conf(ok, "trial intent mismatch")?;
+    let bm = jstr(it, "basis_mode").ok_or_else(|| conf("missing basis_mode"))?;
+    let inc = jstr(it, "incumbent_returns_sha256").ok_or_else(|| conf("missing inc sha"))?;
+    let ip = jstr_vec(it, "incumbent_package_shas");
+    let cv = json!({ "intent_id_sha256": id, "basis_mode": bm, "incumbent_package_shas": ip, "incumbent_returns_sha256": inc, "orthogonal_summary": it["orthogonal_summary"] });
+    let exp = csha(&cv)?;
+    let ok_c = jstr(it, "commitment_sha256") == Some(&exp);
+    chk_conf(ok_c, "commitment mismatch")?;
+    Ok((bm.into(), ip, inc.into(), jdec(it, "orthogonal_summary")?))
+}
+
+async fn claim_intent(st: &QSt, ws: Uuid, fam: &str, tid: &str, it: &Value) -> Res<Value> {
+    let iq = "INSERT INTO lineage_edges (workspace_id,src_kind,src_id,dst_kind,dst_id,relation,run_id,metadata_json) VALUES ($1,'trial',$2,'trial',$3,'trial_intent',$4,$5) ON CONFLICT (workspace_id,src_kind,src_id,dst_kind,dst_id,relation) DO NOTHING";
+    let res: Result<Option<JRow>, sqlx::Error> = with_backend!(&st.store, |p, c| {
         async {
             let mut tx = p.begin_with(c::BEGIN_WRITE).await?;
-            if pg {
-                tx_exec!(tx, "SELECT pg_advisory_xact_lock(hashtext($1))", &lk);
-            }
-            let q = sqlx::query_as(vq).bind(c::uid(ws)).bind(fam).bind(cand);
-            let vs: Vec<JRow> = q.fetch_all(&mut *tx).await?;
-            let has_v = |r: &JRow| jstr(&r.0.0, "candidate_trial_id") == Some(tid);
-            if vs.iter().any(has_v) {
-                tx.commit().await?;
-                return Ok(Ok(false));
-            }
-            let ex: Option<JRow> = tx_opt!(tx, EDGE_Q, c::uid(ws), bsha, tid, "trial_intent");
-            if ex.is_some_and(|(SqlJson(v),)| jstr(&v, "intent_id_sha256") != Some(id)) {
-                tx.commit().await?;
-                return Ok(Err(conf("trial intent mismatch")));
-            }
-            tx_exec!(tx, iq, c::uid(ws), bsha, tid, tid, SqlJson(it));
+            tx_exec!(tx, iq, c::uid(ws), fam, tid, tid, SqlJson(it));
+            let row: Option<JRow> = tx_opt!(tx, EDGE_Q, c::uid(ws), fam, tid, "trial_intent");
             tx.commit().await?;
-            Ok(Ok(true))
+            Ok(row)
         }
         .await
     });
-    res.int()?
+    let row = res.int()?;
+    Ok(row.ok_or_else(|| LabError::internal("intent missing"))?.0.0)
 }
 
 async fn recover_verdict(st: &QSt, ch: &[LedgerEntry], i: usize, x: RecIn<'_>) -> Res<RecOut> {
-    let ((rcpt, rep, bsha, id_sha), s) = (x, &st.store);
+    let ((rcpt, rep, chk), s) = (x, &st.store);
     let (ve, p, w, tid) = (&ch[i], &ch[i].payload, ch[i].workspace_id, &rep.trial_id);
     let has: Option<JRow> = ws_opt!(s, EDGE_Q, w, &ve.entry_sha256, tid, "trial_provenance");
     chk_conf(has.is_none(), "candidate already adjudicated")?;
-    let irow: Option<JRow> = ws_opt!(s, EDGE_Q, w, bsha, tid, "trial_intent");
+    let irow: Option<JRow> = ws_opt!(s, EDGE_Q, w, &ve.family_id, tid, "trial_intent");
     let (SqlJson(it),) = irow.ok_or_else(|| conf("verdict missing trial intent"))?;
-    verify_provenance(&st.judge_verifying_key(), &it)?;
-    let ok_id = jstr(&it, "intent_id_sha256") == Some(id_sha);
-    chk_conf(ok_id, "trial intent mismatch")?;
-    let bm = jstr(&it, "basis_mode").ok_or_else(|| conf("missing basis_mode"))?;
-    let ip = jstr_vec(&it, "incumbent_package_shas");
-    let ortho: Option<OrthogonalGateResult> = jdec(&it, "orthogonal_summary")?;
+    let (bm, ip, _, ortho) = verify_intent(st, &it, chk)?;
     let rlen = p["candidate_returns_len"].as_u64() == Some(rep.returns.len() as u64);
     let rsha = jstr(p, "candidate_returns_sha256") == Some(&rep.returns_sha256);
     chk_conf(rlen && rsha, "verdict mismatch")?;
@@ -1420,7 +1425,7 @@ async fn recover_verdict(st: &QSt, ch: &[LedgerEntry], i: usize, x: RecIn<'_>) -
         orthogonal: ortho,
         proof_bundle: pb,
     };
-    Ok((out, bm.into(), ip))
+    Ok((out, bm, ip))
 }
 
 /// Strictly causal 1-bar lagged target builder (`HIGH 5`): bar `t` signals apply at `t + 1` (`t = 0` -> `0.0`).
@@ -1521,9 +1526,24 @@ async fn resolve_active_incumbents(
     ws: Uuid,
     cand_len: usize,
     cand_tl: Option<&str>,
+    only_shas: Option<&[String]>,
 ) -> Res<(Vec<String>, Vec<String>, Vec<Vec<f64>>)> {
-    let q = "SELECT package_sha256, trial_verdict_sha256 FROM promotion_packages WHERE workspace_id = $1 AND lifecycle_stage IN ('frozen','paper_sim','paper_venue','gate2_pending','live') ORDER BY created_at ASC, package_sha256 ASC";
-    let rows: Vec<(String, String)> = ws_all!(&st.store, q, ws);
+    let rows: Vec<(String, String)> = match only_shas {
+        None => {
+            let q = "SELECT package_sha256, trial_verdict_sha256 FROM promotion_packages WHERE workspace_id = $1 AND lifecycle_stage IN ('frozen','paper_sim','paper_venue','gate2_pending','live') ORDER BY created_at ASC, package_sha256 ASC";
+            ws_all!(&st.store, q, ws)
+        }
+        Some(shas) => {
+            let q = "SELECT trial_verdict_sha256 FROM promotion_packages WHERE workspace_id=$1 AND package_sha256=$2";
+            let mut out = Vec::with_capacity(shas.len());
+            for s in shas {
+                let r: Option<(String,)> = ws_opt!(&st.store, q, ws, s);
+                let (v,) = r.ok_or_else(|| conf("committed incumbent package missing"))?;
+                out.push((s.clone(), v));
+            }
+            out
+        }
+    };
     let (mut all_pkgs, mut matched_pkgs, mut rets) = (Vec::new(), Vec::new(), Vec::new());
     let vq = "SELECT family_id, payload_json FROM access_trial_ledger WHERE workspace_id = $1 AND entry_sha256 = $2";
     for (psha, vsha) in rows {
@@ -1547,6 +1567,25 @@ async fn resolve_active_incumbents(
         }
     }
     Ok((all_pkgs, matched_pkgs, rets))
+}
+
+async fn load_committed_incumbents(
+    st: &QSt,
+    ws: Uuid,
+    (bm, ip, inc_sha): (&str, &[String], &str),
+    (sup, n, tl): (Option<&[Vec<f64>]>, usize, Option<&str>),
+) -> Res<Vec<Vec<f64>>> {
+    let rets = match bm {
+        "bootstrap_empty_active_portfolio" if ip.is_empty() => vec![],
+        "exploratory_supplied_incumbents" if ip.is_empty() => sup.unwrap_or(&[]).to_vec(),
+        "active_portfolio_incumbents" | "incompatible_active_portfolio" => {
+            resolve_active_incumbents(st, ws, n, tl, Some(ip)).await?.2
+        }
+        _ => return Err(conf("invalid committed basis_mode")),
+    };
+    let ok = csha(&json!(&rets))? == inc_sha;
+    chk_conf(ok, "committed incumbent returns diverged")?;
+    Ok(rets)
 }
 
 fn bt_instrument(sym: &str, perp: bool) -> InstrumentSpec {
@@ -1783,8 +1822,10 @@ pub(crate) async fn evaluate_backtest_trial(
     let sc_sha = sha256_hex(format!("qdp.strategy.v1:{strategy_id}:{sleeve_id}").as_bytes());
     let cfg_val = json!({ "schema": "qdp.trial_config.v1", "workspace_id": ws, "family_id": fam, "candidate_id": cand, "strategy_id": strategy_id, "trial_id": rep.trial_id, "table_fqn": req_fqn, "symbol": sym, "strategy_preset": preset, "indicator_hashes": used_hashes, "inline_unregistered": inline_unreg, "signal_threshold": thr, "asset_mode": if perp { "linear_perp" } else { "spot" }, "initial_cash": cash, "periods_per_year": ppy, "bt_request_sha256": bt_req_sha });
     let cfg_sha = sha256_hex(canonical_json_string(&cfg_val).int()?.as_bytes());
-    let id_val = json!({ "schema": "qdp.trial_intent.v1", "workspace_id": ws, "family_id": fam, "candidate_id": cand, "trial_id": rep.trial_id, "bt_result_entry_sha256": bt_e.entry_sha256, "bt_request_sha256": bt_req_sha, "strategy_id": strategy_id, "strategy_code_sha256": sc_sha, "config_sha256": cfg_sha, "indicator_hashes": used_hashes, "inline_unregistered": inline_unreg, "supplied_incumbent_sha256": sup_sha });
-    let id_sha = sha256_hex(canonical_json_string(&id_val).int()?.as_bytes());
+    let id_val = json!({ "schema": "qdp.trial_intent.v1", "workspace_id": ws, "family_id": fam, "candidate_id": cand, "trial_id": rep.trial_id, "bt_result_entry_sha256": bt_e.entry_sha256, "returns_sha256": rep.returns_sha256, "bt_request_sha256": bt_req_sha, "strategy_id": strategy_id, "strategy_code_sha256": sc_sha, "config_sha256": cfg_sha, "indicator_hashes": used_hashes, "inline_unregistered": inline_unreg, "supplied_incumbent_sha256": sup_sha });
+    let (id_sha, bsha) = (csha(&id_val)?, bt_e.entry_sha256.as_str());
+    let f = [&id_sha, strategy_id, &cfg_sha, bsha, &rep.returns_sha256];
+    let chk = (f, used_hashes.as_slice());
     let fam_lock = st.family_lock(ws, &fam).await;
     let _guard = fam_lock.lock().await;
     let (out, basis_mode, incumbent_pkgs) = {
@@ -1798,36 +1839,44 @@ pub(crate) async fn evaluate_backtest_trial(
                     && jstr(&e.payload, "candidate_trial_id") == Some(&rep.trial_id)
             };
             if let Some(vi) = ch.iter().position(is_v) {
-                let x = (&rcpt, &rep, bt_e.entry_sha256.as_str(), id_sha.as_str());
-                break recover_verdict(st, &ch, vi, x).await?;
+                break recover_verdict(st, &ch, vi, (&rcpt, &rep, chk)).await?;
             }
-            let (ap, mp, ar) = resolve_active_incumbents(st, ws, bars.len(), Some(&tl_sha)).await?;
-            let (inc_rets, bm, ip) = if !ap.is_empty() {
-                let ok = mp.len() == ap.len();
-                if let Some(ref ri) = sup_inc {
-                    chk_conf(ok && *ri == ar, "cannot override active incumbents")?;
+            let s = &st.store;
+            let ex: Option<JRow> = ws_opt!(s, EDGE_Q, ws, &fam, &rep.trial_id, "trial_intent");
+            let stored = match ex {
+                Some((SqlJson(v),)) => v,
+                None => {
+                    let (ap, mp, ar) =
+                        resolve_active_incumbents(st, ws, bars.len(), Some(&tl_sha), None).await?;
+                    let (ir, bm, ip) = if !ap.is_empty() {
+                        let ok = mp.len() == ap.len();
+                        if let Some(ref ri) = sup_inc {
+                            chk_conf(ok && *ri == ar, "cannot override active incumbents")?;
+                        }
+                        let ms = [
+                            "incompatible_active_portfolio",
+                            "active_portfolio_incumbents",
+                        ];
+                        (ar, ms[usize::from(ok)], ap)
+                    } else if let Some(ri) = sup_inc.as_ref().filter(|v| !v.is_empty()) {
+                        (ri.clone(), "exploratory_supplied_incumbents", vec![])
+                    } else {
+                        (vec![], "bootstrap_empty_active_portfolio", vec![])
+                    };
+                    let cfg_o = &st.config.judge_config.orthogonal;
+                    let ev_o = || evaluate_orthogonal_gate(&rep.returns, &ir, None, cfg_o).int();
+                    let ortho = (!ir.is_empty()).then(ev_o).transpose()?;
+                    let inc_sha = csha(&json!(&ir))?;
+                    let cv = json!({ "intent_id_sha256": id_sha, "basis_mode": bm, "incumbent_package_shas": ip, "incumbent_returns_sha256": inc_sha, "orthogonal_summary": ortho });
+                    let mut it = json!({ "schema": "qdp.trial_intent.v1", "intent_id_sha256": id_sha, "commitment_sha256": csha(&cv)?, "workspace_id": ws, "family_id": fam, "candidate_id": cand, "strategy_id": strategy_id, "trial_id": rep.trial_id, "bt_result_entry_sha256": bsha, "returns_sha256": rep.returns_sha256, "bt_request_sha256": bt_req_sha, "strategy_code_sha256": sc_sha, "config_sha256": cfg_sha, "indicator_hashes": used_hashes, "inline_unregistered": inline_unreg, "basis_mode": bm, "incumbent_package_shas": ip, "incumbent_returns_sha256": inc_sha, "orthogonal_summary": ortho });
+                    let sig = sign_provenance(&st.config.judge_signing_key, &it)?;
+                    it["signature_hex"] = json!(sig);
+                    claim_intent(st, ws, &fam, &rep.trial_id, &it).await?
                 }
-                let ms = [
-                    "incompatible_active_portfolio",
-                    "active_portfolio_incumbents",
-                ];
-                (ar, ms[usize::from(ok)].into(), ap)
-            } else if let Some(ri) = sup_inc.as_ref().filter(|v| !v.is_empty()) {
-                (ri.clone(), "exploratory_supplied_incumbents".into(), vec![])
-            } else {
-                (vec![], "bootstrap_empty_active_portfolio".into(), vec![])
             };
-            let cfg_o = &st.config.judge_config.orthogonal;
-            let ev_o = || evaluate_orthogonal_gate(&rep.returns, &inc_rets, None, cfg_o).int();
-            let ortho = (!inc_rets.is_empty()).then(ev_o).transpose()?;
-            let mut it = json!({ "schema": "qdp.trial_intent.v1", "intent_id_sha256": id_sha, "workspace_id": ws, "family_id": fam, "candidate_id": cand, "strategy_id": strategy_id, "trial_id": rep.trial_id, "bt_result_entry_sha256": bt_e.entry_sha256, "bt_request_sha256": bt_req_sha, "strategy_code_sha256": sc_sha, "config_sha256": cfg_sha, "indicator_hashes": used_hashes, "inline_unregistered": inline_unreg, "basis_mode": bm, "incumbent_package_shas": ip, "orthogonal_summary": ortho });
-            it["signature_hex"] = json!(sign_provenance(&st.config.judge_signing_key, &it)?);
-            let k = [&fam, cand, &bt_e.entry_sha256, &rep.trial_id, &id_sha];
-            if !save_intent(st, ws, k, &it).await? {
-                chk_conf(attempt < 12, "concurrent verdict conflict")?;
-                tokio::task::yield_now().await;
-                continue;
-            }
+            let (bm, ip, inc_sha, _) = verify_intent(st, &stored, chk)?;
+            let b_in = (sup_inc.as_deref(), bars.len(), Some(tl_sha.as_str()));
+            let inc_rets = load_committed_incumbents(st, ws, (&bm, &ip, &inc_sha), b_in).await?;
             let mut fam_rets: Vec<Vec<f64>> = ch.iter().filter_map(bt_returns).collect();
             if fam_rets.is_empty() {
                 fam_rets.push(rep.returns.clone());

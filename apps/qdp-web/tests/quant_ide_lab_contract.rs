@@ -1175,6 +1175,91 @@ async fn single_gateway_scan_blocks_nullable_high_low_and_cte_shadow_preview_and
     .await;
 }
 
+#[tokio::test]
+async fn pre_verdict_failure_retry_preserves_write_once_trial_intent_across_portfolio_changes() {
+    on_every_backend("m34c_write_once_intent", async |store| {
+        let tmp = TempDir::new().expect("tmp");
+        seed_table_with_opts(store, tmp.path(), "market.bars_m3", AccessClass::Metered, None, 999_999.0).await;
+        let (res, gw) = make_gw(store, tmp.path(), Some(HOLDOUT_US));
+        let srv = spawn_quant_server(store, tmp.path(), res, gw.clone(), 0, HOLDOUT_US).await;
+        let (base, cli, is_pg) = (srv.base_url(), Client::new(), store.backend_name() == "postgres");
+
+        // 1. Inject pre-verdict DB failure ONLY for candidate_id = 'fail-cand' so signed empty-portfolio trial_intent persists with 0 verdict / 0 LORD++
+        if is_pg {
+            store.execute_sql("CREATE FUNCTION fn_fail_target_verdict() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.kind = 'verdict' AND NEW.candidate_id = 'fail-cand' THEN RAISE EXCEPTION 'injected pre-verdict failure'; END IF; RETURN NEW; END; $$").await.expect("pg fn");
+            store.execute_sql("CREATE TRIGGER trg_fail_target_verdict BEFORE INSERT ON access_trial_ledger FOR EACH ROW EXECUTE FUNCTION fn_fail_target_verdict()").await.expect("pg trg");
+        } else {
+            store.execute_sql("CREATE TRIGGER trg_fail_target_verdict BEFORE INSERT ON access_trial_ledger WHEN NEW.kind = 'verdict' AND NEW.candidate_id = 'fail-cand' BEGIN SELECT RAISE(ABORT, 'injected pre-verdict failure'); END").await.expect("sq trg");
+        }
+        let fam_t = format!("fam-wo-{}", Uuid::new_v4());
+        let mut ctx = AccessRequestContext::new("researcher", WS, &fam_t);
+        ctx.as_of_cutoff_us = Some(HOLDOUT_US);
+        let (rcpt, bars) = gw.export_attested_bars(&ctx, "SELECT * FROM qdp.market.bars_m3 WHERE symbol = 'BTC-PERP' ORDER BY available_at ASC").await.expect("exp");
+        let ticks: Vec<MarketTick> = bars.iter().map(MarketTick::from_attested_bar).collect();
+        let body = json!({"family_id":&fam_t,"candidate_id":"fail-cand","strategy_id":"fail-strat","trial_id":"fail-trial-1","table_fqn":"qdp.market.bars_m3","symbol":"BTC-PERP","strategy_preset":"buy_and_hold","receipt":&rcpt,"ticks":&ticks});
+        let r_fail = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&body).send().await.expect("rf");
+        assert_eq!(r_fail.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        if is_pg {
+            store.execute_sql("DROP TRIGGER trg_fail_target_verdict ON access_trial_ledger").await.expect("dt");
+            store.execute_sql("DROP FUNCTION fn_fail_target_verdict()").await.expect("df");
+        } else {
+            store.execute_sql("DROP TRIGGER trg_fail_target_verdict").await.expect("dt");
+        }
+        assert_eq!(store.query_i64("SELECT COUNT(*) FROM access_trial_ledger WHERE family_id = '__qdp_lord_controller__'").await.expect("c0"), 0);
+        assert_eq!(store.query_i64("SELECT COUNT(*) FROM access_trial_ledger WHERE kind = 'verdict'").await.expect("v0"), 0);
+        let iq_empty = format!("SELECT COUNT(*) FROM lineage_edges WHERE relation = 'trial_intent' AND src_id = '{fam_t}' AND dst_id = 'fail-trial-1' AND CAST(metadata_json AS TEXT) LIKE '%bootstrap_empty_active_portfolio%'");
+        assert_eq!(store.query_i64(&iq_empty).await.expect("i1"), 1, "signed empty-portfolio trial_intent must exist before verdict");
+
+        // 2. Tampering strategy_id or config_sha256 before verdict MUST return 409 Conflict without touching DB intent
+        let mut bad_strat = body.clone();
+        bad_strat["strategy_id"] = json!("tampered-strat");
+        assert_eq!(cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&bad_strat).send().await.expect("bs").status(), StatusCode::CONFLICT);
+        let mut bad_cfg = body.clone();
+        bad_cfg["signal_threshold"] = json!(0.0001);
+        assert_eq!(cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&bad_cfg).send().await.expect("bc").status(), StatusCode::CONFLICT);
+
+        // 3. Another normal trial runs and freezes into active portfolio (identical buy_and_hold returns!)
+        let fam_inc = format!("fam-inc-{}", Uuid::new_v4());
+        let inc_bt: Value = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&json!({"family_id":&fam_inc,"candidate_id":"inc-cand","strategy_id":"inc-strat","table_fqn":"qdp.market.bars_m3","symbol":"BTC-PERP","strategy_preset":"buy_and_hold"})).send().await.expect("ib").json().await.expect("j");
+        assert_eq!(inc_bt["verdict"], "SURVIVOR");
+        let inc_frz = cli.post(format!("{base}/ext/quant-lab/promotions/freeze")).bearer_auth(TOKEN).json(&json!({"strategy_id":"inc-strat","indicator_spec_hashes":[],"strategy_code_sha256":inc_bt["strategy_code_sha256"],"config_sha256":inc_bt["config_sha256"],"proof_bundle":inc_bt["proof_bundle"]})).send().await.expect("if");
+        assert_eq!(inc_frz.status(), StatusCode::OK);
+        assert_eq!(store.query_i64("SELECT COUNT(*) FROM access_trial_ledger WHERE family_id = '__qdp_lord_controller__'").await.expect("c1"), 1);
+
+        // 4. Retry exact original request: MUST return 200 using the write-once empty-portfolio intent (NOT overwritten by active incumbent!), 1 verdict, total 2 LORD++ rows
+        let retry_resp = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&body).send().await.expect("rr");
+        assert_eq!(retry_resp.status(), StatusCode::OK);
+        let retried: Value = retry_resp.json().await.expect("rj");
+        assert_eq!(retried["verdict"], "SURVIVOR");
+        assert_eq!(retried["orthogonal_basis"]["basis_mode"], "bootstrap_empty_active_portfolio");
+        assert_eq!(retried["orthogonal_basis"]["incumbent_package_shas"], json!([]));
+        assert!(retried["orthogonal"].is_null() && retried["proof_bundle"]["orthogonal_summary"].is_null());
+        assert_eq!(store.query_i64(&format!("SELECT COUNT(*) FROM access_trial_ledger WHERE family_id = '{fam_t}' AND kind = 'verdict'")).await.expect("vt"), 1);
+        assert_eq!(store.query_i64("SELECT COUNT(*) FROM access_trial_ledger WHERE family_id = '__qdp_lord_controller__'").await.expect("c2"), 2);
+        assert_eq!(store.query_i64(&iq_empty).await.expect("i1_after"), 1, "original empty-portfolio trial_intent must never be overwritten");
+        assert_eq!(store.query_i64(&format!("SELECT COUNT(*) FROM lineage_edges WHERE relation = 'trial_intent' AND src_id = '{fam_t}' AND dst_id = 'fail-trial-1'")).await.expect("itot"), 1);
+
+        // 5. Post-verdict provenance recovery still reproduces byte-for-byte identical ProofBundle & original empty basis with 0 LORD++ spend; bad signature returns 403
+        let vsha = retried["verdict_entry_sha256"].as_str().expect("vsha");
+        store.execute_sql(&format!("DELETE FROM lineage_edges WHERE relation = 'trial_provenance' AND src_id = '{vsha}'")).await.expect("dp");
+        let rec: Value = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&body).send().await.expect("rec").json().await.expect("j");
+        assert_eq!(rec["proof_bundle"], retried["proof_bundle"]);
+        assert_eq!(rec["orthogonal_basis"], retried["orthogonal_basis"]);
+        assert_eq!(store.query_i64("SELECT COUNT(*) FROM access_trial_ledger WHERE family_id = '__qdp_lord_controller__'").await.expect("c2b"), 2);
+        store.execute_sql(&format!("DELETE FROM lineage_edges WHERE relation = 'trial_provenance' AND src_id = '{vsha}'")).await.expect("dp2");
+        let bad_sig_sql = if is_pg {
+            format!("UPDATE lineage_edges SET metadata_json = jsonb_set(metadata_json, '{{signature_hex}}', '\"00\"'::jsonb) WHERE relation = 'trial_intent' AND src_id = '{fam_t}' AND dst_id = 'fail-trial-1'")
+        } else {
+            format!("UPDATE lineage_edges SET metadata_json = json_set(metadata_json, '$.signature_hex', '00') WHERE relation = 'trial_intent' AND src_id = '{fam_t}' AND dst_id = 'fail-trial-1'")
+        };
+        store.execute_sql(&bad_sig_sql).await.expect("bsig");
+        assert_eq!(cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&body).send().await.expect("f403").status(), StatusCode::FORBIDDEN);
+
+        srv.shutdown().await;
+    })
+    .await;
+}
+
 /// Visual 2x browser verification harness (no-op unless `QDP_QUANT_DEMO_MODE` is set).
 #[tokio::test]
 async fn serve_quant_visual_demo() {
