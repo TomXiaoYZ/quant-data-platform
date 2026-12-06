@@ -152,22 +152,28 @@ fn const_tol(is: &[BigInt], den: &BigInt, re: i32, ts: &[f64]) -> bool {
     }
     lo <= hi
 }
-fn ulp_tols(y: &[f64], bs: &[Basis], cs: &[Q]) -> Option<Vec<f64>> {
-    let ab: Vec<_> = cs.iter().map(|c| rat_top(c.numer(), c.denom())).collect();
-    let (cf, sub) = (16.0 * ((1 + bs.len()) as f64), pow2(-1074));
-    let term = |bm: f64, be: i32, x: f64| {
-        let (xm, xe) = split_f64(x);
-        if xm == 0 {
-            return 0.0;
-        }
-        let xb = (64 - xm.abs().leading_zeros()) as i32;
-        bm * ((xm.abs() as f64) * pow2(-xb) * pow2(be + xe + xb - 52)).max(pow2(be - 1074))
+fn exact_bound_term(c: &Q, x: f64) -> f64 {
+    let (xm, xe) = split_f64(x);
+    if xm == 0 || c.is_zero() {
+        return 0.0;
+    }
+    let xm_abs = xm.unsigned_abs();
+    let ((m, e), de) = if xm_abs < (1u64 << 52) {
+        (rat_top(c.numer(), c.denom()), -1074)
+    } else {
+        (rat_top(&(c.numer() * xm_abs), c.denom()), xe - 52)
     };
+    let e = (e + de).clamp(-2100, 2100);
+    m * 2.0_f64.powi(e / 2) * 2.0_f64.powi(e - e / 2)
+}
+fn ulp_tols(y: &[f64], bs: &[Basis], cs: &[Q]) -> Option<Vec<f64>> {
+    let (cf, sub) = (16.0 * ((1 + bs.len()) as f64), pow2(-1074));
     let dl: Vec<f64> = (0..y.len())
         .map(|t| {
-            let mut s = term(1.0, 0, y[t]) + sub;
-            for (b, &(m, e)) in bs.iter().zip(&ab) {
-                s += term(m, e, b.2[t]);
+            let yt = y[t].abs() * pow2(-52);
+            let mut s = if y[t] == 0.0 { sub } else { yt.max(sub) + sub };
+            for (b, c) in bs.iter().zip(cs) {
+                s += exact_bound_term(c, b.2[t]);
             }
             cf * s
         })
@@ -370,4 +376,13 @@ pub fn evaluate_orthogonal_gate(
         exact_orthogonality_verified: exact_ok,
         redundant: max_corr > cfg.max_crisis_corr && ortho_sr < cfg.min_orthogonal_sharpe,
     })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_bound_term_multiplies_before_rounding() {
+        let c = Q::new(1.into(), 3.into());
+        assert_eq!(exact_bound_term(&c, 5.0).to_bits(), 0x3cba_aaaa_aaaa_aaab);
+    }
 }

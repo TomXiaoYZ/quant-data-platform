@@ -1771,4 +1771,33 @@ fn near_collinear_multi_basis_clones_and_rescaled_units_are_rejected_while_prese
             && (g_m3.orthogonal_sharpe_delta - exp_4096).abs() < 1e-9,
         "MEDIUM 3: {g_m3:?}"
     );
+
+    // 10 (M3-3e). Non-dyadic rational coefficient (beta = 1/3, basis entry ±5.0 -> ±5/3) clone and
+    // day-0 sparse increment remain exact under multiply-then-round error-bound order.
+    let mut nd_inc = vec![0.0_f64; len];
+    for (i, v) in nd_inc.iter_mut().enumerate().skip(1) {
+        *v = if i % 2 == 1 { 5.0 } else { -5.0 };
+    }
+    let nd_clone: Vec<f64> = nd_inc.iter().map(|v| v / 3.0).collect();
+    let g_nd_clone =
+        evaluate_orthogonal_gate(&nd_clone, std::slice::from_ref(&nd_inc), Some(&mask), &cfg)
+            .expect("M3-3e 1/3 * 5 clone");
+    assert!(
+        g_nd_clone.exact_orthogonality_verified
+            && g_nd_clone.basis_rank == 1
+            && g_nd_clone.redundant
+            && g_nd_clone.orthogonal_sharpe_delta == 0.0,
+        "M3-3e clone: {g_nd_clone:?}"
+    );
+    let mut nd_real = nd_clone;
+    nd_real[0] += 1e-15;
+    let g_nd_real = evaluate_orthogonal_gate(&nd_real, &[nd_inc], Some(&mask), &cfg)
+        .expect("M3-3e 1/3 * 5 + 1e-15");
+    assert!(
+        g_nd_real.exact_orthogonality_verified
+            && g_nd_real.basis_rank == 1
+            && !g_nd_real.redundant
+            && (g_nd_real.orthogonal_sharpe_delta - exp_4096).abs() < 1e-9,
+        "M3-3e real: {g_nd_real:?}"
+    );
 }
