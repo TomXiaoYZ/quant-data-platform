@@ -2304,7 +2304,7 @@ fn fast_mode_covers_interior_quartile_asof_branches_under_budget() {
     let poison = Q2PeekLastEps(rank);
     for mode in [AuditMode::Fast, AuditMode::Full] {
         let err = auditor
-            .audit_planned(&poison, plan_src.plan(), mode)
+            .audit_planned((&poison, plan_src.plan()), mode)
             .expect_err("second-quartile period_end peek must be caught");
         assert_eq!(
             (err.axis, err.code),

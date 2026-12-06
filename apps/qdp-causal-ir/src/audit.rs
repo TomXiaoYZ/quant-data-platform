@@ -391,14 +391,12 @@ impl ThreeAxisAuditor {
         acc.finish(t.name(), n)
     }
     pub fn audit_compiled(&self, ind: &CompiledIrIndicator, mode: AuditMode) -> Res<AuditReport> {
-        self.audit_planned(ind, ind.plan(), mode)
+        self.audit_planned((ind, ind.plan()), mode)
     }
-    /// Runs the synthetic three-axis audit for `ind` sized by `plan` (Fast cross-section panels
-    /// hold 6 names so percentile ranks hit every quartile/tercile interior).
+    /// Fast PIT panels hold 6 names (all quartile interiors); axes run concurrently on scoped threads.
     pub fn audit_planned(
         &self,
-        ind: &dyn CrossSectionTarget,
-        plan: &CompiledPlan,
+        (ind, plan): (&dyn CrossSectionTarget, &CompiledPlan),
         mode: AuditMode,
     ) -> Res<AuditReport> {
         let (t0, fast) = (Instant::now(), mode == AuditMode::Fast);
@@ -424,17 +422,20 @@ impl ThreeAxisAuditor {
             refs.push(("fundamentals".into(), "eps".into(), FieldKind::F64));
         }
         let u = plan.universes.first().map_or("audit_pit", String::as_str);
-        let s_cnt = self.audit_survivorship(ind, &self.build_panel(u, &wins[..ns], ni, &refs))?;
+        let s_p = self.build_panel(u, &wins[..ns], ni, &refs);
         let (win, n3) = (
             (disc[1], disc[2]),
             [[10, 6][usize::from(fast)], 1][usize::from(solo)],
         );
         let bp = self.build_panel(u, &wins[..a3_end], n3, &refs);
-        let (t_cnt, o_p) = self.temporal_panel(ind, &bp, mode)?;
-        let mut a_cnt = usize::MAX;
-        for (ti, r) in refs.iter().enumerate() {
-            a_cnt = a_cnt.min(self.audit_asof_panel(ind, (&bp, &o_p), (r, ti), win)?);
-        }
+        let tp = [&bp, &s_p][usize::from(fast && ni * ns < n3 * a3_end)];
+        let (s_cnt, (t_cnt, _), a_cnt) = std::thread::scope(|sc| -> Res<_> {
+            let h2 = sc.spawn(|| self.audit_survivorship(ind, &s_p));
+            let h3 = sc
+                .spawn(|| self.audit_asof_panel(ind, (&bp, &ind.evaluate_panel(&bp)), &refs, win));
+            let t = self.temporal_panel(ind, tp, mode);
+            Ok((h2.join().expect("axis 2")?, t?, h3.join().expect("axis 3")?))
+        })?;
         Ok(AuditReport {
             indicator: ind.name().to_owned(),
             mode,
@@ -463,14 +464,16 @@ impl ThreeAxisAuditor {
         &self,
         ind: &dyn CrossSectionTarget,
         (bp, o_p): (&Panel, &PanelOut),
-        ((s, f, k), ti): (&Ref, usize),
+        refs: &[Ref],
         win: Win,
     ) -> Res<usize> {
         let ids: Vec<_> = bp.bars.keys().copied().collect();
         let arm = |t: TimestampUs| {
             let mut p = bp.clone();
             for (i, &id) in ids.iter().enumerate() {
-                p.insert_asof_val(id, s, f, t, typed_val(*k, ti, i, ids.len(), true));
+                for (ti, (s, f, k)) in refs.iter().enumerate() {
+                    p.insert_asof_val(id, s, f, t, typed_val(*k, ti, i, ids.len(), true));
+                }
             }
             ind.evaluate_panel(&p)
         };
