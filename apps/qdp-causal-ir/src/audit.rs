@@ -84,7 +84,7 @@ impl AsOfCtx for FactView<'_> {
     }
     fn get_asof_str(&self, s: &str, f: &str) -> Option<&str> {
         match fact_at(self.0, s, f, self.1) {
-            Some(V::Tag(v)) => Some(v.as_str()),
+            Some(V::Tag(v)) => Some(v),
             _ => None,
         }
     }
@@ -199,10 +199,7 @@ impl ThreeAxisAuditor {
         let po = t.evaluate_panel(&perturb_panel(p, mid, &mut rng));
         let (empty, mut checked) = (BTreeMap::new(), 0);
         let fi = (Ax::Survivorship, t.name(), mid, "future delist/IPO leaked");
-        for (&inst, bs) in &base {
-            if !p.is_member_at(inst, t_mid) {
-                continue;
-            }
+        for (&inst, bs) in base.iter().filter(|&(&i, _)| p.is_member_at(i, t_mid)) {
             checked += 1;
             let ps = po.get(&inst).unwrap_or(&empty);
             for (bi, &ts) in p.timestamps[..=mid].iter().enumerate() {
@@ -270,18 +267,15 @@ impl ThreeAxisAuditor {
         let af = plan.asof_refs.first();
         let (s, f) = af.map_or(("fundamentals", "eps"), |(s, f)| (s.as_str(), f.as_str()));
         let t0_ts = TimestampUs(BASE_US + t0d as i64 * DAY_US);
-        let f0 = FundamentalFact {
+        let mk = |pe, av, v| FundamentalFact {
             source: s.into(),
             field: f.into(),
-            period_end: TimestampUs(BASE_US - 90 * DAY_US),
-            available_at: TimestampUs(BASE_US),
-            value: V::f64_or_null(2.5),
+            period_end: TimestampUs(pe),
+            available_at: TimestampUs(av),
+            value: V::f64_or_null(v),
         };
-        let mut probe = f0.clone();
-        probe.period_end = t0_ts;
-        probe.available_at = TimestampUs(t0_ts.0 + 5 * DAY_US);
-        probe.value = V::f64_or_null(9.75);
-        let prior = vec![f0];
+        let prior = vec![mk(BASE_US - 90 * DAY_US, BASE_US, 2.5)];
+        let probe = mk(t0_ts.0, t0_ts.0 + 5 * DAY_US, 9.75);
         let ds = AsOfDataset {
             bars,
             prior_facts: prior.clone(),
@@ -358,6 +352,9 @@ fn perturb_bars(bars: &[ClosedBar], cut: usize, rng: &mut Rng) -> Vec<ClosedBar>
         inp.high = floor(b.high * s + shift).max(inp.open.max(inp.close));
         inp.low = floor(b.low * s + shift).min(inp.open.min(inp.close));
         inp.volume = (b.volume * (0.5 + rng.unit())).max(0.0);
+        inp.turnover = b
+            .turnover
+            .map(|x| x * (0.5 + rng.unit()) + 0.25 + rng.unit());
         inp.mark_close = b.mark_close.map(|x| floor(x * s + shift));
         inp.funding_rate = b.funding_rate.map(|x| x * (0.5 + rng.unit()));
         *dst = ClosedBar::try_new_with_domain(inp, dom).expect("perturbed bar valid");
@@ -367,8 +364,9 @@ fn perturb_bars(bars: &[ClosedBar], cut: usize, rng: &mut Rng) -> Vec<ClosedBar>
 
 fn perturb_panel(panel: &CrossSectionPanel, mid: usize, rng: &mut Rng) -> CrossSectionPanel {
     let (mut p, t_mid) = (panel.clone(), panel.timestamps[mid]);
-    let vs = panel.bars.values();
-    let mc = vs
+    let mc = panel
+        .bars
+        .values()
         .filter_map(|s| s.get(&t_mid).map(|b| b.available_at))
         .max();
     let t_ev = TimestampUs(mc.unwrap_or(panel.timestamps[mid + 1]).0 + 1);

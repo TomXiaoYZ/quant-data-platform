@@ -14,11 +14,8 @@ pub fn validate_disclosure_time_col(col: &str, sp: Span) -> Result<(), CompileEr
     let l = col.trim().to_ascii_lowercase();
     let bad = PERIOD.split(' ').any(|w| w == l) || l.contains("period_end");
     Dc::AsOf.req(!bad, sp, "period-end col")?;
-    Dc::AsOf.req(
-        DISCLOSE.split(' ').any(|w| w == l),
-        sp,
-        "bad disclosure col",
-    )
+    let ok = DISCLOSE.split(' ').any(|w| w == l);
+    Dc::AsOf.req(ok, sp, "bad disclosure col")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,11 +46,11 @@ pub struct AsOfTableMeta {
 
 impl AsOfTableMeta {
     pub fn new(fqn: impl Into<String>, col: impl Into<String>) -> Self {
-        let (table_fqn, pit_time_col, fields) = (fqn.into(), col.into(), BTreeMap::new());
+        let (table_fqn, pit_time_col) = (fqn.into(), col.into());
         Self {
             table_fqn,
             pit_time_col,
-            fields,
+            fields: BTreeMap::new(),
         }
     }
     pub fn with_field(mut self, f: impl Into<String>, k: FieldKind) -> Self {

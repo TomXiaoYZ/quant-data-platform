@@ -66,11 +66,11 @@ pub struct CausalType {
     pub domain: CausalDomain,
 }
 
-fn cty(value_kind: Fk, warmup_bars: usize, domain: CausalDomain) -> CausalType {
+fn cty(k: Fk, w: usize, d: CausalDomain) -> CausalType {
     CausalType {
-        value_kind,
-        warmup_bars,
-        domain,
+        value_kind: k,
+        warmup_bars: w,
+        domain: d,
     }
 }
 
@@ -133,11 +133,11 @@ fn lc(src: &str, byte: usize) -> LineCol {
     LineCol { line, col }
 }
 
-fn span_of(src: &str, start_byte: usize, end_byte: usize) -> Span {
-    let (start, end) = (lc(src, start_byte), lc(src, end_byte));
+fn span_of(src: &str, sb: usize, eb: usize) -> Span {
+    let (start, end) = (lc(src, sb), lc(src, eb));
     Span {
-        start_byte,
-        end_byte,
+        start_byte: sb,
+        end_byte: eb,
         start,
         end,
     }
@@ -251,6 +251,10 @@ fn is_bound(s: &str) -> bool {
     BOUND_PRE.split(' ').any(|p| l.starts_with(p)) || has(BOUND_EX, &l)
 }
 
+const BAD_GLOB: &str = "mean std stdev stddev var variance zscore min max median quantile percentile sum rank pca normalize scale demean corr cov global_mean global_std global_zscore";
+const BAD_RS: &str = "resample resample_open resample_live htf higher_timeframe timeframe";
+const BAD_ASOF: &str = "join left_join merge merge_asof lookup fundamental";
+
 fn forbid_fn(c: &str) -> Option<Dc> {
     if is_bound(c) {
         return Some(Dc::BarBoundary);
@@ -258,18 +262,9 @@ fn forbid_fn(c: &str) -> Option<Dc> {
     const R: &[(Dc, &str)] = &[
         (Dc::NoArbitraryCode, ARBITRARY),
         (Dc::Lag, "lead shift future forward_return next_bar"),
-        (
-            Dc::NoGlobal,
-            "mean std stdev stddev var variance zscore min max median quantile percentile sum rank pca normalize scale demean corr cov global_mean global_std global_zscore",
-        ),
-        (
-            Dc::Resample,
-            "resample resample_open resample_live htf higher_timeframe timeframe",
-        ),
-        (
-            Dc::AsOf,
-            "join left_join merge merge_asof lookup fundamental",
-        ),
+        (Dc::NoGlobal, BAD_GLOB),
+        (Dc::Resample, BAD_RS),
+        (Dc::AsOf, BAD_ASOF),
     ];
     R.iter().find_map(|&(d, l)| has(l, c).then_some(d))
 }
@@ -367,9 +362,8 @@ impl<'a> Comp<'a> {
         Dc::LimitExceeded.req(self.ast_n <= self.lim.max_ast_nodes, sp, "AST limit")
     }
     fn slot(&mut self) -> usize {
-        let id = self.slots;
         self.slots += 1;
-        id
+        self.slots - 1
     }
     fn push(&mut self, op: IrOp, ty: CausalType, sp: Span) -> Val {
         let lit = matches!(op, IrOp::Literal(_));

@@ -99,11 +99,10 @@ pub struct CompileError {
 
 impl CompileError {
     pub fn new(code: DiagnosticCode, span: Span, msg: impl Into<String>) -> Self {
-        let message = msg.into();
         Self {
             code,
             span,
-            message,
+            message: msg.into(),
         }
     }
     pub const fn code_str(&self) -> &'static str {

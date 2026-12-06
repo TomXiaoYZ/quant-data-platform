@@ -864,4 +864,122 @@ fn review_regressions_fold_depth_asof_i64_and_signed_domain() {
         )
         .expect_err("Axis 1 must catch future-peeking L2 on flat negative signed series");
     assert_eq!(leak.code, "E_AUDIT_TEMPORAL_LEAK");
+
+    // 6. Staggered cross-sectional `available_at`: earlier recipient A (t0+20m) must not see
+    //    later peer B (t0+60m), while B at t0+60m sees both A and B.
+    let cs_rank_ind = compile(
+        "cs_cut",
+        r#"emit { r: cs_rank(close, "us_eq_pit") };"#,
+        &cat,
+    )
+    .expect("compile cs_cut");
+    let mk_staggered = |b_close: f64| {
+        let mut p = CrossSectionPanel::new("us_eq_pit", vec![t0]);
+        let (a_id, b_id) = (
+            InstrumentId::from_canonical_key("STAG:A"),
+            InstrumentId::from_canonical_key("STAG:B"),
+        );
+        p.set_pit_member(a_id, t0, true);
+        p.set_pit_member(b_id, t0, true);
+        let mk = |id, av_min: i64, px| {
+            ClosedBar::try_new(ClosedBarInput {
+                instrument_id: id,
+                open_time: t0,
+                close_time: TimestampUs(t0.0 + av_min * 60_000_000),
+                available_at: TimestampUs(t0.0 + av_min * 60_000_000),
+                open: px,
+                high: px,
+                low: px,
+                close: px,
+                volume: 100.0,
+                turnover: Some(5_000.0),
+                mark_close: None,
+                funding_rate: None,
+            })
+            .expect("bar")
+        };
+        p.insert_bar(mk(a_id, 20, 10.0));
+        p.insert_bar(mk(b_id, 60, b_close));
+        (p, a_id, b_id)
+    };
+    let (p_hi, a_id, b_id) = mk_staggered(50.0);
+    let (p_lo, _, _) = mk_staggered(1.0);
+    let out_hi = cs_rank_ind.evaluate_cross_section(&p_hi);
+    let out_lo = cs_rank_ind.evaluate_cross_section(&p_lo);
+    assert_eq!(
+        out_hi[&a_id][&t0].get("r"),
+        Some(&FieldValue::f64_or_null(0.5))
+    );
+    assert_eq!(
+        out_lo[&a_id][&t0].get("r"),
+        Some(&FieldValue::f64_or_null(0.5))
+    );
+    assert_eq!(
+        out_hi[&b_id][&t0].get("r"),
+        Some(&FieldValue::f64_or_null(1.0))
+    );
+    assert_eq!(
+        out_lo[&b_id][&t0].get("r"),
+        Some(&FieldValue::f64_or_null(0.0))
+    );
+
+    // 7. Catalog-resolved execution semantics change `spec_hash` even for identical IR source.
+    let neut_src = r#"emit { n: cs_neutralize(close, asof(meta.factor), "us_eq_pit") };"#;
+    let mk_cat = |k| {
+        let mut c = CausalCatalog::new();
+        c.register_pit_universe(PitUniverseMeta::new("us_eq_pit"))
+            .expect("univ");
+        c.register_asof_table(AsOfTableMeta::new("meta", "available_at").with_field("factor", k))
+            .expect("tbl");
+        c
+    };
+    let ind_tag = compile("neut_sem", neut_src, &mk_cat(FieldKind::Tag)).expect("tag");
+    let ind_f64 = compile("neut_sem", neut_src, &mk_cat(FieldKind::F64)).expect("f64");
+    assert_ne!(ind_tag.spec().spec_hash(), ind_f64.spec().spec_hash());
+
+    // 8. Axis 1 temporal audit perturbs future `turnover` and catches next-bar turnover peeks
+    //    even on a constant-turnover series.
+    struct PoisonedTurnoverPeekL2;
+    impl TemporalTarget for PoisonedTurnoverPeekL2 {
+        fn name(&self) -> &str {
+            "poisoned_turnover_peek_l2"
+        }
+        fn evaluate_series(&self, bars: &[ClosedBar], _: &dyn CtxProvider) -> Vec<IndicatorOutput> {
+            (0..bars.len())
+                .map(|i| {
+                    let v = bars.get(i + 1).unwrap_or(&bars[i]).turnover;
+                    IndicatorOutput::new().with_f64("tv", v)
+                })
+                .collect()
+        }
+    }
+    let const_tv_bars: Vec<ClosedBar> = (0..60)
+        .map(|i| TimestampUs(t0.0 + i * 86_400_000_000))
+        .map(|t| {
+            ClosedBar::try_new(ClosedBarInput {
+                instrument_id: signed_id,
+                open_time: t,
+                close_time: TimestampUs(t.0 + 3_600_000_000),
+                available_at: TimestampUs(t.0 + 3_600_000_000),
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0,
+                volume: 50.0,
+                turnover: Some(5_000.0),
+                mark_close: None,
+                funding_rate: None,
+            })
+            .expect("valid bar")
+        })
+        .collect();
+    let tv_leak = auditor
+        .audit_temporal(
+            &PoisonedTurnoverPeekL2,
+            &const_tv_bars,
+            &NoAsOf,
+            AuditMode::Fast,
+        )
+        .expect_err("Axis 1 must catch next-bar turnover peek on constant-turnover series");
+    assert_eq!(tv_leak.code, "E_AUDIT_TEMPORAL_LEAK");
 }
