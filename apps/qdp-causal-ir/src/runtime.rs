@@ -263,7 +263,7 @@ impl CompiledIrIndicator {
                         }
                         for (j, &(id, bar)) in sact.iter().enumerate() {
                             if bar.available_at <= cut {
-                                let ctx = PanelCtx(panel, &cs, (id, ts, cut));
+                                let ctx = PanelCtx(panel, &cs, (id, ts, bar.close_time, cut));
                                 regs[j][idx] =
                                     self.eval(idx, &mut wk[j], bar, EvalSrc::Live(&ctx), &regs[j]);
                             }
@@ -312,7 +312,7 @@ impl CompiledIrIndicator {
             let (mut st, row) = (self.init_state(), outs.entry(id).or_default());
             for &t in ts.iter().take_while(|&&t| max_ev.is_none_or(|m| t <= m)) {
                 if let Some(b) = s.get(&t).filter(|b| kw.is_none_or(|k| b.available_at <= k)) {
-                    let ctx = PanelCtx(p, &cs, (id, t, kw.unwrap_or(b.available_at)));
+                    let ctx = PanelCtx(p, &cs, (id, t, b.close_time, kw.unwrap_or(b.available_at)));
                     row.insert(t, self.update(&mut st, b, &ctx));
                 }
             }
@@ -518,7 +518,7 @@ fn step_cs(
         _ => return,
     }
     let ids: Vec<_> = (0..act.len())
-        .filter(|&i| act[i].1.available_at <= cut && p.is_member_at_bitemporal(act[i].0, ts, cut))
+        .filter(|&i| act[i].1.available_at <= cut && p.is_member_at_bitemporal(act[i].0, ev, cut))
         .collect();
     let mut tmp = vec![V::Null; act.len()];
     if let IrOp::CsStat(z, a, _) = op {
@@ -768,7 +768,7 @@ impl CrossSectionPanel {
     }
 }
 type CsMap = BTreeMap<(InstrumentId, TimestampUs, TimestampUs, usize), f64>;
-type CtxKey = (InstrumentId, TimestampUs, TimestampUs);
+type CtxKey = (InstrumentId, TimestampUs, TimestampUs, TimestampUs);
 #[derive(Debug, Clone)]
 pub struct PanelCsCtx(CrossSectionPanel, CsMap, Option<TimestampUs>);
 impl CtxProvider for PanelCsCtx {
@@ -776,6 +776,7 @@ impl CtxProvider for PanelCsCtx {
         let k = (
             b.instrument_id,
             b.open_time,
+            b.close_time,
             self.2.unwrap_or(b.available_at),
         );
         Box::new(PanelCtx(&self.0, &self.1, k))
@@ -785,16 +786,16 @@ struct PanelCtx<'a>(&'a CrossSectionPanel, &'a CsMap, CtxKey);
 impl PanelCtx<'_> {
     fn asof(&self, s: &str, f: &str) -> Option<&V> {
         let k = (self.2.0, s.to_owned(), f.to_owned());
-        tl_get(self.0.asof.get(&k)?, self.2.2)
+        tl_get(self.0.asof.get(&k)?, self.2.3)
     }
 }
 impl AsOfCtx for PanelCtx<'_> {
     fn cutoff_time(&self) -> TimestampUs {
-        self.2.2
+        self.2.3
     }
     fn get_asof_f64(&self, s: &str, f: &str) -> Option<f64> {
         if s == CS_CTX_SOURCE {
-            let k = (self.2.0, self.2.1, self.2.2, f.parse().ok()?);
+            let k = (self.2.0, self.2.1, self.2.3, f.parse().ok()?);
             return self.1.get(&k).copied();
         }
         self.asof(s, f).and_then(V::as_f64)
@@ -803,7 +804,7 @@ impl AsOfCtx for PanelCtx<'_> {
         str_of(self.asof(s, f))
     }
     fn is_in_pit_universe(&self, u: &str, inst: InstrumentId) -> bool {
-        u == self.0.universe_id && self.0.is_member_at_bitemporal(inst, self.2.1, self.2.2)
+        u == self.0.universe_id && self.0.is_member_at_bitemporal(inst, self.2.2, self.2.3)
     }
 }
 /// Text view of a Tag/Bool AsOf value (`AsOfCtx` exposes Bool facts as `"true"` / `"false"`).

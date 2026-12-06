@@ -266,10 +266,10 @@ impl ThreeAxisAuditor {
         let chk: Vec<_> = chk_ts.into_iter().collect();
         let act = |i: InstrumentId, ts: TimestampUs| {
             let b = p.bars.get(&i).and_then(|s| s.get(&ts));
-            b.is_some_and(|b| p.is_member_at_bitemporal(i, ts, b.available_at))
+            b.is_some_and(|b| p.is_member_at_bitemporal(i, b.close_time, b.available_at))
         };
         let fi = (Ax::Survivorship, t.name(), mid, "future delist/IPO leaked");
-        let obs = cmp_panel(fi, [&base, &po], &chk, &act)?;
+        let obs = cmp_panel(fi, [&base, &po], &chk, &|_, _| true, &act)?;
         let active = (p.bars.keys()).filter(|&&i| chk.iter().any(|&ts| act(i, ts)));
         match active.count() {
             n if n > 0 && obs > 0 => Ok(n),
@@ -301,31 +301,45 @@ impl ThreeAxisAuditor {
         let (mut rng, mut obs) = (Rng(self.seed ^ 0xA115_0001), 0usize);
         for &ci in &cuts {
             let (tc, mut pre, mut fut) = (ts[ci], p.clone(), p.clone());
-            // Prefix = what is knowable once every row `<= tc` is disclosed (`kc`): drop symbols
-            // with no visible bar and membership / AsOf records disclosed after `kc`.
-            pre.timestamps.retain(|&x| x <= tc);
+            // Observation cutoff for cut `ci`: anchor on bar close times at `tc` so late-disclosed
+            // rows never pull metadata visibility into the future.
+            let cut_obs_ts = p
+                .bars
+                .values()
+                .filter_map(|s| s.get(&tc).map(|b| b.close_time))
+                .min()
+                .unwrap_or(tc);
+            let vis = |b: &ClosedBar| b.close_time <= cut_obs_ts && b.available_at <= cut_obs_ts;
             pre.bars.retain(|_, s| {
-                s.retain(|&x, _| x <= tc);
+                s.retain(|_, b| vis(b));
                 !s.is_empty()
             });
-            let kc =
-                (pre.bars.values().flat_map(|s| s.values())).fold(tc, |m, b| m.max(b.available_at));
+            pre.timestamps
+                .retain(|x| pre.bars.values().any(|s| s.contains_key(x)));
             pre.pit_membership.retain(|_, l| {
-                l.retain(|r| r.available_at <= kc);
+                l.retain(|r| r.available_at <= cut_obs_ts);
                 !l.is_empty()
             });
             pre.asof.retain(|_, l| {
-                l.retain(|(t, _)| *t <= kc);
+                l.retain(|(t, _)| *t <= cut_obs_ts);
                 !l.is_empty()
             });
             for s in fut.bars.values_mut() {
-                let bars: Vec<_> = s.values().copied().collect();
-                let nb = perturb_bars(&bars, s.range(..=tc).count(), &mut rng);
-                s.values_mut().zip(nb).for_each(|(d, b)| *d = b);
+                let keys: Vec<_> = s
+                    .iter()
+                    .filter_map(|(&t, b)| (!vis(b)).then_some(t))
+                    .collect();
+                let sub: Vec<_> = keys.iter().map(|t| s[t]).collect();
+                for (t, b) in keys.into_iter().zip(perturb_bars(&sub, 0, &mut rng)) {
+                    s.insert(t, b);
+                }
             }
+            let bar_at = |id, x| p.bars.get(&id).and_then(|s| s.get(&x));
+            let cmp = |id, x| bar_at(id, x).is_none_or(vis);
+            let act = |id, x| bar_at(id, x).is_some_and(vis);
             for (msg, q) in [("prefix diverged", &pre), ("future noise leaked", &fut)] {
                 let fi = (Ax::Temporal, t.name(), ci, msg);
-                obs += cmp_panel(fi, [&base, &t.evaluate_panel(q)], &ts[..=ci], &|_, _| true)?;
+                obs += cmp_panel(fi, [&base, &t.evaluate_panel(q)], &ts[..=ci], &cmp, &act)?;
             }
         }
         if obs == 0 {
@@ -484,23 +498,26 @@ fn typed_val(k: FieldKind, r: usize, i: usize, n: usize, pr: bool) -> V {
         FieldKind::I64 => V::I64(if pr { 20 + i as i64 } else { 1 + i as i64 }),
     }
 }
-/// Compares two panel outputs on `ts` (row presence + values); counts non-Null base rows on `act` keys.
+/// Compares two panel outputs on `ts` where `cmp(id, x)` holds; counts non-Null base rows on `act`.
 fn cmp_panel(
     fi: Fi<'_>,
     o: [&PanelOut; 2],
     ts: &[TimestampUs],
+    cmp: &dyn Fn(InstrumentId, TimestampUs) -> bool,
     act: &dyn Fn(InstrumentId, TimestampUs) -> bool,
 ) -> Res<usize> {
     let ids: BTreeSet<_> = o[0].keys().chain(o[1].keys()).copied().collect();
     let mut obs = 0;
     for id in ids {
         for (bi, &x) in ts.iter().enumerate() {
-            let [e, a] = o.map(|m| m.get(&id).and_then(|r| r.get(&x)));
-            if e.is_some() != a.is_some() {
-                return Err(fail(fi.0, fi.1, fi.2, bi, "row presence"));
+            if cmp(id, x) {
+                let [e, a] = o.map(|m| m.get(&id).and_then(|r| r.get(&x)));
+                if e.is_some() != a.is_some() {
+                    return Err(fail(fi.0, fi.1, fi.2, bi, "row presence"));
+                }
+                cmp_one(fi, bi, e, a)?;
+                obs += usize::from(e.is_some_and(has_obs) && act(id, x));
             }
-            cmp_one(fi, bi, e, a)?;
-            obs += usize::from(e.is_some_and(has_obs) && act(id, x));
         }
     }
     Ok(obs)
@@ -567,7 +584,10 @@ fn perturb_panel(p0: &Panel, ts: &[TimestampUs], mid: usize, rng: &mut Rng) -> P
     let t_ev = TimestampUs(mc.0 + 1);
     let keys = p0.bars.keys().copied();
     let mut act: Vec<_> = keys
-        .filter(|&i| p0.is_member_at_bitemporal(i, t_mid, mc))
+        .filter(|&i| {
+            let ev = p0.bars[&i].get(&t_mid).map_or(t_mid, |b| b.close_time);
+            p0.is_member_at_bitemporal(i, ev, mc)
+        })
         .collect();
     rng.shuffle(&mut act);
     let k = (act.len() * 30).div_ceil(100).max(1);

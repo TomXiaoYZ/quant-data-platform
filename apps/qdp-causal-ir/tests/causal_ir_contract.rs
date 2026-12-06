@@ -634,11 +634,11 @@ fn compiled_ast_executes_on_fold_kernel_and_passes_checkpoint_equivalence() {
         InstrumentId::from_canonical_key("PIT:B"),
         InstrumentId::from_canonical_key("PIT:C"),
     );
-    // Case 2a: C announced Mon (avail=Mon), effective Wed (eff_from=Wed) -> NOT in pool on Tue!
+    // Case 2a: C announced Mon (avail=Mon), effective after Tue close (Wed) -> NOT in pool on Tue!
     let mut p_pre = CrossSectionPanel::new("us_eq_pit", vec![mon, tue, wed]);
     p_pre.set_pit_member(pa, mon, true);
     p_pre.set_pit_member(pb, mon, true);
-    p_pre.set_pit_interval(pc, wed, None, mon, true);
+    p_pre.set_pit_interval(pc, TimestampUs(wed.0 + 1), None, mon, true);
     for (id, px) in [(pa, 10.0), (pb, 20.0), (pc, 30.0)] {
         for od in 0..3 {
             p_pre.insert_bar(mk_b(id, od, od + 1, px));
@@ -1728,13 +1728,20 @@ fn overlapping_bars_and_expired_pit_exclusions_preserve_bitemporal_causality() {
     "#;
     let out = compile("pit_restore", src, &cat).expect("pit_restore");
     let ox = &out.evaluate_cross_section(&pp)[&x];
-    for (d, live) in [(5, true), (12, false), (19, false), (20, true), (25, true)] {
+    for (d, live) in [
+        (5, true),
+        (9, false),
+        (12, false),
+        (18, false),
+        (19, true),
+        (25, true),
+    ] {
         for f in ["r", "n"] {
             assert_eq!(!ox[&day_ts(d)].get(f).expect(f).is_null(), live, "{f}@{d}");
         }
     }
-    assert_eq!(ox[&day_ts(20)].get("m"), Some(&FieldValue::Null));
-    assert!(!ox[&day_ts(21)].get("m").expect("m").is_null());
+    assert_eq!(ox[&day_ts(19)].get("m"), Some(&FieldValue::Null));
+    assert!(!ox[&day_ts(20)].get("m").expect("m").is_null());
     // Round 2 HIGH 1: same-open peer `B` closing at 20 is not yet closed at `A`'s event time 10.
     let rk = compile(
         "cs_close",
@@ -1996,5 +2003,170 @@ fn fast_mode_stays_under_150ms_for_252_bar_rolling_window() {
             "rolling_mean(close, 252) Fast took {:.1} ms",
             r.elapsed_ms
         );
+    }
+}
+
+#[test]
+fn intraday_pit_membership_changes_take_effect_at_bar_close_cross_section() {
+    let cat = demo_catalog();
+    let src = r#"
+        let r = cs_rank(close, "us_eq_pit");
+        emit { r: r, r2: cs_rank(r, "us_eq_pit"), ma2: rolling_mean(r, 2) };
+    "#;
+    let ind = compile("intra_pit", src, &cat).expect("compile intra_pit");
+    let t = |s: i64| TimestampUs(B_US + s * 1_000_000);
+    let (a, b) = (
+        InstrumentId::from_canonical_key("INTRA:A"),
+        InstrumentId::from_canonical_key("INTRA:B"),
+    );
+    let base_panel = || {
+        let mut p = CrossSectionPanel::new("us_eq_pit", vec![t(0), t(10)]);
+        p.set_pit_member(a, t(0), true);
+        p.insert_bar(mk_bar(a, t(0), t(10), t(10), 10.0, 10.0));
+        p.insert_bar(mk_bar(b, t(0), t(10), t(10), 20.0, 10.0));
+        p.insert_bar(mk_bar(a, t(10), t(20), t(20), 10.0, 10.0));
+        p.insert_bar(mk_bar(b, t(10), t(20), t(20), 20.0, 10.0));
+        p
+    };
+    // 1. Intraday exit at t=5 (avail=3): finite [0,5)=true and overlay [5,None)=false both -> Null.
+    for overlay in [false, true] {
+        let mut p = base_panel();
+        if overlay {
+            p.set_pit_interval(b, t(0), None, t(0), true);
+            p.set_pit_interval(b, t(5), None, t(3), false);
+        } else {
+            p.set_pit_interval(b, t(0), Some(t(5)), t(3), true);
+        }
+        let out = ind.evaluate_cross_section(&p);
+        for id in [a, b] {
+            assert_eq!(out[&id][&t(0)].get("r"), Some(&FieldValue::Null));
+            assert_eq!(out[&id][&t(0)].get("r2"), Some(&FieldValue::Null));
+        }
+        let ctx = ind.panel_ctx_provider(&p);
+        let b0 = p.bars[&a][&t(0)];
+        assert!(ctx.ctx_for(&b0).is_in_pit_universe("us_eq_pit", a));
+        assert!(!ctx.ctx_for(&b0).is_in_pit_universe("us_eq_pit", b));
+    }
+    // 2. Intraday entry at t=5 (avail=3): close t=10 sees A=0.0, B=1.0, nested r2 & rolling ma2.
+    let mut p_in = base_panel();
+    p_in.set_pit_interval(b, t(5), None, t(3), true);
+    let out_in = ind.evaluate_cross_section(&p_in);
+    let f = FieldValue::f64_or_null;
+    assert_eq!(out_in[&a][&t(0)].get("r"), Some(&f(0.0)));
+    assert_eq!(out_in[&b][&t(0)].get("r"), Some(&f(1.0)));
+    assert_eq!(out_in[&a][&t(0)].get("r2"), Some(&f(0.0)));
+    assert_eq!(out_in[&b][&t(0)].get("r2"), Some(&f(1.0)));
+    assert_eq!(out_in[&a][&t(10)].get("ma2"), Some(&f(0.0)));
+    assert_eq!(out_in[&b][&t(10)].get("ma2"), Some(&f(1.0)));
+    let ctx_in = ind.panel_ctx_provider(&p_in);
+    let b0 = p_in.bars[&b][&t(0)];
+    assert!(ctx_in.ctx_for(&b0).is_in_pit_universe("us_eq_pit", b));
+    let all_bars: Vec<_> = p_in
+        .bars
+        .values()
+        .flat_map(|s| s.values().copied())
+        .collect();
+    let bf = BackfillRunner::new(erase(ind.clone()).as_ref(), &ctx_in)
+        .run(&all_bars, &BTreeMap::new())
+        .expect("backfill intraday pit");
+    for row in &bf.rows {
+        assert_eq!(row.output, out_in[&row.instrument_id][&row.open_time]);
+    }
+    // 3. Axis 2 active instrument count aligns with bar close_time (not open_time).
+    let auditor = ThreeAxisAuditor::default();
+    let ts: Vec<_> = (0..10).map(|k| t(k * 20)).collect();
+    let mk_a2 = |enter_intraday: bool| {
+        let mut p = CrossSectionPanel::new("us_eq_pit", ts.clone());
+        for (i, id) in [a, b].into_iter().enumerate() {
+            for k in 0..10i64 {
+                let (o, c) = (t(k * 20), t(k * 20 + 10));
+                p.insert_bar(mk_bar(id, o, c, c, 10.0 * (i + 1) as f64 + k as f64, 10.0));
+                if enter_intraday {
+                    p.set_pit_interval(
+                        id,
+                        t(k * 20 + 5),
+                        Some(t(k * 20 + 15)),
+                        t(k * 20 + 3),
+                        true,
+                    );
+                } else {
+                    p.set_pit_interval(id, o, Some(t(k * 20 + 5)), o, true);
+                }
+            }
+        }
+        p
+    };
+    assert_eq!(
+        auditor.audit_survivorship(&ind, &mk_a2(true)).expect("a2"),
+        2
+    );
+    let e_exit = auditor
+        .audit_survivorship(&ind, &mk_a2(false))
+        .expect_err("intraday-exited members have zero close-time coverage");
+    assert_eq!(e_exit.code, "E_AUDIT_SURVIVORSHIP_LEAK");
+}
+
+#[test]
+fn axis1_prefix_cutoff_resists_late_disclosed_decoy_bar_metadata_leak() {
+    struct MetaKeyLeak(u8);
+    impl CrossSectionTarget for MetaKeyLeak {
+        fn name(&self) -> &str {
+            "meta_key_leak"
+        }
+        fn evaluate_panel(&self, p: &CrossSectionPanel) -> PanelOut {
+            let n = match self.0 {
+                0 => p.bars.len(),
+                1 => p.pit_membership.len(),
+                _ => p.asof.len(),
+            } as f64;
+            let row = |&ts: &TimestampUs| (ts, IndicatorOutput::new().with_f64("n", Some(n)));
+            p.bars
+                .iter()
+                .map(|(&id, s)| (id, s.keys().map(row).collect()))
+                .collect()
+        }
+    }
+    let ts: Vec<_> = (0..50).map(day_ts).collect();
+    let (a, b, c) = (
+        InstrumentId::from_canonical_key("DEC:A"),
+        InstrumentId::from_canonical_key("DEC:B"),
+        InstrumentId::from_canonical_key("DEC:C"),
+    );
+    let mut panel = CrossSectionPanel::new("us_eq_pit", ts.clone());
+    panel.set_pit_member(a, ts[0], true);
+    panel.insert_asof_val(a, "fundamentals", "eps", ts[0], FieldValue::F64(2.0));
+    synth_bars_on(a, &ts, 21)
+        .into_iter()
+        .for_each(|bar| panel.insert_bar(bar));
+    panel.set_pit_member(b, ts[49], true);
+    panel.insert_asof_val(b, "fundamentals", "eps", ts[49], FieldValue::F64(4.0));
+    synth_bars_on(b, &ts[49..], 22)
+        .into_iter()
+        .for_each(|bar| panel.insert_bar(bar));
+    // Unrelated decoy C: open=day0, close=day1, disclosed at day60 (no PIT or AsOf records).
+    panel.insert_bar(mk_bar(c, day_ts(0), day_ts(1), day_ts(60), 42.0, 10.0));
+
+    let auditor = ThreeAxisAuditor::default();
+    for kind in [0u8, 1, 2] {
+        for mode in [AuditMode::Fast, AuditMode::Full] {
+            let err = auditor
+                .audit_temporal_panel(&MetaKeyLeak(kind), &panel, mode)
+                .expect_err("decoy late bar must not hide future bars/PIT/AsOf key leak");
+            assert_eq!(
+                (err.axis, err.code, err.bar_index),
+                (AuditAxis::Temporal, "E_AUDIT_TEMPORAL_LEAK", 0)
+            );
+        }
+    }
+    let honest = compile(
+        "decoy_honest",
+        r#"emit { ma: rolling_mean(close, 3), pe: close / asof(fundamentals.eps) };"#,
+        &demo_catalog(),
+    )
+    .expect("compile decoy_honest");
+    for mode in [AuditMode::Fast, AuditMode::Full] {
+        auditor
+            .audit_temporal_panel(&honest, &panel, mode)
+            .expect("honest causal indicator passes Axis 1 with late-disclosed decoy bar");
     }
 }
