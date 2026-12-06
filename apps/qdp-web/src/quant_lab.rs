@@ -30,6 +30,7 @@ use qdp_catalog::{
     AccessClass, CatalogError, CatalogStore, MigrationSet, ObjectStoreResolver, TableOwner,
     with_backend,
 };
+use qdp_causal_ir::compiler::IrOp;
 use qdp_causal_ir::{
     AuditMode, CausalCatalog, CompileError, CompiledIrIndicator, DiagnosticCode, ThreeAxisAuditor,
     compile as compile_ir, synth_bars_on,
@@ -664,7 +665,7 @@ async fn load_window(
         .gateway
         .query_stream(
             &ctx,
-            &format!("SELECT * FROM {fqn} WHERE symbol = '{sym}' ORDER BY {pit} ASC"),
+            &format!("SELECT * FROM {fqn} WHERE symbol = '{sym}' ORDER BY {pit} DESC LIMIT {lim}"),
         )
         .await
         .map_err(LabError::from_access)?;
@@ -1208,7 +1209,6 @@ pub(crate) async fn evaluate_backtest_trial(
     b: BacktestRunReq,
 ) -> Result<Value, LabError> {
     let ws = parse_ws(b.workspace_id.as_deref(), st.config.workspace_id)?;
-    let (nl_sid, fam) = resolve_session_family(b.nl_session_id.as_deref(), b.family_id.as_deref())?;
     let (cand, sym) = (
         vtext("candidate_id", &b.candidate_id, 128)?,
         vsymbol(&b.symbol)?,
@@ -1228,14 +1228,34 @@ pub(crate) async fn evaluate_backtest_trial(
         thr.is_finite() && cash.is_finite() && cash > 0.0 && ppy.is_finite() && ppy > 0.0,
         || bad("invalid numeric param"),
     )?;
+    let mut locked_sid: Option<Uuid> = None;
     let comp = if let Some(ref sh) = b.indicator_spec_hash {
         req(is_sha256_hex(sh), || bad("invalid indicator_spec_hash"))?;
-        let row: Option<(Option<String>, String)> = with_backend!(&st.store, |p, c| {
-            sqlx::query_as("SELECT dsl_source, indicator_id FROM indicator_specs WHERE spec_hash = $1 AND workspace_id = $2").bind(sh).bind(c::uid(ws)).fetch_optional(p).await.map_err(LabError::internal)?
+        let mut found: Option<(Option<String>, String, Option<Uuid>)> = None;
+        with_backend!(&st.store, |p, c| {
+            type SpecRow<U> = (Option<String>, String, Option<U>);
+            let row: Option<SpecRow<c::Uid>> = sqlx::query_as(
+                "SELECT dsl_source, indicator_id, nl_session_id FROM indicator_specs WHERE spec_hash = $1 AND workspace_id = $2",
+            )
+            .bind(sh)
+            .bind(c::uid(ws))
+            .fetch_optional(p)
+            .await
+            .map_err(LabError::internal)?;
+            if let Some((src, name, sid)) = row {
+                let sid_u = sid
+                    .map(c::from_uid)
+                    .transpose()
+                    .map_err(LabError::internal)?;
+                found = Some((src, name, sid_u));
+            }
         });
-        let (Some(src), name) = row.ok_or_else(|| nf("indicator_spec_hash not found"))? else {
+        let (Some(src), name, stored_sid) =
+            found.ok_or_else(|| nf("indicator_spec_hash not found"))?
+        else {
             return Err(nf("indicator_spec_hash has no dsl_source"));
         };
+        locked_sid = stored_sid;
         Some(compile_ir(&name, &src, &causal_catalog())?)
     } else if let Some(ref dsl) = b.dsl_source {
         Some(compile_ir(
@@ -1245,6 +1265,53 @@ pub(crate) async fn evaluate_backtest_trial(
         )?)
     } else {
         None
+    };
+    if let Some(ref ind) = comp {
+        let mut unattested = Vec::new();
+        for node in &ind.plan().nodes {
+            match node.op {
+                IrOp::BarField(0) if !unattested.contains(&"open") => unattested.push("open"),
+                IrOp::BarField(4) if !unattested.contains(&"volume") => unattested.push("volume"),
+                _ => {}
+            }
+        }
+        req(unattested.is_empty(), || {
+            bad(format!(
+                "indicator references unattested bar field(s): {}; ReadReceiptV2 AttestedBar only attests high, low, close, mark_close, funding_rate",
+                unattested.join(", ")
+            ))
+        })?;
+    }
+    let (nl_sid, fam) = if let Some(stored_sid) = locked_sid {
+        let locked_fam = format!("nl-session-{stored_sid}");
+        if let Some(req_sid_raw) = b
+            .nl_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let req_sid = Uuid::parse_str(req_sid_raw).map_err(|_| bad("invalid nl_session_id"))?;
+            req(req_sid == stored_sid, || {
+                fob(format!(
+                    "indicator_spec_hash is locked to nl_session_id `{stored_sid}` (family `{locked_fam}`); cannot evaluate under `{req_sid}`"
+                ))
+            })?;
+        }
+        if let Some(req_fam) = b
+            .family_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req(req_fam == locked_fam, || {
+                fob(format!(
+                    "indicator_spec_hash is locked to family_id `{locked_fam}`; cannot evaluate under `{req_fam}`"
+                ))
+            })?;
+        }
+        (Some(stored_sid), locked_fam)
+    } else {
+        resolve_session_family(b.nl_session_id.as_deref(), b.family_id.as_deref())?
     };
     let (rcpt, bars) = match (b.receipt, b.ticks) {
         (Some(r), Some(ts)) => (r, ts.iter().map(|t| t.to_attested_bar(sym)).collect()),
@@ -1324,7 +1391,6 @@ pub(crate) async fn evaluate_backtest_trial(
                     .collect::<Option<Vec<f64>>>()
             })
             .flatten()
-            .filter(|xs| xs.len() == rep.returns.len())
         })
         .collect();
     if fam_rets.is_empty() {
@@ -1360,7 +1426,7 @@ pub(crate) async fn evaluate_backtest_trial(
             o => LabError::internal(o),
         })?;
     Ok(
-        json!({ "workspace_id": ws, "family_id": fam, "nl_session_id": nl_sid, "backtest": { "trial_id": rep.trial_id, "candidate_id": rep.candidate_id, "sharpe": rep.sharpe, "max_drawdown": rep.max_drawdown, "final_unit_nav": rep.final_unit_nav, "final_equity": rep.final_equity, "total_fees_paid": rep.total_fees_paid, "total_funding_pnl": rep.total_funding_pnl, "returns_len": rep.returns.len(), "returns_sha256": rep.returns_sha256, "unit_nav_series": rep.unit_nav_series, "attempt_ledger_entry_sha256": rep.attempt_ledger_entry_sha256, "result_ledger_entry_sha256": rep.result_ledger_entry_sha256 }, "verdict": out.verdict, "verdict_entry_sha256": out.verdict_entry.entry_sha256, "stats": out.stats, "lord": out.lord, "orthogonal": out.orthogonal, "proof_bundle": out.proof_bundle, "receipt": rcpt_json(&rcpt, &st.gate_verifying_key()), "trust_anchors": st.anchors() }),
+        json!({ "workspace_id": ws, "family_id": fam, "nl_session_id": nl_sid, "indicator_spec_hash": b.indicator_spec_hash, "backtest": { "trial_id": rep.trial_id, "candidate_id": rep.candidate_id, "sharpe": rep.sharpe, "max_drawdown": rep.max_drawdown, "final_unit_nav": rep.final_unit_nav, "final_equity": rep.final_equity, "total_fees_paid": rep.total_fees_paid, "total_funding_pnl": rep.total_funding_pnl, "returns_len": rep.returns.len(), "returns_sha256": rep.returns_sha256, "unit_nav_series": rep.unit_nav_series, "attempt_ledger_entry_sha256": rep.attempt_ledger_entry_sha256, "result_ledger_entry_sha256": rep.result_ledger_entry_sha256 }, "verdict": out.verdict, "verdict_entry_sha256": out.verdict_entry.entry_sha256, "stats": out.stats, "lord": out.lord, "orthogonal": out.orthogonal, "proof_bundle": out.proof_bundle, "receipt": rcpt_json(&rcpt, &st.gate_verifying_key()), "trust_anchors": st.anchors() }),
     )
 }
 

@@ -150,12 +150,12 @@ async fn seed_market_table(
     let mut m_lows = Vec::new();
     let mut fundings = Vec::new();
 
-    for (sym, base_px, drift, phase) in [
-        ("BTC-PERP", 62_000.0_f64, 0.0045_f64, 0.0_f64),
-        ("ETH-PERP", 3_200.0_f64, 0.0032_f64, 1.1_f64),
+    for (sym, base_px, drift, phase, pre_cnt) in [
+        ("BTC-PERP", 62_000.0_f64, 0.0045_f64, 0.0_f64, PRE_BARS),
+        ("ETH-PERP", 3_200.0_f64, 0.0032_f64, 1.1_f64, PRE_BARS - 20),
     ] {
         let mut px = base_px;
-        for i in 0..PRE_BARS {
+        for i in 0..pre_cnt {
             let open = px;
             let cyc = (2.0 * std::f64::consts::PI * (i as f64) / 28.0 + phase).sin();
             let ret = drift + 0.007 * cyc;
@@ -527,6 +527,60 @@ async fn nl_session_binds_family_id_and_accumulates_lord_wealth_across_backtests
         assert!(bt2["stats"]["n_eff"].as_f64().expect("neff") >= 1.0);
         assert_eq!(bt2["lord"]["step"], 2);
 
+        // 4b. Codex P1 regressions:
+        // (a) Registered indicator enforces its stored session-family lock (rejects forged family_id / other session)
+        let bad_fam = cli
+            .post(format!("{base}/ext/quant-lab/backtests/run"))
+            .json(&json!({
+                "family_id": "forged-fresh-family",
+                "candidate_id": "cand-forged-fam",
+                "table_fqn": "qdp.market.bars_m3",
+                "symbol": "BTC-PERP",
+                "strategy_preset": "indicator_signal",
+                "indicator_spec_hash": &spec_hash
+            }))
+            .send()
+            .await
+            .expect("bad fam");
+        assert_eq!(bad_fam.status(), StatusCode::FORBIDDEN);
+
+        // (b) Backtesting an indicator referencing unattested bar fields (`open` / `volume`) is rejected (400) rather than fabricated
+        let unattested = cli
+            .post(format!("{base}/ext/quant-lab/backtests/run"))
+            .json(&json!({
+                "nl_session_id": session_id,
+                "candidate_id": "cand-unattested-open",
+                "table_fqn": "qdp.market.bars_m3",
+                "symbol": "BTC-PERP",
+                "strategy_preset": "indicator_signal",
+                "dsl_source": "emit { body: close - open };"
+            }))
+            .send()
+            .await
+            .expect("unattested");
+        assert_eq!(unattested.status(), StatusCode::BAD_REQUEST);
+
+        // (c) Backtest #3 using registered indicator (omitting session/family -> auto-bound to locked family)
+        // on ETH-PERP (different return-series length than BTC-PERP) passes all committed series to judge cleanly
+        let bt3_resp = cli
+            .post(format!("{base}/ext/quant-lab/backtests/run"))
+            .json(&json!({
+                "candidate_id": "cand-eth-mixed-len",
+                "table_fqn": "qdp.market.bars_m3",
+                "symbol": "ETH-PERP",
+                "strategy_preset": "indicator_signal",
+                "indicator_spec_hash": &spec_hash
+            }))
+            .send()
+            .await
+            .expect("bt3");
+        assert_eq!(bt3_resp.status(), StatusCode::OK);
+        let bt3: Value = bt3_resp.json().await.expect("bt3 json");
+        assert_eq!(bt3["family_id"], expected_fam);
+        assert_eq!(bt3["indicator_spec_hash"], spec_hash);
+        assert_eq!(bt3["stats"]["trials_in_family"], 3);
+        assert_eq!(bt3["lord"]["step"], 3);
+
         // 5. MCP indicator.compile_and_audit rejects lookahead & accepts causal IR
         let mcp_bad_ir: Value = cli
             .post(format!("{base}/mcp"))
@@ -638,7 +692,7 @@ async fn nl_session_binds_family_id_and_accumulates_lord_wealth_across_backtests
             .json()
             .await
             .expect("fams json");
-        assert_eq!(fams["lord"]["current_step"], 2);
+        assert_eq!(fams["lord"]["current_step"], 3);
 
         srv.shutdown().await;
     })

@@ -141,16 +141,31 @@ export async function renderIdeView(root, isCurrent = () => true, signal) {
       ),
     )) : [el("li", { class: "ind-item" }, el("span", { class: "cell-sub", text: "尚无已注册因果指标，运行 3 轴审计后将落库 indicator_specs。" }))]));
   }
-  async function runDraftFold() {
-    if (!selectedTable) return;
+  let loadGen = 0;
+  let loadCtrl = null;
+  let draftGen = 0;
+  signal?.addEventListener("abort", () => loadCtrl?.abort(), { once: true });
+
+  async function runDraftFold(opts = {}) {
+    const tbl = opts.table ?? selectedTable;
+    const sym = opts.symbol ?? selectedSymbol;
+    if (!tbl) return;
+    const gen = ++draftGen;
+    const expectedLoadGen = opts.loadGen ?? loadGen;
     draftBtn.disabled = true; draftBtn.textContent = "内存折叠中…"; studioFeedback.replaceChildren();
     try {
-      const res = await apiPost("/ext/quant-lab/indicators/nl-draft", { name: indNameInput.value.trim() || "draft_indicator", dsl_source: dslInput.value, nl_session_id: sessionId, table_fqn: selectedTable, symbol: selectedSymbol, limit: 240 });
-      lastDraft = res; if (lastCandles) chart.setData(lastCandles.candles, lastDraft);
+      const res = await apiPost("/ext/quant-lab/indicators/nl-draft", { name: indNameInput.value.trim() || "draft_indicator", dsl_source: dslInput.value, nl_session_id: sessionId, table_fqn: tbl, symbol: sym, limit: 240 }, { signal: opts.signal || signal });
+      if (!isCurrent() || gen !== draftGen || expectedLoadGen !== loadGen) return;
+      lastDraft = res;
+      if (lastCandles && lastCandles.table_fqn === tbl && lastCandles.symbol === sym) chart.setData(lastCandles.candles, lastDraft);
       studioFeedback.replaceChildren(el("div", { class: "action-row tabular" }, badge("ok", `Draft fold ${msFmt.format(res.fold_elapsed_ms)} ms`, "ok"), badge("info", `预热 ${fmtInt(res.warmup_bars)} bars`, "info"), res.holdout_masked ? badge("warn", "留出期已置空", "lock") : null));
       announce(`Draft 指标内存叠图完成，耗时 ${msFmt.format(res.fold_elapsed_ms)} 毫秒`);
-    } catch (err) { studioFeedback.replaceChildren(renderDiagBox(err)); announce("Causal-IR 编译被静态因果规则拦截"); }
-    finally { draftBtn.disabled = false; draftBtn.textContent = "Draft 内存叠图"; }
+    } catch (err) {
+      if (err?.name === "AbortError" || !isCurrent() || gen !== draftGen || expectedLoadGen !== loadGen) return;
+      studioFeedback.replaceChildren(renderDiagBox(err)); announce("Causal-IR 编译被静态因果规则拦截");
+    } finally {
+      if (gen === draftGen) { draftBtn.disabled = false; draftBtn.textContent = "Draft 内存叠图"; }
+    }
   }
   async function runRegister() {
     regBtn.disabled = true; regBtn.textContent = "3 轴审计中…"; studioFeedback.replaceChildren();
@@ -163,7 +178,7 @@ export async function renderIdeView(root, isCurrent = () => true, signal) {
     } catch (err) { studioFeedback.replaceChildren(renderDiagBox(err)); }
     finally { regBtn.disabled = false; regBtn.textContent = "3 轴审计并注册"; }
   }
-  draftBtn.addEventListener("click", runDraftFold); regBtn.addEventListener("click", runRegister);
+  draftBtn.addEventListener("click", () => runDraftFold()); regBtn.addEventListener("click", runRegister);
   dslInput.addEventListener("keydown", (ev) => { if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") { ev.preventDefault(); runDraftFold(); } });
 
   const studioPanel = el("section", { class: "panel", "aria-label": "NL Indicator Studio", hidden: studioCollapsed },
@@ -185,18 +200,28 @@ export async function renderIdeView(root, isCurrent = () => true, signal) {
 
   async function loadCandlesAndDraft() {
     if (!selectedTable) return;
+    loadCtrl?.abort();
+    loadCtrl = new AbortController();
+    const myCtrl = loadCtrl;
+    const myGen = ++loadGen;
+    const tbl = selectedTable;
+    const sym = selectedSymbol;
     loadChartBtn.disabled = true; loadChartBtn.textContent = "加载中…";
     try {
-      const qs = new URLSearchParams({ table_fqn: selectedTable, symbol: selectedSymbol, nl_session_id: sessionId, limit: "240" });
-      const data = await apiJson(`/ext/quant-lab/market/candles?${qs}`, { signal });
-      if (!isCurrent()) return;
-      lastCandles = data; chartReceiptSlot.replaceChildren(renderReceiptStrip(data.receipt, data.holdout_cutoff_us)); chartStatus.replaceChildren();
-      chart.setData(data.candles, lastDraft);
-      await runDraftFold();
+      const qs = new URLSearchParams({ table_fqn: tbl, symbol: sym, nl_session_id: sessionId, limit: "240" });
+      const data = await apiJson(`/ext/quant-lab/market/candles?${qs}`, { signal: myCtrl.signal });
+      if (!isCurrent() || myGen !== loadGen) return;
+      lastCandles = data;
+      lastDraft = null;
+      chartReceiptSlot.replaceChildren(renderReceiptStrip(data.receipt, data.holdout_cutoff_us)); chartStatus.replaceChildren();
+      chart.setData(data.candles, null);
+      await runDraftFold({ table: tbl, symbol: sym, loadGen: myGen, signal: myCtrl.signal });
     } catch (err) {
-      if (err?.name === "AbortError" || !isCurrent()) return;
+      if (err?.name === "AbortError" || !isCurrent() || myGen !== loadGen) return;
       chartStatus.replaceChildren(el("div", { class: "form-stack" }, errorBanner("行情 K 线加载失败", err.message, loadCandlesAndDraft)));
-    } finally { loadChartBtn.disabled = false; loadChartBtn.textContent = "加载行情与叠图"; }
+    } finally {
+      if (myGen === loadGen) { loadChartBtn.disabled = false; loadChartBtn.textContent = "加载行情与叠图"; }
+    }
   }
 
   renderSchema(); renderIndicatorList();
