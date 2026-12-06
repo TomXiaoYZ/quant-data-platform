@@ -352,6 +352,8 @@ impl PaperSimEngine {
         );
         let frames_inputs_sha256 =
             sha256_hex(canonical_json_string(&json!(frame_shas))?.as_bytes());
+        let config_sha256 =
+            sha256_hex(canonical_json_string(&serde_json::to_value(&self.cfg)?)?.as_bytes());
         let next_batch = self.batch_seq + 1;
         let mut candidate_attempt_sha256s = BTreeMap::new();
         for s in &self.slots {
@@ -359,6 +361,7 @@ impl PaperSimEngine {
                 self.cfg.workspace_id,
                 self.cfg.family_id,
                 self.cfg.arena_id,
+                config_sha256,
                 s.id,
                 s.strat.spec().spec_hash(),
                 next_batch,
@@ -380,6 +383,7 @@ impl PaperSimEngine {
                     "candidate_id": s.id,
                     "strategy_spec_hash": s.strat.spec().spec_hash(),
                     "arena_id": self.cfg.arena_id,
+                    "config_sha256": config_sha256,
                     "instrument_symbol": self.cfg.instrument.symbol,
                     "receipt_entry_sha256": r_sha,
                     "receipt_public_sha256": r_pub,
@@ -487,14 +491,14 @@ impl PaperSimEngine {
             self.cfg.instrument.contract_size,
             frame_decision_time(f),
         );
-        // Compute all candidate transitions on cloned state first so any failure is atomic
-        // and leaves zero partially advanced candidates.
+        // Compute all candidate transitions on O(1) cloned mutable heads (without copying
+        // accumulated history vectors) so any failure is atomic and O(C * N) over N bars.
         let staged = self
             .slots
             .par_iter()
             .map(|s| -> Result<_, SimError> {
                 let mut st = s.strat.load_state(&s.strat.dump_state(&s.st)?)?;
-                let mut stp = s.stp.clone();
+                let mut stp = s.stp.clone_head_without_history();
                 let mut mon = s.mon.clone();
                 let open = stp.begin_bar(&f.tick, s.stop, cf)?;
                 let pf = stp.portfolio_snapshot(inst, dt, f.tick.mark_price)?;
@@ -552,7 +556,7 @@ impl PaperSimEngine {
             self.slots.iter_mut().zip(staged)
         {
             s.st = st;
-            s.stp = stp;
+            s.stp.apply_head_from(stp);
             s.mon = mon;
             s.stop = next_stop;
             s.navs.push(nav_pt);

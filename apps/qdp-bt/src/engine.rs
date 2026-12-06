@@ -620,6 +620,37 @@ impl AccountingStepper {
     pub fn is_bankrupt(&self) -> bool {
         self.bankrupt
     }
+    /// O(1) snapshot of the mutable accounting head without copying accumulated history vectors.
+    pub fn clone_head_without_history(&self) -> Self {
+        Self {
+            spec: self.spec.clone(),
+            col: self.col.clone(),
+            s: self.s,
+            t: self.t,
+            prev_day: self.prev_day,
+            last_fund: self.last_fund,
+            stops_hit: self.stops_hit,
+            bankrupt: self.bankrupt,
+            steps: Vec::new(),
+            navs: Vec::new(),
+            returns: Vec::new(),
+            liqs: Vec::new(),
+        }
+    }
+    /// O(1) transactional commit of a staged step created via [`Self::clone_head_without_history`].
+    pub fn apply_head_from(&mut self, staged: Self) {
+        self.col = staged.col;
+        self.s = staged.s;
+        self.t = staged.t;
+        self.prev_day = staged.prev_day;
+        self.last_fund = staged.last_fund;
+        self.stops_hit = staged.stops_hit;
+        self.bankrupt = staged.bankrupt;
+        self.steps.extend(staged.steps);
+        self.navs.extend(staged.navs);
+        self.returns.extend(staged.returns);
+        self.liqs.extend(staged.liqs);
+    }
     pub fn intraday_nav_preview(&self, mark: f64) -> Result<(f64, f64), BE> {
         bad(mark.is_finite(), "non-finite intraday mark")?;
         if self.bankrupt {

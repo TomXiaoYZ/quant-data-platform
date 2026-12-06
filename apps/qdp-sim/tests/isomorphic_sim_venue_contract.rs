@@ -29,7 +29,7 @@ use qdp_sim::{
 };
 use qdp_strategy::{
     DecisionCtx, DualMaFundingConfig, DualMaFundingStrategy, ExecutionPreference,
-    PortfolioSnapshot, Strategy, StrategySpec, TargetPortfolio, erase_strategy,
+    PortfolioSnapshot, StopLossHint, Strategy, StrategySpec, TargetPortfolio, erase_strategy,
 };
 use qdp_trial_judge::watchdog::TelescopeSnapshot;
 use qdp_trial_judge::{
@@ -413,6 +413,44 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
         assert_eq!(sim_commit.frames_authorized, frames.len());
         assert_eq!(sim_commit.candidate_attempt_sha256s.len(), 20);
 
+        // Varying execution config (e.g. initial_cash) produces distinct trial_id in TrialLedger.
+        let mut alt_sim = PaperSimEngine::with_clock(
+            PaperSimConfig {
+                workspace_id: WS,
+                family_id: FAM.into(),
+                arena_id: "arena-m4-1".into(),
+                instrument_id: inst,
+                instrument: spec.clone(),
+                initial_cash: 250_000.0,
+                collateral: None,
+            },
+            gate_key.verifying_key(),
+            Arc::new(FixedClock(now)),
+        )
+        .expect("alt sim");
+        alt_sim
+            .register_candidate(
+                "cand-00",
+                erase_strategy(DualMaFundingStrategy::try_new(champion_cfg.clone()).expect("s0")),
+            )
+            .expect("alt reg");
+        let alt_commit = alt_sim
+            .authorize_batch(
+                &frames,
+                &ReceiptEnvelope {
+                    receipt: receipt.clone(),
+                    allow_holdout_ceremony: false,
+                },
+                &trial_ledger,
+                Some(TimestampUs(now + 1)),
+            )
+            .await
+            .expect("alt auth");
+        assert_ne!(
+            alt_commit.candidate_attempt_sha256s["cand-00"],
+            sim_commit.candidate_attempt_sha256s["cand-00"]
+        );
+
         // Paper-Sim commitments must remain 100% compatible with TrialJudge on the same family.
         let judge_key = SigningKey::from_bytes(&[11u8; 32]);
         let mut judge = TrialJudge::new(
@@ -438,7 +476,7 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
             })
             .await
             .expect("judge compatible with paper-sim attempts");
-        assert!(judged.stats.trials_in_family >= 21);
+        assert!(judged.stats.trials_in_family >= 22);
 
         // Tampering strategy-visible bar/degraded fields while keeping tick identical is rejected.
         let mut tampered_frame = frames[0].clone();
@@ -772,18 +810,29 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
             min_notional: 100.0,
             ..venue_rules()
         };
-        let dust = net_and_quantize_order(&small_target, inst, 0.0, 1000.0, 100_000.0, &rules)
-            .expect("dust plan");
+        let dust =
+            net_and_quantize_order(&small_target, inst, 0.0, 1000.0, 1000.0, 100_000.0, &rules)
+                .expect("dust plan");
         assert_eq!(dust.quantized_delta_qty, 0.05);
         assert_eq!(
             dust.disposition,
             OrderPlanDisposition::FilteredBelowMinNotional
         );
+        // Weight targets are valued using mark_price (110), notional checked with trade_price (100).
+        let mut wt_target = TargetPortfolio::new(TimestampUs(BASE_TS));
+        wt_target
+            .set_sleeve_weight(inst, "wt", 1.0, ExecutionPreference::Taker)
+            .expect("wt");
+        let wt_plan = net_and_quantize_order(&wt_target, inst, 0.0, 110.0, 100.0, 1_100.0, &rules)
+            .expect("wt plan");
+        assert!((wt_plan.quantized_target_qty - 10.0).abs() < 1e-9);
+        assert!((wt_plan.estimated_notional - 1_000.0).abs() < 1e-9);
         // Omitted instrument in TargetPortfolio uses Hold semantics consistently across all runtimes.
         let omitted = net_and_quantize_order(
             &TargetPortfolio::new(TimestampUs(BASE_TS)),
             inst,
             1.5,
+            1000.0,
             1000.0,
             100_000.0,
             &rules,
@@ -791,6 +840,65 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
         .expect("hold omitted");
         assert_eq!(omitted.disposition, OrderPlanDisposition::HoldOmitted);
         assert_eq!(omitted.quantized_delta_qty, 0.0);
+
+        // Triggered protective stop closes position before next DecisionCtx & suppresses re-entry.
+        struct StopHitStrat(StrategySpec, InstrumentId);
+        impl Strategy for StopHitStrat {
+            type State = Vec<f64>;
+            fn spec(&self) -> &StrategySpec {
+                &self.0
+            }
+            fn init_state(&self) -> Vec<f64> {
+                Vec::new()
+            }
+            fn on_bar(&self, seen_pos: &mut Vec<f64>, ctx: &dyn DecisionCtx) -> TargetPortfolio {
+                let p = ctx
+                    .portfolio()
+                    .positions
+                    .get(&self.1)
+                    .copied()
+                    .unwrap_or(0.0);
+                seen_pos.push(p);
+                let mut t = TargetPortfolio::new(ctx.decision_time());
+                let _ = t.set_sleeve_qty(self.1, "long", 1.0, ExecutionPreference::Taker);
+                if let Ok(sl) = StopLossHint::new(980.0, true, true) {
+                    let _ = t.set_stop_loss(self.1, sl);
+                }
+                t
+            }
+        }
+        let mut stop_frames = build_frames(inst, 2);
+        stop_frames[1].tick.mark_low = 900.0; // strictly breaches 980.0 long stop!
+        let sh_venue = Arc::new(InMemorySandboxVenue::new(
+            "stop-hit-sbx",
+            SandboxEndpoint::parse("memory://sandbox/stop-hit", true).expect("ep"),
+            venue_rules(),
+            SandboxFaults::default(),
+        ));
+        let sh_res = PaperVenueRunner::new(
+            PaperVenueConfig {
+                instrument_id: inst,
+                rules: venue_rules(),
+                initial_cash: 100_000.0,
+                page_size: 2,
+            },
+            sh_venue,
+        )
+        .expect("sh runner")
+        .run_replay(
+            erase_strategy(StopHitStrat(
+                StrategySpec::new("stop-hit", 1, vec![inst], vec![], BTreeMap::new()),
+                inst,
+            ))
+            .as_ref(),
+            &stop_frames,
+            None,
+        )
+        .await
+        .expect("sh replay");
+        // Bar 0 opened (+1 fill), bar 1 triggered stop close (+1 fill) and suppressed same-bar re-entry -> 2 fills total, 0 diffs.
+        assert_eq!(sh_res.gate1_input.rebalance_count, 2);
+        assert!(sh_res.reconciliation_diffs.is_empty());
 
         // 3. Full 16-day (>= 14d), >= 20 rebalances run over multi-page cursor pagination passes Gate 1.
         let frames = build_frames(inst, 96); // 16 days

@@ -130,13 +130,15 @@ pub fn net_and_quantize_order(
     tgt: &TargetPortfolio,
     inst: InstrumentId,
     cur_pos: f64,
-    ref_px: f64,
+    mark_px: f64,
+    trade_px: f64,
     eq: f64,
     r: &VenueRules,
 ) -> Result<QuantizedOrderPlan, SimError> {
-    let (cur, px) = (
+    let (cur, mpx, tpx) = (
         norm_finite(cur_pos, "cur_pos")?,
-        norm_finite(ref_px, "ref_px")?,
+        norm_finite(mark_px, "mark_px")?,
+        norm_finite(trade_px, "trade_px")?,
     );
     if tgt.targets.get(&inst).is_none_or(|e| e.sleeves.is_empty()) {
         return Ok(QuantizedOrderPlan {
@@ -147,9 +149,12 @@ pub fn net_and_quantize_order(
             disposition: OrderPlanDisposition::HoldOmitted,
         });
     }
-    let q_tgt = round_down_lot_size(tgt.net_quantity(inst, px, r.contract_size, eq)?, r.lot_size)?;
+    let q_tgt = round_down_lot_size(
+        tgt.net_quantity(inst, mpx, r.contract_size, eq)?,
+        r.lot_size,
+    )?;
     let q_dq = round_down_lot_size(norm_finite(q_tgt - cur, "delta")?, r.lot_size)?;
-    let not = norm_finite(q_dq.abs() * r.contract_size * px.abs(), "notional")?;
+    let not = norm_finite(q_dq.abs() * r.contract_size * tpx.abs(), "notional")?;
     let disp = if q_dq.abs() <= QTY_EPS {
         OrderPlanDisposition::SkippedZeroDelta
     } else if not < r.min_notional {
@@ -269,6 +274,18 @@ pub trait SandboxVenueAdapter: Send + Sync {
     async fn place_order(&self, req: &VenueOrderRequest) -> Result<VenueOrderAck, SimError>;
     async fn place_mark_stop(&self, req: &MarkStopRequest) -> Result<MarkStopOrder, SimError>;
     async fn cancel_mark_stops(&self, symbol: &str) -> Result<usize, SimError>;
+    /// Evaluate server-side `MARK_PRICE` stops against the bar's mark envelope and execute any
+    /// triggered protective stop fills prior to strategy decision construction.
+    async fn evaluate_mark_stops(
+        &self,
+        _symbol: &str,
+        _mark_high: f64,
+        _mark_low: f64,
+        _trade_price: f64,
+        _timestamp_us: i64,
+    ) -> Result<Vec<VenueFill>, SimError> {
+        Ok(Vec::new())
+    }
     async fn list_page(
         &self,
         r: VenueResource,
@@ -401,6 +418,53 @@ impl SandboxVenueAdapter for InMemorySandboxVenue {
             }
         }
         Ok(n)
+    }
+    async fn evaluate_mark_stops(
+        &self,
+        sym: &str,
+        mark_high: f64,
+        mark_low: f64,
+        trade_price: f64,
+        timestamp_us: i64,
+    ) -> Result<Vec<VenueFill>, SimError> {
+        let mut st = self.lock()?;
+        let pos = st.positions.get(sym).copied().unwrap_or(0.0);
+        if pos.abs() <= QTY_EPS {
+            return Ok(Vec::new());
+        }
+        let hit = st.stops.iter().any(|s| {
+            s.active
+                && s.req.symbol == sym
+                && ((pos > 0.0 && s.req.is_long_stop_below && mark_low <= s.req.trigger_mark_price)
+                    || (pos < 0.0
+                        && !s.req.is_long_stop_below
+                        && mark_high >= s.req.trigger_mark_price))
+        });
+        if !hit {
+            return Ok(Vec::new());
+        }
+        for s in &mut st.stops {
+            if s.req.symbol == sym && s.active {
+                s.active = false;
+            }
+        }
+        st.next_id += 1;
+        let slip = (self.rules.half_spread_bps + self.rules.slippage_bps) / 10_000.0;
+        let cq = -pos;
+        let fill_price = trade_price - pos.signum() * trade_price.abs() * slip;
+        let fee_paid =
+            cq.abs() * self.rules.contract_size * fill_price.abs() * self.rules.taker_fee_rate;
+        st.positions.insert(sym.to_owned(), 0.0);
+        let fill = VenueFill {
+            order_id: format!("sbx-stop-fill-{}", st.next_id),
+            symbol: sym.to_owned(),
+            signed_qty: cq,
+            fill_price,
+            fee_paid,
+            timestamp_us,
+        };
+        st.fills.push(fill.clone());
+        Ok(vec![fill])
     }
     async fn list_page(
         &self,
@@ -558,8 +622,39 @@ impl PaperVenueRunner {
         );
 
         for (idx, f) in frames.iter().enumerate() {
+            let mut stop_triggered = false;
             if pos.abs() > QTY_EPS {
-                cash += pos * r.contract_size * (f.tick.mark_price - pm);
+                let stop_fills = self
+                    .adapter
+                    .evaluate_mark_stops(
+                        sym,
+                        f.tick.mark_high,
+                        f.tick.mark_low,
+                        f.tick.trade_price,
+                        f.tick.timestamp_us,
+                    )
+                    .await?;
+                if !stop_fills.is_empty() {
+                    for sf in &stop_fills {
+                        cash = norm_finite(
+                            cash + (-sf.signed_qty) * r.contract_size * (sf.fill_price - pm)
+                                - sf.fee_paid,
+                            "cash",
+                        )?;
+                        pos = norm_finite(pos + sf.signed_qty, "pos")?;
+                        fills += 1;
+                    }
+                    if pos.abs() <= QTY_EPS {
+                        active_stop = None;
+                    }
+                    stop_triggered = true;
+                }
+                if pos.abs() > QTY_EPS {
+                    cash = norm_finite(
+                        cash + pos * r.contract_size * (f.tick.mark_price - pm),
+                        "cash",
+                    )?;
+                }
             }
             let positions = if pos.abs() > QTY_EPS {
                 BTreeMap::from([(inst, pos)])
@@ -584,9 +679,17 @@ impl PaperVenueRunner {
             equities.push(eq);
             let tgt = strat.on_bar(&mut st, &build_frame_ctx(inst, pf, f)?)?;
             let dig = tgt.canonical_sha256()?;
-            let plan = net_and_quantize_order(&tgt, inst, pos, f.tick.trade_price, eq, r)?;
+            let plan = net_and_quantize_order(
+                &tgt,
+                inst,
+                pos,
+                f.tick.mark_price,
+                f.tick.trade_price,
+                eq,
+                r,
+            )?;
             let mut changed = false;
-            if plan.disposition == OrderPlanDisposition::Submit {
+            if !stop_triggered && plan.disposition == OrderPlanDisposition::Submit {
                 let ack = self
                     .adapter
                     .place_order(&VenueOrderRequest {
@@ -684,7 +787,7 @@ impl PaperVenueRunner {
                     }
                 }
             }
-            if changed || idx + 1 == frames.len() {
+            if changed || stop_triggered || idx + 1 == frames.len() {
                 let vp: Vec<VenuePosition> =
                     fetch_all_pages(self.adapter.as_ref(), VenueResource::Positions, None, ps)
                         .await?;
