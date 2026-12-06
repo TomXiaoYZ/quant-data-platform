@@ -75,14 +75,21 @@ pub fn attested_bars_sha256(bars: &[AttestedBar]) -> String {
             bar.trade_high,
             bar.trade_low,
             bar.mark_price,
-            bar.mark_high,
-            bar.mark_low,
-            bar.funding_rate,
-        ] {
+        ]
+        .into_iter()
+        .chain([bar.mark_high, bar.mark_low, bar.funding_rate])
+        {
             let n = if v == 0.0 { 0.0_f64 } else { v };
             h.update(n.to_bits().to_le_bytes());
         }
     }
+    hex::encode(h.finalize())
+}
+pub fn timeline_sha256(timestamps_us: &[i64]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"qdp.timeline.v1:");
+    h.update((timestamps_us.len() as u64).to_le_bytes());
+    timestamps_us.iter().for_each(|t| h.update(t.to_le_bytes()));
     hex::encode(h.finalize())
 }
 pub fn normalize_predicate_sha256(sql: &str) -> String {
@@ -262,6 +269,8 @@ pub struct MarketSliceCoverage {
     pub delayed_availability_rows: u64,
     pub rows_scanned: u64,
     pub bars_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline_sha256: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadReceiptClaim {
@@ -386,12 +395,16 @@ impl ReadReceiptV2 {
         }
         let mut v = serde_json::to_value(self)?;
         if let Some(o) = v.as_object_mut() {
-            for k in ["signature_hex", "issued_at_us", "expires_at_us"]
-                .into_iter()
-                .chain(["holdout_rows_exposed", "coverage"])
-            {
+            let drop_k = [
+                "signature_hex",
+                "issued_at_us",
+                "expires_at_us",
+                "holdout_rows_exposed",
+                "coverage",
+            ];
+            drop_k.into_iter().for_each(|k| {
                 o.remove(k);
-            }
+            });
         }
         verify_ed25519(R_DOM, &v, &self.signature_hex, vk)
     }

@@ -8,7 +8,7 @@ use crate::{
 use ed25519_dalek::VerifyingKey;
 use qdp_access::{
     LedgerEntry, PendingLedgerWrite, TrialLedger, attested_bars_sha256, canonical_json_string,
-    returns_series_sha256, sha256_hex, trial_commitment_sha256,
+    returns_series_sha256, sha256_hex, timeline_sha256, trial_commitment_sha256,
 };
 use qdp_core::TimestampUs;
 use rayon::prelude::*;
@@ -75,8 +75,9 @@ pub fn verify_receipt_guard(
         .as_ref()
         .ok_or_else(|| BE::ReceiptGuard("missing coverage".into()))?;
     rej(cov.symbols.iter().any(|s| s == sym), "symbol not covered")?;
-    let (Some(first), Some(last)) = (ticks.first(), ticks.last()) else {
-        return Err(BE::InvalidInput("empty ticks".into()));
+    let (first, last) = match (ticks.first(), ticks.last()) {
+        (Some(f), Some(l)) => (f, l),
+        _ => return Err(BE::InvalidInput("empty ticks".into())),
     };
     let in_w = cov.delayed_availability_rows == 0
         && cov.max_available_at_us <= cov.max_event_time_us
@@ -85,8 +86,12 @@ pub fn verify_receipt_guard(
         && c.effective_cutoff_us
             .is_none_or(|cut| last.timestamp_us <= cut && cov.max_available_at_us <= cut);
     rej(in_w, "tick window exceeds coverage/availability/cutoff")?;
-    let bars: Vec<_> = ticks.iter().map(|t| t.to_attested_bar(sym)).collect();
-    let bars_sha = attested_bars_sha256(&bars);
+    let bars_sha = attested_bars_sha256(
+        &ticks
+            .iter()
+            .map(|t| t.to_attested_bar(sym))
+            .collect::<Vec<_>>(),
+    );
     rej(bars_sha == cov.bars_sha256, "bars_sha256 mismatch")?;
     Ok((
         r.to_public_receipt()
@@ -210,27 +215,22 @@ impl BacktestEngine {
         &self.gate_vk
     }
     async fn append_eval(
-        ledger: &TrialLedger,
-        req: &BacktestRequest,
-        at: Option<TimestampUs>,
-        payload: Value,
-        receipt_digests: Vec<String>,
+        (ledger, req, at): (&TrialLedger, &BacktestRequest, Option<TimestampUs>),
+        (payload, receipt_digests): (Value, Vec<String>),
         check: impl FnOnce(&[LedgerEntry]) -> Result<(), BE>,
     ) -> Result<String, BE> {
         let c = &req.config;
+        let w = PendingLedgerWrite {
+            kind: "evaluation".into(),
+            candidate_id: Some(c.candidate_id.clone()),
+            verdict: None,
+            payload,
+            receipt_digests,
+        };
         let (ins, ()) = ledger
             .append_checked::<_, (), BE>(c.workspace_id, &c.family_id, at, |ch| {
                 check(ch)?;
-                Ok((
-                    Some(PendingLedgerWrite {
-                        kind: "evaluation".into(),
-                        candidate_id: Some(c.candidate_id.clone()),
-                        verdict: None,
-                        payload,
-                        receipt_digests,
-                    }),
-                    (),
-                ))
+                Ok((Some(w), ()))
             })
             .await?;
         Ok(ins
@@ -285,11 +285,8 @@ impl BacktestEngine {
             "steps": req.ticks.len(), "holdout_rows_exposed": req.receipt.receipt.claim.holdout_rows_exposed,
         });
         let sha = Self::append_eval(
-            ledger,
-            req,
-            at,
-            payload,
-            vec![r_pub.clone(), r_sha.clone()],
+            (ledger, req, at),
+            (payload, vec![r_pub.clone(), r_sha.clone()]),
             |ch| {
                 let on = ch.iter().any(|e| {
                     e.kind == "read_receipt"
@@ -322,21 +319,24 @@ impl BacktestEngine {
             rep.returns.len(),
             &rep.returns_sha256,
         );
+        let ts_obs: Vec<i64> = req
+            .ticks
+            .iter()
+            .take(rep.returns.len())
+            .map(|t| t.timestamp_us)
+            .collect();
         let payload = json!({
             "source": "qdp-bt", "phase": "bt_result", "trial_id": rep.trial_id,
             "candidate_id": rep.candidate_id, "attempt_entry_sha256": a_sha,
             "receipt_entry_sha256": r_sha, "receipt_public_sha256": r_pub,
             "returns_len": rep.returns.len(), "returns_sha256": rep.returns_sha256,
-            "sharpe": rep.sharpe, "max_drawdown": rep.max_drawdown,
-            "final_unit_nav": rep.final_unit_nav, "bankrupt": rep.bankrupt,
-            "bankruptcy_deficit": rep.bankruptcy_deficit,
+            "timeline_sha256": timeline_sha256(&ts_obs), "sharpe": rep.sharpe,
+            "max_drawdown": rep.max_drawdown, "final_unit_nav": rep.final_unit_nav,
+            "bankrupt": rep.bankrupt, "bankruptcy_deficit": rep.bankruptcy_deficit,
         });
         Self::append_eval(
-            ledger,
-            req,
-            at,
-            payload,
-            vec![r_pub.into(), r_sha, commit],
+            (ledger, req, at),
+            (payload, vec![r_pub.into(), r_sha, commit]),
             |ch| {
                 let ok = ch.iter().any(|e| {
                     e.kind == "evaluation"
@@ -365,10 +365,9 @@ impl BacktestEngine {
         ledger: &TrialLedger,
         at: Option<TimestampUs>,
     ) -> Result<BacktestReport, BE> {
-        let mut reps = self
-            .run_batch_parallel(std::slice::from_ref(req), ledger, at)
-            .await?;
-        reps.pop()
+        self.run_batch_parallel(std::slice::from_ref(req), ledger, at)
+            .await?
+            .pop()
             .ok_or_else(|| BE::InvalidInput("missing backtest report".into()))
     }
     pub async fn run_and_record(
@@ -445,9 +444,9 @@ impl BacktestEngine {
         let mut liq_check = |tick: &MarketTick,
                              (chk, ref_m): (f64, f64),
                              col: &Option<crate::YieldCollateral>,
-                             st: (&mut f64, &mut f64, &mut f64)|
+                             st: (&mut f64, &mut f64, &mut f64, &mut f64)|
          -> Result<bool, BE> {
-            let (cash, pos, net_tr) = st;
+            let (cash, pos, net_tr, fee_p) = st;
             let eq = *cash + eff_c(col) + *pos * cs * (chk - ref_m);
             let notional = pos.abs() * cs * chk.abs();
             let mm = tiered_maintenance_margin(notional, &spec.margin_tiers)?;
@@ -455,8 +454,15 @@ impl BacktestEngine {
                 return Ok(false);
             }
             let px = tick.trade_price - pos.signum() * tick.trade_price.abs() * slip;
-            let bfee = notional * spec.bankruptcy_fee_rate;
-            (*cash, tot_bfee) = (*cash + *pos * cs * (px - ref_m) - bfee, tot_bfee + bfee);
+            let (fee, bfee) = (
+                pos.abs() * cs * px.abs() * spec.taker_fee_rate,
+                notional * spec.bankruptcy_fee_rate,
+            );
+            (*cash, *fee_p, tot_bfee) = (
+                *cash + *pos * cs * (px - ref_m) - fee - bfee,
+                *fee_p + fee,
+                tot_bfee + bfee,
+            );
             liqs.push(LiquidationEvent {
                 timestamp_us: tick.timestamp_us,
                 closed_qty: *pos,
@@ -509,14 +515,8 @@ impl BacktestEngine {
                             let px = base + cq.signum() * base.abs() * slip;
                             let fee = cq.abs() * cs * px.abs() * spec.taker_fee_rate;
                             cash += pos_qty * cs * (px - prev_mark) - fee;
-                            (fee_paid, tot_fees, net_tr, pos_qty, stop_step, stops_hit) = (
-                                fee_paid + fee,
-                                tot_fees + fee,
-                                net_tr + cq,
-                                0.0,
-                                true,
-                                stops_hit + 1,
-                            );
+                            (fee_paid, net_tr, pos_qty, stop_step, stops_hit) =
+                                (fee_paid + fee, net_tr + cq, 0.0, true, stops_hit + 1);
                         }
                     }
                     if !stop_step && spec.mode == AssetMode::LinearPerp {
@@ -525,7 +525,7 @@ impl BacktestEngine {
                             tick,
                             (wm, prev_mark),
                             &col,
-                            (&mut cash, &mut pos_qty, &mut net_tr),
+                            (&mut cash, &mut pos_qty, &mut net_tr, &mut fee_paid),
                         )?;
                     }
                     if pos_qty.abs() > QTY_EPS {
@@ -559,8 +559,7 @@ impl BacktestEngine {
                         let rate = [spec.maker_fee_rate, spec.taker_fee_rate][usize::from(taker)];
                         let fee = dq.abs() * cs * px.abs() * rate;
                         cash += dq * cs * (tick.mark_price - px) - fee;
-                        (fee_paid, tot_fees, net_tr, pos_qty) =
-                            (fee_paid + fee, tot_fees + fee, net_tr + dq, tgt);
+                        (fee_paid, net_tr, pos_qty) = (fee_paid + fee, net_tr + dq, tgt);
                     }
                 }
                 if spec.mode == AssetMode::LinearPerp
@@ -578,10 +577,11 @@ impl BacktestEngine {
                         tick,
                         (tick.mark_price, tick.mark_price),
                         &col,
-                        (&mut cash, &mut pos_qty, &mut net_tr),
+                        (&mut cash, &mut pos_qty, &mut net_tr, &mut fee_paid),
                     )?;
                 }
             }
+            tot_fees += fee_paid;
             prev_mark = tick.mark_price;
             let col_bal = col.as_ref().map_or(0.0, |c| c.balance);
             let raw_eq = cash + col_bal;

@@ -603,6 +603,22 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         }).await.expect("120-bar candidate with 2-bar native sibling must adjudicate");
         assert_eq!(s120_out.stats.trials_in_family, 2);
         assert!((s120_out.stats.n_eff - 2.0).abs() < 1e-9);
+        // Non-overlapping equal-length native backtests (bars 1..=60 vs 61..=120) must NOT correlate by index!
+        let fam_tl = "fam-disjoint-timeline";
+        let mut rtl = AccessRequestContext::new("secret-principal-alice", WS, fam_tl);
+        rtl.now_us = Some(NOW_US);
+        let (r_w1, b_w1) = gw.export_attested_bars(&rtl, "SELECT id, symbol, available_at, close FROM market.bars_m3 WHERE id <= 60 ORDER BY id").await.expect("w1");
+        let (r_w2, b_w2) = gw.export_attested_bars(&rtl, "SELECT id, symbol, available_at, close FROM market.bars_m3 WHERE id > 60 ORDER BY id").await.expect("w2");
+        let rep_w1 = bt.run_and_record(&bt_request(fam_tl, "cand-w1", r_w1.clone(), &b_w1), &ledger, None).await.expect("rw1");
+        let rep_w2 = bt.run_and_record(&bt_request(fam_tl, "cand-w2", r_w2, &b_w2), &ledger, None).await.expect("rw2");
+        assert_eq!((rep_w1.returns.len(), rep_w2.returns.len()), (60, 60));
+        let tl_out = restarted.judge_candidate(CandidateEvaluationInput {
+            workspace_id: WS, family_id: fam_tl.into(), candidate_id: "cand-w1".into(),
+            trial_id: Some(rep_w1.trial_id), candidate_returns: rep_w1.returns.clone(),
+            family_returns: vec![rep_w1.returns, rep_w2.returns], incumbent_returns: vec![], crisis_mask: None,
+            receipts: vec![ReceiptAttestation::from(r_w1)], allow_holdout_ceremony: false, recorded_at: None,
+        }).await.expect("disjoint timelines");
+        assert!((tl_out.stats.n_eff - 2.0).abs() < 1e-9, "disjoint equal-length windows must not correlate");
 
         // Constant nonzero committed sibling must not brick valid candidates in the same family,
         // while adjudicating the constant candidate itself still fails with InvalidInput.

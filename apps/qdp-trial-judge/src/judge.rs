@@ -134,7 +134,7 @@ fn verdict_payload_val(
         "orthogonal_redundant": red, "allow_holdout_ceremony": cer,
     })
 }
-struct CommittedTrial(String, String, String, usize, String);
+struct CommittedTrial(String, String, String, usize, String, Option<String>);
 type Core = (
     String,
     DsrMetrics,
@@ -192,7 +192,7 @@ impl TrialJudge {
         bad(returns.len() >= 3, "external_returns needs >= 3")?;
         let re = |e: qdp_access::AccessError| JE::ReceiptRejected(e.to_string());
         let pr = att.receipt.to_public_receipt().map_err(re)?;
-        validate_public_receipt(&pr, &self.gate_vk, ws, fam, cer)?;
+        validate_public_receipt(&pr, &self.gate_vk, (ws, fam, cer))?;
         let (r_sha, pub_sha, claim_sha) = (
             pr.ledger_entry_sha256
                 .clone()
@@ -202,10 +202,18 @@ impl TrialJudge {
         );
         let (ret_sha, tid) = (returns_series_sha256(returns), format!("ext:{r_sha}:{cid}"));
         let commit = trial_commitment_sha256(&tid, cid, returns.len(), &ret_sha);
+        let tl = att
+            .receipt
+            .claim
+            .coverage
+            .as_ref()
+            .filter(|c| c.rows_scanned as usize == returns.len())
+            .and_then(|c| c.timeline_sha256.clone());
         let payload = json!({
             "source": "external-flight-eval", "phase": "external_eval", "trial_id": tid,
             "candidate_id": cid, "receipt_entry_sha256": r_sha, "receipt_public_sha256": pub_sha,
-            "returns_len": returns.len(), "returns_sha256": ret_sha, "holdout_rows_exposed": pr.holdout_rows_exposed,
+            "returns_len": returns.len(), "returns_sha256": ret_sha, "timeline_sha256": tl,
+            "holdout_rows_exposed": pr.holdout_rows_exposed,
         });
         let digests = vec![pub_sha, r_sha.clone(), commit];
         let (ins, prev) = self
@@ -279,9 +287,11 @@ impl TrialJudge {
             validate_public_receipt(
                 &pr,
                 &self.gate_vk,
-                input.workspace_id,
-                &input.family_id,
-                input.allow_holdout_ceremony,
+                (
+                    input.workspace_id,
+                    &input.family_id,
+                    input.allow_holdout_ceremony,
+                ),
             )?;
             base_digests.push(pr.canonical_sha256().map_err(re)?);
             if let Some(sha) = &pr.ledger_entry_sha256 {
@@ -303,28 +313,24 @@ impl TrialJudge {
                 input.recorded_at,
                 |fch, cch| {
                     adjudicate_tx(
-                        fch,
-                        cch,
+                        (fch, cch),
                         &input,
-                        &pub_receipts,
-                        &base_digests,
-                        (clen, &csha),
-                        cfg,
-                        init_lord,
+                        (&pub_receipts, &base_digests),
+                        ((clen, &csha), cfg, init_lord),
                     )
                 },
             )
             .await?;
         let (tid, stats, lord_sum, next_lord, ortho, verdict) = core;
         self.lord = next_lord;
-        let pub_chain: Vec<PublicLedgerProofEntry> = fam_chain
+        let pub_chain: Vec<_> = fam_chain
             .iter()
             .map(LedgerEntry::to_public_proof)
             .collect::<Result<_, _>>()?;
         let head_sha = pub_chain
             .first()
             .map(|e| e.entry_sha256.clone())
-            .ok_or_else(|| JE::BundleVerification("empty ledger chain".into()))?;
+            .ok_or_else(|| JE::BundleVerification("empty chain".into()))?;
         let mut bundle = ProofBundle {
             schema: PROOF_BUNDLE_SCHEMA.into(),
             workspace_id: input.workspace_id,
@@ -360,16 +366,11 @@ impl TrialJudge {
         })
     }
 }
-#[allow(clippy::too_many_arguments)]
 fn adjudicate_tx(
-    fch: &[LedgerEntry],
-    cch: &[LedgerEntry],
+    (fch, cch): (&[LedgerEntry], &[LedgerEntry]),
     inp: &CandidateEvaluationInput,
-    prs: &[PublicReadReceipt],
-    base_dg: &[String],
-    (clen, csha): (usize, &str),
-    cfg: &JudgeConfig,
-    (w0, alpha): (f64, f64),
+    (prs, base_dg): (&[PublicReadReceipt], &[String]),
+    ((clen, csha), cfg, (w0, alpha)): ((usize, &str), &JudgeConfig, (f64, f64)),
 ) -> Result<(PendingLedgerWrite, PendingLedgerWrite, Core), JE> {
     let re = |e: qdp_access::AccessError| JE::ReceiptRejected(e.to_string());
     let cid = inp.candidate_id.as_str();
@@ -403,7 +404,7 @@ fn adjudicate_tx(
         .iter()
         .any(|r| r.ledger_entry_sha256.as_deref() == Some(m.2.as_str()));
     rej(own, "candidate must supply its own committed read_receipt")?;
-    let (fam_aligned, other_pen) = partition_family_pool(&inp.family_returns, &done, clen, csha)?;
+    let (fam_aligned, other_pen) = partition_family_pool(&inp.family_returns, &done, m)?;
     let stats = compute_psr_dsr_with_penalty(
         &inp.candidate_returns,
         &fam_aligned,
@@ -524,6 +525,10 @@ fn parse_family_trials(ch: &[LedgerEntry]) -> Result<(Vec<CommittedTrial>, usize
                         r_sha,
                         req_usize(&e.payload, "returns_len")?,
                         req_str(&e.payload, "returns_sha256")?.to_owned(),
+                        e.payload
+                            .get("timeline_sha256")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
                     ));
                 }
                 _ => return Err(JE::InvalidInput("unsupported evaluation phase".into())),
@@ -553,13 +558,9 @@ fn match_candidate_trial<'a>(
 fn partition_family_pool(
     fam: &[Vec<f64>],
     done: &[CommittedTrial],
-    clen: usize,
-    csha: &str,
+    cand: &CommittedTrial,
 ) -> Result<(Vec<Vec<f64>>, usize), JE> {
-    bad(
-        fam.len() == done.len(),
-        "family_returns count != committed trials",
-    )?;
+    bad(fam.len() == done.len(), "family_returns count != committed")?;
     let mut sup: BTreeMap<(usize, String), Vec<&[f64]>> = BTreeMap::new();
     for s in fam {
         validate_finite_series(s, "family_returns")?;
@@ -568,8 +569,8 @@ fn partition_family_pool(
             .push(s);
     }
     bad(
-        sup.contains_key(&(clen, csha.to_owned())),
-        "candidate missing from family_returns",
+        sup.contains_key(&(cand.3, cand.4.clone())),
+        "candidate missing",
     )?;
     let (mut aligned, mut other_pen) = (Vec::with_capacity(done.len()), 0usize);
     for t in done {
@@ -577,7 +578,8 @@ fn partition_family_pool(
             .get_mut(&(t.3, t.4.clone()))
             .and_then(Vec::pop)
             .ok_or_else(|| JE::InvalidInput("family_returns multiset mismatch".into()))?;
-        if t.3 == clen {
+        let same_tl = t.0 == cand.0 || (t.5.is_some() && t.5 == cand.5);
+        if t.3 == cand.3 && same_tl {
             aligned.push(s.to_vec());
         } else {
             other_pen += 1;
@@ -597,9 +599,7 @@ fn decide_verdict(dsr: bool, lord: bool, red: bool) -> TrialVerdict {
 fn validate_public_receipt(
     pr: &PublicReadReceipt,
     vk: &VerifyingKey,
-    ws: Uuid,
-    fam: &str,
-    cer: bool,
+    (ws, fam, cer): (Uuid, &str, bool),
 ) -> Result<(), JE> {
     pr.verify_offline(vk)
         .map_err(|e| JE::ReceiptRejected(format!("Ed25519 failed: {e}")))?;
@@ -609,14 +609,16 @@ fn validate_public_receipt(
     )?;
     rej(
         pr.workspace_id == ws && pr.family_id == fam,
-        "workspace/family mismatch",
+        "scope mismatch",
     )?;
-    let h_ok = if cer {
-        pr.holdout_unlocked
-    } else {
-        pr.holdout_rows_exposed == 0 && !pr.holdout_unlocked
-    };
-    rej(h_ok, "holdout policy violation")
+    rej(
+        if cer {
+            pr.holdout_unlocked
+        } else {
+            pr.holdout_rows_exposed == 0 && !pr.holdout_unlocked
+        },
+        "holdout policy",
+    )
 }
 fn proof_bundle_signing_bytes(bundle: &ProofBundle) -> Result<Vec<u8>, JE> {
     let mut val = serde_json::to_value(bundle)?;
@@ -716,9 +718,7 @@ pub fn verify_proof_bundle(
         validate_public_receipt(
             pr,
             gate_vk,
-            b.workspace_id,
-            &b.family_id,
-            b.allow_holdout_ceremony,
+            (b.workspace_id, &b.family_id, b.allow_holdout_ceremony),
         )
         .map_err(|e| JE::BundleVerification(e.to_string()))?;
         let r_sha = pr

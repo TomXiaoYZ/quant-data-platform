@@ -1377,6 +1377,7 @@ fn extract_attested_bars(
     if bars.is_empty() {
         return Err(AE::InvalidArgument("attested bar slice is empty".into()));
     }
+    let ts_list: Vec<i64> = bars.iter().map(|b| b.timestamp_us).collect();
     let cov = MarketSliceCoverage {
         symbols: syms.into_iter().collect(),
         min_event_time_us: min_ev,
@@ -1385,6 +1386,7 @@ fn extract_attested_bars(
         delayed_availability_rows: delayed,
         rows_scanned: bars.len() as u64,
         bars_sha256: attested_bars_sha256(&bars),
+        timeline_sha256: Some(timeline_sha256(&ts_list)),
     };
     Ok((bars, cov, exp))
 }

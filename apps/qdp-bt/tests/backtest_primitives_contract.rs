@@ -84,6 +84,7 @@ async fn issue_receipt(
         delayed_availability_rows: 0,
         rows_scanned: ticks.len() as u64,
         bars_sha256: attested_bars_sha256(&bars),
+        timeline_sha256: None,
     });
     let claim = ReadReceiptClaim {
         principal: "quant-researcher".into(),
@@ -681,19 +682,7 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
             tick(BASE_TS + 2 * HOUR_US, 80.0, 80.0, 80.0, 80.0, 0.0), // 10x long drops 20% -> raw equity -100!
             tick(BASE_TS + 3 * HOUR_US, 85.0, 85.0, 85.0, 85.0, 0.0), // tries to reopen 5.0 -> MUST stay 0!
         ];
-        let bk_rcpt = issue_receipt(
-            Some(&ledger),
-            &gate_key,
-            sym,
-            &bk_ticks,
-            cut,
-            false,
-            0,
-            now - 10,
-            now + DAY_US,
-            true,
-        )
-        .await;
+        let bk_rcpt = issue_std(&ledger, &gate_key, sym, &bk_ticks, cut, now).await;
         let mut req_bk = mk_req(
             "cand-bankrupt-gap",
             bk_spec.clone(),
@@ -712,53 +701,29 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
             .await
             .expect("gap bankruptcy");
         assert!(rep_bk.bankrupt && rep_bk.breached_25pct_dd && rep_bk.breached_35pct_dd);
-        assert_close(
-            rep_bk.final_equity,
-            0.0,
-            1e-12,
-            "limited liability equity == 0",
-        );
-        assert_close(rep_bk.final_unit_nav, 0.0, 1e-12, "bankrupt unit_nav == 0");
+        assert_close(rep_bk.final_equity, 0.0, 1e-12, "equity == 0");
+        assert_close(rep_bk.final_unit_nav, 0.0, 1e-12, "unit_nav == 0");
         assert_close(rep_bk.bankruptcy_deficit, 100.0, 1e-12, "deficit == 100");
-        assert_close(
-            rep_bk.max_drawdown,
-            -1.0,
-            1e-12,
-            "drawdown clamped at -100%",
-        );
+        assert_close(rep_bk.max_drawdown, -1.0, 1e-12, "dd == -100%");
         assert_eq!(
             rep_bk.returns.len(),
             2,
             "post-bankruptcy returns terminated"
         );
+        assert_close(rep_bk.returns[1], -1.0, 1e-12, "wipeout return == -1.0");
+        let s1 = &rep_bk.steps[1];
         assert_close(
-            rep_bk.returns[1],
-            -1.0,
+            s1.total_equity - s1.bankruptcy_deficit,
+            s1.cash,
             1e-12,
-            "terminal wipeout return == -1.0",
+            "reconcile",
         );
-        // Reconciliation: total_equity - bankruptcy_deficit == cash + collateral_balance.
-        assert_close(
-            rep_bk.steps[1].total_equity - rep_bk.steps[1].bankruptcy_deficit,
-            rep_bk.steps[1].cash,
-            1e-12,
-            "ledger reconciles",
-        );
-        assert_close(
-            rep_bk.steps[2].position_qty,
-            0.0,
-            1e-12,
-            "reopen ignored after bankruptcy",
-        );
-        assert_close(
-            rep_bk.steps[2].net_traded_qty,
-            0.0,
-            1e-12,
-            "zero trading after bankruptcy",
-        );
+        assert_close(rep_bk.steps[2].position_qty, 0.0, 1e-12, "reopen ignored");
+        assert_close(rep_bk.steps[2].net_traded_qty, 0.0, 1e-12, "zero trading");
 
-        // Bankruptcy caused specifically by bankruptcy fee (pre-fee equity +2, bfee 4.5 -> deficit 2.5).
+        // Bankruptcy caused by liquidation taker fee + bankruptcy fee (pre-fee equity +2, fee 0.902, bfee 4.51 -> deficit 3.412).
         bk_spec.bankruptcy_fee_rate = 0.005;
+        bk_spec.taker_fee_rate = 0.001;
         let bfee_ticks = vec![
             tick(BASE_TS + HOUR_US, 100.0, 100.0, 100.0, 100.0, 0.0),
             tick(BASE_TS + 2 * HOUR_US, 90.2, 90.2, 90.2, 90.2, 0.0),
@@ -780,10 +745,16 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
         assert!(rep_bfee.bankrupt);
         assert_close(rep_bfee.final_unit_nav, 0.0, 1e-12, "bfee unit_nav == 0");
         assert_close(
-            rep_bfee.bankruptcy_deficit,
-            902.0 * 0.005 - 2.0,
+            rep_bfee.total_fees_paid,
+            902.0 * 0.001,
             1e-9,
-            "bfee deficit",
+            "liquidation taker fee",
+        );
+        assert_close(
+            rep_bfee.bankruptcy_deficit,
+            902.0 * 0.006 - 2.0,
+            1e-9,
+            "bfee+fee deficit",
         );
 
         // --- Primitive 5 (Yield Collateral + Haircut) + Primitive 7 (Unit NAV Cash-Flow Immunity) ---
