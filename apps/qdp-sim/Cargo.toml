@@ -4,5 +4,33 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+chrono.workspace = true
+hex = "0.4"
+qdp-access = { path = "../../crates/qdp-access", version = "0.1.0" }
+qdp-bt = { path = "../qdp-bt", version = "0.1.0" }
+qdp-catalog.workspace = true
+qdp-core.workspace = true
+qdp-indicators = { path = "../qdp-indicators", version = "0.1.0" }
+qdp-strategy = { path = "../qdp-strategy", version = "0.1.0" }
+qdp-trial-judge = { path = "../qdp-trial-judge", version = "0.1.0" }
+rayon = "1.12"
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+url = "2"
+uuid.workspace = true
+
+[dev-dependencies]
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std"] }
+qdp-catalog = { path = "../../crates/qdp-catalog", version = "0.1.0", features = ["test-utils"] }
+tempfile = "3"
+
 [lints]
 workspace = true

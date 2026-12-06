@@ -1,0 +1,659 @@
+//! `Paper-Venue` sandbox executor: hard `is_sandbox` guardrail, exact `lot_size`/`min_notional`
+//! truncation, multi-sleeve netting, cursor pagination reconciliation, and `MarkPrice` stop readback.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use qdp_bt::{StrategyBarFrame, build_frame_ctx};
+use qdp_core::{InstrumentId, TimestampUs};
+use qdp_strategy::{DynStrategy, PortfolioSnapshot, TargetPortfolio};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use url::Url;
+
+use crate::{Gate1Input, SimError, norm_finite};
+
+const QTY_EPS: f64 = 1e-12;
+const MAX_PAGES: usize = 10_000;
+
+/// Validated sandbox-only endpoint: rejects live/production URLs, credentials, and `is_sandbox=false`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxEndpoint {
+    url: String,
+    is_sandbox: bool,
+}
+
+impl SandboxEndpoint {
+    pub fn parse(raw: &str, is_sandbox: bool) -> Result<Self, SimError> {
+        let rej = |m: &str| SimError::LiveEndpointRejected(m.into());
+        if !is_sandbox {
+            return Err(rej("is_sandbox must be true"));
+        }
+        let t = raw.trim();
+        let u = Url::parse(t).map_err(|e| rej(&e.to_string()))?;
+        if !u.username().is_empty() || u.password().is_some() {
+            return Err(rej("credentials in endpoint URL forbidden"));
+        }
+        let h = u.host_str().unwrap_or_default().to_ascii_lowercase();
+        let ok = match u.scheme() {
+            "memory" => h == "sandbox" || h.starts_with("sandbox."),
+            "http" | "https" => {
+                matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]")
+                    || h.contains("testnet")
+                    || h.contains("sandbox")
+                    || h.contains("demo")
+            }
+            _ => false,
+        };
+        if !ok {
+            return Err(rej(&format!("non-sandbox endpoint `{t}`")));
+        }
+        Ok(Self {
+            url: t.into(),
+            is_sandbox: true,
+        })
+    }
+    pub fn as_str(&self) -> &str {
+        &self.url
+    }
+    pub fn is_sandbox(&self) -> bool {
+        self.is_sandbox
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VenueRules {
+    pub symbol: String,
+    pub contract_size: f64,
+    pub lot_size: f64,
+    pub min_notional: f64,
+    pub tick_size: f64,
+    pub maker_fee_rate: f64,
+    pub taker_fee_rate: f64,
+    pub half_spread_bps: f64,
+    pub slippage_bps: f64,
+}
+
+pub fn round_down_lot_size(raw_qty: f64, lot_size: f64) -> Result<f64, SimError> {
+    let (raw, step) = (
+        norm_finite(raw_qty, "raw_qty")?,
+        norm_finite(lot_size, "lot_size")?,
+    );
+    if step <= 0.0 {
+        return Err(SimError::InvalidInput("lot_size <= 0".into()));
+    }
+    if raw == 0.0 {
+        return Ok(0.0);
+    }
+    let d = |v| Decimal::try_from(v).map_err(|_| SimError::InvalidInput("decimal range".into()));
+    let sign = if raw.is_sign_negative() {
+        -Decimal::ONE
+    } else {
+        Decimal::ONE
+    };
+    let q = (d(raw)?.abs() / d(step)?).trunc() * d(step)? * sign;
+    norm_finite(
+        q.to_f64()
+            .ok_or_else(|| SimError::InvalidInput("f64 range".into()))?,
+        "qty",
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderPlanDisposition {
+    Submit,
+    SkippedZeroDelta,
+    FilteredBelowMinNotional,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuantizedOrderPlan {
+    pub quantized_target_qty: f64,
+    pub quantized_delta_qty: f64,
+    pub estimated_notional: f64,
+    pub is_taker: bool,
+    pub disposition: OrderPlanDisposition,
+}
+
+pub fn net_and_quantize_order(
+    tgt: &TargetPortfolio,
+    inst: InstrumentId,
+    cur_pos: f64,
+    ref_px: f64,
+    eq: f64,
+    r: &VenueRules,
+) -> Result<QuantizedOrderPlan, SimError> {
+    let (cur, px) = (
+        norm_finite(cur_pos, "cur_pos")?,
+        norm_finite(ref_px, "ref_px")?,
+    );
+    let q_tgt = round_down_lot_size(tgt.net_quantity(inst, px, r.contract_size, eq)?, r.lot_size)?;
+    let q_dq = round_down_lot_size(norm_finite(q_tgt - cur, "delta")?, r.lot_size)?;
+    let not = norm_finite(q_dq.abs() * r.contract_size * px.abs(), "notional")?;
+    let disp = if q_dq.abs() <= QTY_EPS {
+        OrderPlanDisposition::SkippedZeroDelta
+    } else if not < r.min_notional {
+        OrderPlanDisposition::FilteredBelowMinNotional
+    } else {
+        OrderPlanDisposition::Submit
+    };
+    Ok(QuantizedOrderPlan {
+        quantized_target_qty: q_tgt,
+        quantized_delta_qty: q_dq,
+        estimated_notional: not,
+        is_taker: tgt.is_any_taker(inst),
+        disposition: disp,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VenueResource {
+    OpenOrders,
+    Fills,
+    Positions,
+    MarkStops,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PaginatedPage<T> {
+    pub items: Vec<T>,
+    pub next_cursor: Option<String>,
+    pub total_count: Option<usize>,
+}
+
+pub async fn fetch_all_pages<T: DeserializeOwned>(
+    adapter: &dyn SandboxVenueAdapter,
+    resource: VenueResource,
+    symbol: Option<&str>,
+    page_size: usize,
+) -> Result<Vec<T>, SimError> {
+    if page_size == 0 {
+        return Err(SimError::PaginationError("page_size == 0".into()));
+    }
+    let (mut all, mut cur, mut seen, mut exp) = (Vec::new(), None, HashSet::new(), None);
+    for _ in 0..MAX_PAGES {
+        let p = adapter
+            .list_page(resource, symbol, cur.as_deref(), page_size)
+            .await?;
+        if let Some(t) = p.total_count {
+            if exp.is_some_and(|e| e != t) {
+                return Err(SimError::PaginationError("total_count drift".into()));
+            }
+            exp = Some(t);
+        }
+        for v in p.items {
+            all.push(serde_json::from_value(v)?);
+        }
+        match p.next_cursor {
+            Some(n) if seen.insert(n.clone()) => cur = Some(n),
+            Some(n) => return Err(SimError::PaginationError(format!("cyclic cursor `{n}`"))),
+            None if exp.is_some_and(|t| all.len() != t) => {
+                return Err(SimError::PaginationError(format!(
+                    "truncated page: {} != {:?}",
+                    all.len(),
+                    exp
+                )));
+            }
+            None => return Ok(all),
+        }
+    }
+    Err(SimError::PaginationError("exceeded MAX_PAGES".into()))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VenueOrderRequest {
+    pub symbol: String,
+    pub signed_qty: f64,
+    pub ref_price: f64,
+    pub is_taker: bool,
+    pub timestamp_us: i64,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VenueFill {
+    pub order_id: String,
+    pub symbol: String,
+    pub signed_qty: f64,
+    pub fill_price: f64,
+    pub fee_paid: f64,
+    pub timestamp_us: i64,
+}
+pub type VenueOrderAck = VenueFill;
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VenuePosition {
+    pub symbol: String,
+    pub signed_qty: f64,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MarkStopRequest {
+    pub symbol: String,
+    pub qty: f64,
+    pub trigger_mark_price: f64,
+    pub is_long_stop_below: bool,
+    pub reduce_only: bool,
+    pub timestamp_us: i64,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MarkStopOrder {
+    pub stop_id: String,
+    pub trigger_type: String,
+    pub active: bool,
+    #[serde(flatten)]
+    pub req: MarkStopRequest,
+}
+
+#[async_trait]
+pub trait SandboxVenueAdapter: Send + Sync {
+    fn endpoint(&self) -> &SandboxEndpoint;
+    fn venue_name(&self) -> &str;
+    async fn place_order(&self, req: &VenueOrderRequest) -> Result<VenueOrderAck, SimError>;
+    async fn place_mark_stop(&self, req: &MarkStopRequest) -> Result<MarkStopOrder, SimError>;
+    async fn cancel_mark_stops(&self, symbol: &str) -> Result<usize, SimError>;
+    async fn list_page(
+        &self,
+        r: VenueResource,
+        sym: Option<&str>,
+        cur: Option<&str>,
+        lim: usize,
+    ) -> Result<PaginatedPage<Value>, SimError>;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SandboxFaults {
+    pub drop_stop_readback: bool,
+    pub position_drift_qty: f64,
+    pub truncate_fills_page: bool,
+}
+
+#[derive(Default)]
+struct MemState {
+    next_id: u64,
+    positions: BTreeMap<String, f64>,
+    fills: Vec<VenueFill>,
+    stops: Vec<MarkStopOrder>,
+    faults: SandboxFaults,
+}
+
+pub struct InMemorySandboxVenue {
+    endpoint: SandboxEndpoint,
+    venue_name: String,
+    rules: VenueRules,
+    state: Mutex<MemState>,
+}
+
+impl InMemorySandboxVenue {
+    pub fn new(
+        name: impl Into<String>,
+        ep: SandboxEndpoint,
+        rules: VenueRules,
+        faults: SandboxFaults,
+    ) -> Self {
+        Self {
+            endpoint: ep,
+            venue_name: name.into(),
+            rules,
+            state: Mutex::new(MemState {
+                faults,
+                ..MemState::default()
+            }),
+        }
+    }
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, MemState>, SimError> {
+        self.state
+            .lock()
+            .map_err(|_| SimError::VenueTransport("mutex poisoned".into()))
+    }
+    fn page<T: Serialize>(
+        xs: &[T],
+        cur: Option<&str>,
+        lim: usize,
+        trunc: bool,
+    ) -> Result<PaginatedPage<Value>, SimError> {
+        let off = cur.map_or(Ok(0), |c| {
+            c.parse::<usize>()
+                .map_err(|_| SimError::PaginationError(c.into()))
+        })?;
+        let (tot, end) = (xs.len(), (off + lim).min(xs.len()));
+        let slice = if off >= tot { &[] } else { &xs[off..end] };
+        let items = slice
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(PaginatedPage {
+            items,
+            next_cursor: (end < tot && !trunc).then(|| end.to_string()),
+            total_count: Some(tot),
+        })
+    }
+}
+
+#[async_trait]
+impl SandboxVenueAdapter for InMemorySandboxVenue {
+    fn endpoint(&self) -> &SandboxEndpoint {
+        &self.endpoint
+    }
+    fn venue_name(&self) -> &str {
+        &self.venue_name
+    }
+    async fn place_order(&self, r: &VenueOrderRequest) -> Result<VenueOrderAck, SimError> {
+        let mut st = self.lock()?;
+        st.next_id += 1;
+        let slip = if r.is_taker {
+            (self.rules.half_spread_bps + self.rules.slippage_bps) / 10_000.0
+        } else {
+            0.0
+        };
+        let fill_price = r.ref_price + r.signed_qty.signum() * r.ref_price.abs() * slip;
+        let rate = [self.rules.maker_fee_rate, self.rules.taker_fee_rate][usize::from(r.is_taker)];
+        let fee_paid = r.signed_qty.abs() * self.rules.contract_size * fill_price.abs() * rate;
+        let p = st.positions.entry(r.symbol.clone()).or_insert(0.0);
+        *p = norm_finite(*p + r.signed_qty, "pos")?;
+        let fill = VenueFill {
+            order_id: format!("sbx-ord-{}", st.next_id),
+            symbol: r.symbol.clone(),
+            signed_qty: r.signed_qty,
+            fill_price,
+            fee_paid,
+            timestamp_us: r.timestamp_us,
+        };
+        st.fills.push(fill.clone());
+        Ok(fill)
+    }
+    async fn place_mark_stop(&self, r: &MarkStopRequest) -> Result<MarkStopOrder, SimError> {
+        let mut st = self.lock()?;
+        st.next_id += 1;
+        let s = MarkStopOrder {
+            stop_id: format!("sbx-stop-{}", st.next_id),
+            trigger_type: "MARK_PRICE".into(),
+            active: true,
+            req: r.clone(),
+        };
+        if !st.faults.drop_stop_readback {
+            st.stops.push(s.clone());
+        }
+        Ok(s)
+    }
+    async fn cancel_mark_stops(&self, sym: &str) -> Result<usize, SimError> {
+        let (mut st, mut n) = (self.lock()?, 0);
+        for s in &mut st.stops {
+            if s.req.symbol == sym && s.active {
+                (s.active, n) = (false, n + 1);
+            }
+        }
+        Ok(n)
+    }
+    async fn list_page(
+        &self,
+        res: VenueResource,
+        sym: Option<&str>,
+        cur: Option<&str>,
+        lim: usize,
+    ) -> Result<PaginatedPage<Value>, SimError> {
+        let st = self.lock()?;
+        match res {
+            VenueResource::OpenOrders => Self::page::<VenueFill>(&[], cur, lim, false),
+            VenueResource::Fills => {
+                let xs: Vec<_> = st
+                    .fills
+                    .iter()
+                    .filter(|f| sym.is_none_or(|s| f.symbol == s))
+                    .collect();
+                Self::page(&xs, cur, lim, st.faults.truncate_fills_page)
+            }
+            VenueResource::Positions => {
+                let d = st.faults.position_drift_qty;
+                let xs: Vec<_> = st
+                    .positions
+                    .iter()
+                    .map(|(s, &q)| VenuePosition {
+                        symbol: s.clone(),
+                        signed_qty: q + d,
+                    })
+                    .collect();
+                Self::page(&xs, cur, lim, false)
+            }
+            VenueResource::MarkStops => {
+                let xs: Vec<_> = st
+                    .stops
+                    .iter()
+                    .filter(|x| x.active && sym.is_none_or(|s| x.req.symbol == s))
+                    .collect();
+                Self::page(&xs, cur, lim, false)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReconciliationDiff {
+    pub timestamp_us: i64,
+    pub kind: String,
+    pub detail: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PaperVenueConfig {
+    pub instrument_id: InstrumentId,
+    pub rules: VenueRules,
+    pub initial_cash: f64,
+    pub page_size: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PaperVenueRunResult {
+    pub started_at: TimestampUs,
+    pub ended_at: TimestampUs,
+    pub targets: Vec<TargetPortfolio>,
+    pub target_digests: Vec<String>,
+    pub stop_readback_failures: Vec<String>,
+    pub reconciliation_diffs: Vec<ReconciliationDiff>,
+    #[serde(flatten)]
+    pub gate1_input: Gate1Input,
+}
+
+pub struct PaperVenueRunner {
+    config: PaperVenueConfig,
+    adapter: Arc<dyn SandboxVenueAdapter>,
+}
+
+impl PaperVenueRunner {
+    pub fn new(
+        config: PaperVenueConfig,
+        adapter: Arc<dyn SandboxVenueAdapter>,
+    ) -> Result<Self, SimError> {
+        if !adapter.endpoint().is_sandbox() {
+            return Err(SimError::LiveEndpointRejected("not sandbox".into()));
+        }
+        if config.page_size == 0
+            || config.rules.lot_size <= 0.0
+            || config.rules.contract_size <= 0.0
+        {
+            return Err(SimError::InvalidInput("invalid PaperVenueConfig".into()));
+        }
+        Ok(Self { config, adapter })
+    }
+
+    pub async fn run_replay(
+        &self,
+        strat: &dyn DynStrategy,
+        frames: &[StrategyBarFrame],
+    ) -> Result<PaperVenueRunResult, SimError> {
+        if frames.is_empty() {
+            return Err(SimError::InvalidInput("empty frames".into()));
+        }
+        let (inst, sym, ps, r) = (
+            self.config.instrument_id,
+            &self.config.rules.symbol,
+            self.config.page_size,
+            &self.config.rules,
+        );
+        let (mut st, mut cash, mut pos, mut pm) = (
+            strat.init_state(),
+            self.config.initial_cash,
+            0.0_f64,
+            frames[0].tick.mark_price,
+        );
+        let (mut fills, mut s_exp, mut s_ok) = (0usize, 0usize, 0usize);
+        let (mut s_fails, mut diffs, mut targets, mut digests) = (
+            Vec::new(),
+            Vec::new(),
+            Vec::with_capacity(frames.len()),
+            Vec::with_capacity(frames.len()),
+        );
+
+        for (idx, f) in frames.iter().enumerate() {
+            if pos.abs() > QTY_EPS {
+                cash += pos * r.contract_size * (f.tick.mark_price - pm);
+            }
+            let positions = if pos.abs() > QTY_EPS {
+                BTreeMap::from([(inst, pos)])
+            } else {
+                BTreeMap::new()
+            };
+            let nav = if self.config.initial_cash > 0.0 {
+                cash.max(0.0) / self.config.initial_cash
+            } else {
+                0.0
+            };
+            let pf = PortfolioSnapshot {
+                as_of: f.bar.close_time,
+                cash,
+                total_equity: cash.max(0.0),
+                unit_nav: nav,
+                positions,
+            };
+            let tgt = strat.on_bar(&mut st, &build_frame_ctx(inst, pf, f)?)?;
+            let dig = tgt.canonical_sha256()?;
+            let plan =
+                net_and_quantize_order(&tgt, inst, pos, f.tick.trade_price, cash.max(0.0), r)?;
+            let mut changed = false;
+            if plan.disposition == OrderPlanDisposition::Submit {
+                let ack = self
+                    .adapter
+                    .place_order(&VenueOrderRequest {
+                        symbol: sym.clone(),
+                        signed_qty: plan.quantized_delta_qty,
+                        ref_price: f.tick.trade_price,
+                        is_taker: plan.is_taker,
+                        timestamp_us: f.tick.timestamp_us,
+                    })
+                    .await?;
+                cash += ack.signed_qty * r.contract_size * (f.tick.mark_price - ack.fill_price)
+                    - ack.fee_paid;
+                pos = norm_finite(pos + ack.signed_qty, "pos")?;
+                (fills, changed) = (fills + 1, true);
+            }
+            if changed {
+                let _ = self.adapter.cancel_mark_stops(sym).await?;
+                if pos.abs() > QTY_EPS
+                    && let Some(sl) = tgt.stop_loss(inst)
+                {
+                    s_exp += 1;
+                    let p = self
+                        .adapter
+                        .place_mark_stop(&MarkStopRequest {
+                            symbol: sym.clone(),
+                            qty: pos.abs(),
+                            trigger_mark_price: sl.trigger_mark_price,
+                            is_long_stop_below: sl.is_long_stop_below,
+                            reduce_only: sl.reduce_only,
+                            timestamp_us: f.tick.timestamp_us,
+                        })
+                        .await?;
+                    let active: Vec<MarkStopOrder> = fetch_all_pages(
+                        self.adapter.as_ref(),
+                        VenueResource::MarkStops,
+                        Some(sym),
+                        ps,
+                    )
+                    .await?;
+                    let ok = active.iter().any(|s| {
+                        s.stop_id == p.stop_id
+                            && s.active
+                            && s.trigger_type == "MARK_PRICE"
+                            && s.req.reduce_only == sl.reduce_only
+                            && s.req.is_long_stop_below == sl.is_long_stop_below
+                            && (s.req.trigger_mark_price - sl.trigger_mark_price).abs()
+                                <= r.tick_size.max(1e-9)
+                            && (s.req.qty - pos.abs()).abs() <= r.lot_size.max(1e-9)
+                    });
+                    if ok {
+                        s_ok += 1;
+                    } else {
+                        s_fails.push(format!("bar {idx}: stop `{}` missing", p.stop_id));
+                    }
+                }
+            }
+            if changed || idx + 1 == frames.len() {
+                let vp: Vec<VenuePosition> =
+                    fetch_all_pages(self.adapter.as_ref(), VenueResource::Positions, None, ps)
+                        .await?;
+                let _oo: Vec<VenueOrderAck> = fetch_all_pages(
+                    self.adapter.as_ref(),
+                    VenueResource::OpenOrders,
+                    Some(sym),
+                    ps,
+                )
+                .await?;
+                let fr: Result<Vec<VenueFill>, _> =
+                    fetch_all_pages(self.adapter.as_ref(), VenueResource::Fills, Some(sym), ps)
+                        .await;
+                let vq = vp
+                    .iter()
+                    .find(|p| p.symbol == *sym)
+                    .map_or(0.0, |p| p.signed_qty);
+                if (vq - pos).abs() > 1e-9 {
+                    diffs.push(ReconciliationDiff {
+                        timestamp_us: f.tick.timestamp_us,
+                        kind: "position_mismatch".into(),
+                        detail: format!("{pos:.8} != {vq:.8}"),
+                    });
+                }
+                match fr {
+                    Ok(xs) if xs.len() != fills => diffs.push(ReconciliationDiff {
+                        timestamp_us: f.tick.timestamp_us,
+                        kind: "fills_count_mismatch".into(),
+                        detail: format!("{fills} != {}", xs.len()),
+                    }),
+                    Err(e) => diffs.push(ReconciliationDiff {
+                        timestamp_us: f.tick.timestamp_us,
+                        kind: "pagination_failure".into(),
+                        detail: e.to_string(),
+                    }),
+                    Ok(_) => {}
+                }
+            }
+            pm = f.tick.mark_price;
+            targets.push(tgt);
+            digests.push(dig);
+        }
+        let (started_at, ended_at) = (
+            frames[0].bar.open_time,
+            frames[frames.len() - 1].bar.close_time,
+        );
+        let elapsed_days =
+            (ended_at.as_micros() - started_at.as_micros()) as f64 / 86_400_000_000.0;
+        let gate1_input = Gate1Input {
+            elapsed_days,
+            rebalance_count: fills,
+            max_abs_l1_drift: 0.0,
+            l1_digest_mismatches: 0,
+            stop_orders_expected: s_exp,
+            stop_orders_confirmed: s_ok,
+            reconciliation_discrepancies: diffs.len(),
+        };
+        Ok(PaperVenueRunResult {
+            started_at,
+            ended_at,
+            targets,
+            target_digests: digests,
+            stop_readback_failures: s_fails,
+            reconciliation_diffs: diffs,
+            gate1_input,
+        })
+    }
+}

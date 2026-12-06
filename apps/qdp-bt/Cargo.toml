@@ -9,6 +9,8 @@ license.workspace = true
 ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
 qdp-access = { path = "../../crates/qdp-access", version = "0.1.0" }
 qdp-core.workspace = true
+qdp-indicators = { path = "../qdp-indicators", version = "0.1.0" }
+qdp-strategy = { path = "../qdp-strategy", version = "0.1.0" }
 rayon = "1.12"
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
