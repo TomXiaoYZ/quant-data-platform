@@ -989,6 +989,64 @@ async fn idempotent_backtest_retry_preserves_trial_count_and_rejects_modified_pa
                 .len(),
             n1 + 2
         );
+
+        // Extreme finite inputs that overflow intermediate PnL/fee arithmetic (e.g. Inf * 0 = NaN)
+        // must fail closed without committing a poisoned `bt_result` (keeping only `bt_attempt`).
+        let ovf_ticks = vec![
+            tick(BASE_TS, 100.0, 100.0, 100.0, 100.0, 0.0),
+            tick(BASE_TS + HOUR_US, 100.0, 100.0, 100.0, 100.0, 0.0),
+        ];
+        let ovf_rcpt = issue_std(
+            &ledger,
+            &gate_key,
+            "BTC-USDT",
+            &ovf_ticks,
+            Some(BASE_TS + 10 * DAY_US),
+            now,
+        )
+        .await;
+        let ovf_req = BacktestRequest {
+            config: BacktestConfig {
+                workspace_id: WS,
+                family_id: FAM.into(),
+                candidate_id: "cand-overflow".into(),
+                trial_id: Some("bt-overflow-1e308".into()),
+                initial_cash: 100_000.0,
+                collateral: None,
+                periods_per_year: 252.0,
+            },
+            instrument: InstrumentSpec {
+                symbol: "BTC-USDT".into(),
+                mode: AssetMode::Spot,
+                contract_size: 10.0,
+                funding_interval_h: 0,
+                margin_tiers: vec![],
+                bankruptcy_fee_rate: 0.0,
+                maker_fee_rate: 0.0,
+                taker_fee_rate: 0.0,
+                half_spread_bps: 0.0,
+                slippage_bps: 0.0,
+            },
+            receipt: ReceiptEnvelope {
+                receipt: ovf_rcpt,
+                allow_holdout_ceremony: false,
+            },
+            ticks: ovf_ticks,
+            sleeve_targets: vec![vec![slv("a", 1e308, false)]; 2],
+            protective_stops: vec![],
+            cash_flows: vec![],
+        };
+        assert!(matches!(
+            engine.run(&ovf_req, &ledger, ts).await,
+            Err(BacktestError::InvalidInput(_))
+        ));
+        let post_ovf = ledger.verify_ledger_chain(WS, FAM).await.expect("chain");
+        let has_phase = |p: &str| {
+            post_ovf
+                .iter()
+                .any(|e| e.payload["trial_id"] == "bt-overflow-1e308" && e.payload["phase"] == p)
+        };
+        assert!(has_phase("bt_attempt") && !has_phase("bt_result"));
     })
     .await;
 }

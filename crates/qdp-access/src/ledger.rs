@@ -97,6 +97,7 @@ impl LedgerEntry {
         check_digests(&self.receipt_digests)?;
         let mut p = self.public_v2()?;
         if p.compute_entry_sha256()? != self.entry_sha256
+            && is_legacy_v1_eligible(self)
             && self.compute_legacy_entry_sha256()? == self.entry_sha256
         {
             p.hash_scheme = LedgerHashScheme::V1LegacyAttested;
@@ -142,11 +143,25 @@ pub struct PendingLedgerWrite {
     pub payload: Value,
     pub receipt_digests: Vec<String>,
 }
+fn is_legacy_v1_eligible(e: &LedgerEntry) -> bool {
+    matches!(e.kind.as_str(), "read_receipt" | "evaluation")
+        && e.candidate_id.is_none()
+        && e.verdict.is_none()
+}
 fn verify_entries(entries: &[LedgerEntry]) -> Res<()> {
     let mut prev: Option<String> = None;
+    let mut seen_v2 = false;
     for (i, e) in entries.iter().enumerate() {
         let exp = i64::try_from(i + 1).map_err(|_| AE::LedgerIntegrity("seq".into()))?;
-        if e.seq != exp || e.prev_sha256 != prev || !e.verify_entry_sha256()? {
+        let hash_ok = if e.entry_sha256 == e.compute_entry_sha256()? {
+            seen_v2 = true;
+            true
+        } else {
+            !seen_v2
+                && is_legacy_v1_eligible(e)
+                && e.entry_sha256 == e.compute_legacy_entry_sha256()?
+        };
+        if e.seq != exp || e.prev_sha256 != prev || !hash_ok {
             return Err(AE::LedgerIntegrity(format!("broken at seq {}", e.seq)));
         }
         prev = Some(e.entry_sha256.clone());

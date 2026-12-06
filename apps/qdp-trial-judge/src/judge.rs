@@ -135,7 +135,16 @@ fn verdict_payload_val(
         "orthogonal_redundant": red, "allow_holdout_ceremony": cer,
     })
 }
-struct CommittedTrial(String, String, String, usize, String, Option<String>);
+struct CommittedTrial {
+    entry_sha: String,
+    phase: String,
+    trial_id: String,
+    candidate_id: String,
+    receipt_sha: String,
+    returns_len: usize,
+    returns_sha: String,
+    timeline_sha: Option<String>,
+}
 type Core = (
     String,
     DsrMetrics,
@@ -372,10 +381,10 @@ fn adjudicate_tx(
         )?;
     }
     let (done, uncom) = parse_family_trials(fch)?;
-    let m = match_candidate_trial(&done, cid, inp.trial_id.as_deref(), clen, csha)?;
+    let m = match_candidate_trial(&done, cid, inp.trial_id.as_deref(), clen, csha, prs)?;
     let own = prs
         .iter()
-        .any(|r| r.ledger_entry_sha256.as_deref() == Some(m.2.as_str()));
+        .any(|r| r.ledger_entry_sha256.as_deref() == Some(m.receipt_sha.as_str()));
     rej(own, "candidate must supply its own committed read_receipt")?;
     let (fam_aligned, other_pen) = partition_family_pool(&inp.family_returns, &done, m)?;
     let stats = compute_psr_dsr_with_penalty(
@@ -399,16 +408,16 @@ fn adjudicate_tx(
     let red = ortho.as_ref().is_some_and(|o| o.redundant);
     let verdict = decide_verdict(stats.dsr_passed, lsum.discovery, red);
     let mut v_dg = base_dg.to_vec();
-    v_dg.push(trial_commitment_sha256(&m.0, cid, clen, csha));
+    v_dg.push(trial_commitment_sha256(&m.trial_id, cid, clen, csha));
     let vp = verdict_payload_val(
-        (cid, &m.0, clen, csha),
+        (cid, &m.trial_id, clen, csha),
         verdict,
         &stats,
         &lsum,
         (red, inp.allow_holdout_ceremony),
     );
     let cp = json!({
-        "family_id": inp.family_id, "candidate_id": cid, "trial_id": m.0,
+        "family_id": inp.family_id, "candidate_id": cid, "trial_id": m.trial_id,
         "w0": lord.w0(), "alpha_target": lord.alpha_target(), "step": lsum.step,
         "p_value": lsum.p_value, "alpha_t": lsum.alpha_t, "wealth_after": lsum.wealth_after,
         "discovery": lsum.discovery,
@@ -423,7 +432,7 @@ fn adjudicate_tx(
     Ok((
         mk(vp, v_dg),
         mk(cp, Vec::new()),
-        (m.0.clone(), stats, lsum, lord, ortho, verdict),
+        (m.trial_id.clone(), stats, lsum, lord, ortho, verdict),
     ))
 }
 fn has_read(ch: &[LedgerEntry], seq: i64, sha: &str, csha: &str) -> bool {
@@ -492,17 +501,20 @@ fn parse_family_trials(ch: &[LedgerEntry]) -> Result<(Vec<CommittedTrial>, usize
                         bad(ac == &cid && ar == &r_sha, "bt_result mismatch")?;
                         done_bt.insert(tid.clone());
                     }
-                    done.push(CommittedTrial(
-                        tid,
-                        cid,
-                        r_sha,
-                        req_usize(&e.payload, "returns_len")?,
-                        req_str(&e.payload, "returns_sha256")?.to_owned(),
-                        e.payload
+                    done.push(CommittedTrial {
+                        entry_sha: e.entry_sha256.clone(),
+                        phase: phase.to_owned(),
+                        trial_id: tid,
+                        candidate_id: cid,
+                        receipt_sha: r_sha,
+                        returns_len: req_usize(&e.payload, "returns_len")?,
+                        returns_sha: req_str(&e.payload, "returns_sha256")?.to_owned(),
+                        timeline_sha: e
+                            .payload
                             .get("timeline_sha256")
                             .and_then(Value::as_str)
                             .map(str::to_owned),
-                    ));
+                    });
                 }
                 _ => return Err(JE::InvalidInput("unsupported evaluation phase".into())),
             }
@@ -518,14 +530,25 @@ fn match_candidate_trial<'a>(
     tid: Option<&str>,
     len: usize,
     sha: &str,
+    prs: &[PublicReadReceipt],
 ) -> Result<&'a CommittedTrial, JE> {
     let ms: Vec<_> = done
         .iter()
-        .filter(|t| t.1 == cid && tid.is_none_or(|x| t.0 == x))
+        .filter(|t| t.candidate_id == cid && tid.is_none_or(|x| t.trial_id == x))
         .collect();
     rej(!ms.is_empty(), "missing committed trial for candidate")?;
-    ms.into_iter()
-        .find(|t| t.3 == len && t.4 == sha)
+    let matched: Vec<_> = ms
+        .into_iter()
+        .filter(|t| t.returns_len == len && t.returns_sha == sha)
+        .collect();
+    matched
+        .iter()
+        .copied()
+        .find(|t| {
+            prs.iter()
+                .any(|r| r.ledger_entry_sha256.as_deref() == Some(t.receipt_sha.as_str()))
+        })
+        .or_else(|| matched.first().copied())
         .ok_or_else(|| JE::InvalidInput("candidate returns mismatch committed ledger".into()))
 }
 fn partition_family_pool(
@@ -542,17 +565,22 @@ fn partition_family_pool(
             .push(s);
     }
     bad(
-        sup.contains_key(&(cand.3, cand.4.clone())),
+        sup.contains_key(&(cand.returns_len, cand.returns_sha.clone())),
         "candidate missing",
     )?;
     let (mut aligned, mut other_pen) = (Vec::with_capacity(done.len()), 0usize);
     for t in done {
         let s = sup
-            .get_mut(&(t.3, t.4.clone()))
+            .get_mut(&(t.returns_len, t.returns_sha.clone()))
             .and_then(Vec::pop)
             .ok_or_else(|| JE::InvalidInput("family_returns multiset mismatch".into()))?;
-        let same_tl = t.0 == cand.0 || (t.5.is_some() && t.5 == cand.5);
-        if t.3 == cand.3 && same_tl {
+        let is_self = t.entry_sha == cand.entry_sha
+            && t.phase == cand.phase
+            && t.trial_id == cand.trial_id
+            && t.candidate_id == cand.candidate_id
+            && t.receipt_sha == cand.receipt_sha;
+        let same_tl = is_self || (t.timeline_sha.is_some() && t.timeline_sha == cand.timeline_sha);
+        if t.returns_len == cand.returns_len && same_tl {
             aligned.push(s.to_vec());
         } else {
             other_pen += 1;
@@ -640,16 +668,28 @@ pub fn verify_proof_bundle(
         "chain must start at seq 1",
     )?;
     let mut prev: Option<String> = None;
+    let mut seen_v2 = false;
     for (idx, e) in b.ledger_chain.iter().enumerate() {
         let exp = i64::try_from(idx + 1).map_err(|_| bv("seq overflow"))?;
+        let scheme_ok = match e.hash_scheme {
+            LedgerHashScheme::V1LegacyAttested => {
+                !seen_v2
+                    && matches!(e.kind.as_str(), "read_receipt" | "evaluation")
+                    && e.candidate_id.is_none()
+                    && e.verdict.is_none()
+            }
+            LedgerHashScheme::V2PayloadCommit => {
+                seen_v2 = true;
+                e.compute_entry_sha256()? == e.entry_sha256
+            }
+        };
         let ok = e.workspace_id == b.workspace_id
             && e.family_id == b.family_id
             && e.seq == exp
             && e.prev_sha256 == prev
             && is_sha256_hex(&e.entry_sha256)
             && e.receipt_digests.iter().all(|d| is_sha256_hex(d))
-            && (e.hash_scheme == LedgerHashScheme::V1LegacyAttested
-                || e.compute_entry_sha256()? == e.entry_sha256);
+            && scheme_ok;
         bver(ok, "hash chain integrity break")?;
         prev = Some(e.entry_sha256.clone());
     }
@@ -686,11 +726,12 @@ pub fn verify_proof_bundle(
             .count()
             == 1;
     bver(tail_ok, "tail verdict mismatch")?;
-    let ev = b
+    let evs: Vec<_> = b
         .ledger_chain
         .iter()
-        .find(|e| has_c(e, "evaluation") && e.receipt_digests.contains(&commit))
-        .ok_or_else(|| bv("missing committed evaluation"))?;
+        .filter(|e| has_c(e, "evaluation") && e.receipt_digests.contains(&commit))
+        .collect();
+    bver(!evs.is_empty(), "missing committed evaluation")?;
     bver(!b.receipts.is_empty(), "missing PublicReadReceipt")?;
     let mut linked = false;
     let be = |e: qdp_access::AccessError| JE::BundleVerification(e.to_string());
@@ -718,8 +759,9 @@ pub fn verify_proof_bundle(
         let in_t = tail.receipt_digests.contains(&p_sha)
             && tail.receipt_digests.iter().any(|d| d == r_sha);
         bver(anc && in_t, "receipt unbound")?;
-        linked |=
-            ev.receipt_digests.contains(&p_sha) && ev.receipt_digests.iter().any(|d| d == r_sha);
+        linked |= evs.iter().any(|ev| {
+            ev.receipt_digests.contains(&p_sha) && ev.receipt_digests.iter().any(|d| d == r_sha)
+        });
     }
     bver(linked, "evaluation unlinked to verified receipt")?;
     let (s, l) = (&b.stats_summary, &b.lord_summary);

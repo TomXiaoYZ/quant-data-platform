@@ -8,9 +8,11 @@
 use std::{collections::BTreeMap, process::Command, sync::Arc, time::Duration};
 
 use arrow::array::{Float64Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer, SigningKey};
 use iceberg::spec::{NestedField, PrimitiveType, Schema as IceSchema, SortOrder, Type};
-use qdp_access::{AccessGateway, AccessRequestContext, AttestedBar, GatewayConfig, TrialLedger};
+use qdp_access::{
+    AccessGateway, AccessRequestContext, AttestedBar, GatewayConfig, LedgerHashScheme, TrialLedger,
+};
 use qdp_bt::{
     AssetMode, BacktestConfig, BacktestEngine, BacktestRequest, FixedClock, InstrumentSpec,
     MarginTier, MarketTick, ReceiptEnvelope, SleeveTarget,
@@ -1121,6 +1123,84 @@ async fn perp_requires_independent_mark_and_legacy_ledger_upgrades_cleanly() {
         let (gh, jh) = (hex::encode(gate_key.verifying_key().to_bytes()), hex::encode(judge_key.verifying_key().to_bytes()));
         let ok = run_qdp_verify(&["verify", bp.to_str().expect("p"), "--gate-pubkey", &gh, "--judge-pubkey", &jh]);
         assert_eq!(ok.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&ok.stderr));
+
+        // Guard 3A: V1_LEGACY_ATTESTED is restricted to a contiguous prefix of legacy entries only.
+        let resign = |b: &mut qdp_trial_judge::ProofBundle| {
+            let mut v = serde_json::to_value(&*b).expect("val");
+            v.as_object_mut().expect("obj").remove("judge_signature_hex");
+            let msg = [b"qdp.proof_bundle.v1:".as_slice(), canonical_json(&v).as_bytes()].concat();
+            b.judge_signature_hex = hex::encode(judge_key.sign(&msg).to_bytes());
+        };
+        let mut b_v1_after_v2 = out.proof_bundle.clone();
+        b_v1_after_v2.ledger_chain[2].hash_scheme = LedgerHashScheme::V1LegacyAttested;
+        resign(&mut b_v1_after_v2);
+        assert!(verify_proof_bundle(&b_v1_after_v2, &gate_key.verifying_key(), &judge_key.verifying_key()).is_err());
+        let mut b_v1_verdict = out.proof_bundle.clone();
+        b_v1_verdict.ledger_chain.last_mut().expect("tail").hash_scheme = LedgerHashScheme::V1LegacyAttested;
+        resign(&mut b_v1_verdict);
+        assert!(verify_proof_bundle(&b_v1_verdict, &gate_key.verifying_key(), &judge_key.verifying_key()).is_err());
+        let mut b_v1_cand = out.proof_bundle.clone();
+        b_v1_cand.ledger_chain[0].candidate_id = Some("cand-j".into());
+        resign(&mut b_v1_cand);
+        assert!(verify_proof_bundle(&b_v1_cand, &gate_key.verifying_key(), &judge_key.verifying_key()).is_err());
+        // SQL layer also rejects V1 entries appended after a V2 entry or with kind = verdict.
+        let v2_head = ledger.append((WS, "fam-v1-after-v2", "read_receipt"), json!({"v": 2}), vec![], None).await.expect("v2");
+        let mut bad_v1 = qdp_access::LedgerEntry {
+            entry_sha256: String::new(), prev_sha256: Some(v2_head.entry_sha256.clone()),
+            workspace_id: WS, family_id: "fam-v1-after-v2".into(), seq: 2, kind: "read_receipt".into(),
+            candidate_id: None, verdict: None, payload: json!({"v": 1}), receipt_digests: vec![],
+            recorded_at: "2023-12-01T00:00:00.000000Z".into(),
+        };
+        bad_v1.entry_sha256 = bad_v1.compute_legacy_entry_sha256().expect("sha");
+        store.execute_sql(&format!(
+            "INSERT INTO access_trial_ledger (entry_sha256, prev_sha256, workspace_id, family_id, seq, kind, candidate_id, verdict, payload_json, receipt_digests_json, recorded_at) \
+             VALUES ('{}', '{}', '{WS}', 'fam-v1-after-v2', 2, 'read_receipt', NULL, NULL, '{{\"v\":1}}', '[]', '{}')",
+            bad_v1.entry_sha256, v2_head.entry_sha256, bad_v1.recorded_at
+        )).await.expect("ins v1 after v2");
+        assert!(ledger.verify_ledger_chain(WS, "fam-v1-after-v2").await.is_err());
+
+        // Codex P2 #1: overflowing 1e308 Spot backtest fails without poisoning family adjudication.
+        let fam_ovf = "fam-ovf-clean";
+        let (_lo, gw_o, ro, bo) = seed_bars(store, &gate_key, fam_ovf, "market.bars_ovf", 1).await;
+        let mut ovf_req = bt_request(fam_ovf, "cand-ovf", ro.clone(), &bo);
+        ovf_req.instrument = InstrumentSpec {
+            symbol: "BTC-PERP".into(), mode: AssetMode::Spot, contract_size: 10.0,
+            funding_interval_h: 0, margin_tiers: vec![], bankruptcy_fee_rate: 0.0,
+            maker_fee_rate: 0.0, taker_fee_rate: 0.0, half_spread_bps: 0.0, slippage_bps: 0.0,
+        };
+        ovf_req.sleeve_targets = vec![vec![SleeveTarget { sleeve_id: "s".into(), target_qty: 1e308, is_maker: false }]; bo.len()];
+        assert!(matches!(bt.run(&ovf_req, &ledger, None).await, Err(qdp_bt::BacktestError::InvalidInput(_))));
+        let good_rep = bt.run(&bt_request(fam_ovf, "cand-good", ro.clone(), &bo), &ledger, None).await.expect("good bt");
+        let mut judge_ovf = TrialJudge::new(ledger.clone(), gate_key.verifying_key(), judge_key.clone(), JudgeConfig::default(), LordPlusPlus::default());
+        let ovf_out = judge_ovf.judge_candidate(CandidateEvaluationInput {
+            workspace_id: WS, family_id: fam_ovf.into(), candidate_id: "cand-good".into(),
+            trial_id: Some(good_rep.trial_id), candidate_returns: good_rep.returns.clone(),
+            family_returns: vec![good_rep.returns], incumbent_returns: vec![], crisis_mask: None,
+            receipts: vec![ReceiptAttestation::from(ro)], allow_holdout_ceremony: false, recorded_at: None,
+        }).await.expect("sibling adjudicates cleanly");
+        assert_eq!(ovf_out.stats.trials_in_family, 2, "failed overflow attempt counts as uncommitted penalty");
+        verify_proof_bundle(&ovf_out.proof_bundle, &gate_key.verifying_key(), &judge_key.verifying_key()).expect("bundle ok");
+
+        // Codex P2 #2: native backtest explicitly reusing an external_eval trial_id on a disjoint window
+        // must NOT bypass timeline matching and collapse N_eff from 2 to 1.
+        let fam_col = "fam-tid-collision";
+        let rc = AccessRequestContext::new("secret-principal-alice", WS, fam_col);
+        let (r_w1, _) = gw_o.export_attested_bars(&rc, "SELECT * FROM market.bars_ovf WHERE id BETWEEN 1 AND 60 ORDER BY id").await.expect("w1");
+        let (r_w2, b_w2) = gw_o.export_attested_bars(&rc, "SELECT * FROM market.bars_ovf WHERE id > 60 ORDER BY id").await.expect("w2");
+        let ext_tid = format!("ext:{}:cand-ext", r_w1.ledger_entry_sha256.as_deref().expect("r1 sha"));
+        let mut bt_col_req = bt_request(fam_col, "cand-bt", r_w2.clone(), &b_w2);
+        bt_col_req.config.trial_id = Some(ext_tid.clone());
+        let rep_col = bt.run(&bt_col_req, &ledger, None).await.expect("bt with shared tid");
+        judge_ovf.record_external_evaluation((WS, fam_col, "cand-ext"), &rep_col.returns, &ReceiptAttestation::from(r_w1), false, None).await.expect("ext eval");
+        let col_out = judge_ovf.judge_candidate(CandidateEvaluationInput {
+            workspace_id: WS, family_id: fam_col.into(), candidate_id: "cand-bt".into(),
+            trial_id: Some(ext_tid), candidate_returns: rep_col.returns.clone(),
+            family_returns: vec![rep_col.returns.clone(), rep_col.returns], incumbent_returns: vec![], crisis_mask: None,
+            receipts: vec![ReceiptAttestation::from(r_w2)], allow_holdout_ceremony: false, recorded_at: None,
+        }).await.expect("collision adjudicates");
+        assert_eq!(col_out.stats.trials_in_family, 2);
+        assert!((col_out.stats.n_eff - 2.0).abs() < 1e-9, "shared trial_id across disjoint windows must penalize N_eff=2, got {}", col_out.stats.n_eff);
+        verify_proof_bundle(&col_out.proof_bundle, &gate_key.verifying_key(), &judge_key.verifying_key()).expect("bundle ok");
     })
     .await;
 }
@@ -1184,7 +1264,8 @@ async fn orthogonal_extreme_scale_invariance_and_canonical_file_byte_integrity()
             b.iter().map(|x| x * 1e308).collect(),
         );
         let g1 = evaluate_orthogonal_gate(&cand, &[b.to_vec()], None, &cfg).expect("1x");
-        let g308 = evaluate_orthogonal_gate(&c308, &[b308], None, &cfg).expect("1e308x");
+        let g308 = evaluate_orthogonal_gate(&c308, std::slice::from_ref(&b308), None, &cfg)
+            .expect("1e308x");
         assert!(c308.iter().all(|x| x.is_finite()));
         assert_eq!(
             (g1.basis_rank, g1.redundant),
@@ -1196,6 +1277,18 @@ async fn orthogonal_extreme_scale_invariance_and_canonical_file_byte_integrity()
             "{g1:?} vs {g308:?}"
         );
         assert!((g1.max_crisis_corr - g308.max_crisis_corr).abs() <= 1e-9);
+        // Cross-scale span > 1e400 (1e308 vs 1e-100) must not underflow either nonzero series to zero.
+        let (c_tiny, b_tiny): (Vec<f64>, Vec<f64>) = (
+            cand.iter().map(|x| x * 1e-100).collect(),
+            b.iter().map(|x| x * 1e-100).collect(),
+        );
+        for (cc, bb) in [(&c_tiny, &b308), (&c308, &b_tiny)] {
+            let gm = evaluate_orthogonal_gate(cc, std::slice::from_ref(bb), None, &cfg)
+                .expect("cross-scale");
+            assert_eq!((g1.basis_rank, g1.redundant), (gm.basis_rank, gm.redundant));
+            assert!((g1.residual_energy_ratio - gm.residual_energy_ratio).abs() <= 1e-9);
+            assert!((g1.max_crisis_corr - gm.max_crisis_corr).abs() <= 1e-9);
+        }
     }
 
     on_every_backend("canon_bytes", async |store| {

@@ -60,6 +60,29 @@ fn dot(a: &[BigRational], b: &[BigRational]) -> BigRational {
         .zip(b)
         .fold(BigRational::zero(), |acc, (x, y)| acc + x * y)
 }
+fn max_abs(s: &[f64]) -> f64 {
+    s.iter().fold(0.0_f64, |m, &v| m.max(v.abs()))
+}
+/// Exact power-of-two scaling; two half-steps keep 2^±e finite up to e = 1074.
+fn scale_pow2(s: &[f64], scale: f64) -> Vec<f64> {
+    let e = if scale > 0.0 && !(1e-3..=1e6).contains(&scale) {
+        scale.log2().ceil() as i32
+    } else {
+        0
+    };
+    let (h1, h2) = (2.0_f64.powi(-(e / 2)), 2.0_f64.powi(-(e - e / 2)));
+    s.iter().map(|&x| x * h1 * h2).collect()
+}
+fn norm_series(s: &[f64]) -> Result<Vec<f64>, JE> {
+    let sm = max_abs(s);
+    let out = scale_pow2(s, sm);
+    if !out.iter().all(|v| v.is_finite()) || (sm > 0.0 && max_abs(&out) == 0.0) {
+        return Err(JE::InvalidInput(
+            "orthogonal scale normalization underflow".into(),
+        ));
+    }
+    Ok(out)
+}
 fn crisis_indices(incs: &[Vec<f64>], mask: Option<&[bool]>, q: f64) -> Result<Vec<usize>, JE> {
     let n = incs[0].len();
     if let Some(m) = mask {
@@ -128,19 +151,13 @@ pub fn evaluate_orthogonal_gate(
             return Err(JE::InvalidInput(format!("incumbent[{i}] length mismatch")));
         }
     }
-    let scale = cand
+    let inc_scale = incs.iter().fold(0.0_f64, |m, s| m.max(max_abs(s)));
+    let incs_c: Vec<Vec<f64>> = incs.iter().map(|s| scale_pow2(s, inc_scale)).collect();
+    let cand_n = norm_series(cand)?;
+    let incs_n: Vec<Vec<f64>> = incs
         .iter()
-        .chain(incs.iter().flat_map(|s| s.iter()))
-        .fold(0.0_f64, |m, &v| m.max(v.abs()));
-    // Exact power-of-two normalization into [-1, 1]; two half-steps keep 2^±e finite up to e = 1074.
-    let e = if scale > 0.0 && !(1e-3..=1e6).contains(&scale) {
-        scale.log2().ceil() as i32
-    } else {
-        0
-    };
-    let (h1, h2) = (2.0_f64.powi(-(e / 2)), 2.0_f64.powi(-(e - e / 2)));
-    let norm = |s: &[f64]| -> Vec<f64> { s.iter().map(|&x| x * h1 * h2).collect() };
-    let (cand_n, incs_n) = (norm(cand), incs.iter().map(|s| norm(s)).collect::<Vec<_>>());
+        .map(|s| norm_series(s))
+        .collect::<Result<_, _>>()?;
     let (cand, incs) = (cand_n.as_slice(), incs_n.as_slice());
     let (mut basis, mut norms): (Vec<Vec<BigRational>>, Vec<BigRational>) =
         (Vec::new(), Vec::new());
@@ -188,7 +205,7 @@ pub fn evaluate_orthogonal_gate(
     } else {
         sample_sharpe_moments(&pf)?.0 * cfg.periods_per_year.sqrt()
     };
-    let c_idx = crisis_indices(incs, crisis_mask, cfg.crisis_quantile)?;
+    let c_idx = crisis_indices(&incs_c, crisis_mask, cfg.crisis_quantile)?;
     let cc: Vec<f64> = c_idx.iter().map(|&i| cand[i]).collect();
     let max_corr = incs
         .iter()

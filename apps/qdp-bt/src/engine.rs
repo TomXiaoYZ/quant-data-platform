@@ -393,7 +393,10 @@ impl BacktestEngine {
         }
         let mut cash = req.config.initial_cash;
         let init_eq = cash + col.as_ref().map_or(0.0, |c| c.balance);
-        bad(init_eq > 0.0, "initial equity must be positive")?;
+        bad(
+            init_eq.is_finite() && init_eq > 0.0,
+            "initial equity must be positive",
+        )?;
         let (mut shares, mut prev_nav, mut peak_nav, mut max_dd) =
             (init_eq, 1.0_f64, 1.0_f64, 0.0_f64);
         let (mut pos_qty, mut prev_mark) = (0.0_f64, req.ticks[0].mark_price);
@@ -424,6 +427,7 @@ impl BacktestEngine {
             let eq = *cash + eff_c(col) + *pos * cs * (chk - ref_m);
             let notional = pos.abs() * cs * chk.abs();
             let mm = tiered_maintenance_margin(notional, &spec.margin_tiers)?;
+            bad(eq.is_finite(), "non-finite accounting result")?;
             if eq >= mm {
                 return Ok(false);
             }
@@ -557,6 +561,15 @@ impl BacktestEngine {
             prev_mark = tick.mark_price;
             let col_bal = col.as_ref().map_or(0.0, |c| c.balance);
             let raw_eq = cash + col_bal;
+            bad(
+                [
+                    cash, col_bal, raw_eq, pos_qty, net_tr, fee_paid, f_cf, y_acc, tot_fees,
+                    tot_fund, tot_yield, shares,
+                ]
+                .into_iter()
+                .all(f64::is_finite),
+                "non-finite accounting result",
+            )?;
             let was_bk = bankrupt;
             let (total_equity, eff_m_eq, unit_nav, unit_ret, dd) = if was_bk {
                 (0.0, 0.0, 0.0, 0.0, -1.0)
@@ -574,6 +587,20 @@ impl BacktestEngine {
                 max_dd = max_dd.min(dd);
                 (raw_eq, cash + eff_c(&col), nav, ret, dd)
             };
+            bad(
+                [
+                    total_equity,
+                    eff_m_eq,
+                    unit_nav,
+                    unit_ret,
+                    dd,
+                    deficit,
+                    max_dd,
+                ]
+                .into_iter()
+                .all(f64::is_finite),
+                "non-finite accounting result",
+            )?;
             navs.push(unit_nav);
             if !was_bk {
                 returns.push(unit_ret);
@@ -597,6 +624,24 @@ impl BacktestEngine {
                 bankruptcy_deficit: deficit,
             });
         }
+        let sharpe = compute_sharpe(&returns, req.config.periods_per_year);
+        let fin = |x: &f64| x.is_finite();
+        bad(
+            [tot_bfee, sharpe].iter().all(fin)
+                && returns.iter().chain(&navs).all(fin)
+                && liqs.iter().all(|l| {
+                    [
+                        l.closed_qty,
+                        l.maintenance_margin,
+                        l.effective_margin_equity,
+                        l.mark_price,
+                        l.bankruptcy_fee,
+                    ]
+                    .iter()
+                    .all(fin)
+                }),
+            "non-finite accounting result",
+        )?;
         let ret_sha = returns_series_sha256(&returns);
         let (final_equity, final_unit_nav) = (
             steps.last().map_or(init_eq, |s| s.total_equity),
@@ -614,7 +659,7 @@ impl BacktestEngine {
             returns_sha256: ret_sha,
             steps,
             unit_nav_series: navs,
-            sharpe: compute_sharpe(&returns, req.config.periods_per_year),
+            sharpe,
             returns,
             final_equity,
             final_unit_nav,
