@@ -635,6 +635,13 @@ impl BacktestEngine {
         let in_shas =
             verify_strategy_input_receipts(&req.frames, sm.0, vk_ctx, scope, &req.input_receipts)
                 .await?;
+        let canon_in: Vec<_> = in_shas
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let r_sha = req
             .receipt
             .receipt
@@ -644,7 +651,7 @@ impl BacktestEngine {
         let spec_hash = strat.spec().spec_hash().to_owned();
         let mut rv = serde_json::to_value(req)?;
         (rv["config"]["trial_id"], rv["receipt"]) = (Value::Null, json!([r_pub, b_sha]));
-        rv["input_receipts"] = json!(in_shas);
+        rv["input_receipts"] = json!(canon_in);
         let req_sha = sha256_hex(
             canonical_json_string(&json!({"strategy_spec_hash": spec_hash, "request": rv}))?
                 .as_bytes(),
@@ -672,7 +679,7 @@ impl BacktestEngine {
             "source": "qdp-bt-strategy", "phase": "bt_attempt", "trial_id": tid,
             "candidate_id": c.candidate_id, "strategy_spec_hash": spec_hash,
             "receipt_entry_sha256": r_sha, "receipt_public_sha256": r_pub,
-            "input_receipt_entry_sha256s": in_shas,
+            "input_receipt_entry_sha256s": canon_in,
             "bars_sha256": b_sha, "request_sha256": req_sha, "steps": ticks.len(),
             "holdout_rows_exposed": req.receipt.receipt.claim.holdout_rows_exposed,
         });

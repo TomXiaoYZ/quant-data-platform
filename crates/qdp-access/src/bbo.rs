@@ -54,6 +54,20 @@ fn col<'a>(b: &'a RecordBatch, ns: &[&str], r: usize) -> Res<&'a dyn Array> {
     let a = b.column(i.ok_or_else(e)?).as_ref();
     (!a.is_null(r)).then_some(a).ok_or_else(e)
 }
+pub(crate) fn instrument_ids_col(b: &RecordBatch) -> Res<Vec<i64>> {
+    let e = || AE::InvalidArgument("instrument_id".into());
+    let a = b.column_by_name("instrument_id").ok_or_else(e)?;
+    chk(a.data_type().is_integer(), "instrument_id")?;
+    let opt = arrow::compute::CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let c = arrow::compute::cast_with_options(a.as_ref(), &DT::Int64, &opt)?;
+    let i = c.as_any().downcast_ref::<Int64Array>().ok_or_else(e)?;
+    (0..i.len())
+        .map(|r| (!i.is_null(r)).then(|| i.value(r)).ok_or_else(e))
+        .collect()
+}
 fn ts_at(b: &RecordBatch, ns: &[&str], r: usize) -> Res<i64> {
     let a = col(b, ns, r)?;
     if let Some(i) = a.as_any().downcast_ref::<Int64Array>() {
@@ -183,7 +197,8 @@ pub(crate) fn extract_attested_input_rows(
     let (mut exp, mut del, mut w, mut fm) = (0, 0, [i64::MAX, i64::MIN, i64::MIN], [true, true]);
     for b in bs {
         let is_ind = b.schema().index_of("spec_hash").is_ok();
-        for r in 0..b.num_rows() {
+        let iids = instrument_ids_col(b)?;
+        for (r, &iid) in iids.iter().enumerate() {
             let sa = |n: &str| -> Res<String> {
                 let c = arrow::compute::cast(col(b, &[n], r)?, &DT::Utf8)?;
                 let a = c.as_any().downcast_ref::<StringArray>();
@@ -196,7 +211,7 @@ pub(crate) fn extract_attested_input_rows(
                 _ => Ok(None),
             };
             syms.insert(sa("symbol")?);
-            let (pt, iid) = (ts_at(b, &[pit], r)?, ts_at(b, &["instrument_id"], r)?);
+            let pt = ts_at(b, &[pit], r)?;
             let av = ts_at(b, &["available_at_us", "available_at"], r)?;
             chk(av >= pt, "available_at < pit")?;
             let (et, item) = if is_ind {

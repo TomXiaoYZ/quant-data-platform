@@ -288,6 +288,7 @@ impl AccessGateway {
         &self,
         req: &Req,
         sql: &str,
+        need_cat: bool,
         ext: impl FnOnce(
             &[RecordBatch],
             &str,
@@ -295,7 +296,7 @@ impl AccessGateway {
             (bool, &BTreeMap<i64, qdp_core::PriceDomain>),
         ) -> Res<(T, MarketSliceCoverage, u64)>,
     ) -> Res<(ReadReceiptV2, T)> {
-        use arrow::array::{Array as _, Int64Array, StringArray};
+        use arrow::array::StringArray;
         use datafusion::logical_expr::LogicalPlan::TableScan;
         use futures::TryStreamExt as _;
         use qdp_core::{InstrumentId, PriceDomain};
@@ -327,16 +328,17 @@ impl AccessGateway {
         let bs: Vec<RecordBatch> = self
             .timed(async { st.try_collect().await.map_err(AE::from_df) })
             .await?;
-        fn i64c<'a>(b: &'a RecordBatch, n: &str) -> Option<&'a Int64Array> {
-            b.column_by_name(n)?.as_any().downcast_ref()
-        }
         let (mut cds, mut ids) = (BTreeMap::new(), Vec::new());
-        for b in &bs {
-            if b.column_by_name("spec_hash").is_none()
-                && let Some(a) = i64c(b, "instrument_id")
+        if need_cat {
+            for b in bs
+                .iter()
+                .filter(|b| b.column_by_name("spec_hash").is_none())
             {
-                let it = (0..a.len()).filter(|&r| !a.is_null(r));
-                ids.extend(it.map(|r| InstrumentId(a.value(r))));
+                ids.extend(
+                    crate::bbo::instrument_ids_col(b)?
+                        .into_iter()
+                        .map(InstrumentId),
+                );
             }
         }
         if !ids.is_empty() {
@@ -348,10 +350,10 @@ impl AccessGateway {
             let aa = ib
                 .column_by_name("asset_class")
                 .and_then(|c| c.as_any().downcast_ref::<StringArray>());
-            if let (Some(ia), Some(aa)) = (i64c(&ib, "instrument_id"), aa) {
-                for r in 0..ib.num_rows() {
+            if let Some(aa) = aa {
+                for (r, id) in crate::bbo::instrument_ids_col(&ib)?.into_iter().enumerate() {
                     if aa.value(r) == "macro_rate" {
-                        cds.insert(ia.value(r), PriceDomain::Signed);
+                        cds.insert(id, PriceDomain::Signed);
                     }
                 }
             }
@@ -377,7 +379,7 @@ impl AccessGateway {
         let f = |b: &[RecordBatch], p: &str, h, _: (bool, &BTreeMap<_, _>)| {
             crate::bbo::extract_attested_bbo_quotes(b, sym, r, p, h)
         };
-        self.export_slice(req, sql, f).await
+        self.export_slice(req, sql, false, f).await
     }
     pub async fn export_attested_input_rows(
         &self,
@@ -388,7 +390,7 @@ impl AccessGateway {
         let f = |b: &[_], p: &str, h, (sp, cd): (bool, &BTreeMap<_, _>)| {
             crate::bbo::extract_attested_input_rows(b, r, p, h, (None, sp, cd))
         };
-        self.export_slice(req, sql, f).await
+        self.export_slice(req, sql, true, f).await
     }
     pub async fn export_attested_input_rows_with_domain(
         &self,
@@ -400,7 +402,7 @@ impl AccessGateway {
         let f = |b: &[_], p: &str, h, (sp, cd): (bool, &BTreeMap<_, _>)| {
             crate::bbo::extract_attested_input_rows(b, r, p, h, (Some(d), sp, cd))
         };
-        self.export_slice(req, sql, f).await
+        self.export_slice(req, sql, true, f).await
     }
     pub fn authenticate_bearer(&self, tok: &str) -> Res<String> {
         no_ctrl(tok, false)?;

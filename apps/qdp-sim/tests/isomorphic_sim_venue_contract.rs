@@ -3590,3 +3590,131 @@ async fn multi_input_receipts_aggregate_holdout_count_as_single_trial_bind_price
     })
     .await;
 }
+
+#[tokio::test]
+async fn backtest_slot_reordered_same_receipt_set_reuses_trial_and_int32_macro_rate_resolves_signed_domain()
+ {
+    use arrow::array::{Int32Array, UInt64Array};
+
+    on_every_backend("m4_1e_closure", async |store| {
+        let (inst, spec, tl, gate_sk) = (InstrumentId::from_canonical_key("sandbox:BTC-USDT-PERP"), perp_spec(), TrialLedger::new(store.clone()), SigningKey::from_bytes(&[71u8; 32]));
+        let mut rich = build_frames(inst, 6);
+        rich.iter_mut().for_each(|f| f.auxiliary_bars.push(f.bar));
+        let now = rich.last().expect("l").tick.timestamp_us + 20_000_000;
+        let tmp = TempDir::new().expect("tmp");
+        let qe = QueryEngine::try_new(QueryEngineConfig::with_spill_dir(tmp.path().join("spill")), ObjectStoreResolver::new()).expect("qe");
+        let gw = AccessGateway::new(store.clone(), qe, GatewayConfig::new("qdp", gate_sk.clone(), [42u8; 32])).with_clock(Arc::new(FixedClock(now)));
+        let ts_dt = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let mk_ts = |xs: Vec<i64>| Arc::new(TimestampMicrosecondArray::from_iter_values(xs).with_timezone("UTC"));
+        let flds = |xs: &[(&str, DataType, bool)]| Arc::new(ArrowSchema::new(xs.iter().map(|(n, d, b)| Field::new(*n, d.clone(), *b)).collect::<Vec<_>>()));
+
+        // (1) MEDIUM 1: two distinct receipts A/B over identical attested bars; B/A slot swap reuses trial (even across expiry), A/C or A/A conflicts.
+        let b_sc = flds(&[
+            ("symbol", DataType::Utf8, false), ("instrument_id", DataType::Int64, false), ("open_time_us", ts_dt.clone(), false),
+            ("close_time_us", ts_dt.clone(), false), ("available_at_us", ts_dt.clone(), false), ("open", DataType::Float64, false),
+            ("high", DataType::Float64, false), ("low", DataType::Float64, false), ("close", DataType::Float64, false), ("volume", DataType::Float64, false),
+            ("turnover", DataType::Float64, true), ("mark_close", DataType::Float64, true), ("funding_rate", DataType::Float64, true), ("price_domain", DataType::Utf8, false),
+        ]);
+        let bs: Vec<_> = rich.iter().map(|f| f.bar).collect();
+        let fa = |g: fn(&ClosedBar) -> f64| Arc::new(Float64Array::from_iter_values(bs.iter().map(g)));
+        let oa = |g: fn(&ClosedBar) -> Option<f64>| Arc::new(Float64Array::from_iter(bs.iter().map(g)));
+        let b_rb = RecordBatch::try_new(b_sc.clone(), vec![
+            Arc::new(StringArray::from(vec![spec.symbol.as_str(); bs.len()])), Arc::new(Int64Array::from_iter_values(bs.iter().map(|b| b.instrument_id.0))),
+            mk_ts(bs.iter().map(|b| b.open_time.0).collect()), mk_ts(bs.iter().map(|b| b.close_time.0).collect()), mk_ts(bs.iter().map(|b| b.available_at.0).collect()),
+            fa(|b| b.open), fa(|b| b.high), fa(|b| b.low), fa(|b| b.close), fa(|b| b.volume),
+            oa(|b| b.turnover), oa(|b| b.mark_close), oa(|b| b.funding_rate), Arc::new(StringArray::from(vec!["positive_only"; bs.len()])),
+        ]).expect("b_rb");
+        let (tbl, fam) = ("qdp.silver.m41e_bars", "fam-m41e-bt");
+        store.register_table_owner(&TableOwner { table_fqn: tbl.into(), table_owner: "qdp-worker".into(), access_class: AccessClass::Metered, pit_time_col: "available_at_us".into(), license_class: LicenseClass::SyntheticPublic }).await.expect("own");
+        gw.register_extra_table(tbl, Arc::new(MemTable::try_new(b_sc, vec![vec![b_rb]]).expect("mt")));
+        let mut g_req = AccessRequestContext::new("quant-researcher", WS, fam);
+        g_req.as_of_cutoff_us = Some(now);
+        let b_sql = format!("SELECT symbol, instrument_id, open_time_us, close_time_us, available_at_us, open, high, low, close, volume, turnover, mark_close, funding_rate, price_domain FROM {tbl}");
+        let ((r_a, _), (r_b, _), (r_c, _)) = (
+            gw.export_attested_input_rows(&g_req, &b_sql, None).await.expect("r_a"),
+            gw.export_attested_input_rows(&g_req, &b_sql, None).await.expect("r_b"),
+            gw.export_attested_input_rows(&g_req, &b_sql, None).await.expect("r_c"),
+        );
+        assert!(r_a.ledger_entry_sha256 != r_b.ledger_entry_sha256 && r_b.ledger_entry_sha256 != r_c.ledger_entry_sha256);
+        let ticks: Vec<_> = rich.iter().map(|f| f.tick.clone()).collect();
+        let abars: Vec<_> = ticks.iter().map(|t| t.to_attested_bar(&spec.symbol)).collect();
+        let last_ts = ticks.last().expect("l").timestamp_us;
+        let t_claim = ReadReceiptClaim {
+            workspace_id: WS, family_id: fam.into(), principal: "quant-researcher".into(),
+            table_fqns: vec![tbl.into()], snapshot_ids: BTreeMap::from([(tbl.into(), Some(1))]), files_digest: "b".repeat(64),
+            projected_columns: BTreeMap::from([(tbl.into(), vec!["available_at".into(), "close".into()])]),
+            normalized_predicate_sha256: sha256_hex(b"m41e"), effective_cutoff_us: Some(now), holdout_unlocked: false,
+            policy_version: "qdp-access-policy-v1".into(), issued_at_us: now - 1_000, expires_at_us: now + DAY_US, holdout_rows_exposed: 0,
+            coverage: Some(MarketSliceCoverage { symbols: vec![spec.symbol.clone()], min_event_time_us: ticks[0].timestamp_us, max_event_time_us: last_ts, max_available_at_us: last_ts, delayed_availability_rows: 0, funding_attested: true, mark_attested: true, rows_scanned: abars.len() as u64, bars_sha256: attested_bars_sha256(&abars), timeline_sha256: None }),
+        };
+        let tv = serde_json::to_value(&t_claim).expect("tv");
+        let te = tl.append((WS, fam, "read_receipt"), tv.clone(), vec![sha256_hex(canonical_json_string(&tv).expect("c").as_bytes()), t_claim.public_claim_sha256().expect("pc")], Some(TimestampUs(now - 1_000))).await.expect("te");
+        let r_t = ReadReceiptV2::sign(t_claim, te.seq, Some(te.entry_sha256), &gate_sk).expect("rt");
+        let strat = erase_strategy(DualMaFundingStrategy::try_new(base_strategy_cfg(inst, "m41e-dm", 2, 3)).expect("dm"));
+        let mk_req = |p: &ReadReceiptV2, a: &ReadReceiptV2| StrategyBacktestRequest {
+            config: BacktestConfig { workspace_id: WS, family_id: fam.into(), candidate_id: "c-m41e".into(), trial_id: Some("t-m41e-set".into()), initial_cash: 100_000.0, collateral: None, periods_per_year: 252.0 },
+            instrument_id: inst, instrument: spec.clone(), receipt: ReceiptEnvelope { receipt: r_t.clone(), allow_holdout_ceremony: false },
+            input_receipts: StrategyInputReceipts { primary_bars: Some(ReceiptEnvelope { receipt: p.clone(), allow_holdout_ceremony: false }), auxiliary_bars: Some(ReceiptEnvelope { receipt: a.clone(), allow_holdout_ceremony: false }), indicators: None },
+            frames: rich.clone(), cash_flows: vec![],
+        };
+        let eng = BacktestEngine::with_clock(gate_sk.verifying_key(), Arc::new(FixedClock(now)));
+        let out_ab = eng.run_dyn_strategy(strat.as_ref(), &mk_req(&r_a, &r_b), &tl, Some(TimestampUs(now))).await.expect("ab ok");
+        let n_ledger = tl.verify_ledger_chain(WS, fam).await.expect("ch").len();
+        let out_ba = eng.run_dyn_strategy(strat.as_ref(), &mk_req(&r_b, &r_a), &tl, Some(TimestampUs(now + 10))).await.expect("ba swap reuses");
+        assert_eq!((&out_ba.report.ledger_entry_sha256, &out_ba.report.attempt_ledger_entry_sha256), (&out_ab.report.ledger_entry_sha256, &out_ab.report.attempt_ledger_entry_sha256));
+        let eng_exp = BacktestEngine::with_clock(gate_sk.verifying_key(), Arc::new(FixedClock(now + 2 * DAY_US)));
+        let out_exp = eng_exp.run_dyn_strategy(strat.as_ref(), &mk_req(&r_b, &r_a), &tl, Some(TimestampUs(now + 2 * DAY_US))).await.expect("ba recovers across expiry");
+        assert_eq!(out_exp.report.ledger_entry_sha256, out_ab.report.ledger_entry_sha256);
+        assert!(matches!(eng.run_dyn_strategy(strat.as_ref(), &mk_req(&r_a, &r_c), &tl, Some(TimestampUs(now + 20))).await, Err(BacktestError::IdempotencyConflict(_))));
+        assert!(matches!(eng.run_dyn_strategy(strat.as_ref(), &mk_req(&r_a, &r_a), &tl, Some(TimestampUs(now + 30))).await, Err(BacktestError::IdempotencyConflict(_))));
+        assert_eq!(tl.verify_ledger_chain(WS, fam).await.expect("ch2").len(), n_ledger);
+
+        // (2) MEDIUM 2: Int32 macro_rate instrument_id resolves Signed identically to Int64; overflow / non-int types fail closed.
+        let rate_id = InstrumentId(197);
+        store.upsert_instrument_version(&InstrumentVersion {
+            workspace_id: WS, instrument_id: rate_id, venue: "fred".into(), asset_class: "macro_rate".into(),
+            symbol: "SOFR-3M".into(), base_asset: None, quote_asset: "USD".into(), settle_asset: "USD".into(),
+            calendar_id: "US".into(), contract_size: rust_decimal::Decimal::ONE, tick_size: rust_decimal::Decimal::ONE,
+            qty_step: rust_decimal::Decimal::ONE, min_order_qty: rust_decimal::Decimal::ONE, min_notional_usd: rust_decimal::Decimal::ONE,
+            max_leverage: rust_decimal::Decimal::ONE, funding_interval_h: None, copy_trading_eligible: None,
+            margin_tiers_json: json!([]), fee_tiers_json: json!({}), status: "active".into(), license_class: LicenseClass::SyntheticPublic,
+            listed_at: None, delisted_at: None, effective_from: TimestampUs(BASE_TS), effective_to: None, available_at: TimestampUs(BASE_TS), source_batch: "m41e".into(),
+        }).await.expect("upsert 197");
+        let rbar = ClosedBar::try_new_with_domain(ClosedBarInput { instrument_id: rate_id, turnover: None, mark_close: None, funding_rate: None, ..*rich[0].bar }, PriceDomain::Signed).expect("rbar");
+        let reg_rate = |fqn: &str, id_dt: DataType, id_col: arrow::array::ArrayRef| {
+            let sc = flds(&[
+                ("symbol", DataType::Utf8, false), ("instrument_id", id_dt, false), ("open_time_us", ts_dt.clone(), false),
+                ("close_time_us", ts_dt.clone(), false), ("available_at_us", ts_dt.clone(), false), ("open", DataType::Float64, false),
+                ("high", DataType::Float64, false), ("low", DataType::Float64, false), ("close", DataType::Float64, false), ("volume", DataType::Float64, false),
+            ]);
+            let rb = RecordBatch::try_new(sc.clone(), vec![
+                Arc::new(StringArray::from(vec!["SOFR-3M"])), id_col, mk_ts(vec![rbar.open_time.0]), mk_ts(vec![rbar.close_time.0]), mk_ts(vec![rbar.available_at.0]),
+                Arc::new(Float64Array::from_iter_values([rbar.open])), Arc::new(Float64Array::from_iter_values([rbar.high])),
+                Arc::new(Float64Array::from_iter_values([rbar.low])), Arc::new(Float64Array::from_iter_values([rbar.close])), Arc::new(Float64Array::from_iter_values([rbar.volume])),
+            ]).expect("rb");
+            (fqn.to_owned(), sc, rb)
+        };
+        for (fqn, sc, rb) in [
+            reg_rate("qdp.silver.m41e_r64", DataType::Int64, Arc::new(Int64Array::from_iter_values([197i64]))),
+            reg_rate("qdp.silver.m41e_r32", DataType::Int32, Arc::new(Int32Array::from_iter_values([197i32]))),
+            reg_rate("qdp.silver.m41e_ovf", DataType::UInt64, Arc::new(UInt64Array::from_iter_values([u64::MAX]))),
+            reg_rate("qdp.silver.m41e_str", DataType::Utf8, Arc::new(StringArray::from(vec!["197"]))),
+        ] {
+            store.register_table_owner(&TableOwner { table_fqn: fqn.clone(), table_owner: "qdp-worker".into(), access_class: AccessClass::Metered, pit_time_col: "available_at_us".into(), license_class: LicenseClass::SyntheticPublic }).await.expect("own r");
+            gw.register_extra_table(&fqn, Arc::new(MemTable::try_new(sc, vec![vec![rb]]).expect("mt r")));
+        }
+        let rsel = "SELECT symbol, instrument_id, open_time_us, close_time_us, available_at_us, open, high, low, close, volume FROM";
+        let ((r64, rows64), (r32, rows32), exp_row) = (
+            gw.export_attested_input_rows(&g_req, &format!("{rsel} qdp.silver.m41e_r64"), None).await.expect("i64 Signed"),
+            gw.export_attested_input_rows(&g_req, &format!("{rsel} qdp.silver.m41e_r32"), None).await.expect("i32 Signed"),
+            vec![closed_bar_to_attested(&rbar)],
+        );
+        assert!(rows64 == exp_row && rows32 == exp_row);
+        assert_eq!(r32.claim.coverage.as_ref().expect("c32").bars_sha256, r64.claim.coverage.as_ref().expect("c64").bars_sha256);
+        assert_eq!(r32.claim.coverage.as_ref().expect("c32").bars_sha256, attested_input_rows_sha256(&exp_row).expect("dig"));
+        assert!(gw.export_attested_input_rows_with_domain(&g_req, &format!("{rsel} qdp.silver.m41e_r32"), None, PriceDomain::PositiveOnly).await.is_err());
+        assert!(gw.export_attested_input_rows(&g_req, &format!("{rsel} qdp.silver.m41e_ovf"), None).await.is_err());
+        assert!(gw.export_attested_input_rows(&g_req, &format!("{rsel} qdp.silver.m41e_str"), None).await.is_err());
+    })
+    .await;
+}
