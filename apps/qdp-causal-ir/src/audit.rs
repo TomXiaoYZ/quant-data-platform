@@ -493,9 +493,13 @@ impl ThreeAxisAuditor {
                 }
                 ind.evaluate_panel(&p)
             };
-            let hs: Vec<_> = cfgs.iter().map(|c| sc.spawn(move || run(c))).collect();
+            // At most 8 worker threads; each evaluates its config chunk sequentially.
+            let chunks = cfgs.chunks(cfgs.len().div_ceil(8));
+            let hs: Vec<_> = chunks
+                .map(|ch| sc.spawn(move || ch.iter().map(run).collect::<Vec<_>>()))
+                .collect();
             hs.into_iter()
-                .map(|h| h.join().expect("axis 3 arm"))
+                .flat_map(|h| h.join().expect("axis 3 arm"))
                 .collect()
         });
         let get = |c: &Vec<_>| &outs[cfgs.binary_search(c).expect("config")];
