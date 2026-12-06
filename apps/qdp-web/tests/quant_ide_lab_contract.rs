@@ -422,6 +422,22 @@ async fn spawn_quant_server(
     port: u16,
     cutoff_us: i64,
 ) -> qdp_api::PlatformServerHandle {
+    let jcfg = JudgeConfig {
+        dsr_threshold: 0.50,
+        ..Default::default()
+    };
+    spawn_quant_server_with_judge(store, dir, res, gw, port, cutoff_us, jcfg).await
+}
+
+async fn spawn_quant_server_with_judge(
+    store: &CatalogStore,
+    dir: &Path,
+    res: ObjectStoreResolver,
+    gw: AccessGateway,
+    port: u16,
+    cutoff_us: i64,
+    jcfg: JudgeConfig,
+) -> qdp_api::PlatformServerHandle {
     let mut api_cfg = PlatformApiConfig::new(
         "qdp",
         format!("file://{}/wh", dir.display()),
@@ -435,10 +451,6 @@ async fn spawn_quant_server(
         gw.clone(),
         WebOpsConfig::new("qdp"),
     ));
-    let jcfg = JudgeConfig {
-        dsr_threshold: 0.50,
-        ..Default::default()
-    };
     let qcfg = QuantLabConfig::new("qdp", WS, SigningKey::from_bytes(&[11u8; 32]))
         .with_holdout_cutoff_us(cutoff_us)
         .with_judge_config(jcfg);
@@ -998,7 +1010,7 @@ async fn single_gateway_scan_blocks_nullable_high_low_and_cte_shadow_preview_and
         seed_table_with_opts(store, tmp.path(), "secret.alpha_bars", AccessClass::Protected, None, 666_666.0).await;
         seed_nullable_hl_table(store, tmp.path(), "market.nullable_hl_bars").await;
         let (res, gw) = make_gw(store, tmp.path(), Some(HOLDOUT_US));
-        let srv = spawn_quant_server(store, tmp.path(), res, gw.clone(), 0, HOLDOUT_US).await;
+        let srv = spawn_quant_server(store, tmp.path(), res.clone(), gw.clone(), 0, HOLDOUT_US).await;
         let (base, cli) = (srv.base_url(), Client::new());
 
         // 1. HIGH 1 & HIGH 2: Nullable high/low rejected with 422 on BOTH server-fetch and supplied receipt+ticks;
@@ -1181,7 +1193,7 @@ async fn pre_verdict_failure_retry_preserves_write_once_trial_intent_across_port
         let tmp = TempDir::new().expect("tmp");
         seed_table_with_opts(store, tmp.path(), "market.bars_m3", AccessClass::Metered, None, 999_999.0).await;
         let (res, gw) = make_gw(store, tmp.path(), Some(HOLDOUT_US));
-        let srv = spawn_quant_server(store, tmp.path(), res, gw.clone(), 0, HOLDOUT_US).await;
+        let srv = spawn_quant_server(store, tmp.path(), res.clone(), gw.clone(), 0, HOLDOUT_US).await;
         let (base, cli, is_pg) = (srv.base_url(), Client::new(), store.backend_name() == "postgres");
 
         // 1. Inject pre-verdict DB failure ONLY for candidate_id = 'fail-cand' so signed empty-portfolio trial_intent persists with 0 verdict / 0 LORD++
@@ -1255,6 +1267,50 @@ async fn pre_verdict_failure_retry_preserves_write_once_trial_intent_across_port
         store.execute_sql(&bad_sig_sql).await.expect("bsig");
         assert_eq!(cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&body).send().await.expect("f403").status(), StatusCode::FORBIDDEN);
 
+        // 6. Round 2 MEDIUM: With active frozen incumbent, cross-instance JudgeConfig drift (periods_per_year 252 -> 365) MUST 409 before verdict/LORD++ spend; original 252 instance succeeds and recovers byte-for-byte identical ProofBundle
+        let mut jcfg_b = JudgeConfig { dsr_threshold: 0.50, ..Default::default() };
+        jcfg_b.orthogonal.periods_per_year = 365.0;
+        let srv_b = spawn_quant_server_with_judge(store, tmp.path(), res, gw.clone(), 0, HOLDOUT_US, jcfg_b).await;
+        let base_b = srv_b.base_url();
+        if is_pg {
+            store.execute_sql("CREATE FUNCTION fn_fail_cfg_verdict() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.kind = 'verdict' AND NEW.candidate_id = 'cfg-cand' THEN RAISE EXCEPTION 'injected cfg verdict failure'; END IF; RETURN NEW; END; $$").await.expect("pg fn2");
+            store.execute_sql("CREATE TRIGGER trg_fail_cfg_verdict BEFORE INSERT ON access_trial_ledger FOR EACH ROW EXECUTE FUNCTION fn_fail_cfg_verdict()").await.expect("pg trg2");
+        } else {
+            store.execute_sql("CREATE TRIGGER trg_fail_cfg_verdict BEFORE INSERT ON access_trial_ledger WHEN NEW.kind = 'verdict' AND NEW.candidate_id = 'cfg-cand' BEGIN SELECT RAISE(ABORT, 'injected cfg verdict failure'); END").await.expect("sq trg2");
+        }
+        let fam_cfg = format!("fam-cfg-{}", Uuid::new_v4());
+        let mut ctx_c = AccessRequestContext::new("researcher", WS, &fam_cfg);
+        ctx_c.as_of_cutoff_us = Some(HOLDOUT_US);
+        let (rcpt_c, bars_c) = gw.export_attested_bars(&ctx_c, "SELECT * FROM qdp.market.bars_m3 WHERE symbol = 'BTC-PERP' ORDER BY available_at ASC").await.expect("exp_c");
+        let ticks_c: Vec<MarketTick> = bars_c.iter().map(MarketTick::from_attested_bar).collect();
+        let cfg_body = json!({"family_id":&fam_cfg,"candidate_id":"cfg-cand","strategy_id":"cfg-strat","trial_id":"cfg-trial-1","table_fqn":"qdp.market.bars_m3","symbol":"BTC-PERP","strategy_preset":"momentum_trend","receipt":&rcpt_c,"ticks":&ticks_c});
+        assert_eq!(cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&cfg_body).send().await.expect("cf").status(), StatusCode::INTERNAL_SERVER_ERROR);
+        if is_pg {
+            store.execute_sql("DROP TRIGGER trg_fail_cfg_verdict ON access_trial_ledger").await.expect("dt2");
+            store.execute_sql("DROP FUNCTION fn_fail_cfg_verdict()").await.expect("df2");
+        } else {
+            store.execute_sql("DROP TRIGGER trg_fail_cfg_verdict").await.expect("dt2");
+        }
+        assert_eq!(store.query_i64(&format!("SELECT COUNT(*) FROM access_trial_ledger WHERE family_id = '{fam_cfg}' AND kind = 'verdict'")).await.expect("vc0"), 0);
+        assert_eq!(store.query_i64("SELECT COUNT(*) FROM access_trial_ledger WHERE family_id = '__qdp_lord_controller__'").await.expect("c2c"), 2);
+        // Instance B (365 annualization) MUST reject with 409 Conflict, 0 verdict, 0 LORD++ spend
+        assert_eq!(cli.post(format!("{base_b}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&cfg_body).send().await.expect("cb409").status(), StatusCode::CONFLICT);
+        assert_eq!(store.query_i64(&format!("SELECT COUNT(*) FROM access_trial_ledger WHERE family_id = '{fam_cfg}' AND kind = 'verdict'")).await.expect("vc0b"), 0);
+        assert_eq!(store.query_i64("SELECT COUNT(*) FROM access_trial_ledger WHERE family_id = '__qdp_lord_controller__'").await.expect("c2d"), 2);
+        // Instance A (252 annualization) succeeds and post-verdict recovery matches ProofBundle byte-for-byte
+        let ok_cfg: Value = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&cfg_body).send().await.expect("ca200").json().await.expect("cj");
+        assert_eq!(ok_cfg["orthogonal_basis"]["basis_mode"], "active_portfolio_incumbents");
+        assert!(ok_cfg["orthogonal"]["orthogonal_sharpe_delta"].as_f64().expect("osd").abs() > 1e-6);
+        assert_eq!(ok_cfg["proof_bundle"]["orthogonal_summary"], ok_cfg["orthogonal"]);
+        assert_eq!(store.query_i64(&format!("SELECT COUNT(*) FROM access_trial_ledger WHERE family_id = '{fam_cfg}' AND kind = 'verdict'")).await.expect("vc1"), 1);
+        assert_eq!(store.query_i64("SELECT COUNT(*) FROM access_trial_ledger WHERE family_id = '__qdp_lord_controller__'").await.expect("c3"), 3);
+        let cfg_vsha = ok_cfg["verdict_entry_sha256"].as_str().expect("cvsha");
+        store.execute_sql(&format!("DELETE FROM lineage_edges WHERE relation = 'trial_provenance' AND src_id = '{cfg_vsha}'")).await.expect("dpc");
+        let rec_cfg: Value = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&cfg_body).send().await.expect("rc200").json().await.expect("rcj");
+        assert_eq!(rec_cfg["proof_bundle"], ok_cfg["proof_bundle"]);
+        assert_eq!(store.query_i64("SELECT COUNT(*) FROM access_trial_ledger WHERE family_id = '__qdp_lord_controller__'").await.expect("c3b"), 3);
+
+        srv_b.shutdown().await;
         srv.shutdown().await;
     })
     .await;

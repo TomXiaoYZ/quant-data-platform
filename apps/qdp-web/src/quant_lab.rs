@@ -1342,7 +1342,13 @@ async fn ledger_nn(st: &QSt, r: &ReadReceiptV2) -> Res<BarFieldSet> {
 type JRow = (SqlJson<Value>,);
 type BtRep = qdp_bt::BacktestReport;
 type IntentChk<'a> = ([&'a str; 5], &'a [String]);
-type ParsedIntent = (String, Vec<String>, String, Option<OrthogonalGateResult>);
+type ParsedIntent = (
+    String,
+    Vec<String>,
+    String,
+    String,
+    Option<OrthogonalGateResult>,
+);
 type RecIn<'a> = (&'a ReadReceiptV2, &'a BtRep, IntentChk<'a>);
 type RecOut = (JudgeOutcome, String, Vec<String>);
 type QSt = QuantLabState;
@@ -1367,12 +1373,19 @@ fn verify_intent(st: &QSt, it: &Value, (f, ih): IntentChk<'_>) -> Res<ParsedInte
     chk_conf(ok, "trial intent mismatch")?;
     let bm = jstr(it, "basis_mode").ok_or_else(|| conf("missing basis_mode"))?;
     let inc = jstr(it, "incumbent_returns_sha256").ok_or_else(|| conf("missing inc sha"))?;
+    let jc = jstr(it, "judge_config_sha256").ok_or_else(|| conf("missing judge_config_sha256"))?;
     let ip = jstr_vec(it, "incumbent_package_shas");
-    let cv = json!({ "intent_id_sha256": id, "basis_mode": bm, "incumbent_package_shas": ip, "incumbent_returns_sha256": inc, "orthogonal_summary": it["orthogonal_summary"] });
+    let cv = json!({ "intent_id_sha256": id, "judge_config_sha256": jc, "basis_mode": bm, "incumbent_package_shas": ip, "incumbent_returns_sha256": inc, "orthogonal_summary": it["orthogonal_summary"] });
     let exp = csha(&cv)?;
     let ok_c = jstr(it, "commitment_sha256") == Some(&exp);
     chk_conf(ok_c, "commitment mismatch")?;
-    Ok((bm.into(), ip, inc.into(), jdec(it, "orthogonal_summary")?))
+    Ok((
+        bm.into(),
+        ip,
+        inc.into(),
+        jc.into(),
+        jdec(it, "orthogonal_summary")?,
+    ))
 }
 
 async fn claim_intent(st: &QSt, ws: Uuid, fam: &str, tid: &str, it: &Value) -> Res<Value> {
@@ -1398,7 +1411,7 @@ async fn recover_verdict(st: &QSt, ch: &[LedgerEntry], i: usize, x: RecIn<'_>) -
     chk_conf(has.is_none(), "candidate already adjudicated")?;
     let irow: Option<JRow> = ws_opt!(s, EDGE_Q, w, &ve.family_id, tid, "trial_intent");
     let (SqlJson(it),) = irow.ok_or_else(|| conf("verdict missing trial intent"))?;
-    let (bm, ip, _, ortho) = verify_intent(st, &it, chk)?;
+    let (bm, ip, _, _, ortho) = verify_intent(st, &it, chk)?;
     let rlen = p["candidate_returns_len"].as_u64() == Some(rep.returns.len() as u64);
     let rsha = jstr(p, "candidate_returns_sha256") == Some(&rep.returns_sha256);
     chk_conf(rlen && rsha, "verdict mismatch")?;
@@ -1841,7 +1854,8 @@ pub(crate) async fn evaluate_backtest_trial(
             if let Some(vi) = ch.iter().position(is_v) {
                 break recover_verdict(st, &ch, vi, (&rcpt, &rep, chk)).await?;
             }
-            let s = &st.store;
+            let (s, cfg_o) = (&st.store, &st.config.judge_config.orthogonal);
+            let jc_sha = csha(&json!(&st.config.judge_config))?;
             let ex: Option<JRow> = ws_opt!(s, EDGE_Q, ws, &fam, &rep.trial_id, "trial_intent");
             let stored = match ex {
                 Some((SqlJson(v),)) => v,
@@ -1863,20 +1877,23 @@ pub(crate) async fn evaluate_backtest_trial(
                     } else {
                         (vec![], "bootstrap_empty_active_portfolio", vec![])
                     };
-                    let cfg_o = &st.config.judge_config.orthogonal;
                     let ev_o = || evaluate_orthogonal_gate(&rep.returns, &ir, None, cfg_o).int();
                     let ortho = (!ir.is_empty()).then(ev_o).transpose()?;
                     let inc_sha = csha(&json!(&ir))?;
-                    let cv = json!({ "intent_id_sha256": id_sha, "basis_mode": bm, "incumbent_package_shas": ip, "incumbent_returns_sha256": inc_sha, "orthogonal_summary": ortho });
-                    let mut it = json!({ "schema": "qdp.trial_intent.v1", "intent_id_sha256": id_sha, "commitment_sha256": csha(&cv)?, "workspace_id": ws, "family_id": fam, "candidate_id": cand, "strategy_id": strategy_id, "trial_id": rep.trial_id, "bt_result_entry_sha256": bsha, "returns_sha256": rep.returns_sha256, "bt_request_sha256": bt_req_sha, "strategy_code_sha256": sc_sha, "config_sha256": cfg_sha, "indicator_hashes": used_hashes, "inline_unregistered": inline_unreg, "basis_mode": bm, "incumbent_package_shas": ip, "incumbent_returns_sha256": inc_sha, "orthogonal_summary": ortho });
+                    let cv = json!({ "intent_id_sha256": id_sha, "judge_config_sha256": jc_sha, "basis_mode": bm, "incumbent_package_shas": ip, "incumbent_returns_sha256": inc_sha, "orthogonal_summary": ortho });
+                    let mut it = json!({ "schema": "qdp.trial_intent.v1", "intent_id_sha256": id_sha, "commitment_sha256": csha(&cv)?, "judge_config_sha256": jc_sha, "workspace_id": ws, "family_id": fam, "candidate_id": cand, "strategy_id": strategy_id, "trial_id": rep.trial_id, "bt_result_entry_sha256": bsha, "returns_sha256": rep.returns_sha256, "bt_request_sha256": bt_req_sha, "strategy_code_sha256": sc_sha, "config_sha256": cfg_sha, "indicator_hashes": used_hashes, "inline_unregistered": inline_unreg, "basis_mode": bm, "incumbent_package_shas": ip, "incumbent_returns_sha256": inc_sha, "orthogonal_summary": ortho });
                     let sig = sign_provenance(&st.config.judge_signing_key, &it)?;
                     it["signature_hex"] = json!(sig);
                     claim_intent(st, ws, &fam, &rep.trial_id, &it).await?
                 }
             };
-            let (bm, ip, inc_sha, _) = verify_intent(st, &stored, chk)?;
+            let (bm, ip, inc_sha, it_jc, committed_ortho) = verify_intent(st, &stored, chk)?;
+            chk_conf(it_jc == jc_sha, "judge config mismatch")?;
             let b_in = (sup_inc.as_deref(), bars.len(), Some(tl_sha.as_str()));
             let inc_rets = load_committed_incumbents(st, ws, (&bm, &ip, &inc_sha), b_in).await?;
+            let ev_o = || evaluate_orthogonal_gate(&rep.returns, &inc_rets, None, cfg_o).int();
+            let cur_ortho = (!inc_rets.is_empty()).then(ev_o).transpose()?;
+            chk_conf(cur_ortho == committed_ortho, "orthogonal summary mismatch")?;
             let mut fam_rets: Vec<Vec<f64>> = ch.iter().filter_map(bt_returns).collect();
             if fam_rets.is_empty() {
                 fam_rets.push(rep.returns.clone());
@@ -1903,7 +1920,10 @@ pub(crate) async fn evaluate_backtest_trial(
                 recorded_at: None,
             };
             match judge.judge_candidate(inp).await {
-                Ok(v) => break (v, bm, ip),
+                Ok(v) => {
+                    chk_conf(v.orthogonal == committed_ortho, "verdict ortho mismatch")?;
+                    break (v, bm, ip);
+                }
                 Err(JudgeError::InvalidInput(ref m))
                     if m.contains("family_returns count") || m.contains("already adjudicated") =>
                 {
