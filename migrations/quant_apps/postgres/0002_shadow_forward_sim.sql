@@ -8,6 +8,8 @@ CREATE TABLE shadow_forward_ledger (
     workspace_id        UUID             NOT NULL,
     arena_id            TEXT             NOT NULL,
     candidate_id        TEXT             NOT NULL,
+    event_kind          TEXT             NOT NULL DEFAULT 'daily_snapshot',
+    idempotency_key     TEXT             NOT NULL,
     strategy_spec_hash  CHAR(64)         NOT NULL,
     seq                 BIGINT           NOT NULL CHECK (seq >= 1),
     trading_day         TEXT             NOT NULL,
@@ -15,14 +17,20 @@ CREATE TABLE shadow_forward_ledger (
     target_sha256       CHAR(64)         NOT NULL,
     unit_nav            DOUBLE PRECISION NOT NULL,
     total_equity        DOUBLE PRECISION NOT NULL,
-    l1_drift            DOUBLE PRECISION NOT NULL,
-    l2_drift            DOUBLE PRECISION NOT NULL,
-    l3_drift            DOUBLE PRECISION NOT NULL,
-    l4_drift            DOUBLE PRECISION NOT NULL,
+    attribution_status  TEXT             NOT NULL DEFAULT 'unbound' CHECK (attribution_status IN ('bound', 'unbound')),
+    l1_drift            DOUBLE PRECISION,
+    l2_drift            DOUBLE PRECISION,
+    l3_drift            DOUBLE PRECISION,
+    l4_drift            DOUBLE PRECISION,
     payload_json        JSONB            NOT NULL DEFAULT '{}'::jsonb,
     recorded_at         TIMESTAMPTZ      NOT NULL,
     UNIQUE (workspace_id, arena_id, candidate_id, seq),
-    CHECK ((seq = 1 AND prev_hash IS NULL) OR (seq > 1 AND prev_hash IS NOT NULL))
+    UNIQUE (workspace_id, arena_id, candidate_id, event_kind, idempotency_key),
+    CHECK ((seq = 1 AND prev_hash IS NULL) OR (seq > 1 AND prev_hash IS NOT NULL)),
+    CHECK (
+        (attribution_status = 'bound' AND l1_drift IS NOT NULL AND l2_drift IS NOT NULL AND l3_drift IS NOT NULL AND l4_drift IS NOT NULL)
+        OR (attribution_status = 'unbound' AND l1_drift IS NULL AND l2_drift IS NULL AND l3_drift IS NULL AND l4_drift IS NULL)
+    )
 );
 CREATE INDEX idx_shadow_ledger_chain
     ON shadow_forward_ledger (workspace_id, arena_id, candidate_id, seq);

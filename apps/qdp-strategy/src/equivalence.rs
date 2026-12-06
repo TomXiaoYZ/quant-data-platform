@@ -97,7 +97,7 @@ pub fn check_strategy_checkpoint_equivalence(
         return Err(E::BadSplit { t1, t2, n });
     }
     let (name, mut rf, mut rst) = (
-        s.spec().strategy_id.clone(),
+        s.spec().strategy_id().to_owned(),
         Vec::with_capacity(n),
         s.init_state(),
     );

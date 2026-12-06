@@ -197,7 +197,8 @@ impl DecisionCtx for GuardedDecisionCtx {
         self.dt
     }
     fn indicator(&self, i: InstrumentId, h: &str, f: &str) -> Option<&FieldValue> {
-        self.inds.get(&(i, h.to_owned())).and_then(|o| o.get(f))
+        let key = (i, h.to_owned());
+        self.inds.get(&key).and_then(|o| o.get(f))
     }
     fn last_bar(&self, i: InstrumentId) -> Option<&ClosedBar> {
         self.bars.get(&i)

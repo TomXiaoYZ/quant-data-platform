@@ -329,4 +329,33 @@ fn target_portfolio_is_deterministic_across_insertion_orders_and_nets_sleeves() 
         qdp_strategy::Strategy::spec(&sp1).spec_hash(),
         qdp_strategy::Strategy::spec(&sp2).spec_hash()
     );
+
+    // M3: StrategySpec is immutable and serde deserialization recomputes & validates spec_hash.
+    let orig = qdp_strategy::StrategySpec::new(
+        "immutable-spec",
+        1,
+        vec![inst_a],
+        vec![],
+        BTreeMap::from([("period".into(), "5".into())]),
+    );
+    assert_eq!(orig.strategy_id(), "immutable-spec");
+    assert_eq!(orig.version(), 1);
+    assert_eq!(orig.instruments(), &[inst_a]);
+    assert_eq!(orig.params().get("period").map(String::as_str), Some("5"));
+    let mut raw = Vec::new();
+    ciborium::into_writer(&orig, &mut raw).expect("ser spec");
+    let roundtrip: qdp_strategy::StrategySpec =
+        ciborium::from_reader(raw.as_slice()).expect("de spec");
+    assert_eq!(roundtrip, orig);
+    // Tamper parameter `"5"` -> `"9"` while leaving `spec_hash` untouched -> MUST fail deserialization.
+    let mut tampered = raw.clone();
+    let pos = tampered
+        .windows(2)
+        .position(|w| w == b"\x615")
+        .expect("find '5'");
+    tampered[pos + 1] = b'9';
+    assert!(
+        ciborium::from_reader::<qdp_strategy::StrategySpec, _>(tampered.as_slice()).is_err(),
+        "tampered parameter with stale spec_hash must be rejected on deserialization"
+    );
 }

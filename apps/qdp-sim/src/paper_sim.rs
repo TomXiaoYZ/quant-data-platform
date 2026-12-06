@@ -1,21 +1,22 @@
-//! Single-stream multi-candidate `Paper-Sim` arena, cashflow-immune `UnitNavPoint` tracking,
-//! `L1..L4` telescoping `DriftBreakdown` linked to `qdp-trial-judge`, and daily ledger commits.
+//! Single-stream multi-candidate `Paper-Sim` arena with metered cleanroom accounting,
+//! monotonic multi-instrument [`CausalFrameScheduler`], cashflow-immune `UnitNavPoint`,
+//! real 4-track counterfactual `L1..L4` drift attribution (plus explicit `Unbound` state),
+//! and per-candidate idempotent ledger commits.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use ed25519_dalek::VerifyingKey;
-use qdp_access::{
-    PendingLedgerWrite, TrialLedger, attested_bars_sha256, canonical_json_string, sha256_hex,
-};
+use qdp_access::{TrialLedger, attested_bars_sha256, canonical_json_string, sha256_hex};
 use qdp_bt::{
-    AccountingStepper, AssetMode, BacktestError, CashFlowEvent, Clock, InstrumentSpec,
-    ProtectiveStop, ReceiptEnvelope, StepSnapshot, StrategyBarFrame, SystemClock, YieldCollateral,
-    build_frame_ctx, frame_bar_matches_tick, frame_decision_time, target_portfolio_to_bt_inputs,
-    verify_receipt_guard,
+    AccountingStepper, AssetMode, BacktestEngine, BacktestError, CashFlowEvent,
+    CausalFrameScheduler, Clock, FrozenBacktestBaseline, InstrumentSpec, MarketTick,
+    ProtectiveStop, ReceiptEnvelope, SleeveTarget, StepSnapshot, StrategyBarFrame, SystemClock,
+    YieldCollateral, frame_bar_matches_tick, target_portfolio_to_bt_inputs,
+    validate_instrument_and_cash,
 };
 use qdp_core::{InstrumentId, TimestampUs};
-use qdp_strategy::{DynStrategy, DynStrategyState, TargetPortfolio};
+use qdp_strategy::{DecisionCtx, DynStrategy, DynStrategyState, TargetPortfolio};
 use qdp_trial_judge::watchdog::{
     EValueDriftMonitor, TelescopeAttribution, TelescopeSnapshot, evaluate_telescope,
 };
@@ -24,7 +25,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::{ShadowForwardLedger, ShadowLedgerEntry, ShadowLedgerWrite, SimError, norm_finite};
+use crate::{
+    ShadowForwardLedger, ShadowLedgerEntry, ShadowLedgerWrite, SimError, norm_finite,
+    round_down_lot_size,
+};
 
 const QTY_EPS: f64 = 1e-12;
 const US_PER_HOUR: i64 = 3_600_000_000;
@@ -37,11 +41,36 @@ pub struct UnitNavPoint {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DriftReturnSources {
+    pub baseline_sha256: String,
+    pub decision_time: TimestampUs,
+    pub execution_timestamp_us: i64,
+    pub bbo_observed_at: Option<TimestampUs>,
+    pub r_l0_ideal_baseline: f64,
+    pub r_obs_bt_delay_degraded: f64,
+    pub r_live_wt_theo_signal: f64,
+    pub r_real_fill_theo_carry_bbo: f64,
+    pub r_live_actual: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DriftAttribution {
+    Bound {
+        #[serde(flatten)]
+        attr: TelescopeAttribution,
+        sources: DriftReturnSources,
+    },
+    Unbound {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DriftBreakdown {
     pub timestamp_us: i64,
-    #[serde(flatten)]
-    pub attr: TelescopeAttribution,
-    pub e_value: f64,
+    pub attribution: DriftAttribution,
+    pub e_value: Option<f64>,
     pub e_value_triggered: bool,
 }
 
@@ -99,8 +128,8 @@ pub struct CandidateSummary {
     pub final_unit_nav: f64,
     pub final_equity: f64,
     pub intraday_unit_nav: Option<f64>,
-    pub max_abs_l1_drift: f64,
-    pub e_value: f64,
+    pub max_abs_l1_drift: Option<f64>,
+    pub e_value: Option<f64>,
     pub e_value_triggered: bool,
     pub bankrupt: bool,
 }
@@ -125,6 +154,8 @@ pub struct PaperSimConfig {
     pub instrument: InstrumentSpec,
     pub initial_cash: f64,
     pub collateral: Option<YieldCollateral>,
+    #[serde(default)]
+    pub lot_size: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,8 +178,9 @@ struct AuthorizedFrame {
 }
 
 fn frame_inputs_sha256(f: &StrategyBarFrame) -> Result<String, SimError> {
-    let val = serde_json::to_value(f)?;
-    Ok(sha256_hex(canonical_json_string(&val)?.as_bytes()))
+    Ok(sha256_hex(
+        canonical_json_string(&serde_json::to_value(f)?)?.as_bytes(),
+    ))
 }
 
 fn validate_frame_step(
@@ -156,69 +188,170 @@ fn validate_frame_step(
     prev_ts: Option<i64>,
     f: &StrategyBarFrame,
 ) -> Result<(), SimError> {
-    if f.bar.instrument_id != cfg.instrument_id {
+    if f.bar.instrument_id != cfg.instrument_id || !frame_bar_matches_tick(f, cfg.instrument.mode) {
         return Err(SimError::InvalidInput(
-            "frame instrument_id mismatch".into(),
-        ));
-    }
-    if !frame_bar_matches_tick(f, cfg.instrument.mode) {
-        return Err(SimError::InvalidInput(
-            "frame bar fields diverge from attested tick".into(),
+            "frame instrument_id or tick mismatch".into(),
         ));
     }
     if let Some(p) = prev_ts {
-        if f.tick.timestamp_us <= p {
-            return Err(SimError::InvalidInput(format!(
-                "non-monotonic frame timestamp {} <= {p}",
-                f.tick.timestamp_us
-            )));
-        }
         let fs = i64::from(cfg.instrument.funding_interval_h) * US_PER_HOUR;
-        if cfg.instrument.mode == AssetMode::LinearPerp
+        let gap_bad = cfg.instrument.mode == AssetMode::LinearPerp
             && fs > 0
-            && (f.tick.timestamp_us - 1).div_euclid(fs) > p.div_euclid(fs)
-        {
-            return Err(SimError::InvalidInput(format!(
-                "skipped funding boundary between {p} and {}",
-                f.tick.timestamp_us
-            )));
+            && (f.tick.timestamp_us - 1).div_euclid(fs) > p.div_euclid(fs);
+        if f.tick.timestamp_us <= p || gap_bad {
+            return Err(SimError::InvalidInput(
+                "non-monotonic frame or skipped funding boundary".into(),
+            ));
         }
     }
     Ok(())
+}
+
+fn quantize_sleeves(
+    sleeves: &[SleeveTarget],
+    lot_size: Option<f64>,
+) -> Result<Vec<SleeveTarget>, SimError> {
+    let Some(lot) = lot_size else {
+        return Ok(sleeves.to_vec());
+    };
+    if sleeves.is_empty() {
+        return Ok(Vec::new());
+    }
+    let net: f64 = sleeves.iter().map(|s| s.target_qty).sum();
+    let is_maker = sleeves.iter().all(|s| s.is_maker);
+    Ok(vec![SleeveTarget {
+        sleeve_id: "net_quantized".into(),
+        target_qty: round_down_lot_size(net, lot)?,
+        is_maker,
+    }])
+}
+
+fn next_stop(
+    snap: &StepSnapshot,
+    has_tgt: bool,
+    ns: Option<ProtectiveStop>,
+    prev: Option<ProtectiveStop>,
+) -> Option<ProtectiveStop> {
+    if snap.position_qty.abs() > QTY_EPS && !snap.bankrupt {
+        if has_tgt || ns.is_some() { ns } else { prev }
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_counterfactual(
+    stp: &mut AccountingStepper,
+    stop: &mut Option<ProtectiveStop>,
+    tick: &MarketTick,
+    cf: f64,
+    tgt: Option<&TargetPortfolio>,
+    force_flat: bool,
+    inst: InstrumentId,
+    cs: f64,
+    lot: Option<f64>,
+    bbo: Option<(f64, f64)>,
+    fund_ovr: Option<f64>,
+) -> Result<StepSnapshot, SimError> {
+    let open = stp.begin_bar(tick, *stop, cf)?;
+    let (slvs, ht, ns) = if force_flat {
+        (
+            vec![SleeveTarget {
+                sleeve_id: "degraded_flat".into(),
+                target_qty: 0.0,
+                is_maker: false,
+            }],
+            true,
+            None,
+        )
+    } else if let Some(t) = tgt {
+        let ht = t.targets.get(&inst).is_some_and(|e| !e.sleeves.is_empty());
+        let (sv, ns) =
+            target_portfolio_to_bt_inputs(t, inst, tick.mark_price, cs, stp.total_equity())?;
+        (quantize_sleeves(&sv, lot)?, ht, ns)
+    } else {
+        (Vec::new(), false, None)
+    };
+    let snap = stp.finish_bar_counterfactual(tick, open, &slvs, bbo, fund_ovr)?;
+    *stop = next_stop(&snap, ht, ns, *stop);
+    Ok(snap)
+}
+
+#[derive(Clone)]
+struct CounterfactualTracks {
+    obs_bt: (AccountingStepper, Option<ProtectiveStop>),
+    live_theo: (AccountingStepper, Option<ProtectiveStop>),
+    real_bbo: (AccountingStepper, Option<ProtectiveStop>),
+}
+
+impl CounterfactualTracks {
+    fn clone_heads(&self) -> Self {
+        Self {
+            obs_bt: (self.obs_bt.0.clone_head_without_history(), self.obs_bt.1),
+            live_theo: (
+                self.live_theo.0.clone_head_without_history(),
+                self.live_theo.1,
+            ),
+            real_bbo: (
+                self.real_bbo.0.clone_head_without_history(),
+                self.real_bbo.1,
+            ),
+        }
+    }
+    fn apply_heads(&mut self, s: Self) {
+        self.obs_bt.0.apply_head_from(s.obs_bt.0);
+        self.obs_bt.1 = s.obs_bt.1;
+        self.live_theo.0.apply_head_from(s.live_theo.0);
+        self.live_theo.1 = s.live_theo.1;
+        self.real_bbo.0.apply_head_from(s.real_bbo.0);
+        self.real_bbo.1 = s.real_bbo.1;
+    }
 }
 
 struct Slot {
     id: String,
     strat: Arc<dyn DynStrategy>,
     st: DynStrategyState,
-    stp: AccountingStepper,
+    stp: Option<AccountingStepper>,
     stop: Option<ProtectiveStop>,
+    baseline: Option<FrozenBacktestBaseline>,
+    cf_tracks: Option<CounterfactualTracks>,
     targets: Vec<TargetPortfolio>,
     digests: Vec<String>,
     navs: Vec<UnitNavPoint>,
     drifts: Vec<DriftBreakdown>,
     mon: EValueDriftMonitor,
-    intraday: Option<(f64, f64, f64)>,
+    intraday: Option<(IntradayQuote, f64, f64)>,
     last_dt: Option<TimestampUs>,
     last_attempt_sha256: Option<String>,
 }
 
 impl Slot {
     fn summary(&self) -> CandidateSummary {
+        let (mut bound, mut max_l1) = (false, 0.0_f64);
+        for d in &self.drifts {
+            if let DriftAttribution::Bound { attr, .. } = &d.attribution {
+                bound = true;
+                max_l1 = max_l1.max(attr.l1_signal_logic.abs());
+            }
+        }
         CandidateSummary {
             candidate_id: self.id.clone(),
             strategy_spec_hash: self.strat.spec().spec_hash().into(),
             bars_processed: self.navs.len(),
-            final_unit_nav: self.stp.unit_nav(),
-            final_equity: self.stp.total_equity(),
+            final_unit_nav: self.stp.as_ref().map_or(1.0, AccountingStepper::unit_nav),
+            final_equity: self
+                .stp
+                .as_ref()
+                .map_or(0.0, AccountingStepper::total_equity),
             intraday_unit_nav: self.intraday.map(|x| x.2),
-            max_abs_l1_drift: self
-                .drifts
-                .iter()
-                .fold(0.0_f64, |m, d| m.max(d.attr.l1_signal_logic.abs())),
-            e_value: self.mon.e_value(),
-            e_value_triggered: self.mon.is_triggered(),
-            bankrupt: self.stp.is_bankrupt(),
+            max_abs_l1_drift: bound.then_some(max_l1),
+            e_value: bound.then(|| self.mon.e_value()),
+            e_value_triggered: bound && self.mon.is_triggered(),
+            bankrupt: self
+                .stp
+                .as_ref()
+                .is_some_and(AccountingStepper::is_bankrupt),
         }
     }
 }
@@ -227,6 +360,7 @@ pub struct PaperSimEngine {
     cfg: PaperSimConfig,
     gate_vk: VerifyingKey,
     clock: Arc<dyn Clock>,
+    sched: CausalFrameScheduler,
     slots: Vec<Slot>,
     authorized: VecDeque<AuthorizedFrame>,
     last_authorized_ts: Option<i64>,
@@ -244,18 +378,18 @@ impl PaperSimEngine {
         gate_vk: VerifyingKey,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, SimError> {
-        if cfg.arena_id.trim().is_empty() || cfg.family_id.trim().is_empty() {
-            return Err(SimError::InvalidInput("empty arena_id or family_id".into()));
+        if cfg.arena_id.trim().is_empty()
+            || cfg.family_id.trim().is_empty()
+            || cfg.lot_size.is_some_and(|l| !l.is_finite() || l <= 0.0)
+        {
+            return Err(SimError::InvalidInput("invalid PaperSimConfig".into()));
         }
-        let _ = AccountingStepper::try_new(
-            cfg.instrument.clone(),
-            cfg.initial_cash,
-            cfg.collateral.clone(),
-        )?;
+        validate_instrument_and_cash(&cfg.instrument, cfg.initial_cash, cfg.collateral.as_ref())?;
         Ok(Self {
             cfg,
             gate_vk,
             clock,
+            sched: CausalFrameScheduler::new(),
             slots: Vec::new(),
             authorized: VecDeque::new(),
             last_authorized_ts: None,
@@ -274,31 +408,26 @@ impl PaperSimEngine {
     ) -> Result<(), SimError> {
         if self.last_authorized_ts.is_some() || self.last_tick_ts.is_some() {
             return Err(SimError::InvalidInput(
-                "cannot register candidate after evaluation batch authorization".into(),
+                "cannot register candidate after batch authorization".into(),
             ));
         }
         let id = id.into();
         if id.trim().is_empty() || self.slots.iter().any(|c| c.id == id) {
             return Err(SimError::InvalidInput(format!("invalid/duplicate `{id}`")));
         }
-        let st = strat.init_state();
-        let stp = AccountingStepper::try_new(
-            self.cfg.instrument.clone(),
-            self.cfg.initial_cash,
-            self.cfg.collateral.clone(),
-        )?;
-        let mon = EValueDriftMonitor::new(-1.0, 0.02, 0.05)?;
         self.slots.push(Slot {
             id,
+            st: strat.init_state(),
             strat,
-            st,
-            stp,
+            stp: None,
             stop: None,
+            baseline: None,
+            cf_tracks: None,
             targets: Vec::new(),
             digests: Vec::new(),
             navs: Vec::new(),
             drifts: Vec::new(),
-            mon,
+            mon: EValueDriftMonitor::new(-1.0, 0.02, 0.05)?,
             intraday: None,
             last_dt: None,
             last_attempt_sha256: None,
@@ -306,8 +435,25 @@ impl PaperSimEngine {
         self.slots.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(())
     }
-    /// Verify `ReadReceiptV2` provenance and record judge-compatible per-candidate pre-execution
-    /// `bt_attempt` entries in `TrialLedger` before advancing any candidates via `on_closed_bar`.
+    pub fn bind_candidate_baseline(
+        &mut self,
+        candidate_id: &str,
+        baseline: FrozenBacktestBaseline,
+    ) -> Result<(), SimError> {
+        if self.last_tick_ts.is_some()
+            || baseline.instrument_id() != self.cfg.instrument_id
+            || baseline.instrument().symbol != self.cfg.instrument.symbol
+        {
+            return Err(SimError::InvalidInput("invalid baseline binding".into()));
+        }
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|c| c.id == candidate_id)
+            .ok_or_else(|| SimError::InvalidInput(format!("unknown `{candidate_id}`")))?;
+        slot.baseline = Some(baseline);
+        Ok(())
+    }
     pub async fn authorize_batch(
         &mut self,
         frames: &[StrategyBarFrame],
@@ -318,7 +464,7 @@ impl PaperSimEngine {
     ) -> Result<SimAttemptCommitment, SimError> {
         if self.slots.is_empty() || frames.is_empty() {
             return Err(SimError::InvalidInput(
-                "authorize_batch requires >= 1 candidate and >= 1 frame".into(),
+                "authorize_batch requires >= 1 candidate and frame".into(),
             ));
         }
         let (mut prev, mut ticks, mut frame_shas) = (
@@ -339,10 +485,9 @@ impl PaperSimEngine {
                 .binary_search_by_key(&cf.timestamp_us, |t| t.timestamp_us)
                 .is_err()
             {
-                return Err(SimError::InvalidInput(format!(
-                    "cash_flow timestamp {} not in authorized batch",
-                    cf.timestamp_us
-                )));
+                return Err(SimError::InvalidInput(
+                    "cash_flow timestamp not in batch".into(),
+                ));
             }
             let e = cf_by_ts.entry(cf.timestamp_us).or_insert(0.0);
             *e = norm_finite(*e + amt, "cash_flow")?;
@@ -350,8 +495,10 @@ impl PaperSimEngine {
         let per_bar_cfs: Vec<(i64, f64)> = frames
             .iter()
             .map(|f| {
-                let ts = f.tick.timestamp_us;
-                (ts, cf_by_ts.get(&ts).copied().unwrap_or(0.0))
+                (
+                    f.tick.timestamp_us,
+                    cf_by_ts.get(&f.tick.timestamp_us).copied().unwrap_or(0.0),
+                )
             })
             .collect();
         let cf_bits: Vec<(i64, String)> = per_bar_cfs
@@ -359,35 +506,16 @@ impl PaperSimEngine {
             .map(|&(ts, v)| (ts, format!("0x{:016x}", v.to_bits())))
             .collect();
         let cash_flows_sha256 = sha256_hex(canonical_json_string(&json!(cf_bits))?.as_bytes());
-        let now = self.clock.now_us();
-        let (r_pub, b_sha) = verify_receipt_guard(
-            receipt,
-            &self.gate_vk,
-            self.cfg.workspace_id,
-            &self.cfg.family_id,
-            (&self.cfg.instrument.symbol, self.cfg.instrument.mode),
-            &ticks,
-            now,
-        )
-        .map_err(|e| match e {
-            BacktestError::ReceiptGuard(m) => SimError::ReceiptGuard(m),
-            other => SimError::Backtest(other),
-        })?;
         let r_sha = receipt
             .receipt
             .ledger_entry_sha256
             .clone()
             .ok_or_else(|| SimError::ReceiptGuard("missing ledger_entry_sha256".into()))?;
-        let (r_seq, pc_sha) = (
-            receipt.receipt.seq,
-            receipt.receipt.claim.public_claim_sha256()?,
-        );
         let frames_inputs_sha256 =
             sha256_hex(canonical_json_string(&json!(frame_shas))?.as_bytes());
         let config_sha256 =
             sha256_hex(canonical_json_string(&serde_json::to_value(&self.cfg)?)?.as_bytes());
-        let prev_batch_digest = self.last_batch_digest.clone();
-        let next_batch = self.batch_seq + 1;
+        let (prev_batch_digest, next_batch) = (self.last_batch_digest.clone(), self.batch_seq + 1);
         let batch_digest = sha256_hex(
             canonical_json_string(&json!([
                 prev_batch_digest,
@@ -395,11 +523,17 @@ impl PaperSimEngine {
                 config_sha256,
                 r_sha,
                 frames_inputs_sha256,
-                cash_flows_sha256,
+                cash_flows_sha256
             ]))?
             .as_bytes(),
         );
-        let mut candidate_attempt_sha256s = BTreeMap::new();
+        let auth_engine = BacktestEngine::with_clock(self.gate_vk, self.clock.clone());
+        let (mut auths, mut candidate_attempt_sha256s, mut r_pub, mut b_sha) = (
+            Vec::with_capacity(self.slots.len()),
+            BTreeMap::new(),
+            String::new(),
+            String::new(),
+        );
         for s in &self.slots {
             let tid_key = json!([
                 self.cfg.workspace_id,
@@ -413,75 +547,92 @@ impl PaperSimEngine {
                 next_batch,
                 r_sha,
                 frames_inputs_sha256,
-                cash_flows_sha256,
+                cash_flows_sha256
             ]);
             let tid = format!(
                 "psim:{}",
                 sha256_hex(canonical_json_string(&tid_key)?.as_bytes())
             );
-            let w = PendingLedgerWrite {
-                kind: "evaluation".into(),
-                candidate_id: Some(s.id.clone()),
-                verdict: None,
-                payload: json!({
-                    "source": "qdp-sim",
-                    "phase": "bt_attempt",
-                    "trial_id": tid,
-                    "candidate_id": s.id,
-                    "strategy_spec_hash": s.strat.spec().spec_hash(),
-                    "arena_id": self.cfg.arena_id,
-                    "config_sha256": config_sha256,
-                    "prev_batch_digest": prev_batch_digest,
-                    "batch_digest": batch_digest,
-                    "instrument_symbol": self.cfg.instrument.symbol,
-                    "receipt_entry_sha256": r_sha,
-                    "receipt_public_sha256": r_pub,
-                    "bars_sha256": b_sha,
-                    "frames_inputs_sha256": frames_inputs_sha256,
-                    "cash_flows_sha256": cash_flows_sha256,
-                    "frame_count": frames.len(),
-                    "holdout_rows_exposed": receipt.receipt.claim.holdout_rows_exposed,
-                }),
-                receipt_digests: vec![r_pub.clone(), r_sha.clone()],
-            };
-            let (ins, ()) = trial_ledger
-                .append_checked::<_, (), SimError>(
+            let payload = json!({
+                "source": "qdp-sim", "phase": "bt_attempt", "trial_id": tid, "candidate_id": s.id,
+                "strategy_spec_hash": s.strat.spec().spec_hash(), "arena_id": self.cfg.arena_id,
+                "config_sha256": config_sha256, "prev_batch_digest": prev_batch_digest, "batch_digest": batch_digest,
+                "instrument_symbol": self.cfg.instrument.symbol, "receipt_entry_sha256": r_sha,
+                "frames_inputs_sha256": frames_inputs_sha256, "cash_flows_sha256": cash_flows_sha256,
+                "frame_count": frames.len(), "holdout_rows_exposed": receipt.receipt.claim.holdout_rows_exposed,
+            });
+            let auth = auth_engine
+                .authorize_forward_attempt(
                     self.cfg.workspace_id,
                     &self.cfg.family_id,
+                    &s.id,
+                    &tid,
+                    (&self.cfg.instrument.symbol, self.cfg.instrument.mode),
+                    &ticks,
+                    receipt,
+                    payload,
+                    &batch_digest,
+                    trial_ledger,
                     at,
-                    |ch| {
-                        let on = ch.iter().any(|e| {
-                            e.kind == "read_receipt"
-                                && e.seq == r_seq
-                                && e.entry_sha256 == r_sha
-                                && e.receipt_digests.contains(&pc_sha)
-                        });
-                        if !on {
-                            return Err(SimError::ReceiptGuard("receipt not on chain".into()));
-                        }
-                        Ok((Some(w), ()))
-                    },
                 )
-                .await?;
-            let entry_sha = ins
-                .ok_or_else(|| SimError::ReceiptGuard("missing bt_attempt entry".into()))?
-                .entry_sha256;
-            candidate_attempt_sha256s.insert(s.id.clone(), entry_sha);
+                .await
+                .map_err(|e| match e {
+                    BacktestError::ReceiptGuard(m) => SimError::ReceiptGuard(m),
+                    BacktestError::IdempotencyConflict(m) => SimError::IdempotencyConflict(m),
+                    other => SimError::Backtest(other),
+                })?;
+            (r_pub, b_sha) = (
+                auth.receipt_public_sha256().to_owned(),
+                auth.bars_sha256().to_owned(),
+            );
+            candidate_attempt_sha256s
+                .insert(s.id.clone(), auth.attempt_ledger_entry_sha256().to_owned());
+            auths.push(auth);
+        }
+        for (s, auth) in self.slots.iter_mut().zip(auths) {
+            match &mut s.stp {
+                Some(stp) => stp.extend_authorization(auth)?,
+                None => {
+                    let stp = AccountingStepper::from_authorized(
+                        self.cfg.instrument.clone(),
+                        self.cfg.initial_cash,
+                        self.cfg.collateral.clone(),
+                        auth,
+                    )?;
+                    if let Some(ref bl) = s.baseline {
+                        let bs = bl.instrument().clone();
+                        s.cf_tracks = Some(CounterfactualTracks {
+                            obs_bt: (stp.fork_counterfactual(bs.clone())?, None),
+                            live_theo: (stp.fork_counterfactual(bs.clone())?, None),
+                            real_bbo: (stp.fork_counterfactual(bs)?, None),
+                        });
+                    }
+                    s.stp = Some(stp);
+                }
+            }
+            if let (Some(stp), Some(tr)) = (&s.stp, &mut s.cf_tracks)
+                && self.batch_seq > 0
+            {
+                tr.obs_bt.0.sync_authorization_from(stp)?;
+                tr.live_theo.0.sync_authorization_from(stp)?;
+                tr.real_bbo.0.sync_authorization_from(stp)?;
+            }
         }
         let sym = self.cfg.instrument.symbol.as_str();
         for ((f, f_sha), (_, authorized_cf)) in frames.iter().zip(frame_shas).zip(per_bar_cfs) {
-            let bar_sha256 = attested_bars_sha256(&[f.tick.to_attested_bar(sym)]);
             self.authorized.push_back(AuthorizedFrame {
                 timestamp_us: f.tick.timestamp_us,
-                bar_sha256,
+                bar_sha256: attested_bars_sha256(&[f.tick.to_attested_bar(sym)]),
                 frame_sha256: f_sha,
                 authorized_cf,
                 candidate_attempts: candidate_attempt_sha256s.clone(),
             });
         }
-        self.batch_seq = next_batch;
-        self.last_batch_digest = Some(batch_digest);
-        self.last_authorized_ts = prev;
+        (
+            self.batch_seq,
+            self.last_batch_digest,
+            self.last_authorized_ts,
+        ) = (next_batch, Some(batch_digest), prev);
         Ok(SimAttemptCommitment {
             candidate_attempt_sha256s,
             receipt_public_sha256: r_pub,
@@ -498,38 +649,31 @@ impl PaperSimEngine {
             ));
         }
         let m = norm_finite(q.mark_price, "mark_price")?;
-        if let Some(b) = q.bid_price {
-            let _ = norm_finite(b, "bid_price")?;
-        }
-        if let Some(a) = q.ask_price {
-            let _ = norm_finite(a, "ask_price")?;
+        if q.bid_price
+            .is_some_and(|b| norm_finite(b, "bid").is_err_and(|_| true) || b <= 0.0)
+            || q.ask_price
+                .is_some_and(|a| norm_finite(a, "ask").is_err_and(|_| true) || a <= 0.0)
+            || q.bid_price.zip(q.ask_price).is_some_and(|(b, a)| b > a)
+        {
+            return Err(SimError::InvalidInput("invalid intraday BBO quote".into()));
         }
         for s in &mut self.slots {
-            let (eq, nav) = s.stp.intraday_nav_preview(m)?;
-            s.intraday = Some((m, eq, nav));
+            let (eq, nav) = match &s.stp {
+                Some(stp) => stp.intraday_nav_preview(m)?,
+                None => (self.cfg.initial_cash, 1.0),
+            };
+            s.intraday = Some((q, eq, nav));
         }
         Ok(())
     }
-    pub fn on_closed_bar(
-        &mut self,
-        f: &StrategyBarFrame,
-        cf: f64,
-        teles: Option<&BTreeMap<String, TelescopeSnapshot>>,
-    ) -> Result<(), SimError> {
+    pub fn on_closed_bar(&mut self, f: &StrategyBarFrame, cf: f64) -> Result<(), SimError> {
         let cf = norm_finite(cf, "cash_flow")?;
         validate_frame_step(&self.cfg, self.last_tick_ts, f)?;
-        if let Some(tmap) = teles {
-            for snap in tmap.values() {
-                let _ = evaluate_telescope(*snap)?;
-            }
-        }
-        let auth = self.authorized.front().ok_or_else(|| {
-            SimError::ReceiptGuard(
-                "frame not authorized via ReadReceiptV2 and TrialLedger commitment".into(),
-            )
-        })?;
-        let sym = self.cfg.instrument.symbol.as_str();
-        let bar_sha = attested_bars_sha256(&[f.tick.to_attested_bar(sym)]);
+        let auth = self
+            .authorized
+            .front()
+            .ok_or_else(|| SimError::ReceiptGuard("frame not authorized".into()))?;
+        let bar_sha = attested_bars_sha256(&[f.tick.to_attested_bar(&self.cfg.instrument.symbol)]);
         let f_sha = frame_inputs_sha256(f)?;
         if f.tick.timestamp_us != auth.timestamp_us
             || bar_sha != auth.bar_sha256
@@ -537,88 +681,208 @@ impl PaperSimEngine {
             || cf.to_bits() != auth.authorized_cf.to_bits()
         {
             return Err(SimError::ReceiptGuard(
-                "frame or cash_flow does not match authorized ReadReceiptV2 batch".into(),
+                "frame or cash_flow does not match authorized batch".into(),
             ));
         }
-        let (inst, cs, dt) = (
+        let mut next_sched = self.sched.clone();
+        let due = next_sched.ingest_and_drain_due(f);
+        let (inst, cs, lot_size) = (
             self.cfg.instrument_id,
             self.cfg.instrument.contract_size,
-            frame_decision_time(f),
+            self.cfg.lot_size,
         );
-        // Compute all candidate transitions on O(1) cloned mutable heads (without copying
-        // accumulated history vectors) so any failure is atomic and O(C * N) over N bars.
         let staged = self
             .slots
             .par_iter()
             .map(|s| -> Result<_, SimError> {
-                let mut st = s.strat.load_state(&s.strat.dump_state(&s.st)?)?;
-                let mut stp = s.stp.clone_head_without_history();
-                let mut mon = s.mon.clone();
+                let base_stp = s
+                    .stp
+                    .as_ref()
+                    .ok_or_else(|| SimError::ReceiptGuard("candidate not authorized".into()))?;
+                let (mut st, mut stp, mut mon) = (
+                    s.strat.load_state(&s.strat.dump_state(&s.st)?)?,
+                    base_stp.clone_head_without_history(),
+                    s.mon.clone(),
+                );
                 let open = stp.begin_bar(&f.tick, s.stop, cf)?;
-                let pf = stp.portfolio_snapshot(inst, dt, f.tick.mark_price)?;
-                let ctx = build_frame_ctx(inst, pf, f)?;
-                let tgt = s.strat.on_bar(&mut st, &ctx)?;
-                let dig = tgt.canonical_sha256()?;
-                let has_target = tgt
-                    .targets
-                    .get(&inst)
-                    .is_some_and(|e| !e.sleeves.is_empty());
-                let (slvs, nstop) = target_portfolio_to_bt_inputs(
-                    &tgt,
-                    inst,
-                    f.tick.mark_price,
-                    cs,
-                    stp.total_equity(),
-                )?;
-                let step = stp.finish_bar(&f.tick, open, &slvs)?;
-                let next_stop = if step.position_qty.abs() > QTY_EPS && !step.bankrupt {
-                    if has_target || nstop.is_some() {
-                        nstop
-                    } else {
-                        s.stop
+                let (mut new_tgts, mut new_digs, mut any_deg) = (
+                    Vec::with_capacity(due.len()),
+                    Vec::with_capacity(due.len()),
+                    false,
+                );
+                for &dt in &due {
+                    let pf = stp.portfolio_snapshot(inst, dt, f.tick.mark_price)?;
+                    let ctx = next_sched.build_ctx(dt, pf)?;
+                    any_deg = any_deg || ctx.is_degraded(inst);
+                    let tgt = s.strat.on_bar(&mut st, &ctx)?;
+                    new_digs.push(tgt.canonical_sha256()?);
+                    new_tgts.push(tgt);
+                }
+                let latest_tgt = new_tgts.last();
+                let (live_slvs_raw, ht, nstop) = match latest_tgt {
+                    Some(tgt) => {
+                        let ht = tgt
+                            .targets
+                            .get(&inst)
+                            .is_some_and(|e| !e.sleeves.is_empty());
+                        let (sv, ns) = target_portfolio_to_bt_inputs(
+                            tgt,
+                            inst,
+                            f.tick.mark_price,
+                            cs,
+                            stp.total_equity(),
+                        )?;
+                        (sv, ht, ns)
                     }
-                } else {
-                    None
+                    None => (Vec::new(), false, None),
                 };
-                let tele = teles
-                    .and_then(|m| m.get(&s.id))
+                let live_slvs = quantize_sleeves(&live_slvs_raw, lot_size)?;
+                let (bbo_opt, bbo_obs_at) = match s.intraday {
+                    Some((q, _, _)) if q.observed_at.as_micros() <= f.tick.timestamp_us => {
+                        (q.bid_price.zip(q.ask_price), Some(q.observed_at))
+                    }
+                    _ => (None, None),
+                };
+                let step =
+                    stp.finish_bar_counterfactual(&f.tick, open, &live_slvs, bbo_opt, None)?;
+                let next_st = next_stop(&step, ht, nstop, s.stop);
+                let exec_dt = due
+                    .last()
                     .copied()
-                    .unwrap_or(TelescopeSnapshot {
-                        r_l0: step.unit_return,
-                        r_obs_bt: step.unit_return,
-                        r_live_wt_theo: step.unit_return,
-                        r_real_fill_theo_carry: step.unit_return,
-                        r_live: step.unit_return,
-                    });
-                let attr = evaluate_telescope(tele)?;
-                let trig = mon.observe(attr.total_drift)?;
+                    .unwrap_or(TimestampUs(f.tick.timestamp_us));
+                let (staged_cf, attribution, e_val, e_trig) = match (&s.baseline, &s.cf_tracks) {
+                    (Some(bl), Some(tracks)) => {
+                        let (mut cf_t, bl_fund) =
+                            (tracks.clone_heads(), bl.funding_at_ts(f.tick.timestamp_us));
+                        match bl.return_at_ts(f.tick.timestamp_us) {
+                            Some(r_l0) => {
+                                let bt_tgt = (!due.is_empty() && !any_deg)
+                                    .then(|| {
+                                        bl.target_at_decision_time(TimestampUs(f.tick.timestamp_us))
+                                    })
+                                    .flatten();
+                                let s1 = step_counterfactual(
+                                    &mut cf_t.obs_bt.0,
+                                    &mut cf_t.obs_bt.1,
+                                    &f.tick,
+                                    cf,
+                                    bt_tgt,
+                                    !due.is_empty() && any_deg,
+                                    inst,
+                                    cs,
+                                    None,
+                                    None,
+                                    bl_fund,
+                                )?;
+                                let s2 = step_counterfactual(
+                                    &mut cf_t.live_theo.0,
+                                    &mut cf_t.live_theo.1,
+                                    &f.tick,
+                                    cf,
+                                    latest_tgt,
+                                    false,
+                                    inst,
+                                    cs,
+                                    None,
+                                    None,
+                                    bl_fund,
+                                )?;
+                                let s3 = step_counterfactual(
+                                    &mut cf_t.real_bbo.0,
+                                    &mut cf_t.real_bbo.1,
+                                    &f.tick,
+                                    cf,
+                                    latest_tgt,
+                                    false,
+                                    inst,
+                                    cs,
+                                    lot_size,
+                                    bbo_opt,
+                                    bl_fund,
+                                )?;
+                                let attr = evaluate_telescope(TelescopeSnapshot {
+                                    r_l0,
+                                    r_obs_bt: s1.unit_return,
+                                    r_live_wt_theo: s2.unit_return,
+                                    r_real_fill_theo_carry: s3.unit_return,
+                                    r_live: step.unit_return,
+                                })?;
+                                let trig = mon.observe(attr.total_drift)?;
+                                let sources = DriftReturnSources {
+                                    baseline_sha256: bl.baseline_sha256().to_owned(),
+                                    decision_time: exec_dt,
+                                    execution_timestamp_us: f.tick.timestamp_us,
+                                    bbo_observed_at: bbo_obs_at,
+                                    r_l0_ideal_baseline: r_l0,
+                                    r_obs_bt_delay_degraded: s1.unit_return,
+                                    r_live_wt_theo_signal: s2.unit_return,
+                                    r_real_fill_theo_carry_bbo: s3.unit_return,
+                                    r_live_actual: step.unit_return,
+                                };
+                                (
+                                    Some(cf_t),
+                                    DriftAttribution::Bound { attr, sources },
+                                    Some(mon.e_value()),
+                                    trig,
+                                )
+                            }
+                            None => (
+                                None,
+                                DriftAttribution::Unbound {
+                                    reason: format!("baseline missing ts {}", f.tick.timestamp_us),
+                                },
+                                None,
+                                false,
+                            ),
+                        }
+                    }
+                    _ => (
+                        None,
+                        DriftAttribution::Unbound {
+                            reason: "no FrozenBacktestBaseline bound".into(),
+                        },
+                        None,
+                        false,
+                    ),
+                };
                 let nav_pt = UnitNavPoint {
-                    intraday_mark_price: s.intraday.map(|x| x.0),
+                    intraday_mark_price: s.intraday.map(|x| x.0.mark_price),
                     step,
                 };
                 let drift_pt = DriftBreakdown {
                     timestamp_us: f.tick.timestamp_us,
-                    attr,
-                    e_value: mon.e_value(),
-                    e_value_triggered: trig,
+                    attribution,
+                    e_value: e_val,
+                    e_value_triggered: e_trig,
                 };
-                Ok((st, stp, mon, next_stop, nav_pt, drift_pt, tgt, dig))
+                Ok((
+                    st, stp, staged_cf, mon, next_st, nav_pt, drift_pt, new_tgts, new_digs, exec_dt,
+                ))
             })
             .collect::<Result<Vec<_>, _>>()?;
+
         let done = self.authorized.pop_front();
-        for (s, (st, stp, mon, next_stop, nav_pt, drift_pt, tgt, dig)) in
-            self.slots.iter_mut().zip(staged)
+        if let Some(&last_dt) = due.last() {
+            next_sched.compact_through(last_dt);
+        }
+        self.sched = next_sched;
+        for (
+            s,
+            (st, stp, staged_cf, mon, next_st, nav_pt, drift_pt, new_tgts, new_digs, exec_dt),
+        ) in self.slots.iter_mut().zip(staged)
         {
             s.st = st;
-            s.stp.apply_head_from(stp);
-            s.mon = mon;
-            s.stop = next_stop;
+            if let Some(ref mut live_stp) = s.stp {
+                live_stp.apply_head_from(stp);
+            }
+            if let (Some(tr), Some(sc)) = (&mut s.cf_tracks, staged_cf) {
+                tr.apply_heads(sc);
+            }
+            (s.mon, s.stop, s.last_dt, s.intraday) = (mon, next_st, Some(exec_dt), None);
             s.navs.push(nav_pt);
             s.drifts.push(drift_pt);
-            s.targets.push(tgt);
-            s.digests.push(dig);
-            s.last_dt = Some(dt);
-            s.intraday = None;
+            s.targets.extend(new_tgts);
+            s.digests.extend(new_digs);
             if let Some(ref d) = done {
                 s.last_attempt_sha256 = d.candidate_attempts.get(&s.id).cloned();
             }
@@ -641,27 +905,24 @@ impl PaperSimEngine {
             let day = dt
                 .to_datetime_utc()
                 .map_or_else(|| "1970-01-01".into(), |x| x.format("%Y-%m-%d").to_string());
-            let w = ShadowLedgerWrite {
-                workspace_id: self.cfg.workspace_id,
-                arena_id: self.cfg.arena_id.clone(),
-                candidate_id: s.id.clone(),
-                strategy_spec_hash: s.strat.spec().spec_hash().into(),
-                trading_day: day,
-                decision_time: dt,
-                target_sha256: ts.clone(),
-                unit_nav: n.step.unit_nav,
-                total_equity: n.step.total_equity,
-                l1_drift: d.attr.l1_signal_logic,
-                l2_drift: d.attr.l2_execution_slippage,
-                l3_drift: d.attr.l3_funding_and_carry,
-                l4_drift: d.attr.l4_data_revision,
-                payload: json!({
-                    "unit_nav_point": n,
-                    "drift_breakdown": d,
-                    "trial_attempt_sha256": s.last_attempt_sha256,
-                }),
+            let (attr_status, l1, l2, l3, l4) = match &d.attribution {
+                DriftAttribution::Bound { attr, .. } => (
+                    "bound".into(),
+                    Some(attr.l1_signal_logic),
+                    Some(attr.l2_execution_slippage),
+                    Some(attr.l3_funding_and_carry),
+                    Some(attr.l4_data_revision),
+                ),
+                DriftAttribution::Unbound { .. } => ("unbound".into(), None, None, None, None),
             };
-            out.push(ledger.append(w, at).await?);
+            out.push(ledger.append(ShadowLedgerWrite {
+                workspace_id: self.cfg.workspace_id, arena_id: self.cfg.arena_id.clone(), candidate_id: s.id.clone(),
+                event_kind: "daily_snapshot".into(), idempotency_key: format!("bar:{}:dt:{}", s.navs.len(), dt.as_micros()),
+                strategy_spec_hash: s.strat.spec().spec_hash().into(), trading_day: day, decision_time: dt,
+                target_sha256: ts.clone(), unit_nav: n.step.unit_nav, total_equity: n.step.total_equity,
+                attribution_status: attr_status, l1_drift: l1, l2_drift: l2, l3_drift: l3, l4_drift: l4,
+                payload: json!({ "unit_nav_point": n, "drift_breakdown": d, "trial_attempt_sha256": s.last_attempt_sha256 }),
+            }, at).await?);
         }
         Ok(out)
     }

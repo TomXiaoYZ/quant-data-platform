@@ -5,8 +5,8 @@ pub mod engine;
 pub mod model;
 pub mod strategy_runner;
 pub use engine::{
-    AccountingStepper, BacktestEngine, Clock, FixedClock, SystemClock, tiered_maintenance_margin,
-    verify_receipt_guard,
+    AccountingStepper, BacktestEngine, Clock, FixedClock, MeteredAccountingAuth, SystemClock,
+    tiered_maintenance_margin, validate_instrument_and_cash, verify_receipt_guard,
 };
 pub use model::{
     AssetMode, BacktestConfig, BacktestReport, BacktestRequest, CashFlowEvent, InstrumentSpec,
@@ -14,8 +14,9 @@ pub use model::{
     StepSnapshot, YieldCollateral,
 };
 pub use strategy_runner::{
-    StrategyBacktestOutput, StrategyBacktestRequest, StrategyBarFrame, build_frame_ctx,
-    frame_bar_matches_tick, frame_decision_time, target_portfolio_to_bt_inputs,
+    CausalFrameScheduler, FrozenBacktestBaseline, StrategyBacktestOutput, StrategyBacktestRequest,
+    StrategyBarFrame, build_frame_ctx, frame_bar_matches_tick, frame_decision_time,
+    target_portfolio_to_bt_inputs,
 };
 use thiserror::Error;
 #[derive(Debug, Error)]

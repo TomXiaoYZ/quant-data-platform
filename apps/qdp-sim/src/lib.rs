@@ -1,5 +1,5 @@
 //! Parallel forward paper-trading arena (`Paper-Sim`), append-only dual-DB hash-chain
-//! `ShadowForwardLedger`, sandbox venue executor (`Paper-Venue`), and `Gate 1` evaluator.
+//! `ShadowForwardLedger`, sandbox venue executor (`Paper-Venue`), and hard `Gate 1` evaluator.
 
 pub mod gate1;
 pub mod ledger;
@@ -9,22 +9,26 @@ pub mod paper_venue;
 use qdp_catalog::MigrationSet;
 
 pub use gate1::{
-    AuditRunMeta, Gate1Criteria, Gate1Evaluator, Gate1FailureReason, Gate1Input, Gate1Verdict,
+    AuditRunMeta, GATE1_MIN_ACTIVE_REBALANCES, GATE1_MIN_ELAPSED_DAYS, Gate1DiagnosticConfig,
+    Gate1DiagnosticEvaluator, Gate1DiagnosticReport, Gate1Evaluator, Gate1FailureReason,
+    Gate1Input, Gate1PromotionCertificate, Gate1Verdict,
 };
 pub use ledger::{
     PaperVenueAuditRecord, ShadowForwardLedger, ShadowLedgerEntry, ShadowLedgerWrite,
     verify_shadow_chain,
 };
 pub use paper_sim::{
-    CandidateSimReport, CandidateSummary, DriftBreakdown, IntradayQuote, PaperSimConfig,
-    PaperSimEngine, SignalDriftSummary, SimAttemptCommitment, UnitNavPoint, compare_target_signals,
+    CandidateSimReport, CandidateSummary, DriftAttribution, DriftBreakdown, DriftReturnSources,
+    IntradayQuote, PaperSimConfig, PaperSimEngine, SignalDriftSummary, SimAttemptCommitment,
+    UnitNavPoint, compare_target_signals,
 };
 pub use paper_venue::{
-    InMemorySandboxVenue, MarkStopOrder, MarkStopRequest, OrderPlanDisposition, PaginatedPage,
-    PaperVenueConfig, PaperVenueRunResult, PaperVenueRunner, QuantizedOrderPlan,
-    ReconciliationDiff, SandboxEndpoint, SandboxFaults, SandboxVenueAdapter, VenueFill,
-    VenueOrderAck, VenueOrderRequest, VenuePosition, VenueResource, VenueRules, fetch_all_pages,
-    net_and_quantize_order, round_down_lot_size,
+    DEFAULT_MAX_OBSERVATION_GAP_US, ExecutionMode, InMemorySandboxVenue, MarkStopOrder,
+    MarkStopRequest, OFFICIAL_SANDBOX_HOSTS, OrderPlanDisposition, PaginatedPage, PaperVenueConfig,
+    PaperVenueRunArtifact, PaperVenueRunner, QuantizedOrderPlan, ReconciliationDiff,
+    SandboxEndpoint, SandboxFaults, SandboxVenueAdapter, VenueFill, VenueOrderAck,
+    VenueOrderRequest, VenuePosition, VenueResource, VenueRules, fetch_all_pages,
+    net_and_quantize_order, qty_to_exact_lots, round_down_lot_size,
 };
 
 pub static QUANT_APPS_MIGRATIONS: MigrationSet = MigrationSet {
@@ -39,6 +43,8 @@ pub enum SimError {
     InvalidInput(String),
     #[error("receipt guard rejected paper-sim evaluation: {0}")]
     ReceiptGuard(String),
+    #[error("idempotency conflict: {0}")]
+    IdempotencyConflict(String),
     #[error("non-sandbox or live trading endpoint rejected: {0}")]
     LiveEndpointRejected(String),
     #[error("shadow forward ledger integrity error: {0}")]

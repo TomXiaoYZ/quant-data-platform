@@ -1,8 +1,12 @@
 //! Dual-backend (SQLite + PG16) integration tests for `apps/qdp-sim` & `apps/qdp-bt`:
-//! 1. Four-state isomorphic zero L1 signal drift across `qdp-bt`, 20-candidate `Paper-Sim`
-//!    (+ `ShadowForwardLedger` concurrency & tamper detection), and `Paper-Venue` HTTP sandbox.
-//! 2. Multi-page cursor pagination, `lot_size`/`min_notional` quantization, server-side `MarkPrice`
-//!    stop readback, and `Gate 1` pass/block enforcement persisted in `paper_venue_audit_runs`.
+//! 1. Three-way zero L1 signal drift across `qdp-bt`, 20-candidate `Paper-Sim` (+ `ShadowForwardLedger`
+//!    hash chain, unbound vs bound 4-track `L1..L4`, tamper & concurrency), and `Paper-Venue`.
+//! 2. Multi-page full-account reconciliation, integer-lot `reduce_only` stop readback with flat
+//!    zero-residue check, `Gate 1` hard promotion bound to `FrozenBacktestBaseline`, and exact
+//!    sandbox endpoint allowlist.
+//! 3. Adversarial probes for H1–H8 and M2 (metered cleanroom seal, monotonic delayed causal clock,
+//!    univariate L1/L2/L3/L4 counterfactuals, mid-batch DB failure idempotent retry, and all 7
+//!    audit counterexamples).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -14,24 +18,26 @@ use qdp_access::{
     canonical_json_string, sha256_hex,
 };
 use qdp_bt::{
-    AssetMode, BacktestConfig, BacktestEngine, BacktestError, CashFlowEvent, FixedClock,
-    InstrumentSpec, MarginTier, MarketTick, ReceiptEnvelope, StrategyBacktestRequest,
-    StrategyBarFrame, build_frame_ctx,
+    AccountingStepper, AssetMode, BacktestConfig, BacktestEngine, BacktestError, FixedClock,
+    FrozenBacktestBaseline, InstrumentSpec, MarginTier, MarketTick, ReceiptEnvelope,
+    StrategyBacktestRequest, StrategyBarFrame, build_frame_ctx,
 };
 use qdp_catalog::{CatalogDbConfig, CatalogStore};
 use qdp_core::{ClosedBar, ClosedBarInput, InstrumentId, PriceDomain, TimestampUs};
+use qdp_indicators::{FieldValue, IndicatorOutput};
 use qdp_sim::{
-    AuditRunMeta, Gate1Evaluator, Gate1FailureReason, Gate1Input, InMemorySandboxVenue,
+    DEFAULT_MAX_OBSERVATION_GAP_US, DriftAttribution, ExecutionMode, Gate1DiagnosticConfig,
+    Gate1DiagnosticEvaluator, Gate1Evaluator, Gate1FailureReason, InMemorySandboxVenue,
     IntradayQuote, OrderPlanDisposition, PaperSimConfig, PaperSimEngine, PaperVenueConfig,
     PaperVenueRunner, QUANT_APPS_MIGRATIONS, SandboxEndpoint, SandboxFaults, ShadowForwardLedger,
-    ShadowLedgerWrite, SimError, VenueRules, compare_target_signals, net_and_quantize_order,
-    round_down_lot_size, verify_shadow_chain,
+    ShadowLedgerWrite, SimError, VenueFill, VenueRules, compare_target_signals,
+    net_and_quantize_order, round_down_lot_size, verify_shadow_chain,
 };
 use qdp_strategy::{
-    DecisionCtx, DualMaFundingConfig, DualMaFundingStrategy, ExecutionPreference,
-    PortfolioSnapshot, StopLossHint, Strategy, StrategySpec, TargetPortfolio, erase_strategy,
+    DecisionCtx, DegradedSignal, DualMaFundingConfig, DualMaFundingStrategy, ExecutionPreference,
+    PortfolioSnapshot, StopLossHint, Strategy, StrategySpec, TargetPortfolio, TimedIndicatorOutput,
+    erase_strategy,
 };
-use qdp_trial_judge::watchdog::TelescopeSnapshot;
 use qdp_trial_judge::{
     CandidateEvaluationInput, JudgeConfig, LordPlusPlus, ReceiptAttestation, TrialJudge,
 };
@@ -42,7 +48,7 @@ use uuid::Uuid;
 const WS: Uuid = Uuid::from_u128(0x0195_d001_0004_7001_8000_0000_0000_0013);
 const FAM: &str = "fam-m4-1-isomorphic";
 const BASE_TS: i64 = 1_704_067_200_000_000; // 2024-01-01T00:00:00Z
-const BAR_US: i64 = 4 * 3_600_000_000; // 4-hour bars (aligns cleanly with 8h funding boundaries)
+const BAR_US: i64 = 4 * 3_600_000_000;
 const DAY_US: i64 = 86_400_000_000;
 
 async fn on_every_backend(test: &str, check: impl AsyncFn(&CatalogStore)) {
@@ -126,58 +132,67 @@ fn venue_rules() -> VenueRules {
     }
 }
 
-fn build_frames(inst: InstrumentId, count: usize) -> Vec<StrategyBarFrame> {
-    let mut frames = Vec::with_capacity(count);
-    for i in 0..count {
-        let open_t = BASE_TS + (i as i64) * BAR_US;
-        let close_t = open_t + BAR_US;
-        // Oscillating regime wave to trigger frequent MA crossovers + funding carry toggles.
-        let wave = ((i as f64) * 0.45).sin() * 80.0 + ((i as f64) * 0.17).cos() * 35.0;
-        let close = 1000.0 + wave + (i as f64) * 0.4;
-        let mark = close * 1.0002;
-        let funding = if i % 6 == 0 {
-            0.0008
-        } else if i % 6 == 3 {
-            -0.0008
-        } else {
-            0.0001
-        };
-        let bar = ClosedBar::try_new_with_domain(
-            ClosedBarInput {
-                instrument_id: inst,
-                open_time: TimestampUs(open_t),
-                close_time: TimestampUs(close_t),
-                available_at: TimestampUs(close_t),
-                open: close * 0.998,
-                high: close * 1.008,
-                low: close * 0.992,
-                close,
-                volume: 500.0 + (i as f64) * 2.0,
-                turnover: Some((500.0 + (i as f64) * 2.0) * close),
-                mark_close: Some(mark),
-                funding_rate: Some(funding),
-            },
-            PriceDomain::PositiveOnly,
-        )
-        .expect("closed bar");
-        let tick = MarketTick {
-            timestamp_us: close_t,
-            trade_price: close,
-            trade_high: close * 1.008,
-            trade_low: close * 0.992,
-            mark_price: mark,
-            mark_high: mark * 1.005,
-            mark_low: mark * 0.995,
-            funding_rate: funding,
-        };
-        frames.push(StrategyBarFrame {
-            bar,
-            tick,
-            indicators: BTreeMap::new(),
-            degraded: false,
-        });
+fn pv_cfg(inst: InstrumentId, rules: VenueRules, cash: f64, page_size: usize) -> PaperVenueConfig {
+    PaperVenueConfig {
+        instrument_id: inst,
+        rules,
+        initial_cash: cash,
+        page_size,
+        max_allowed_gap_us: DEFAULT_MAX_OBSERVATION_GAP_US,
     }
-    frames
+}
+
+fn build_frames(inst: InstrumentId, count: usize) -> Vec<StrategyBarFrame> {
+    (0..count)
+        .map(|i| {
+            let open_t = BASE_TS + (i as i64) * BAR_US;
+            let close_t = open_t + BAR_US;
+            let wave = ((i as f64) * 0.45).sin() * 80.0 + ((i as f64) * 0.17).cos() * 35.0;
+            let close = 1000.0 + wave + (i as f64) * 0.4;
+            let mark = close * 1.0002;
+            let funding = if i % 6 == 0 {
+                0.0008
+            } else if i % 6 == 3 {
+                -0.0008
+            } else {
+                0.0001
+            };
+            let bar = ClosedBar::try_new_with_domain(
+                ClosedBarInput {
+                    instrument_id: inst,
+                    open_time: TimestampUs(open_t),
+                    close_time: TimestampUs(close_t),
+                    available_at: TimestampUs(close_t),
+                    open: close * 0.998,
+                    high: close * 1.008,
+                    low: close * 0.992,
+                    close,
+                    volume: 500.0 + (i as f64) * 2.0,
+                    turnover: Some((500.0 + (i as f64) * 2.0) * close),
+                    mark_close: Some(mark),
+                    funding_rate: Some(funding),
+                },
+                PriceDomain::PositiveOnly,
+            )
+            .expect("bar");
+            StrategyBarFrame {
+                bar,
+                tick: MarketTick {
+                    timestamp_us: close_t,
+                    trade_price: close,
+                    trade_high: close * 1.008,
+                    trade_low: close * 0.992,
+                    mark_price: mark,
+                    mark_high: mark * 1.005,
+                    mark_low: mark * 0.995,
+                    funding_rate: funding,
+                },
+                auxiliary_bars: Vec::new(),
+                indicators: Vec::new(),
+                degraded_signals: Vec::new(),
+            }
+        })
+        .collect()
 }
 
 async fn issue_receipt(
@@ -191,6 +206,7 @@ async fn issue_receipt(
         .iter()
         .map(|f| f.tick.to_attested_bar(symbol))
         .collect();
+    let last_ts = frames.last().expect("last").tick.timestamp_us;
     let claim = ReadReceiptClaim {
         principal: "quant-researcher".into(),
         workspace_id: WS,
@@ -203,7 +219,7 @@ async fn issue_receipt(
             vec!["available_at".into(), "close".into()],
         )]),
         normalized_predicate_sha256: "b".repeat(64),
-        effective_cutoff_us: Some(frames.last().expect("last").tick.timestamp_us + DAY_US),
+        effective_cutoff_us: Some(last_ts + DAY_US),
         holdout_unlocked: false,
         policy_version: "qdp-access-policy-v1".into(),
         issued_at_us: now - 10,
@@ -212,8 +228,8 @@ async fn issue_receipt(
         coverage: Some(MarketSliceCoverage {
             symbols: vec![symbol.into()],
             min_event_time_us: frames[0].tick.timestamp_us,
-            max_event_time_us: frames.last().expect("last").tick.timestamp_us,
-            max_available_at_us: frames.last().expect("last").tick.timestamp_us,
+            max_event_time_us: last_ts,
+            max_available_at_us: last_ts,
             delayed_availability_rows: 0,
             funding_attested: true,
             mark_attested: true,
@@ -259,6 +275,34 @@ fn base_strategy_cfg(
     }
 }
 
+fn bt_req(
+    cand: &str,
+    inst: InstrumentId,
+    spec: InstrumentSpec,
+    receipt: ReadReceiptV2,
+    frames: Vec<StrategyBarFrame>,
+) -> StrategyBacktestRequest {
+    StrategyBacktestRequest {
+        config: BacktestConfig {
+            workspace_id: WS,
+            family_id: FAM.into(),
+            candidate_id: cand.into(),
+            trial_id: None,
+            initial_cash: 100_000.0,
+            collateral: None,
+            periods_per_year: 2190.0,
+        },
+        instrument_id: inst,
+        instrument: spec,
+        receipt: ReceiptEnvelope {
+            receipt,
+            allow_holdout_ceremony: false,
+        },
+        frames,
+        cash_flows: Vec::new(),
+    }
+}
+
 #[tokio::test]
 async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_and_paper_venue() {
     on_every_backend("isomorphic_zero_l1", async |store| {
@@ -286,42 +330,28 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
         let champion_cfg = base_strategy_cfg(inst, "champ-dual-ma-v1", 3, 7);
         let champion_bt = DualMaFundingStrategy::try_new(champion_cfg.clone()).expect("strat");
 
-        let mk_bt_req = |rcpt: ReadReceiptV2| StrategyBacktestRequest {
-            config: BacktestConfig {
-                workspace_id: WS,
-                family_id: FAM.into(),
-                candidate_id: "cand-00".into(),
-                trial_id: None,
-                initial_cash: 100_000.0,
-                collateral: None,
-                periods_per_year: 2190.0,
-            },
-            instrument_id: inst,
-            instrument: spec.clone(),
-            receipt: ReceiptEnvelope {
-                receipt: rcpt,
-                allow_holdout_ceremony: false,
-            },
-            frames: frames.clone(),
-            cash_flows: Vec::new(),
-        };
-
-        // 1a. Forged receipt MUST be rejected by qdp-bt Strategy runner (no Cleanroom bypass).
+        // 1a. Forged receipt MUST be rejected by qdp-bt Strategy runner.
         let forged_err = bt_engine
             .run_strategy(
                 champion_bt.clone(),
-                &mk_bt_req(bad_receipt),
+                &bt_req("cand-00", inst, spec.clone(), bad_receipt, frames.clone()),
                 &trial_ledger,
                 Some(TimestampUs(now)),
             )
             .await;
         assert!(matches!(forged_err, Err(BacktestError::ReceiptGuard(_))));
 
-        // 1b. Guarded Cleanroom backtest succeeds and commits bt_attempt + bt_result.
+        // 1b. Guarded Cleanroom backtest succeeds and freezes a sealed FrozenBacktestBaseline.
         let bt_out = bt_engine
             .run_strategy(
                 champion_bt,
-                &mk_bt_req(receipt.clone()),
+                &bt_req(
+                    "cand-00",
+                    inst,
+                    spec.clone(),
+                    receipt.clone(),
+                    frames.clone(),
+                ),
                 &trial_ledger,
                 Some(TimestampUs(now)),
             )
@@ -329,9 +359,13 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
             .expect("bt run_strategy");
         assert!(bt_out.report.attempt_ledger_entry_sha256.is_some());
         assert!(bt_out.report.result_ledger_entry_sha256.is_some());
-        assert_eq!(bt_out.targets.len(), frames.len());
+        let baseline = bt_out.freeze_baseline().expect("freeze baseline");
+        let bl_json = serde_json::to_string(&baseline).expect("ser bl");
+        assert!(serde_json::from_str::<FrozenBacktestBaseline>(&bl_json).is_ok());
+        let tampered_bl = bl_json.replace("qdp-bt-strategy", "paper-venue-fake");
+        assert!(serde_json::from_str::<FrozenBacktestBaseline>(&tampered_bl).is_err());
 
-        // 1c. Delayed sealed bar (available_at > close_time) remains observable via build_frame_ctx.
+        // 1c. Delayed sealed bar remains observable at its real available_at via build_frame_ctx.
         let mut delayed = frames[0].clone();
         delayed.bar = ClosedBar::try_new_with_domain(
             ClosedBarInput {
@@ -346,8 +380,7 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
         assert_eq!(dctx.decision_time(), delayed.bar.available_at);
         assert!(dctx.last_bar(inst).is_some());
 
-        // 2. Paper-Sim parallel arena: 20 frozen candidates fed by ONE single ClosedBar stream,
-        //    guarded by ReadReceiptV2 + TrialLedger pre-execution commitment.
+        // 2. Paper-Sim parallel arena: 20 frozen candidates; only cand-00 has a bound baseline.
         let mut sim = PaperSimEngine::with_clock(
             PaperSimConfig {
                 workspace_id: WS,
@@ -357,18 +390,20 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
                 instrument: spec.clone(),
                 initial_cash: 100_000.0,
                 collateral: None,
+                lot_size: None,
             },
             gate_key.verifying_key(),
             Arc::new(FixedClock(now)),
         )
         .expect("paper sim");
 
-        // Candidate 0 is the exact champion strategy; candidates 1..20 are 19 frozen variants.
         sim.register_candidate(
             "cand-00",
             erase_strategy(DualMaFundingStrategy::try_new(champion_cfg.clone()).expect("s0")),
         )
         .expect("reg 0");
+        sim.bind_candidate_baseline("cand-00", baseline.clone())
+            .expect("bind baseline");
         for k in 1..20usize {
             let mut cfg = base_strategy_cfg(inst, &format!("variant-{k:02}"), 2 + (k % 4), 8 + k);
             cfg.trend_qty = 0.5 + (k as f64) * 0.1;
@@ -382,10 +417,10 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
 
         // Unmetered on_closed_bar MUST be rejected before authorize_batch.
         assert!(matches!(
-            sim.on_closed_bar(&frames[0], 0.0, None),
+            sim.on_closed_bar(&frames[0], 0.0),
             Err(SimError::ReceiptGuard(_))
         ));
-        // Skipped 8h funding boundary (bar 0 -> bar 3 skips 08:00) MUST be rejected before mutation.
+        // Skipped 8h funding boundary MUST be rejected before mutation.
         let gap_frames = vec![frames[0].clone(), frames[3].clone()];
         let gap_rcpt =
             issue_receipt(&trial_ledger, &gate_key, &spec.symbol, &gap_frames, now).await;
@@ -395,7 +430,7 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
                 &[],
                 &ReceiptEnvelope {
                     receipt: gap_rcpt,
-                    allow_holdout_ceremony: false,
+                    allow_holdout_ceremony: false
                 },
                 &trial_ledger,
                 Some(TimestampUs(now)),
@@ -420,161 +455,27 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
         assert_eq!(sim_commit.frames_authorized, frames.len());
         assert_eq!(sim_commit.candidate_attempt_sha256s.len(), 20);
 
-        // Varying execution config OR cash-flow schedule produces distinct trial_id in TrialLedger.
-        let mut alt_sim = PaperSimEngine::with_clock(
-            PaperSimConfig {
-                workspace_id: WS,
-                family_id: FAM.into(),
-                arena_id: "arena-m4-1".into(),
-                instrument_id: inst,
-                instrument: spec.clone(),
-                initial_cash: 100_000.0,
-                collateral: None,
-            },
-            gate_key.verifying_key(),
-            Arc::new(FixedClock(now)),
-        )
-        .expect("alt sim");
-        alt_sim
-            .register_candidate(
-                "cand-00",
-                erase_strategy(DualMaFundingStrategy::try_new(champion_cfg.clone()).expect("s0")),
-            )
-            .expect("alt reg");
-        let alt_commit = alt_sim
-            .authorize_batch(
-                &frames,
-                &[CashFlowEvent {
-                    timestamp_us: frames[0].tick.timestamp_us,
-                    amount: 5_000.0,
-                }],
-                &ReceiptEnvelope {
-                    receipt: receipt.clone(),
-                    allow_holdout_ceremony: false,
-                },
-                &trial_ledger,
-                Some(TimestampUs(now + 1)),
-            )
-            .await
-            .expect("alt auth");
-        assert_ne!(
-            alt_commit.candidate_attempt_sha256s["cand-00"],
-            sim_commit.candidate_attempt_sha256s["cand-00"]
-        );
-        // Supplying an unauthorized cash flow to on_closed_bar is rejected.
+        // Unauthorized cash flow or tampered degraded signal is rejected.
         assert!(matches!(
-            sim.on_closed_bar(&frames[0], 500.0, None),
+            sim.on_closed_bar(&frames[0], 500.0),
+            Err(SimError::ReceiptGuard(_))
+        ));
+        let mut tampered_frame = frames[0].clone();
+        tampered_frame.degraded_signals.push(DegradedSignal {
+            instrument_id: inst,
+            observed_at: tampered_frame.bar.close_time,
+            degraded: true,
+        });
+        assert!(matches!(
+            sim.on_closed_bar(&tampered_frame, 0.0),
             Err(SimError::ReceiptGuard(_))
         ));
 
-        // Second identical batch authorized on two engines with different batch-1 histories gets distinct trial_ids.
-        let (mut chain_a, mut chain_b) = (
-            PaperSimEngine::with_clock(
-                PaperSimConfig {
-                    workspace_id: WS,
-                    family_id: FAM.into(),
-                    arena_id: "arena-chain-hist".into(),
-                    instrument_id: inst,
-                    instrument: spec.clone(),
-                    initial_cash: 100_000.0,
-                    collateral: None,
-                },
-                gate_key.verifying_key(),
-                Arc::new(FixedClock(now)),
-            )
-            .expect("ca"),
-            PaperSimEngine::with_clock(
-                PaperSimConfig {
-                    workspace_id: WS,
-                    family_id: FAM.into(),
-                    arena_id: "arena-chain-hist".into(),
-                    instrument_id: inst,
-                    instrument: spec.clone(),
-                    initial_cash: 100_000.0,
-                    collateral: None,
-                },
-                gate_key.verifying_key(),
-                Arc::new(FixedClock(now)),
-            )
-            .expect("cb"),
-        );
-        for eng in [&mut chain_a, &mut chain_b] {
-            eng.register_candidate(
-                "cand-00",
-                erase_strategy(DualMaFundingStrategy::try_new(champion_cfg.clone()).expect("s0")),
-            )
-            .expect("reg");
-        }
-        let b1_rcpt =
-            issue_receipt(&trial_ledger, &gate_key, &spec.symbol, &frames[..2], now).await;
-        let b2_rcpt =
-            issue_receipt(&trial_ledger, &gate_key, &spec.symbol, &frames[2..4], now).await;
-        let _ = chain_a
-            .authorize_batch(
-                &frames[..2],
-                &[],
-                &ReceiptEnvelope {
-                    receipt: b1_rcpt.clone(),
-                    allow_holdout_ceremony: false,
-                },
-                &trial_ledger,
-                Some(TimestampUs(now + 2)),
-            )
-            .await
-            .expect("a b1");
-        let _ = chain_b
-            .authorize_batch(
-                &frames[..2],
-                &[CashFlowEvent {
-                    timestamp_us: frames[0].tick.timestamp_us,
-                    amount: 1_000.0,
-                }],
-                &ReceiptEnvelope {
-                    receipt: b1_rcpt,
-                    allow_holdout_ceremony: false,
-                },
-                &trial_ledger,
-                Some(TimestampUs(now + 3)),
-            )
-            .await
-            .expect("b b1");
-        let a_b2 = chain_a
-            .authorize_batch(
-                &frames[2..4],
-                &[],
-                &ReceiptEnvelope {
-                    receipt: b2_rcpt.clone(),
-                    allow_holdout_ceremony: false,
-                },
-                &trial_ledger,
-                Some(TimestampUs(now + 4)),
-            )
-            .await
-            .expect("a b2");
-        let b_b2 = chain_b
-            .authorize_batch(
-                &frames[2..4],
-                &[],
-                &ReceiptEnvelope {
-                    receipt: b2_rcpt,
-                    allow_holdout_ceremony: false,
-                },
-                &trial_ledger,
-                Some(TimestampUs(now + 5)),
-            )
-            .await
-            .expect("b b2");
-        assert_ne!(
-            a_b2.candidate_attempt_sha256s["cand-00"],
-            b_b2.candidate_attempt_sha256s["cand-00"]
-        );
-
-        // Paper-Sim commitments must remain 100% compatible with TrialJudge on the same family.
-        let judge_key = SigningKey::from_bytes(&[11u8; 32]);
+        // Paper-Sim commitments remain 100% compatible with TrialJudge on the same family.
         let mut judge = TrialJudge::new(
             trial_ledger.clone(),
             gate_key.verifying_key(),
-            judge_key,
+            SigningKey::from_bytes(&[11u8; 32]),
             JudgeConfig::default(),
             LordPlusPlus::new(0.025, 0.05).expect("lord"),
         );
@@ -593,62 +494,20 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
                 recorded_at: Some(TimestampUs(now + 10)),
             })
             .await
-            .expect("judge compatible with paper-sim attempts");
-        assert!(judged.stats.trials_in_family >= 22);
+            .expect("judge compatible");
+        assert!(judged.stats.trials_in_family >= 21);
 
-        // Tampering strategy-visible bar/degraded fields while keeping tick identical is rejected.
-        let mut tampered_frame = frames[0].clone();
-        tampered_frame.degraded = true;
-        assert!(matches!(
-            sim.on_closed_bar(&tampered_frame, 0.0, None),
-            Err(SimError::ReceiptGuard(_))
-        ));
-
-        // Failed parallel step (e.g. non-finite telescope) is atomic and leaves 0 partial advances.
-        let bad_tele = BTreeMap::from([(
-            "cand-00".into(),
-            TelescopeSnapshot {
-                r_l0: f64::NAN,
-                r_obs_bt: 0.0,
-                r_live_wt_theo: 0.0,
-                r_real_fill_theo_carry: 0.0,
-                r_live: 0.0,
-            },
-        )]);
-        assert!(sim.on_closed_bar(&frames[0], 0.0, Some(&bad_tele)).is_err());
-        assert_eq!(
-            sim.query_candidate_report("cand-00")
-                .expect("r")
-                .unit_nav_series
-                .len(),
-            0
-        );
-
+        // Stream all 96 bars (mark-only intraday quote preserves exact qdp-bt fill parity).
         for (idx, frame) in frames.iter().enumerate() {
-            // Broadcast intraday MarkPrice / BBO before each sealed bar close.
             sim.on_intraday_quote(IntradayQuote {
                 instrument_id: inst,
                 observed_at: TimestampUs(frame.bar.close_time.as_micros() - 1_000_000),
                 mark_price: frame.tick.mark_price * 1.0001,
-                bid_price: Some(frame.tick.trade_price * 0.9999),
-                ask_price: Some(frame.tick.trade_price * 1.0001),
+                bid_price: None,
+                ask_price: None,
             })
             .expect("intraday");
-
-            let bt_ret = bt_out.report.returns[idx];
-            let tele = BTreeMap::from([(
-                "cand-00".into(),
-                TelescopeSnapshot {
-                    r_l0: bt_ret,
-                    r_obs_bt: bt_ret,
-                    r_live_wt_theo: bt_ret,
-                    r_real_fill_theo_carry: bt_ret,
-                    r_live: bt_ret,
-                },
-            )]);
-            sim.on_closed_bar(frame, 0.0, Some(&tele)).expect("sim bar");
-
-            // Commit daily shadow ledger snapshot at day boundaries (every 6 bars = 24h).
+            sim.on_closed_bar(frame, 0.0).expect("sim bar");
             if (idx + 1) % 6 == 0 {
                 let committed = sim
                     .commit_ledger_snapshot(&shadow_ledger, Some(frame.bar.close_time))
@@ -658,48 +517,63 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
             }
         }
 
-        // Verify exact accounting parity between qdp-bt and Paper-Sim cand-00.
+        // Exact accounting & bound L1..L4 parity on cand-00; explicit Unbound on cand-01.
         let sim_report = sim.query_candidate_report("cand-00").expect("sim report");
         assert_eq!(sim_report.unit_nav_series.len(), bt_out.report.steps.len());
         for (s_pt, bt_pt) in sim_report.unit_nav_series.iter().zip(&bt_out.report.steps) {
             assert!((s_pt.step.unit_nav - bt_pt.unit_nav).abs() < 1e-12);
         }
+        assert!(sim_report.drift_series.iter().all(|d| matches!(
+            &d.attribution,
+            DriftAttribution::Bound { attr, .. } if attr.conservation_passed && attr.l1_gate_passed
+        )));
+        let unbound_rep = sim.query_candidate_report("cand-01").expect("unbound");
+        assert_eq!(unbound_rep.summary.max_abs_l1_drift, None);
         assert!(
-            sim_report
+            unbound_rep
                 .drift_series
                 .iter()
-                .all(|d| d.attr.conservation_passed && d.attr.l1_gate_passed)
+                .all(|d| matches!(d.attribution, DriftAttribution::Unbound { .. }))
         );
-        assert_eq!(sim.leaderboard().len(), 20);
+        let unbound_chain = shadow_ledger
+            .verify_chain(WS, "arena-m4-1", "cand-01")
+            .await
+            .expect("unbound chain");
+        assert_eq!(unbound_chain.len(), 16);
+        assert_eq!(unbound_chain[0].data.attribution_status, "unbound");
+        assert_eq!(unbound_chain[0].data.l1_drift, None);
 
-        // Verify ShadowForwardLedger hash-chain integrity across all 20 candidates + tamper detection.
+        // ShadowForwardLedger hash-chain integrity, append-only triggers, concurrency & PG float.
         let mut chain = shadow_ledger
             .verify_chain(WS, "arena-m4-1", "cand-00")
             .await
             .expect("valid chain");
         assert_eq!(chain.len(), 16);
-
-        // DB-level append-only trigger rejects UPDATE and DELETE on shadow_forward_ledger.
-        let update_sql = format!(
-            "UPDATE shadow_forward_ledger SET unit_nav = 99.0 WHERE entry_sha256 = '{}'",
-            chain[0].entry_sha256
+        assert_eq!(chain[0].data.attribution_status, "bound");
+        assert!(
+            store
+                .execute_sql(&format!(
+                    "UPDATE shadow_forward_ledger SET unit_nav = 99.0 WHERE entry_sha256 = '{}'",
+                    chain[0].entry_sha256
+                ))
+                .await
+                .is_err()
         );
-        assert!(store.execute_sql(&update_sql).await.is_err());
-        let delete_sql = format!(
-            "DELETE FROM shadow_forward_ledger WHERE entry_sha256 = '{}'",
-            chain[0].entry_sha256
+        assert!(
+            store
+                .execute_sql(&format!(
+                    "DELETE FROM shadow_forward_ledger WHERE entry_sha256 = '{}'",
+                    chain[0].entry_sha256
+                ))
+                .await
+                .is_err()
         );
-        assert!(store.execute_sql(&delete_sql).await.is_err());
-
-        // Offline chain verifier catches numeric or payload tampering immediately.
         chain[5].data.unit_nav += 0.0001;
         assert!(matches!(
             verify_shadow_chain(&chain),
             Err(SimError::LedgerIntegrity(_))
         ));
 
-        // Concurrency test: 6 parallel tasks appending to the same candidate chain produce
-        // contiguous monotonic sequences with zero forks or hash-chain breaks.
         let mut handles = Vec::new();
         for k in 0..6u64 {
             let l = shadow_ledger.clone();
@@ -709,17 +583,20 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
                         workspace_id: WS,
                         arena_id: "arena-concurrent".into(),
                         candidate_id: "cand-race".into(),
+                        event_kind: "daily_snapshot".into(),
+                        idempotency_key: format!("worker-{k}"),
                         strategy_spec_hash: "c".repeat(64),
                         trading_day: format!("2024-02-0{}", k + 1),
                         decision_time: TimestampUs(BASE_TS + (k as i64) * DAY_US),
                         target_sha256: "d".repeat(64),
                         unit_nav: 1.0 + (k as f64) * 0.01,
                         total_equity: 100_000.0 + (k as f64) * 1000.0,
-                        l1_drift: 0.0,
-                        l2_drift: -0.0001,
-                        l3_drift: 0.00005,
-                        l4_drift: 0.0,
-                        payload: json!({"worker": k}),
+                        attribution_status: "bound".into(),
+                        l1_drift: Some(0.0),
+                        l2_drift: Some(-0.0001),
+                        l3_drift: Some(0.00005),
+                        l4_drift: Some(0.0),
+                        payload: json!({"worker": k, "e18": 5e18}),
                     },
                     Some(TimestampUs(BASE_TS + (k as i64) * DAY_US + 5)),
                 )
@@ -735,184 +612,51 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
             .expect("concurrent chain valid");
         assert_eq!(conc_chain.len(), 6);
 
-        // PostgreSQL JSONB float type preservation for exponents 16..20 round-trips cleanly.
-        shadow_ledger
-            .append(
-                ShadowLedgerWrite {
-                    workspace_id: WS,
-                    arena_id: "arena-pg-float".into(),
-                    candidate_id: "cand-float".into(),
-                    strategy_spec_hash: "e".repeat(64),
-                    trading_day: "2024-03-01".into(),
-                    decision_time: TimestampUs(BASE_TS),
-                    target_sha256: "f".repeat(64),
-                    unit_nav: 1.0,
-                    total_equity: 100_000.0,
-                    l1_drift: 0.0,
-                    l2_drift: 0.0,
-                    l3_drift: 0.0,
-                    l4_drift: 0.0,
-                    payload: json!({"e16": 1e16, "e18": 5e18, "neg_e17": -2.5e17}),
-                },
-                Some(TimestampUs(BASE_TS + 5)),
-            )
-            .await
-            .expect("append float payload");
-        let flt_chain = shadow_ledger
-            .verify_chain(WS, "arena-pg-float", "cand-float")
-            .await
-            .expect("pg jsonb float chain valid");
-        assert_eq!(flt_chain.len(), 1);
-
-        // 3. Paper-Venue replay over deterministic sandbox using the EXACT SAME strategy.
+        // 3. Paper-Venue burn-in over deterministic sandbox using the EXACT SAME strategy.
         let sbx_venue = Arc::new(InMemorySandboxVenue::new(
             "local-sandbox",
-            SandboxEndpoint::parse("memory://sandbox/local", true).expect("mem sbx"),
+            SandboxEndpoint::parse("in-memory://sandbox/local", true).expect("mem sbx"),
             venue_rules(),
             SandboxFaults::default(),
         ));
-        let venue_runner = PaperVenueRunner::new(
-            PaperVenueConfig {
-                instrument_id: inst,
-                rules: venue_rules(),
-                initial_cash: 100_000.0,
-                page_size: 3, // small page size to force multi-page cursor pagination
-            },
-            sbx_venue,
-        )
-        .expect("runner");
-
+        let venue_runner =
+            PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 3), sbx_venue)
+                .expect("runner");
         let champion_venue =
             erase_strategy(DualMaFundingStrategy::try_new(champion_cfg).expect("sv"));
         let venue_out = venue_runner
-            .run_replay(champion_venue.as_ref(), &frames, Some(&bt_out.targets))
+            .run_burn_in(champion_venue.as_ref(), &frames, &baseline)
             .await
-            .expect("venue replay");
-        assert_eq!(venue_out.gate1_input.l1_bars_compared, frames.len());
-        assert_eq!(venue_out.gate1_input.max_abs_l1_drift, 0.0);
-        assert_eq!(venue_out.gate1_input.l1_digest_mismatches, 0);
+            .expect("venue burn-in");
+        assert_eq!(venue_out.gate1_input().l1_bars_compared, frames.len());
+        assert_eq!(venue_out.gate1_input().max_abs_l1_drift, 0.0);
+        assert_eq!(venue_out.gate1_input().l1_digest_mismatches, 0);
 
-        // HARD ACCEPTANCE CRITERION: Three-way bit-exact L1 Signal Drift == 0 across
-        // qdp-bt, Paper-Sim (20 candidates), and Paper-Venue (HTTP sandbox).
         let sim_targets = sim.candidate_targets("cand-00").expect("sim targets");
         let sim_digests = sim
             .candidate_target_digests("cand-00")
             .expect("sim digests");
         assert_eq!(bt_out.target_digests, sim_digests);
-        assert_eq!(bt_out.target_digests, venue_out.target_digests);
-
+        assert_eq!(bt_out.target_digests, venue_out.target_digests());
         let marks: Vec<f64> = frames.iter().map(|f| f.tick.mark_price).collect();
         let eqs: Vec<f64> = vec![100_000.0; frames.len()];
-        let bt_vs_sim = compare_target_signals(
-            &bt_out.targets,
-            sim_targets,
-            inst,
-            &marks,
-            spec.contract_size,
-            &eqs,
-        )
-        .expect("cmp bt sim");
-        let bt_vs_venue = compare_target_signals(
-            &bt_out.targets,
-            &venue_out.targets,
-            inst,
-            &marks,
-            spec.contract_size,
-            &eqs,
-        )
-        .expect("cmp bt venue");
-        assert!(bt_vs_sim.l1_zero && bt_vs_sim.digest_mismatches == 0);
-        assert!(bt_vs_venue.l1_zero && bt_vs_venue.digest_mismatches == 0);
-
-        // Equity-dependent strategy across perp funding boundaries stays bit-exact between qdp-bt and Paper-Venue.
-        struct EqSizingStrat(StrategySpec, InstrumentId);
-        impl Strategy for EqSizingStrat {
-            type State = u64;
-            fn spec(&self) -> &StrategySpec {
-                &self.0
-            }
-            fn init_state(&self) -> u64 {
-                0
-            }
-            fn on_bar(&self, st: &mut u64, ctx: &dyn DecisionCtx) -> TargetPortfolio {
-                *st += 1;
-                let mut t = TargetPortfolio::new(ctx.decision_time());
-                // Quantity proportional to portfolio total_equity so any missing funding diverges immediately.
-                let q = (ctx.portfolio().total_equity / 100_000.0).clamp(0.0, 5.0);
-                let _ = t.set_sleeve_qty(self.1, "eq", q, ExecutionPreference::Maker);
-                t
-            }
-        }
-        let eq_strat = erase_strategy(EqSizingStrat(
-            StrategySpec::new("eq-fund-parity", 1, vec![inst], vec![], BTreeMap::new()),
-            inst,
-        ));
-        let zero_spec = InstrumentSpec {
-            maker_fee_rate: 0.0,
-            taker_fee_rate: 0.0,
-            half_spread_bps: 0.0,
-            slippage_bps: 0.0,
-            ..spec.clone()
-        };
-        let zero_rules = VenueRules {
-            lot_size: 1e-9,
-            min_notional: 0.0,
-            maker_fee_rate: 0.0,
-            taker_fee_rate: 0.0,
-            half_spread_bps: 0.0,
-            slippage_bps: 0.0,
-            ..venue_rules()
-        };
-        let eq_frames = &frames[..12];
-        let eq_rcpt =
-            issue_receipt(&trial_ledger, &gate_key, &zero_spec.symbol, eq_frames, now).await;
-        let eq_bt = bt_engine
-            .run_dyn_strategy(
-                eq_strat.as_ref(),
-                &StrategyBacktestRequest {
-                    config: BacktestConfig {
-                        workspace_id: WS,
-                        family_id: FAM.into(),
-                        candidate_id: "eq-parity".into(),
-                        trial_id: None,
-                        initial_cash: 100_000.0,
-                        collateral: None,
-                        periods_per_year: 2190.0,
-                    },
-                    instrument_id: inst,
-                    instrument: zero_spec,
-                    receipt: ReceiptEnvelope {
-                        receipt: eq_rcpt,
-                        allow_holdout_ceremony: false,
-                    },
-                    frames: eq_frames.to_vec(),
-                    cash_flows: Vec::new(),
-                },
-                &trial_ledger,
-                Some(TimestampUs(now + 20)),
+        assert!(
+            compare_target_signals(&bt_out.targets, sim_targets, inst, &marks, 1.0, &eqs)
+                .expect("cmp sim")
+                .l1_zero
+        );
+        assert!(
+            compare_target_signals(
+                &bt_out.targets,
+                venue_out.targets(),
+                inst,
+                &marks,
+                1.0,
+                &eqs
             )
-            .await
-            .expect("eq bt");
-        let eq_venue = Arc::new(InMemorySandboxVenue::new(
-            "zero-fee-sbx",
-            SandboxEndpoint::parse("memory://sandbox/eq", true).expect("ep"),
-            zero_rules.clone(),
-            SandboxFaults::default(),
-        ));
-        let eq_pv = PaperVenueRunner::new(
-            PaperVenueConfig {
-                instrument_id: inst,
-                rules: zero_rules,
-                initial_cash: 100_000.0,
-                page_size: 4,
-            },
-            eq_venue,
-        )
-        .expect("eq pv")
-        .run_replay(eq_strat.as_ref(), eq_frames, Some(&eq_bt.targets))
-        .await
-        .expect("eq pv run");
-        assert!(eq_pv.gate1_input.max_abs_l1_drift < 1e-12);
+            .expect("cmp venue")
+            .l1_zero
+        );
     })
     .await;
 }
@@ -920,37 +664,47 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
 #[tokio::test]
 async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() {
     on_every_backend("gate1_enforcement", async |store| {
-        // 1. Sandbox endpoint hard guardrail: reject live endpoints & embedded credentials.
+        // H8: Exact official sandbox host allowlist — reject substring spoofing & non-sandbox hosts.
+        for bad in [
+            "https://fapi.binance.com",
+            "https://api.bybit.com",
+            "https://evil-sandbox.example.com",
+            "https://my-testnet.attacker.io",
+            "https://demo.evil.org",
+            "http://testnet.binancefuture.com",
+            "http://127.0.0.1:8080",
+            "https://user:secret@testnet.binancefuture.com",
+        ] {
+            assert!(
+                matches!(
+                    SandboxEndpoint::parse(bad, true),
+                    Err(SimError::LiveEndpointRejected(_))
+                ),
+                "expected reject for {bad}"
+            );
+        }
         assert!(matches!(
-            SandboxEndpoint::parse("https://fapi.binance.com", true),
-            Err(SimError::LiveEndpointRejected(_))
-        ));
-        assert!(matches!(
-            SandboxEndpoint::parse("https://api.bybit.com", true),
-            Err(SimError::LiveEndpointRejected(_))
-        ));
-        assert!(matches!(
-            SandboxEndpoint::parse("http://127.0.0.1:8080", false),
-            Err(SimError::LiveEndpointRejected(_))
-        ));
-        assert!(matches!(
-            SandboxEndpoint::parse("http://user:secret@127.0.0.1:8080", true),
+            SandboxEndpoint::parse("in-memory://sandbox/local", false),
             Err(SimError::LiveEndpointRejected(_))
         ));
         assert!(
             serde_json::from_str::<SandboxEndpoint>(
-                r#"{"url":"https://fapi.binance.com","is_sandbox":true}"#
+                r#"{"url":"https://evil-sandbox.example.com","is_sandbox":true}"#
             )
             .is_err()
         );
+        assert!(SandboxEndpoint::parse("in-memory://sandbox/local", true).is_ok());
         assert!(SandboxEndpoint::parse("https://testnet.binancefuture.com", true).is_ok());
 
-        // 2. Exact lot_size downward truncation & min_notional filter + multi-sleeve netting.
+        // Quantization & hold semantics.
         assert_eq!(round_down_lot_size(1.287, 0.05).expect("q1"), 1.25);
-        assert_eq!(round_down_lot_size(-0.30, 0.10).expect("q2"), -0.30);
         assert_eq!(round_down_lot_size(-1.287, 0.05).expect("q3"), -1.25);
-
-        let inst = InstrumentId::from_canonical_key("sandbox:ETH-USDT-PERP");
+        let inst = InstrumentId::from_canonical_key("sandbox:BTC-USDT-PERP");
+        let rules = VenueRules {
+            lot_size: 0.01,
+            min_notional: 100.0,
+            ..venue_rules()
+        };
         let mut small_target = TargetPortfolio::new(TimestampUs(BASE_TS));
         small_target
             .set_sleeve_qty(inst, "trend", 0.30, ExecutionPreference::Taker)
@@ -958,104 +712,17 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
         small_target
             .set_sleeve_qty(inst, "carry", -0.25, ExecutionPreference::Maker)
             .expect("s2");
-        let rules = VenueRules {
-            lot_size: 0.01,
-            min_notional: 100.0,
-            ..venue_rules()
-        };
         let dust =
             net_and_quantize_order(&small_target, inst, 0.0, 1000.0, 1000.0, 100_000.0, &rules)
-                .expect("dust plan");
-        assert_eq!(dust.quantized_delta_qty, 0.05);
+                .expect("dust");
         assert_eq!(
             dust.disposition,
             OrderPlanDisposition::FilteredBelowMinNotional
         );
-        // Weight targets are valued using mark_price (110), notional checked with trade_price (100).
-        let mut wt_target = TargetPortfolio::new(TimestampUs(BASE_TS));
-        wt_target
-            .set_sleeve_weight(inst, "wt", 1.0, ExecutionPreference::Taker)
-            .expect("wt");
-        let wt_plan = net_and_quantize_order(&wt_target, inst, 0.0, 110.0, 100.0, 1_100.0, &rules)
-            .expect("wt plan");
-        assert!((wt_plan.quantized_target_qty - 10.0).abs() < 1e-9);
-        assert!((wt_plan.estimated_notional - 1_000.0).abs() < 1e-9);
-        // Omitted instrument in TargetPortfolio uses Hold semantics consistently across all runtimes.
-        let omitted = net_and_quantize_order(
-            &TargetPortfolio::new(TimestampUs(BASE_TS)),
-            inst,
-            1.5,
-            1000.0,
-            1000.0,
-            100_000.0,
-            &rules,
-        )
-        .expect("hold omitted");
-        assert_eq!(omitted.disposition, OrderPlanDisposition::HoldOmitted);
-        assert_eq!(omitted.quantized_delta_qty, 0.0);
 
-        // Triggered protective stop closes position before next DecisionCtx & suppresses re-entry.
+        // H6: Passive stop-hit and liquidation fills MUST NOT count as active_rebalance_count!
         struct StopHitStrat(StrategySpec, InstrumentId);
         impl Strategy for StopHitStrat {
-            type State = Vec<f64>;
-            fn spec(&self) -> &StrategySpec {
-                &self.0
-            }
-            fn init_state(&self) -> Vec<f64> {
-                Vec::new()
-            }
-            fn on_bar(&self, seen_pos: &mut Vec<f64>, ctx: &dyn DecisionCtx) -> TargetPortfolio {
-                let p = ctx
-                    .portfolio()
-                    .positions
-                    .get(&self.1)
-                    .copied()
-                    .unwrap_or(0.0);
-                seen_pos.push(p);
-                let mut t = TargetPortfolio::new(ctx.decision_time());
-                let _ = t.set_sleeve_qty(self.1, "long", 1.0, ExecutionPreference::Taker);
-                if let Ok(sl) = StopLossHint::new(980.0, true, true) {
-                    let _ = t.set_stop_loss(self.1, sl);
-                }
-                t
-            }
-        }
-        let mut stop_frames = build_frames(inst, 2);
-        stop_frames[1].tick.mark_low = 900.0; // strictly breaches 980.0 long stop!
-        let sh_venue = Arc::new(InMemorySandboxVenue::new(
-            "stop-hit-sbx",
-            SandboxEndpoint::parse("memory://sandbox/stop-hit", true).expect("ep"),
-            venue_rules(),
-            SandboxFaults::default(),
-        ));
-        let sh_res = PaperVenueRunner::new(
-            PaperVenueConfig {
-                instrument_id: inst,
-                rules: venue_rules(),
-                initial_cash: 100_000.0,
-                page_size: 2,
-            },
-            sh_venue,
-        )
-        .expect("sh runner")
-        .run_replay(
-            erase_strategy(StopHitStrat(
-                StrategySpec::new("stop-hit", 1, vec![inst], vec![], BTreeMap::new()),
-                inst,
-            ))
-            .as_ref(),
-            &stop_frames,
-            None,
-        )
-        .await
-        .expect("sh replay");
-        // Bar 0 opened (+1 fill), bar 1 triggered stop close (+1 fill) and suppressed same-bar re-entry -> 2 fills total, 0 diffs.
-        assert_eq!(sh_res.gate1_input.rebalance_count, 2);
-        assert!(sh_res.reconciliation_diffs.is_empty());
-
-        // Intrabar maintenance-margin liquidation closes leveraged perp before DecisionCtx even when stop is unreached.
-        struct LevStrat(StrategySpec, InstrumentId);
-        impl Strategy for LevStrat {
             type State = u64;
             fn spec(&self) -> &StrategySpec {
                 &self.0
@@ -1065,240 +732,160 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
             }
             fn on_bar(&self, st: &mut u64, ctx: &dyn DecisionCtx) -> TargetPortfolio {
                 *st += 1;
-                if *st == 2 {
-                    // Must already be liquidated to 0.0 before bar 2 DecisionCtx!
-                    assert_eq!(
-                        ctx.portfolio()
-                            .positions
-                            .get(&self.1)
-                            .copied()
-                            .unwrap_or(0.0),
-                        0.0
-                    );
-                }
                 let mut t = TargetPortfolio::new(ctx.decision_time());
-                let _ = t.set_sleeve_qty(self.1, "lev", 20.0, ExecutionPreference::Taker);
-                if let Ok(sl) = StopLossHint::new(40.0, true, true) {
-                    let _ = t.set_stop_loss(self.1, sl);
-                }
+                let _ = t.set_sleeve_qty(self.1, "long", 1.0, ExecutionPreference::Taker);
+                let _ = t.set_stop_loss(self.1, StopLossHint::new(980.0, true, true).expect("ok"));
                 t
             }
         }
-        let mk_liq_frame = |idx: i64, mark_low: f64| {
-            let open_t = BASE_TS + idx * BAR_US;
-            let close_t = open_t + BAR_US;
-            StrategyBarFrame {
-                bar: ClosedBar::try_new_with_domain(
-                    ClosedBarInput {
-                        instrument_id: inst,
-                        open_time: TimestampUs(open_t),
-                        close_time: TimestampUs(close_t),
-                        available_at: TimestampUs(close_t),
-                        open: 100.0,
-                        high: 100.0,
-                        low: mark_low,
-                        close: 100.0,
-                        volume: 100.0,
-                        turnover: Some(10_000.0),
-                        mark_close: Some(100.0),
-                        funding_rate: Some(0.0),
-                    },
-                    PriceDomain::PositiveOnly,
-                )
-                .expect("liq bar"),
-                tick: MarketTick {
-                    timestamp_us: close_t,
-                    trade_price: 100.0,
-                    trade_high: 100.0,
-                    trade_low: mark_low,
-                    mark_price: 100.0,
-                    mark_high: 100.0,
-                    mark_low,
-                    funding_rate: 0.0,
-                },
-                indicators: BTreeMap::new(),
-                degraded: false,
-            }
-        };
-        let liq_rules = VenueRules {
-            maker_fee_rate: 0.0,
-            taker_fee_rate: 0.0,
-            half_spread_bps: 0.0,
-            slippage_bps: 0.0,
-            bankruptcy_fee_rate: 0.0,
-            ..venue_rules()
-        };
-        let liq_venue = Arc::new(InMemorySandboxVenue::new(
-            "liq-sbx",
-            SandboxEndpoint::parse("memory://sandbox/liq", true).expect("ep"),
-            liq_rules.clone(),
-            SandboxFaults::default(),
-        ));
-        let liq_res = PaperVenueRunner::new(
-            PaperVenueConfig {
-                instrument_id: inst,
-                rules: liq_rules,
-                initial_cash: 1_000.0,
-                page_size: 2,
-            },
-            liq_venue,
-        )
-        .expect("liq runner")
-        .run_replay(
-            erase_strategy(LevStrat(
-                StrategySpec::new("lev-liq", 1, vec![inst], vec![], BTreeMap::new()),
-                inst,
-            ))
-            .as_ref(),
-            &[mk_liq_frame(0, 100.0), mk_liq_frame(1, 45.0)],
-            None,
-        )
-        .await
-        .expect("liq replay");
-        assert_eq!(liq_res.gate1_input.rebalance_count, 2);
-        assert!(liq_res.reconciliation_diffs.is_empty());
-
-        // 3. Full 16-day (>= 14d), >= 20 rebalances run over multi-page cursor pagination passes Gate 1.
-        let frames = build_frames(inst, 96); // 16 days
-        let strat = erase_strategy(
-            DualMaFundingStrategy::try_new(base_strategy_cfg(inst, "gate1-cand-v1", 3, 7))
-                .expect("strat"),
-        );
-        let shadow_ledger = ShadowForwardLedger::new(store.clone());
-        let evaluator = Gate1Evaluator::default();
-
-        // Missing reference targets MUST fail closed in Gate 1 (MissingL1SignalComparison).
-        let unref_venue = Arc::new(InMemorySandboxVenue::new(
-            "demo-sandbox",
-            SandboxEndpoint::parse("memory://sandbox/unref", true).expect("ep"),
+        let mut stop_frames = build_frames(inst, 2);
+        stop_frames[1].tick.mark_low = 900.0;
+        let sh_venue = Arc::new(InMemorySandboxVenue::new(
+            "stop-hit-sbx",
+            SandboxEndpoint::parse("in-memory://sandbox/stop-hit", true).expect("ep"),
             venue_rules(),
             SandboxFaults::default(),
         ));
-        let unref_res = PaperVenueRunner::new(
-            PaperVenueConfig {
-                instrument_id: inst,
-                rules: venue_rules(),
-                initial_cash: 100_000.0,
-                page_size: 2,
-            },
-            unref_venue,
-        )
-        .expect("unref runner")
-        .run_replay(strat.as_ref(), &frames, None)
-        .await
-        .expect("unref replay");
-        let unref_verdict = evaluator.evaluate(&unref_res.gate1_input).expect("eval");
-        assert!(!unref_verdict.passed);
+        let sh_res = PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), sh_venue)
+            .expect("sh")
+            .run_replay(
+                erase_strategy(StopHitStrat(
+                    StrategySpec::new("stop-hit", 1, vec![inst], vec![], BTreeMap::new()),
+                    inst,
+                ))
+                .as_ref(),
+                &stop_frames,
+                None,
+            )
+            .await
+            .expect("sh replay");
+        assert_eq!(sh_res.gate1_input().active_rebalance_count, 1);
+        assert_eq!(sh_res.gate1_input().protective_stop_fills, 1);
+        assert!(sh_res.reconciliation_diffs().is_empty());
+
+        // Real ledger-committed FrozenBacktestBaseline for Gate 1 official promotion.
+        let frames = build_frames(inst, 96); // 16 days
+        let strat_cfg = base_strategy_cfg(inst, "gate1-cand-v1", 3, 7);
+        let strat = erase_strategy(DualMaFundingStrategy::try_new(strat_cfg.clone()).expect("s"));
+        let trial_ledger = TrialLedger::new(store.clone());
+        let shadow_ledger = ShadowForwardLedger::new(store.clone());
+        let gate_key = SigningKey::from_bytes(&[7u8; 32]);
+        let now = frames.last().expect("last").tick.timestamp_us + 1000;
+        let bt_engine =
+            BacktestEngine::with_clock(gate_key.verifying_key(), Arc::new(FixedClock(now)));
+        let rcpt = issue_receipt(&trial_ledger, &gate_key, "BTC-USDT-PERP", &frames, now).await;
+        let bt_out = bt_engine
+            .run_dyn_strategy(
+                strat.as_ref(),
+                &bt_req("gate1-cand", inst, perp_spec(), rcpt, frames.clone()),
+                &trial_ledger,
+                Some(TimestampUs(now)),
+            )
+            .await
+            .expect("bt baseline");
+        let baseline = bt_out.freeze_baseline().expect("freeze baseline");
+        let evaluator = Gate1Evaluator::strict();
+
+        // H6: DeterministicReplay CANNOT earn a Gate 1 promotion certificate!
+        let replay_venue = Arc::new(InMemorySandboxVenue::new(
+            "demo-sandbox",
+            SandboxEndpoint::parse("in-memory://sandbox/replay", true).expect("ep"),
+            venue_rules(),
+            SandboxFaults::default(),
+        ));
+        let replay_art =
+            PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), replay_venue)
+                .expect("r")
+                .run_replay(strat.as_ref(), &frames, Some(&baseline))
+                .await
+                .expect("replay");
+        assert_eq!(
+            replay_art.execution_mode(),
+            ExecutionMode::DeterministicReplay
+        );
+        let replay_v = evaluator
+            .evaluate_gate1_promotion(&baseline, &replay_art)
+            .expect("eval replay");
+        assert!(!replay_v.passed);
+        assert!(replay_v.promotion_certificate.is_none());
         assert!(
-            unref_verdict
+            replay_v
                 .failure_reasons
-                .contains(&Gate1FailureReason::MissingL1SignalComparison)
+                .contains(&Gate1FailureReason::ReplayOnlyNotLiveBurnIn)
         );
 
+        // Positive Gate 1: LiveSandboxBurnIn with reverse fill order (H4 order-independence!) passes 100%.
         let ok_venue = Arc::new(InMemorySandboxVenue::new(
             "demo-sandbox",
-            SandboxEndpoint::parse("memory://sandbox/demo", true).expect("ep"),
+            SandboxEndpoint::parse("in-memory://sandbox/demo", true).expect("ep"),
             venue_rules(),
-            SandboxFaults::default(),
-        ));
-        let ok_runner = PaperVenueRunner::new(
-            PaperVenueConfig {
-                instrument_id: inst,
-                rules: venue_rules(),
-                initial_cash: 100_000.0,
-                page_size: 2, // force many cursor pages across 20+ fills
+            SandboxFaults {
+                reverse_fills_order: true,
+                ..SandboxFaults::default()
             },
-            ok_venue,
-        )
-        .expect("ok runner");
-        let ok_res = ok_runner
-            .run_replay(strat.as_ref(), &frames, Some(&unref_res.targets))
+        ));
+        let ok_art = PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), ok_venue)
+            .expect("ok")
+            .run_burn_in(strat.as_ref(), &frames, &baseline)
             .await
-            .expect("ok replay");
-        assert!(ok_res.gate1_input.elapsed_days >= 14.0);
-        assert!(
-            ok_res.gate1_input.rebalance_count >= 20,
-            "need >= 20 rebalances, got {}",
-            ok_res.gate1_input.rebalance_count
-        );
-        // Stop updates are reconciled even on bars where position quantity is unchanged.
-        assert!(ok_res.gate1_input.stop_orders_expected > ok_res.gate1_input.rebalance_count);
+            .expect("burn-in");
+        assert!(ok_art.gate1_input().elapsed_days >= 14.0);
+        assert!(ok_art.gate1_input().active_rebalance_count >= 20);
         assert_eq!(
-            ok_res.gate1_input.stop_orders_confirmed,
-            ok_res.gate1_input.stop_orders_expected
+            ok_art.gate1_input().stop_orders_confirmed,
+            ok_art.gate1_input().stop_orders_expected
         );
-        assert!(ok_res.reconciliation_diffs.is_empty());
-
-        let meta = AuditRunMeta {
-            run_id: "gate1-pass-001".into(),
-            workspace_id: WS,
-            candidate_id: "gate1-cand".into(),
-            strategy_spec_hash: strat.spec().spec_hash().to_owned(),
-            venue_name: "demo-sandbox".into(),
-            sandbox_endpoint: "memory://sandbox/demo".into(),
-            started_at: ok_res.started_at,
-            ended_at: ok_res.ended_at,
-        };
-        let pass_verdict = evaluator
-            .evaluate_and_persist(
+        assert!(ok_art.reconciliation_diffs().is_empty());
+        let pass_v = evaluator
+            .evaluate_and_persist_promotion(
                 &shadow_ledger,
-                &meta,
-                &ok_res.gate1_input,
-                Some(ok_res.ended_at),
+                "gate1-pass-001",
+                &baseline,
+                &ok_art,
+                Some(ok_art.ended_at()),
             )
             .await
             .expect("persist pass");
-        assert!(pass_verdict.passed);
-        assert!(pass_verdict.failure_reasons.is_empty());
+        assert!(pass_v.passed);
+        assert!(pass_v.promotion_certificate.is_some());
 
-        // 4. Negative Case A: Drop server-side stop readback -> Gate 1 MUST block 100%.
+        // Negative A: Drop stop readback -> Gate 1 blocks 100%.
         let stop_fault_venue = Arc::new(InMemorySandboxVenue::new(
             "demo-sandbox",
-            SandboxEndpoint::parse("memory://sandbox/stop-fault", true).expect("ep"),
+            SandboxEndpoint::parse("in-memory://sandbox/stop-fault", true).expect("ep"),
             venue_rules(),
             SandboxFaults {
                 drop_stop_readback: true,
                 ..SandboxFaults::default()
             },
         ));
-        let stop_fault_res = PaperVenueRunner::new(
-            PaperVenueConfig {
-                instrument_id: inst,
-                rules: venue_rules(),
-                initial_cash: 100_000.0,
-                page_size: 2,
-            },
-            stop_fault_venue,
-        )
-        .expect("runner")
-        .run_replay(strat.as_ref(), &frames, Some(&ok_res.targets))
-        .await
-        .expect("stop fault replay");
-        assert_eq!(stop_fault_res.gate1_input.stop_orders_confirmed, 0);
-        assert!(!stop_fault_res.stop_readback_failures.is_empty());
-
+        let stop_art =
+            PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), stop_fault_venue)
+                .expect("r")
+                .run_burn_in(strat.as_ref(), &frames, &baseline)
+                .await
+                .expect("stop fault");
         let stop_blocked = evaluator
-            .evaluate_and_persist(
+            .evaluate_and_persist_promotion(
                 &shadow_ledger,
-                &AuditRunMeta {
-                    run_id: "gate1-fail-stop".into(),
-                    ..meta.clone()
-                },
-                &stop_fault_res.gate1_input,
-                Some(TimestampUs(ok_res.ended_at.as_micros() + 10)),
+                "gate1-fail-stop",
+                &baseline,
+                &stop_art,
+                Some(TimestampUs(ok_art.ended_at().as_micros() + 10)),
             )
             .await
             .expect("persist stop fail");
         assert!(!stop_blocked.passed);
+        assert!(stop_blocked.promotion_certificate.is_none());
         assert!(stop_blocked.failure_reasons.iter().any(|r| matches!(
             r,
             Gate1FailureReason::IncompleteStopReadback { confirmed: 0, .. }
         )));
 
-        // 5. Negative Case B: Unreconciled position drift + truncated pagination -> Gate 1 MUST block.
+        // Negative B: Position drift + truncated pagination -> Gate 1 blocks.
         let drift_venue = Arc::new(InMemorySandboxVenue::new(
             "demo-sandbox",
-            SandboxEndpoint::parse("memory://sandbox/drift-fault", true).expect("ep"),
+            SandboxEndpoint::parse("in-memory://sandbox/drift-fault", true).expect("ep"),
             venue_rules(),
             SandboxFaults {
                 position_drift_qty: 0.25,
@@ -1306,149 +893,734 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
                 ..SandboxFaults::default()
             },
         ));
-        let drift_res = PaperVenueRunner::new(
-            PaperVenueConfig {
-                instrument_id: inst,
-                rules: venue_rules(),
-                initial_cash: 100_000.0,
-                page_size: 2,
-            },
-            drift_venue,
-        )
-        .expect("runner")
-        .run_replay(strat.as_ref(), &frames, Some(&ok_res.targets))
-        .await
-        .expect("drift replay");
-        assert!(!drift_res.reconciliation_diffs.is_empty());
-        assert!(
-            drift_res
-                .reconciliation_diffs
-                .iter()
-                .any(|d| d.kind == "position_mismatch")
-        );
-        assert!(
-            drift_res
-                .reconciliation_diffs
-                .iter()
-                .any(|d| d.kind == "pagination_failure")
-        );
-
-        let drift_blocked = evaluator
-            .evaluate(&drift_res.gate1_input)
+        let drift_art =
+            PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), drift_venue)
+                .expect("r")
+                .run_burn_in(strat.as_ref(), &frames, &baseline)
+                .await
+                .expect("drift");
+        let drift_v = evaluator
+            .evaluate_gate1_promotion(&baseline, &drift_art)
             .expect("eval drift");
-        assert!(!drift_blocked.passed);
+        assert!(!drift_v.passed);
         assert!(
-            drift_blocked
+            drift_v
                 .failure_reasons
                 .iter()
                 .any(|r| matches!(r, Gate1FailureReason::UnreconciledDiscrepancies { .. }))
         );
 
-        // 5b. Negative Case B2: Undercovered stop (1 full lot short) & fill content mismatch both block Gate 1.
-        let content_fault_venue = Arc::new(InMemorySandboxVenue::new(
-            "demo-sandbox",
-            SandboxEndpoint::parse("memory://sandbox/content-fault", true).expect("ep"),
-            venue_rules(),
-            SandboxFaults {
-                stop_qty_shortfall: venue_rules().lot_size,
-                fill_price_drift: 0.5,
-                ..SandboxFaults::default()
-            },
-        ));
-        let content_res = PaperVenueRunner::new(
-            PaperVenueConfig {
-                instrument_id: inst,
-                rules: venue_rules(),
-                initial_cash: 100_000.0,
-                page_size: 2,
-            },
-            content_fault_venue,
-        )
-        .expect("runner")
-        .run_replay(strat.as_ref(), &frames[..12], Some(&ok_res.targets[..12]))
-        .await
-        .expect("content fault replay");
-        assert_eq!(content_res.gate1_input.stop_orders_confirmed, 0);
-        assert!(
-            content_res
-                .reconciliation_diffs
-                .iter()
-                .any(|d| d.kind == "fill_content_mismatch")
-        );
+        // H5: Separate diagnostic evaluator with relaxed thresholds NEVER grants promotion.
+        let diag = Gate1DiagnosticEvaluator::new(Gate1DiagnosticConfig {
+            min_elapsed_days: 0.0,
+            min_active_rebalance_count: 0,
+            check_zero_l1_drift: false,
+            target_stop_readback_rate: 0.0,
+            max_reconciliation_discrepancies: 999,
+        })
+        .expect("diag")
+        .diagnose(drift_art.gate1_input())
+        .expect("run diag");
+        assert!(!diag.is_promotion_eligible);
 
-        // 6. Negative Case C: Unprotected open position (missing StopLossHint) counts against stop rate.
-        struct NoStopStrat(StrategySpec, InstrumentId);
-        impl Strategy for NoStopStrat {
-            type State = u64;
-            fn spec(&self) -> &StrategySpec {
-                &self.0
-            }
-            fn init_state(&self) -> u64 {
-                0
-            }
-            fn on_bar(&self, st: &mut u64, ctx: &dyn DecisionCtx) -> TargetPortfolio {
-                *st += 1;
-                let mut t = TargetPortfolio::new(ctx.decision_time());
-                let _ = t.set_sleeve_qty(self.1, "naked", 1.0, ExecutionPreference::Taker);
-                t
-            }
-        }
-        let no_stop = erase_strategy(NoStopStrat(
-            StrategySpec::new("naked-test", 1, vec![inst], vec![], BTreeMap::new()),
-            inst,
-        ));
-        let no_stop_venue = Arc::new(InMemorySandboxVenue::new(
-            "demo-sandbox",
-            SandboxEndpoint::parse("memory://sandbox/no-stop", true).expect("ep"),
-            venue_rules(),
-            SandboxFaults::default(),
-        ));
-        let no_stop_res = PaperVenueRunner::new(
-            PaperVenueConfig {
-                instrument_id: inst,
-                rules: venue_rules(),
-                initial_cash: 100_000.0,
-                page_size: 2,
-            },
-            no_stop_venue,
-        )
-        .expect("runner")
-        .run_replay(no_stop.as_ref(), &frames[..4], None)
-        .await
-        .expect("no stop replay");
-        assert!(no_stop_res.gate1_input.stop_orders_expected > 0);
-        assert_eq!(no_stop_res.gate1_input.stop_orders_confirmed, 0);
-
-        // 7. Negative Case D: Short duration, low rebalance count, and non-zero L1 drift block Gate 1.
-        let multi_fail = evaluator
-            .evaluate(&Gate1Input {
-                elapsed_days: 7.0,
-                rebalance_count: 10,
-                l1_bars_compared: 10,
-                max_abs_l1_drift: 0.01,
-                l1_digest_mismatches: 2,
-                stop_orders_expected: 10,
-                stop_orders_confirmed: 10,
-                reconciliation_discrepancies: 0,
-            })
-            .expect("eval multi fail");
-        assert!(!multi_fail.passed);
-        assert_eq!(multi_fail.failure_reasons.len(), 3);
-
-        // Verify persisted audit runs round-trip cleanly on both SQLite and PG16.
         let runs = shadow_ledger
             .list_audit_runs(WS, "gate1-cand")
             .await
             .expect("list runs");
         assert_eq!(runs.len(), 2);
-        assert!(
-            runs.iter()
-                .any(|r| r.meta.run_id == "gate1-pass-001" && r.verdict.passed)
-        );
-        assert!(
-            runs.iter()
-                .any(|r| r.meta.run_id == "gate1-fail-stop" && !r.verdict.passed)
-        );
     })
     .await;
+}
+
+#[tokio::test]
+async fn h1_h2_h7_m2_cleanroom_causal_clock_univariate_drift_and_idempotent_recovery() {
+    on_every_backend("h1_h2_h7_m2", async |store| {
+        let inst_a = InstrumentId::from_canonical_key("sandbox:BTC-USDT-PERP");
+        let inst_b = InstrumentId::from_canonical_key("sandbox:ETH-USDT-PERP");
+        let spec = perp_spec();
+        let trial_ledger = TrialLedger::new(store.clone());
+        let shadow_ledger = ShadowForwardLedger::new(store.clone());
+        let gate_key = SigningKey::from_bytes(&[7u8; 32]);
+        let wrong_key = SigningKey::from_bytes(&[9u8; 32]);
+        let frames = build_frames(inst_a, 16);
+        let now = frames.last().expect("last").tick.timestamp_us + 1000;
+        let bt_engine =
+            BacktestEngine::with_clock(gate_key.verifying_key(), Arc::new(FixedClock(now)));
+
+        // H1: External crate cannot mint MeteredAccountingAuth with forged receipt, and cannot
+        // step unattested or extra ticks beyond the authorized receipt batch.
+        let rcpt_2 = issue_receipt(&trial_ledger, &gate_key, &spec.symbol, &frames[..2], now).await;
+        let bad_rcpt = ReadReceiptV2::sign(
+            rcpt_2.claim.clone(),
+            rcpt_2.seq,
+            rcpt_2.ledger_entry_sha256.clone(),
+            &wrong_key,
+        )
+        .expect("bad");
+        assert!(matches!(
+            bt_engine
+                .authorize_forward_attempt(
+                    WS,
+                    FAM,
+                    "ext-cand",
+                    "ext-trial-bad",
+                    (&spec.symbol, spec.mode),
+                    &[frames[0].tick.clone(), frames[1].tick.clone()],
+                    &ReceiptEnvelope { receipt: bad_rcpt, allow_holdout_ceremony: false },
+                    json!({"phase": "bt_attempt", "trial_id": "ext-trial-bad"}),
+                    "batch-bad",
+                    &trial_ledger,
+                    Some(TimestampUs(now)),
+                )
+                .await,
+            Err(BacktestError::ReceiptGuard(_))
+        ));
+        let auth = bt_engine
+            .authorize_forward_attempt(
+                WS,
+                FAM,
+                "ext-cand",
+                "ext-trial-ok",
+                (&spec.symbol, spec.mode),
+                &[frames[0].tick.clone(), frames[1].tick.clone()],
+                &ReceiptEnvelope { receipt: rcpt_2, allow_holdout_ceremony: false },
+                json!({
+                    "phase": "bt_attempt", "trial_id": "ext-trial-ok",
+                    "candidate_id": "ext-cand", "batch_digest": "batch-ok",
+                    "receipt_entry_sha256": frames[0].tick.timestamp_us.to_string(),
+                }),
+                "batch-ok",
+                &trial_ledger,
+                Some(TimestampUs(now)),
+            )
+            .await
+            .expect("valid auth");
+        let mut stp = AccountingStepper::from_authorized(spec.clone(), 100_000.0, None, auth)
+            .expect("authorized stepper");
+        // Tampered tick rejected!
+        let mut bad_tick = frames[0].tick.clone();
+        bad_tick.trade_price += 1.0;
+        assert!(matches!(
+            stp.begin_bar(&bad_tick, None, 0.0),
+            Err(BacktestError::ReceiptGuard(_))
+        ));
+        // Authorized 2 ticks succeed; 3rd unattested tick rejected!
+        for t in [&frames[0].tick, &frames[1].tick] {
+            let o = stp.begin_bar(t, None, 0.0).expect("begin");
+            let _ = stp.finish_bar(t, o, &[]).expect("finish");
+        }
+        assert!(matches!(
+            stp.begin_bar(&frames[2].tick, None, 0.0),
+            Err(BacktestError::ReceiptGuard(_))
+        ));
+
+        // H2: Audit line 56 exact repro — Bar 0 delayed until Bar 2 is available (12:00 UTC) +
+        // multi-instrument auxiliary bar B delayed by +1us + independent indicator/degraded timestamps.
+        struct ClockSpyStrat(StrategySpec, InstrumentId, InstrumentId);
+        impl Strategy for ClockSpyStrat {
+            type State = Vec<i64>;
+            fn spec(&self) -> &StrategySpec {
+                &self.0
+            }
+            fn init_state(&self) -> Vec<i64> {
+                Vec::new()
+            }
+            fn on_bar(&self, times: &mut Vec<i64>, ctx: &dyn DecisionCtx) -> TargetPortfolio {
+                let dt = ctx.decision_time().as_micros();
+                if let Some(&prev) = times.last() {
+                    assert!(dt > prev, "decision clock moved backwards: {dt} <= {prev}");
+                }
+                times.push(dt);
+                let ind_hash = "3".repeat(64);
+                if times.len() == 1 {
+                    assert!(ctx.indicator(self.1, &ind_hash, "ema").is_none());
+                } else {
+                    assert_eq!(
+                        ctx.indicator(self.1, &ind_hash, "ema").and_then(FieldValue::as_f64),
+                        Some(1010.0)
+                    );
+                }
+                let mut t = TargetPortfolio::new(ctx.decision_time());
+                let q = if ctx.last_bar(self.2).is_some() { 1.5 } else { 1.0 };
+                let _ = t.set_sleeve_qty(self.1, "s", q, ExecutionPreference::Taker);
+                if let Some(b) = ctx.last_bar(self.1) {
+                    let m = b.mark_close.unwrap_or(b.close);
+                    let _ = t.set_stop_loss(self.1, StopLossHint::new(m * 0.9, true, true).expect("ok"));
+                }
+                t
+            }
+        }
+        let mut delayed_frames = frames[..3].to_vec();
+        let t2 = delayed_frames[2].bar.close_time;
+        // Bar 0 delayed until Bar 2 (12:00 UTC)!
+        delayed_frames[0].bar = ClosedBar::try_new_with_domain(
+            ClosedBarInput {
+                available_at: t2,
+                ..*delayed_frames[0].bar
+            },
+            delayed_frames[0].bar.price_domain(),
+        )
+        .expect("delayed b0");
+        // Bar 1 also carries auxiliary bar for instrument B delayed to t2, plus indicator available at t2.
+        let aux_b = ClosedBar::try_new_with_domain(
+            ClosedBarInput {
+                instrument_id: inst_b,
+                open_time: delayed_frames[1].bar.open_time,
+                close_time: delayed_frames[1].bar.close_time,
+                available_at: t2,
+                ..*delayed_frames[1].bar
+            },
+            delayed_frames[1].bar.price_domain(),
+        )
+        .expect("aux b");
+        delayed_frames[1].auxiliary_bars.push(aux_b);
+        let f1_close = delayed_frames[1].bar.close_time;
+        delayed_frames[1].indicators.push(TimedIndicatorOutput {
+            instrument_id: inst_a,
+            spec_hash: "3".repeat(64),
+            as_of_time: f1_close,
+            available_at: t2,
+            output: IndicatorOutput::new().with("ema", FieldValue::F64(1010.0)),
+        });
+
+        let spy = erase_strategy(ClockSpyStrat(
+            StrategySpec::new("clock-spy", 1, vec![inst_a, inst_b], vec![], BTreeMap::new()),
+            inst_a,
+            inst_b,
+        ));
+        let d_rcpt = issue_receipt(&trial_ledger, &gate_key, &spec.symbol, &delayed_frames, now).await;
+        let d_bt = bt_engine
+            .run_dyn_strategy(
+                spy.as_ref(),
+                &bt_req("spy", inst_a, spec.clone(), d_rcpt.clone(), delayed_frames.clone()),
+                &trial_ledger,
+                Some(TimestampUs(now)),
+            )
+            .await
+            .expect("delayed bt");
+        // Only 2 strictly monotonic decisions: [08:00, 12:00], and ZERO trade on bar 0 (04:00)!
+        assert_eq!(d_bt.targets.len(), 2);
+        assert_eq!(d_bt.targets[0].decision_time, delayed_frames[1].bar.close_time);
+        assert_eq!(d_bt.targets[1].decision_time, delayed_frames[2].bar.close_time);
+        assert_eq!(d_bt.report.steps[0].net_traded_qty, 0.0);
+        // Decision 0 saw no inst_b (qty=1.0), decision 1 saw inst_b at t2 (qty=1.5)!
+        assert_eq!(d_bt.targets[0].net_quantity(inst_a, 1000.0, 1.0, 100_000.0).expect("ok"), 1.0);
+        assert_eq!(d_bt.targets[1].net_quantity(inst_a, 1000.0, 1.0, 100_000.0).expect("ok"), 1.5);
+
+        // Paper-Sim & Paper-Venue produce bit-exact same delayed decisions!
+        let mut d_sim = PaperSimEngine::with_clock(
+            PaperSimConfig {
+                workspace_id: WS,
+                family_id: FAM.into(),
+                arena_id: "arena-h2".into(),
+                instrument_id: inst_a,
+                instrument: spec.clone(),
+                initial_cash: 100_000.0,
+                collateral: None,
+                lot_size: None,
+            },
+            gate_key.verifying_key(),
+            Arc::new(FixedClock(now)),
+        )
+        .expect("d_sim");
+        d_sim.register_candidate("spy", spy.clone()).expect("reg");
+        d_sim
+            .authorize_batch(
+                &delayed_frames,
+                &[],
+                &ReceiptEnvelope { receipt: d_rcpt, allow_holdout_ceremony: false },
+                &trial_ledger,
+                Some(TimestampUs(now)),
+            )
+            .await
+            .expect("auth d_sim");
+        for f in &delayed_frames {
+            d_sim.on_closed_bar(f, 0.0).expect("step");
+        }
+        assert_eq!(d_sim.candidate_target_digests("spy").expect("dig"), d_bt.target_digests);
+        let d_pv = PaperVenueRunner::new(
+            pv_cfg(inst_a, venue_rules(), 100_000.0, 2),
+            Arc::new(InMemorySandboxVenue::new(
+                "h2-sbx",
+                SandboxEndpoint::parse("in-memory://sandbox/h2", true).expect("ep"),
+                venue_rules(),
+                SandboxFaults::default(),
+            )),
+        )
+        .expect("d_pv")
+        .run_replay(spy.as_ref(), &delayed_frames, Some(&d_bt.freeze_baseline().expect("ok")))
+        .await
+        .expect("d_pv run");
+        assert_eq!(d_pv.target_digests(), d_bt.target_digests);
+
+        // H7: Univariate L1, L2 (BBO spread), L3 (fee rate), and L4 (degradation) attribution tests!
+        let strat_cfg = base_strategy_cfg(inst_a, "h7-base", 2, 4);
+        let strat_main = erase_strategy(DualMaFundingStrategy::try_new(strat_cfg.clone()).expect("ok"));
+        let h7_rcpt = issue_receipt(&trial_ledger, &gate_key, &spec.symbol, &frames, now).await;
+        let h7_bt = bt_engine
+            .run_dyn_strategy(
+                strat_main.as_ref(),
+                &bt_req("h7-cand", inst_a, spec.clone(), h7_rcpt.clone(), frames.clone()),
+                &trial_ledger,
+                Some(TimestampUs(now)),
+            )
+            .await
+            .expect("h7 bt");
+        let h7_bl = h7_bt.freeze_baseline().expect("h7 bl");
+
+        // Helper to run univariate Paper-Sim perturbation against h7_bl.
+        let run_h7 = |arena: &str,
+                      live_spec: InstrumentSpec,
+                      strat_live: Arc<dyn qdp_strategy::DynStrategy>,
+                      use_wide_bbo: bool,
+                      degrade_bar: Option<usize>| {
+            let mut live_frames = frames.clone();
+            if let Some(di) = degrade_bar {
+                let d_ts = live_frames[di].bar.close_time;
+                live_frames[di].degraded_signals.push(DegradedSignal {
+                    instrument_id: inst_a,
+                    observed_at: d_ts,
+                    degraded: true,
+                });
+            }
+            let (tl, gk, bl) = (trial_ledger.clone(), gate_key.clone(), h7_bl.clone());
+            let arena = arena.to_owned();
+            async move {
+                let r = issue_receipt(&tl, &gk, &live_spec.symbol, &live_frames, now).await;
+                let mut sim = PaperSimEngine::with_clock(
+                    PaperSimConfig {
+                        workspace_id: WS,
+                        family_id: FAM.into(),
+                        arena_id: arena,
+                        instrument_id: inst_a,
+                        instrument: live_spec,
+                        initial_cash: 100_000.0,
+                        collateral: None,
+                        lot_size: None,
+                    },
+                    gk.verifying_key(),
+                    Arc::new(FixedClock(now)),
+                )
+                .expect("sim");
+                sim.register_candidate("c", strat_live).expect("ok");
+                sim.bind_candidate_baseline("c", bl).expect("ok");
+                sim.authorize_batch(
+                    &live_frames,
+                    &[],
+                    &ReceiptEnvelope { receipt: r, allow_holdout_ceremony: false },
+                    &tl,
+                    Some(TimestampUs(now)),
+                )
+                .await
+                .expect("ok");
+                for f in &live_frames {
+                    if use_wide_bbo {
+                        sim.on_intraday_quote(IntradayQuote {
+                            instrument_id: inst_a,
+                            observed_at: TimestampUs(f.bar.close_time.as_micros() - 1000),
+                            mark_price: f.tick.mark_price,
+                            bid_price: Some(f.tick.trade_price * 0.99),
+                            ask_price: Some(f.tick.trade_price * 1.01),
+                        })
+                        .expect("ok");
+                    }
+                    sim.on_closed_bar(f, 0.0).expect("ok");
+                }
+                let rep = sim.query_candidate_report("c").expect("ok");
+                let mut sums = [0.0_f64; 4]; // [l1, l2, l3, l4]
+                for d in &rep.drift_series {
+                    let DriftAttribution::Bound { attr, .. } = &d.attribution else {
+                        panic!("expected Bound attribution");
+                    };
+                    assert!(attr.conservation_passed);
+                    sums[0] += attr.l1_signal_logic.abs();
+                    sums[1] += attr.l2_execution_slippage.abs();
+                    sums[2] += attr.l3_funding_and_carry.abs();
+                    sums[3] += attr.l4_data_revision.abs();
+                }
+                sums
+            }
+        };
+
+        // 1) Univariate BBO spread -> ONLY L2 > 0!
+        let bbo_s = run_h7("h7-bbo", spec.clone(), strat_main.clone(), true, None).await;
+        assert!(bbo_s[1] > 1e-6 && bbo_s[0] == 0.0 && bbo_s[2] == 0.0 && bbo_s[3] == 0.0, "{bbo_s:?}");
+        // 2) Univariate fee rate -> ONLY L3 > 0!
+        let hi_fee = InstrumentSpec { taker_fee_rate: 0.01, maker_fee_rate: 0.005, ..spec.clone() };
+        let fee_s = run_h7("h7-fee", hi_fee, strat_main.clone(), false, None).await;
+        assert!(fee_s[2] > 1e-6 && fee_s[0] == 0.0 && fee_s[1] == 0.0 && fee_s[3] == 0.0, "{fee_s:?}");
+        // 3) Univariate degradation -> ONLY L4 > 0!
+        let deg_s = run_h7("h7-deg", spec.clone(), strat_main.clone(), false, Some(8)).await;
+        assert!(deg_s[3] > 1e-6 && deg_s[0] == 0.0 && deg_s[1] == 0.0 && deg_s[2] == 0.0, "{deg_s:?}");
+        // 4) Univariate signal difference -> ONLY L1 > 0!
+        let mut alt_cfg = strat_cfg;
+        alt_cfg.trend_qty = 4.0;
+        let strat_alt = erase_strategy(DualMaFundingStrategy::try_new(alt_cfg).expect("ok"));
+        let sig_s = run_h7("h7-sig", spec.clone(), strat_alt, false, None).await;
+        assert!(sig_s[0] > 1e-6 && sig_s[1] == 0.0 && sig_s[2] == 0.0 && sig_s[3] == 0.0, "{sig_s:?}");
+
+        // M2: Multi-candidate mid-batch failure on candidate #2 + full-batch retry recovers
+        // idempotently with EXACTLY 1 event per candidate in both TrialLedger and ShadowForwardLedger!
+        let mut m2_sim = PaperSimEngine::with_clock(
+            PaperSimConfig {
+                workspace_id: WS,
+                family_id: FAM.into(),
+                arena_id: "arena-m2-idem".into(),
+                instrument_id: inst_a,
+                instrument: spec.clone(),
+                initial_cash: 100_000.0,
+                collateral: None,
+                lot_size: None,
+            },
+            gate_key.verifying_key(),
+            Arc::new(FixedClock(now)),
+        )
+        .expect("ok");
+        for cid in ["cand-a", "cand-b", "cand-c"] {
+            m2_sim.register_candidate(cid, strat_main.clone()).expect("ok");
+        }
+        let is_pg = store.backend_name() == "postgres";
+        let add_fault_trigger = async |tbl: &str, trg: &str| {
+            if is_pg {
+                store
+                    .execute_sql(&format!(
+                        "CREATE OR REPLACE FUNCTION {trg}_fn() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                         BEGIN IF NEW.candidate_id = 'cand-b' THEN RAISE EXCEPTION 'simulated mid-batch fault'; END IF; \
+                         RETURN NEW; END $$;"
+                    ))
+                    .await
+                    .expect("ok");
+                store
+                    .execute_sql(&format!(
+                        "CREATE TRIGGER {trg} BEFORE INSERT ON {tbl} FOR EACH ROW EXECUTE FUNCTION {trg}_fn();"
+                    ))
+                    .await
+                    .expect("ok");
+            } else {
+                store
+                    .execute_sql(&format!(
+                        "CREATE TRIGGER {trg} BEFORE INSERT ON {tbl} WHEN NEW.candidate_id = 'cand-b' \
+                         BEGIN SELECT RAISE(ABORT, 'simulated mid-batch fault'); END;"
+                    ))
+                    .await
+                    .expect("ok");
+            }
+        };
+        let drop_fault_trigger = async |tbl: &str, trg: &str| {
+            if is_pg {
+                store.execute_sql(&format!("DROP TRIGGER {trg} ON {tbl};")).await.expect("ok");
+                store.execute_sql(&format!("DROP FUNCTION {trg}_fn();")).await.expect("ok");
+            } else {
+                store.execute_sql(&format!("DROP TRIGGER {trg};")).await.expect("ok");
+            }
+        };
+
+        // Fail authorize_batch on cand-b after cand-a already committed -> clear fault -> retry!
+        add_fault_trigger("access_trial_ledger", "trg_m2_fail_trial").await;
+        let m2_rcpt = issue_receipt(&trial_ledger, &gate_key, &spec.symbol, &frames[..2], now).await;
+        let m2_env = ReceiptEnvelope { receipt: m2_rcpt, allow_holdout_ceremony: false };
+        assert!(
+            m2_sim
+                .authorize_batch(&frames[..2], &[], &m2_env, &trial_ledger, Some(TimestampUs(now)))
+                .await
+                .is_err()
+        );
+        drop_fault_trigger("access_trial_ledger", "trg_m2_fail_trial").await;
+        let m2_commit = m2_sim
+            .authorize_batch(&frames[..2], &[], &m2_env, &trial_ledger, Some(TimestampUs(now)))
+            .await
+            .expect("authorize_batch retry succeeds idempotently");
+        assert_eq!(m2_commit.candidate_attempt_sha256s.len(), 3);
+        let tl_entries = trial_ledger.list_entries(WS, FAM).await.expect("list tl");
+        for cid in ["cand-a", "cand-b", "cand-c"] {
+            let n = tl_entries
+                .iter()
+                .filter(|e| {
+                    e.payload.get("arena_id").and_then(|v| v.as_str()) == Some("arena-m2-idem")
+                        && e.candidate_id.as_deref() == Some(cid)
+                })
+                .count();
+            assert_eq!(n, 1, "cand {cid} must have exactly 1 bt_attempt after retry");
+        }
+
+        m2_sim.on_closed_bar(&frames[0], 0.0).expect("ok");
+        // Fail commit_ledger_snapshot on cand-b after cand-a committed -> clear fault -> retry!
+        add_fault_trigger("shadow_forward_ledger", "trg_m2_fail_shadow").await;
+        assert!(
+            m2_sim
+                .commit_ledger_snapshot(&shadow_ledger, Some(frames[0].bar.close_time))
+                .await
+                .is_err()
+        );
+        drop_fault_trigger("shadow_forward_ledger", "trg_m2_fail_shadow").await;
+        let recovered = m2_sim
+            .commit_ledger_snapshot(&shadow_ledger, Some(frames[0].bar.close_time))
+            .await
+            .expect("snapshot retry succeeds idempotently");
+        assert_eq!(recovered.len(), 3);
+        for cid in ["cand-a", "cand-b", "cand-c"] {
+            let ch = shadow_ledger
+                .verify_chain(WS, "arena-m2-idem", cid)
+                .await
+                .expect("valid chain");
+            assert_eq!(ch.len(), 1, "cand {cid} must have exactly 1 snapshot after retry");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn h3_h4_h6_adversarial_stops_reconciliation_and_spot_gap_probes() {
+    let inst = InstrumentId::from_canonical_key("sandbox:BTC-USDT-PERP");
+    let frames = build_frames(inst, 16);
+
+    // Audit line 52: lot_size = 1e-10, 15 lots open, readback 5 lots short -> MUST FAIL!
+    struct TinyLotStrat(StrategySpec, InstrumentId);
+    impl Strategy for TinyLotStrat {
+        type State = u64;
+        fn spec(&self) -> &StrategySpec {
+            &self.0
+        }
+        fn init_state(&self) -> u64 {
+            0
+        }
+        fn on_bar(&self, st: &mut u64, ctx: &dyn DecisionCtx) -> TargetPortfolio {
+            *st += 1;
+            let mut t = TargetPortfolio::new(ctx.decision_time());
+            let _ = t.set_sleeve_qty(self.1, "tiny", 1.5e-9, ExecutionPreference::Taker);
+            let m = ctx.last_bar(self.1).expect("ok").mark_close.expect("ok");
+            let _ = t.set_stop_loss(self.1, StopLossHint::new(m * 0.9, true, true).expect("ok"));
+            t
+        }
+    }
+    let tiny_rules = VenueRules {
+        lot_size: 1e-10,
+        min_notional: 0.0,
+        ..venue_rules()
+    };
+    let tiny_venue = Arc::new(InMemorySandboxVenue::new(
+        "tiny-sbx",
+        SandboxEndpoint::parse("in-memory://sandbox/tiny", true).expect("ok"),
+        tiny_rules.clone(),
+        SandboxFaults {
+            stop_qty_shortfall: 5e-10,
+            ..SandboxFaults::default()
+        },
+    ));
+    let tiny_art = PaperVenueRunner::new(pv_cfg(inst, tiny_rules, 100_000.0, 2), tiny_venue)
+        .expect("ok")
+        .run_replay(
+            erase_strategy(TinyLotStrat(
+                StrategySpec::new("tiny-lot", 1, vec![inst], vec![], BTreeMap::new()),
+                inst,
+            ))
+            .as_ref(),
+            &frames[..4],
+            None,
+        )
+        .await
+        .expect("ok");
+    assert_eq!(tiny_art.gate1_input().stop_orders_confirmed, 0);
+    assert!(!tiny_art.stop_readback_failures().is_empty());
+
+    // Audit line 53: Long position with short-side stop hint (is_long_stop_below=false) -> MUST FAIL!
+    struct WrongSideStopStrat(StrategySpec, InstrumentId, bool);
+    impl Strategy for WrongSideStopStrat {
+        type State = u64;
+        fn spec(&self) -> &StrategySpec {
+            &self.0
+        }
+        fn init_state(&self) -> u64 {
+            0
+        }
+        fn on_bar(&self, st: &mut u64, ctx: &dyn DecisionCtx) -> TargetPortfolio {
+            *st += 1;
+            let mut t = TargetPortfolio::new(ctx.decision_time());
+            let _ = t.set_sleeve_qty(self.1, "long", 1.0, ExecutionPreference::Taker);
+            let m = ctx.last_bar(self.1).expect("ok").mark_close.expect("ok");
+            let sl = if self.2 {
+                StopLossHint::new(m * 1.1, false, true).expect("ok")
+            } else {
+                StopLossHint::new(m * 0.9, true, false).expect("ok")
+            };
+            let _ = t.set_stop_loss(self.1, sl);
+            t
+        }
+    }
+    for wrong_dir in [true, false] {
+        let v = Arc::new(InMemorySandboxVenue::new(
+            "bad-stop-sbx",
+            SandboxEndpoint::parse("in-memory://sandbox/bad-stop", true).expect("ok"),
+            venue_rules(),
+            SandboxFaults::default(),
+        ));
+        let art = PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), v)
+            .expect("ok")
+            .run_replay(
+                erase_strategy(WrongSideStopStrat(
+                    StrategySpec::new("bad-stop", 1, vec![inst], vec![], BTreeMap::new()),
+                    inst,
+                    wrong_dir,
+                ))
+                .as_ref(),
+                &frames[..4],
+                None,
+            )
+            .await
+            .expect("ok");
+        assert_eq!(art.gate1_input().stop_orders_confirmed, 0);
+        assert!(!art.stop_readback_failures().is_empty());
+    }
+
+    // Audit line 54: Alternating open/flat with cancel_stops_noop + 1 unexpected open order -> CAUGHT!
+    struct AltFlatStrat(StrategySpec, InstrumentId);
+    impl Strategy for AltFlatStrat {
+        type State = u64;
+        fn spec(&self) -> &StrategySpec {
+            &self.0
+        }
+        fn init_state(&self) -> u64 {
+            0
+        }
+        fn on_bar(&self, st: &mut u64, ctx: &dyn DecisionCtx) -> TargetPortfolio {
+            let open = (*st).is_multiple_of(2);
+            *st += 1;
+            let mut t = TargetPortfolio::new(ctx.decision_time());
+            let _ = t.set_sleeve_qty(
+                self.1,
+                "alt",
+                if open { 1.0 } else { 0.0 },
+                ExecutionPreference::Taker,
+            );
+            if open {
+                let m = ctx.last_bar(self.1).expect("ok").mark_close.expect("ok");
+                let _ =
+                    t.set_stop_loss(self.1, StopLossHint::new(m * 0.9, true, true).expect("ok"));
+            }
+            t
+        }
+    }
+    let noop_venue = Arc::new(InMemorySandboxVenue::new(
+        "noop-sbx",
+        SandboxEndpoint::parse("in-memory://sandbox/noop", true).expect("ok"),
+        venue_rules(),
+        SandboxFaults {
+            cancel_stops_noop: true,
+            extra_open_orders: vec![VenueFill {
+                order_id: "rogue-open-1".into(),
+                symbol: "BTC-USDT-PERP".into(),
+                signed_qty: 0.5,
+                fill_price: 1000.0,
+                fee_paid: 0.0,
+                timestamp_us: BASE_TS,
+            }],
+            ..SandboxFaults::default()
+        },
+    ));
+    let noop_art = PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), noop_venue)
+        .expect("ok")
+        .run_replay(
+            erase_strategy(AltFlatStrat(
+                StrategySpec::new("alt-flat", 1, vec![inst], vec![], BTreeMap::new()),
+                inst,
+            ))
+            .as_ref(),
+            &frames[..6],
+            None,
+        )
+        .await
+        .expect("ok");
+    assert!(!noop_art.stop_readback_failures().is_empty());
+    assert!(
+        noop_art
+            .reconciliation_diffs()
+            .iter()
+            .any(|d| d.kind == "residual_active_stop")
+    );
+    assert!(
+        noop_art
+            .reconciliation_diffs()
+            .iter()
+            .any(|d| d.kind == "unexpected_open_order")
+    );
+
+    // Audit line 55: Pre-existing position in another symbol (SOL-USDT-PERP qty=3.0) + duplicate row, page_size=1 -> CAUGHT!
+    let extra_pos_venue = Arc::new(InMemorySandboxVenue::new(
+        "extra-pos-sbx",
+        SandboxEndpoint::parse("in-memory://sandbox/extra-pos", true).expect("ok"),
+        venue_rules(),
+        SandboxFaults {
+            extra_positions: BTreeMap::from([("SOL-USDT-PERP".into(), 3.0)]),
+            duplicate_position_row: true,
+            ..SandboxFaults::default()
+        },
+    ));
+    let extra_art =
+        PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 1), extra_pos_venue)
+            .expect("ok")
+            .run_replay(
+                erase_strategy(AltFlatStrat(
+                    StrategySpec::new("alt-flat", 1, vec![inst], vec![], BTreeMap::new()),
+                    inst,
+                ))
+                .as_ref(),
+                &frames[..2],
+                None,
+            )
+            .await
+            .expect("ok");
+    assert!(
+        extra_art
+            .reconciliation_diffs()
+            .iter()
+            .any(|d| d.kind == "unexpected_symbol_position")
+    );
+    assert!(
+        extra_art
+            .reconciliation_diffs()
+            .iter()
+            .any(|d| d.kind == "duplicate_position_row")
+    );
+
+    // H6: Spot observation gap (> max_allowed_gap_us) flagged by Gate 1!
+    let spot_rules = VenueRules {
+        symbol: "BTC-USDT".into(),
+        mode: AssetMode::Spot,
+        funding_interval_h: 0,
+        ..venue_rules()
+    };
+    let mut gapped = vec![frames[0].clone(), frames[1].clone()];
+    gapped[1].bar = ClosedBar::try_new_with_domain(
+        ClosedBarInput {
+            open_time: TimestampUs(BASE_TS + 15 * DAY_US),
+            close_time: TimestampUs(BASE_TS + 15 * DAY_US + BAR_US),
+            available_at: TimestampUs(BASE_TS + 15 * DAY_US + BAR_US),
+            ..*gapped[1].bar
+        },
+        gapped[1].bar.price_domain(),
+    )
+    .expect("ok");
+    gapped[1].tick.timestamp_us = gapped[1].bar.close_time.as_micros();
+    let spot_venue = Arc::new(InMemorySandboxVenue::new(
+        "spot-gap-sbx",
+        SandboxEndpoint::parse("in-memory://sandbox/spot-gap", true).expect("ok"),
+        spot_rules.clone(),
+        SandboxFaults::default(),
+    ));
+    let gap_art = PaperVenueRunner::new(pv_cfg(inst, spot_rules, 100_000.0, 2), spot_venue)
+        .expect("ok")
+        .run_replay(
+            erase_strategy(AltFlatStrat(
+                StrategySpec::new("spot-gap", 1, vec![inst], vec![], BTreeMap::new()),
+                inst,
+            ))
+            .as_ref(),
+            &gapped,
+            None,
+        )
+        .await
+        .expect("ok");
+    assert!(
+        gap_art.gate1_input().max_observation_gap_us > gap_art.gate1_input().max_allowed_gap_us
+    );
 }

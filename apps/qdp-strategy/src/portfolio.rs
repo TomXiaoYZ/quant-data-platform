@@ -198,14 +198,45 @@ impl TargetPortfolio {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StrategySpec {
-    pub strategy_id: String,
-    pub version: u32,
-    pub instruments: Vec<InstrumentId>,
-    pub indicator_specs: Vec<String>,
-    pub params: BTreeMap<String, String>,
+#[derive(Deserialize)]
+struct RawStrategySpec {
+    strategy_id: String,
+    version: u32,
+    instruments: Vec<InstrumentId>,
+    indicator_specs: Vec<String>,
+    params: BTreeMap<String, String>,
     spec_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawStrategySpec")]
+pub struct StrategySpec {
+    strategy_id: String,
+    version: u32,
+    instruments: Vec<InstrumentId>,
+    indicator_specs: Vec<String>,
+    params: BTreeMap<String, String>,
+    spec_hash: String,
+}
+
+impl TryFrom<RawStrategySpec> for StrategySpec {
+    type Error = SE;
+    fn try_from(raw: RawStrategySpec) -> Result<Self, Self::Error> {
+        let computed = Self::new(
+            raw.strategy_id,
+            raw.version,
+            raw.instruments,
+            raw.indicator_specs,
+            raw.params,
+        );
+        if raw.spec_hash != computed.spec_hash {
+            return Err(SE::SpecMismatch {
+                expected: computed.spec_hash,
+                found: raw.spec_hash,
+            });
+        }
+        Ok(computed)
+    }
 }
 
 impl StrategySpec {
@@ -244,6 +275,21 @@ impl StrategySpec {
             params,
             spec_hash: hex::encode(Sha256::digest(&b)),
         }
+    }
+    pub fn strategy_id(&self) -> &str {
+        &self.strategy_id
+    }
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+    pub fn instruments(&self) -> &[InstrumentId] {
+        &self.instruments
+    }
+    pub fn indicator_specs(&self) -> &[String] {
+        &self.indicator_specs
+    }
+    pub fn params(&self) -> &BTreeMap<String, String> {
+        &self.params
     }
     pub fn spec_hash(&self) -> &str {
         &self.spec_hash
