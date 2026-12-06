@@ -136,6 +136,7 @@ async fn seed_bars(
                 .into_iter()
                 .flatten(),
         )
+        .with_fields((mark == 2).then(|| f(10, "trade_price", PrimitiveType::Double)))
         .build()
         .expect("schema");
     store
@@ -206,7 +207,12 @@ async fn seed_bars(
         Arc::new(Int64Array::from(ids)),
         Arc::new(StringArray::from(syms)),
         Arc::new(TimestampMicrosecondArray::from(tss).with_timezone("+00:00")),
-        Arc::new(Float64Array::from(closes)),
+        // mark == 2: the spiking print lives only in `trade_price`; `close` stays flat (decoy fallback).
+        Arc::new(Float64Array::from(if mark == 2 {
+            marks.clone()
+        } else {
+            closes.clone()
+        })),
         Arc::new(TimestampMicrosecondArray::from(evs).with_timezone("+00:00")),
         Arc::new(Float64Array::from(frs)),
     ];
@@ -216,6 +222,9 @@ async fn seed_bars(
                 marks.iter().map(|m| m * k),
             )));
         }
+    }
+    if mark == 2 {
+        cols.push(Arc::new(Float64Array::from(closes)));
     }
     let batch =
         RecordBatch::try_new(arrow_schema(&schema).expect("arrow schema"), cols).expect("batch");
@@ -1060,7 +1069,11 @@ async fn perp_requires_independent_mark_and_legacy_ledger_upgrades_cleanly() {
         let e = bt.run(&bt_request("fam-nomark", "cand-nomark", r0, &b0), &ledger, None).await;
         assert!(matches!(e, Err(qdp_bt::BacktestError::ReceiptGuard(ref m)) if m == "unattested perp mark"), "{e:?}");
         // H1(b): a 99% trade-print spike with flat independent mark passes and never liquidates.
-        let (_l1, _g1, r1, b1) = seed_bars(store, &gate_key, "fam-spike", "market.bars_spike", 2).await;
+        let (_l1, g1, r1, b1) = seed_bars(store, &gate_key, "fam-spike", "market.bars_spike", 2).await;
+        // Omitting a present `trade_price` (so `close` would substitute) MUST fail closed.
+        let no_tp = "SELECT id, symbol, available_at, close, timestamp_us, funding_rate, mark_close, mark_high, mark_low FROM market.bars_spike WHERE id > 0";
+        let req_s = AccessRequestContext::new("secret-principal-alice", WS, "fam-spike");
+        assert!(g1.export_attested_bars(&req_s, no_tp).await.is_err(), "trade_price omission must be rejected");
         assert!(r1.claim.coverage.as_ref().expect("cov").mark_attested);
         assert!(b1[60].trade_price < 0.02 * b1[60].mark_price && b1[60].mark_low <= b1[60].mark_price);
         let mut spike_req = bt_request("fam-spike", "cand-spike", r1, &b1);

@@ -245,7 +245,7 @@ struct AuditLog {
     pit_cols: BTreeSet<String>,
     req_cols: BTreeSet<String>,
 }
-const BAR_COLS: &str = "timestamp_us close_time_us trade_high trade_low high low mark_price mark_close mark_high mark_low funding_rate";
+const BAR_COLS: &str = "timestamp_us close_time_us trade_price trade_high trade_low high low mark_price mark_close mark_high mark_low funding_rate";
 #[derive(Debug, Clone)]
 pub struct AccessGateway(
     pub(crate) CatalogStore,
