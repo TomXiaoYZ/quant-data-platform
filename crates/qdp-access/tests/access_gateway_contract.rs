@@ -18,9 +18,10 @@ use ed25519_dalek::SigningKey;
 use futures::TryStreamExt;
 use iceberg::spec::{NestedField, PrimitiveType, Schema as IceSchema, SortOrder, Type};
 use qdp_access::{
-    AccessError, AccessGateway, AccessRequestContext, GatewayConfig, HEADER_ALLOWED_LICENSES,
-    HEADER_FAMILY_ID, HEADER_WORKSPACE_ID, HoldoutUnlockToken, ReadReceiptV2, SignedTicket,
-    canonical_json_string, normalize_predicate_sha256, sha256_hex, spawn_flight_server,
+    AccessError, AccessGateway, AccessRequestContext, FixedClock, GatewayConfig,
+    HEADER_ALLOWED_LICENSES, HEADER_FAMILY_ID, HEADER_WORKSPACE_ID, HoldoutUnlockToken,
+    ReadReceiptV2, SignedTicket, canonical_json_string, normalize_predicate_sha256, sha256_hex,
+    spawn_flight_server,
 };
 use qdp_catalog::{AccessClass, CatalogDbConfig, CatalogStore, ObjectStoreResolver, TableOwner};
 use qdp_core::LicenseClass;
@@ -172,7 +173,7 @@ fn gateway(store: &CatalogStore, tmp: &TempDir) -> AccessGateway {
         .with_basic_credential("analyst", "secret", "alice", "tok-alice")
         .with_basic_credential("bob", "secret2", "bob", "tok-bob");
     cfg.holdout_cutoff_us = Some(HOLDOUT_US);
-    AccessGateway::new(store.clone(), eng, cfg)
+    AccessGateway::new(store.clone(), eng, cfg).with_clock(Arc::new(FixedClock(NOW_US)))
 }
 
 async fn ids(
@@ -239,8 +240,7 @@ async fn protected_holdout_clipping_and_unowned_table_fail_closed() {
         seed_table(store, &c, "silver.protected_no_pit", Some((AccessClass::Protected, LicenseClass::InternalResearchOnly)), nopit_sc, &nopit_b).await;
 
         let gw = gateway(store, &tmp);
-        let mut req = AccessRequestContext::new("alice", WS, "fam-holdout");
-        req.now_us = Some(NOW_US);
+        let req = AccessRequestContext::new("alice", WS, "fam-holdout");
 
         // Unowned table, out-of-policy license (no privilege escalation!), EXPLAIN, and missing PIT fail closed.
         let e = gw.plan_query(&req, "SELECT id FROM silver.unowned_bars").await.expect_err("unowned");
@@ -260,7 +260,7 @@ async fn protected_holdout_clipping_and_unowned_table_fail_closed() {
         let mut rcfg = GatewayConfig::new("qdp", key(0x11), [0x42; 32])
             .with_basic_credential("analyst", "secret", "alice", "tok-alice");
         (rcfg.default_allowed_licenses, rcfg.holdout_cutoff_us) = (vec![LicenseClass::SyntheticPublic], Some(HOLDOUT_US));
-        let rgw = AccessGateway::new(store.clone(), QueryEngine::try_new(QueryEngineConfig::with_spill_dir(tmp.path().join("sp2")), ObjectStoreResolver::new()).expect("e"), rcfg);
+        let rgw = AccessGateway::new(store.clone(), QueryEngine::try_new(QueryEngineConfig::with_spill_dir(tmp.path().join("sp2")), ObjectStoreResolver::new()).expect("e"), rcfg).with_clock(Arc::new(FixedClock(NOW_US)));
         assert!(matches!(rgw.plan_query(&req, "SELECT id FROM silver.protected_bars").await, Err(AccessError::LicenseDenied { .. })));
         assert!(matches!(rgw.plan_query(&r_unk, "SELECT id FROM silver.protected_bars").await, Err(AccessError::LicenseDenied { .. })));
 
@@ -409,9 +409,8 @@ async fn protected_holdout_clipping_and_unowned_table_fail_closed() {
         assert!(matches!(gw.execute_signed_ticket("alice", &px.signed_ticket, Some(NOW_US)).await, Err(AccessError::PermissionDenied(_))));
 
         // Time-dependent now() replay stays pinned to plan_query timestamp; hierarchical ScanTask namespace works.
-        let mut r_now = req.clone();
-        r_now.now_us = Some(BASE_US + DAY_US);
-        let pn = gw.plan_query(&r_now, "SELECT id FROM silver.protected_bars WHERE available_at <= now() ORDER BY id").await.expect("pn");
+        let gw_now = gw.clone().with_clock(Arc::new(FixedClock(BASE_US + DAY_US)));
+        let pn = gw_now.plan_query(&req, "SELECT id FROM silver.protected_bars WHERE available_at <= now() ORDER BY id").await.expect("pn");
         let nbs: Vec<RecordBatch> = gw.execute_signed_ticket("alice", &pn.signed_ticket, Some(BASE_US + DAY_US + 60_000_000)).await.expect("exnow").try_collect().await.expect("cn");
         assert_eq!(nbs.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
         seed_table(store, &c, "reference.us.calendars", Some((AccessClass::Metered, LicenseClass::SyntheticPublic)), bar_schema(), &open_b).await;
@@ -584,8 +583,7 @@ async fn tampered_or_expired_ticket_rejected_and_receipt_v2_verifies() {
     bob.handshake("bob", "secret2").await.expect("bob");
     assert!(bob.do_get(valid_tkt.clone()).await.is_err());
 
-    let mut sreq = AccessRequestContext::new("alice", WS, "fam-tkt");
-    sreq.now_us = Some(NOW_US);
+    let sreq = AccessRequestContext::new("alice", WS, "fam-tkt");
     let sp = gw
         .plan_scan_tasks(&sreq, "silver.metered_t", Some(&[0, 3]))
         .await
@@ -669,8 +667,8 @@ async fn concurrent_sql_hash_chain_ledger_integrity_and_pycompat_jsonl_export() 
         for i in 0..16usize {
             let gwc = Arc::clone(&gw);
             hs.push(tokio::spawn(async move {
-                let mut r = AccessRequestContext::new(format!("研究员-{i}"), WS, "fam-conc");
-                r.now_us = Some(NOW_US + i as i64 * 1_000);
+                let r = AccessRequestContext::new(format!("研究员-{i}"), WS, "fam-conc");
+                let gwc = (*gwc).clone().with_clock(Arc::new(FixedClock(NOW_US + i as i64 * 1_000)));
                 gwc.plan_query(&r, "SELECT id, close FROM silver.metered_conc").await
             }));
         }
@@ -703,6 +701,8 @@ for idx, raw in enumerate(lines, 1):
     obj = json.loads(raw)
     assert raw == json.dumps(obj, sort_keys=True, separators=(",", ":"))
     assert obj["seq"] == idx and obj["prev_sha256"] == prev
+    payload = obj.pop("payload")
+    obj["payload_sha256"] = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     eh = obj.pop("entry_sha256")
     assert hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()).hexdigest() == eh
     prev = eh
@@ -710,6 +710,82 @@ print("PY_LEDGER_OK")
 "#;
         let out = Command::new("python3").args(["-c", py, path.to_str().expect("p")]).output().expect("py");
         assert!(out.status.success(), "py failed: {}", String::from_utf8_lossy(&out.stderr));
+
+        // Legacy v1 persisted ledger hash backwards compatibility + mixed v1->v2 chain + tamper check.
+        let leg_ts = qdp_core::TimestampUs::from_micros(1_735_689_600_000_000);
+        let leg_rec = "2025-01-01T00:00:00.000000Z".to_owned();
+        let mut leg = qdp_access::LedgerEntry {
+            entry_sha256: String::new(),
+            prev_sha256: None,
+            workspace_id: WS,
+            family_id: "fam-legacy-v1".into(),
+            seq: 1,
+            kind: "evaluation".into(),
+            candidate_id: None,
+            verdict: None,
+            payload: serde_json::json!({"legacy": true, "score": 1.25}),
+            receipt_digests: vec!["a".repeat(64)],
+            recorded_at: leg_rec,
+        };
+        leg.entry_sha256 = leg.compute_legacy_entry_sha256().expect("legacy sha");
+        assert_ne!(leg.entry_sha256, leg.compute_entry_sha256().expect("v2 sha"));
+        let ins_legacy = format!(
+            "INSERT INTO access_trial_ledger \
+             (entry_sha256, prev_sha256, workspace_id, family_id, seq, kind, candidate_id, verdict, payload_json, receipt_digests_json, recorded_at) \
+             VALUES ('{}', NULL, '{}', 'fam-legacy-v1', 1, 'evaluation', NULL, NULL, '{{\"legacy\":true,\"score\":1.25}}', '[\"{}\"]', '{}')",
+            leg.entry_sha256, WS, "a".repeat(64), leg.recorded_at
+        );
+        store.execute_sql(&ins_legacy).await.expect("insert legacy v1 entry");
+        let v1_only = gw.ledger().verify_ledger_chain(WS, "fam-legacy-v1").await.expect("legacy v1 entry must verify");
+        assert_eq!(v1_only.len(), 1);
+        let v2_next = gw.ledger().append((WS, "fam-legacy-v1", "evaluation"), serde_json::json!({"v": 2}), vec![], Some(leg_ts)).await.expect("append v2 on v1");
+        assert_eq!(v2_next.prev_sha256.as_deref(), Some(leg.entry_sha256.as_str()));
+        assert_eq!(gw.ledger().verify_ledger_chain(WS, "fam-legacy-v1").await.expect("mixed v1->v2 chain verifies").len(), 2);
+        let mut bad_leg = leg.clone();
+        bad_leg.family_id = "fam-legacy-tampered".into();
+        let bad_sha = bad_leg.compute_legacy_entry_sha256().expect("bad legacy sha");
+        let ins_tampered = format!(
+            "INSERT INTO access_trial_ledger \
+             (entry_sha256, prev_sha256, workspace_id, family_id, seq, kind, candidate_id, verdict, payload_json, receipt_digests_json, recorded_at) \
+             VALUES ('{}', NULL, '{}', 'fam-legacy-tampered', 1, 'evaluation', NULL, NULL, '{{\"legacy\":true,\"score\":9.99}}', '[\"{}\"]', '{}')",
+            bad_sha, WS, "a".repeat(64), leg.recorded_at
+        );
+        store.execute_sql(&ins_tampered).await.expect("insert tampered legacy row");
+        assert!(gw.ledger().verify_ledger_chain(WS, "fam-legacy-tampered").await.is_err(), "tampered legacy row must fail verification");
+        // Reserved LORD++ controller namespace must be rejected at gateway & ledger write boundaries.
+        let res_fam = qdp_access::RESERVED_LORD_CONTROLLER_FAMILY_ID;
+        assert!(matches!(
+            gw.plan_query(&AccessRequestContext::new("alice", WS, res_fam), "SELECT id, close FROM silver.metered_conc").await,
+            Err(qdp_access::AccessError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            gw.ledger().append((WS, res_fam, "read_receipt"), serde_json::json!({"x": 1}), vec![], None).await,
+            Err(qdp_access::AccessError::InvalidArgument(_))
+        ));
+        // export_attested_bars MUST meter into access_trial_ledger even when source table is AccessClass::Open.
+        seed_table(store, &c, "silver.open_bars", Some((AccessClass::Open, LicenseClass::SyntheticPublic)), bar_schema(), &b).await;
+        let r_open = AccessRequestContext::new("alice", WS, "fam-open-export");
+        let (open_rcpt, open_bars) = gw.export_attested_bars(&r_open, "SELECT id, symbol, available_at, close FROM silver.open_bars ORDER BY id").await.expect("open export");
+        assert_eq!(open_bars.len(), 1);
+        assert!(open_rcpt.seq >= 1 && open_rcpt.ledger_entry_sha256.is_some(), "attested export on Open table must be metered");
+        assert_eq!(gw.ledger().verify_ledger_chain(WS, "fam-open-export").await.expect("open chain").len(), 1);
+        // Legacy parent-revision ReadReceiptV2 (11 claim fields signed under `qdp.read_receipt.v2:`) must still verify offline.
+        use ed25519_dalek::Signer as _;
+        let leg_sk = SigningKey::from_bytes(&[19u8; 32]);
+        let mut leg_obj = serde_json::json!({
+            "principal": "alice", "workspace_id": WS, "family_id": "fam-legacy-rcpt",
+            "table_fqns": ["qdp.silver.t"], "snapshot_ids": {"qdp.silver.t": 1},
+            "files_digest": "b".repeat(64), "projected_columns": {"qdp.silver.t": ["id"]},
+            "normalized_predicate_sha256": "c".repeat(64), "effective_cutoff_us": null,
+            "holdout_unlocked": false, "policy_version": "v1", "seq": 1, "ledger_entry_sha256": "d".repeat(64)
+        });
+        let leg_msg = [b"qdp.read_receipt.v2:".as_slice(), qdp_access::canonical_json_string(&leg_obj).expect("c").as_bytes()].concat();
+        leg_obj["signature_hex"] = serde_json::Value::String(hex::encode(leg_sk.sign(&leg_msg).to_bytes()));
+        let leg_rcpt = qdp_access::ReadReceiptV2::from_json_bytes(&serde_json::to_vec(&leg_obj).expect("ser")).expect("parse legacy rcpt");
+        leg_rcpt.verify_offline(&leg_sk.verifying_key()).expect("legacy ReadReceiptV2 must verify");
+        let mut bad_leg_rcpt = leg_rcpt.clone();
+        bad_leg_rcpt.claim.policy_version = "v2".into();
+        assert!(bad_leg_rcpt.verify_offline(&leg_sk.verifying_key()).is_err(), "tampered legacy receipt must fail");
 
         // Ledger-first fail-closed: ledger failure blocks receipt & ticket issuance.
         let bd = TempDir::new().expect("bd");

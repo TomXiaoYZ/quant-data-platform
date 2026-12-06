@@ -160,9 +160,10 @@ async fn run(cat: CatalogStore, tmp: &tempfile::TempDir) {
     let eng = QueryEngine::try_new(qc, ObjectStoreResolver::new()).expect("eng");
     let mut cfg = GatewayConfig::new("qdp", SigningKey::from_bytes(&[0x11; 32]), [0x42; 32]);
     cfg.holdout_cutoff_us = Some(HOLDOUT);
-    let gw = AccessGateway::new(cat.clone(), eng, cfg);
+    let gw = AccessGateway::new(cat.clone(), eng, cfg)
+        .with_clock(std::sync::Arc::new(qdp_access::FixedClock(NOW)));
     let mut req = AccessRequestContext::new("alice", Uuid::from_u128(7), "fam-stream");
-    (req.as_of_cutoff_us, req.now_us) = (Some(AS_OF), Some(NOW));
+    req.as_of_cutoff_us = Some(AS_OF);
 
     let sql = format!("SELECT CAST(event_time_us AS BIGINT), revision_seq FROM {FQN}");
     let (rcpt, got) = rows(&gw, &req, &sql).await;
@@ -317,6 +318,14 @@ async fn run(cat: CatalogStore, tmp: &tempfile::TempDir) {
         rcpt.claim.files_digest, straddle_digest,
         "receipt binds straddling WAL segment 1:1 with scanned files"
     );
+    // Canonical stream table with `pit_time_col = available_at_us` supports `export_attested_bars`.
+    let q_ok =
+        format!("SELECT symbol, available_at_us, close FROM {TABLE} ORDER BY available_at_us");
+    let (att_r, att_b) = gw.export_attested_bars(&req, &q_ok).await.expect("att");
+    let cov = att_r.claim.coverage.as_ref().expect("cov");
+    assert_eq!((att_b.len(), cov.delayed_availability_rows), (5, 0));
+    let q_bad = format!("SELECT symbol, close FROM {TABLE}");
+    assert!(gw.export_attested_bars(&req, &q_bad).await.is_err());
     cat.close().await;
 }
 

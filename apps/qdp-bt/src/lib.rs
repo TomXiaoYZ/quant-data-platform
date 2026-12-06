@@ -1,1 +1,27 @@
-//! Deterministic event-driven backtester and perp/yield accounting kernel.
+//! Deterministic cross-asset event-driven backtester with mandatory `ReadReceiptV2` guard
+//! and 7 exact accounting primitives.
+
+pub mod engine;
+pub mod model;
+pub use engine::{
+    BacktestEngine, Clock, FixedClock, SystemClock, tiered_maintenance_margin, verify_receipt_guard,
+};
+pub use model::{
+    AssetMode, BacktestConfig, BacktestReport, BacktestRequest, CashFlowEvent, InstrumentSpec,
+    LiquidationEvent, MarginTier, MarketTick, ProtectiveStop, ReceiptEnvelope, SleeveTarget,
+    StepSnapshot, YieldCollateral,
+};
+use thiserror::Error;
+#[derive(Debug, Error)]
+pub enum BacktestError {
+    #[error("receipt guard rejected backtest: {0}")]
+    ReceiptGuard(String),
+    #[error("invalid backtest input: {0}")]
+    InvalidInput(String),
+    #[error("idempotency conflict: trial_id `{0}` already bound to a different request")]
+    IdempotencyConflict(String),
+    #[error("trial ledger error: {0}")]
+    Ledger(#[from] qdp_access::AccessError),
+    #[error("serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+}
