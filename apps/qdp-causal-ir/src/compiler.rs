@@ -24,7 +24,6 @@ pub struct CompileLimits {
     pub max_ast_depth: usize,
     pub max_window: usize,
 }
-
 impl Default for CompileLimits {
     fn default() -> Self {
         Self {
@@ -35,7 +34,6 @@ impl Default for CompileLimits {
         }
     }
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinOp {
     Add,
@@ -51,21 +49,18 @@ pub enum BinOp {
     And,
     Or,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CausalDomain {
     Single,
     CrossSection(String),
 }
 use CausalDomain::{CrossSection as CsDom, Single};
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CausalType {
     pub value_kind: Fk,
     pub warmup_bars: usize,
     pub domain: CausalDomain,
 }
-
 fn cty(k: Fk, w: usize, d: CausalDomain) -> CausalType {
     CausalType {
         value_kind: k,
@@ -73,7 +68,6 @@ fn cty(k: Fk, w: usize, d: CausalDomain) -> CausalType {
         domain: d,
     }
 }
-
 /// Lowered IR opcodes (`Unary.0`: not; `Lag.0`: 0=lag,1=diff,2=pct; `Rolling.0`: 0..5=roll,6=ema,7=rma; `CsStat.0`: zscore).
 #[derive(Debug, Clone, PartialEq)]
 pub enum IrOp {
@@ -90,13 +84,11 @@ pub enum IrOp {
     CsStat(bool, usize, String),
     CsNeutralize(usize, usize, Fk, String),
 }
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrNode {
     pub op: IrOp,
     pub ty: CausalType,
 }
-
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CompiledPlan {
     pub nodes: Vec<IrNode>,
@@ -105,7 +97,6 @@ pub struct CompiledPlan {
     pub universes: BTreeSet<String>,
     pub asof_refs: BTreeSet<(String, String)>,
 }
-
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
     Ident(String),
@@ -125,14 +116,12 @@ enum VK {
 struct Val(VK, Span);
 type Res<T> = Result<T, CompileError>;
 type Arg = (Option<(String, Span)>, Val);
-
 fn lc(src: &str, byte: usize) -> LineCol {
     let s = &src[..byte.min(src.len())];
     let line = s.bytes().filter(|&c| c == b'\n').count() + 1;
     let col = s.rsplit('\n').next().map_or(0, |r| r.chars().count()) + 1;
     LineCol { line, col }
 }
-
 fn span_of(src: &str, sb: usize, eb: usize) -> Span {
     let (start, end) = (lc(src, sb), lc(src, eb));
     Span {
@@ -142,7 +131,6 @@ fn span_of(src: &str, sb: usize, eb: usize) -> Span {
         end,
     }
 }
-
 fn match_op(b: &[u8]) -> Option<(BinOp, usize)> {
     Some(match b {
         [b'=', b'=', ..] => (BinOp::Eq, 2),
@@ -453,6 +441,8 @@ impl<'a> Comp<'a> {
             }
         }
         Dc::Syntax.req(!self.plan.emits.is_empty(), es, "empty emit")?;
+        let u_ok = self.plan.universes.len() <= 1;
+        Dc::CrossSection.req(u_ok, es, "single PitUniverse per plan")?;
         self.sym(b'}')?;
         self.sym(b';')?;
         Dc::Syntax.req(self.cur().0 == Tok::Eof, self.cur().1, "trailing")?;

@@ -124,7 +124,7 @@ impl CompiledIrIndicator {
         mut st: BTreeMap<InstrumentId, CompiledIrState>,
     ) -> PanelCsCtx {
         let (mut cs, n) = (BTreeMap::new(), self.plan.nodes.len());
-        for &ts in &panel.timestamps {
+        for ts in sorted_ts(&panel.timestamps) {
             if self.plan.universes.is_empty() {
                 break;
             }
@@ -161,9 +161,10 @@ impl CompiledIrIndicator {
 
     pub fn evaluate_cross_section(&self, panel: &CrossSectionPanel) -> PanelOut {
         let (p, mut outs) = (self.panel_ctx_provider(panel), PanelOut::new());
+        let ts = sorted_ts(&panel.timestamps);
         for (&id, s) in &panel.bars {
             let (mut st, row) = (self.init_state(), outs.entry(id).or_default());
-            for &t in &panel.timestamps {
+            for &t in &ts {
                 if let Some(b) = s.get(&t) {
                     row.insert(t, self.update(&mut st, b, p.ctx_for(b).as_ref()));
                 }
@@ -172,7 +173,6 @@ impl CompiledIrIndicator {
         outs
     }
 }
-
 impl Indicator for CompiledIrIndicator {
     type State = CompiledIrState;
     fn spec(&self) -> &IndicatorSpecMeta {
@@ -196,16 +196,11 @@ impl Indicator for CompiledIrIndicator {
         for i in 0..r.len() {
             r[i] = self.eval(i, &mut st.slots, bar, ctx, &r);
         }
-        let fields = self
-            .plan
-            .emits
-            .iter()
-            .map(|(k, (i, _))| (k.clone(), r[*i].clone()))
-            .collect();
+        let it = self.plan.emits.iter();
+        let fields = it.map(|(k, (i, _))| (k.clone(), r[*i].clone())).collect();
         IndicatorOutput { fields }
     }
 }
-
 fn eval_cs(op: &IrOp, idx: usize, bar: &ClosedBar, ctx: &dyn AsOfCtx, r: &[V]) -> V {
     if let Some(v) = ctx.get_asof_f64(CS_CTX_SOURCE, &idx.to_string()) {
         return V::f64_or_null(v);
@@ -220,14 +215,12 @@ fn eval_cs(op: &IrOp, idx: usize, bar: &ClosedBar, ctx: &dyn AsOfCtx, r: &[V]) -
     let ok = ctx.is_in_pit_universe(u, bar.instrument_id) && as_f64(&r[a]).is_some();
     if ok { V::f64_or_null(v) } else { V::Null }
 }
-
 fn push_ring(buf: &mut VecDeque<Option<f64>>, v: Option<f64>, cap: usize) {
     while buf.len() >= cap {
         buf.pop_front();
     }
     buf.push_back(v);
 }
-
 fn step_slot(op: &IrOp, slots: &mut [NodeState], bar: &ClosedBar, r: &[V]) -> Option<f64> {
     let sl = match *op {
         IrOp::Lag(_, _, _, s)
@@ -473,19 +466,26 @@ fn cs_neut(ids: &[usize], a: usize, by: usize, bk: FieldKind, r: &[Vec<V>], out:
     }
 }
 
-fn last_sess_close(first: NaiveDate, last: NaiveDate, cal: ResampleCalendar) -> TimestampUs {
-    let c: &'static dyn TradingCalendar = match cal {
+fn cal_impl(cal: ResampleCalendar) -> &'static dyn TradingCalendar {
+    match cal {
         ResampleCalendar::Xnys => &XnysCalendar,
         ResampleCalendar::UsFedFiling => &UsFedFilingCalendar,
         ResampleCalendar::Crypto24x7 => &Crypto24x7Calendar,
-    };
-    let mut days = 0..=(last - first).num_days().max(0);
+    }
+}
+fn last_sess_close(first: NaiveDate, last: NaiveDate, cal: ResampleCalendar) -> TimestampUs {
+    let (c, mut days) = (cal_impl(cal), 0..=(last - first).num_days().max(0));
     let cl = days.find_map(|d| c.session_bounds(last - Duration::days(d)).map(|x| x.1));
     cl.or_else(|| Crypto24x7Calendar.session_bounds(last).map(|x| x.1))
         .unwrap_or(TimestampUs(0))
 }
-
 fn bucket_seal(open: TimestampUs, freq: ResampleFreq, cal: ResampleCalendar) -> (i64, TimestampUs) {
+    let dt = open.to_datetime_utc().unwrap_or(Utc.timestamp_nanos(0));
+    let d = if cal == ResampleCalendar::Crypto24x7 {
+        dt.date_naive()
+    } else {
+        dt.with_timezone(&New_York).date_naive()
+    };
     let step = match freq {
         ResampleFreq::Min5 => 300_000_000,
         ResampleFreq::Min15 => 900_000_000,
@@ -494,15 +494,21 @@ fn bucket_seal(open: TimestampUs, freq: ResampleFreq, cal: ResampleCalendar) -> 
         _ => 0,
     };
     if step > 0 {
+        if cal != ResampleCalendar::Crypto24x7
+            && let Some((so, sc, _)) = cal_impl(cal).session_bounds(d)
+            && open >= so
+            && open < sc
+        {
+            let k = (open.0 - so.0).div_euclid(step);
+            let end = (so.0 + (k + 1).saturating_mul(step)).min(sc.0);
+            return (
+                i64::from(d.num_days_from_ce()) * 1_000 + k,
+                TimestampUs(end),
+            );
+        }
         let id = open.0.div_euclid(step);
         return (id, TimestampUs((id + 1).saturating_mul(step)));
     }
-    let dt = open.to_datetime_utc().unwrap_or(Utc.timestamp_nanos(0));
-    let d = if cal == ResampleCalendar::Crypto24x7 {
-        dt.date_naive()
-    } else {
-        dt.with_timezone(&New_York).date_naive()
-    };
     match freq {
         ResampleFreq::Day1 => (i64::from(d.num_days_from_ce()), last_sess_close(d, d, cal)),
         ResampleFreq::Week1 => {
@@ -525,6 +531,12 @@ fn bucket_seal(open: TimestampUs, freq: ResampleFreq, cal: ResampleCalendar) -> 
     }
 }
 
+fn sorted_ts(ts: &[TimestampUs]) -> Vec<TimestampUs> {
+    let mut v = ts.to_vec();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
 fn tl_put<T>(l: &mut Vec<(TimestampUs, T)>, ts: TimestampUs, v: T) {
     l.insert(l.partition_point(|(t, _)| *t <= ts), (ts, v));
 }
@@ -532,7 +544,6 @@ fn tl_get<T>(l: &[(TimestampUs, T)], cut: TimestampUs) -> Option<&T> {
     let n = l.partition_point(|(t, _)| *t <= cut);
     l[..n].last().map(|(_, v)| v)
 }
-
 #[derive(Debug, Clone, Default)]
 pub struct CrossSectionPanel {
     pub universe_id: String,
@@ -541,12 +552,11 @@ pub struct CrossSectionPanel {
     pub pit_membership: BTreeMap<InstrumentId, Vec<(TimestampUs, bool)>>,
     pub asof: BTreeMap<(InstrumentId, String, String), Vec<(TimestampUs, V)>>,
 }
-
 impl CrossSectionPanel {
     pub fn new(u: impl Into<String>, timestamps: Vec<TimestampUs>) -> Self {
         Self {
             universe_id: u.into(),
-            timestamps,
+            timestamps: sorted_ts(&timestamps),
             ..Self::default()
         }
     }
@@ -570,17 +580,14 @@ impl CrossSectionPanel {
 }
 
 type CsMap = BTreeMap<(InstrumentId, TimestampUs, TimestampUs, usize), f64>;
-
 #[derive(Debug, Clone)]
 pub struct PanelCsCtx(CrossSectionPanel, CsMap);
-
 impl CtxProvider for PanelCsCtx {
     fn ctx_for<'a>(&'a self, b: &ClosedBar) -> Box<dyn AsOfCtx + 'a> {
         let k = (b.instrument_id, b.open_time, b.available_at);
         Box::new(PanelCtx(&self.0, &self.1, k))
     }
 }
-
 struct PanelCtx<'a>(
     &'a CrossSectionPanel,
     &'a CsMap,

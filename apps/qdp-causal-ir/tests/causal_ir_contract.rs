@@ -1087,4 +1087,53 @@ fn review_regressions_fold_depth_asof_i64_and_signed_domain() {
     assert_eq!(rs_outs[0].get("m"), Some(&FieldValue::f64_or_null(10.0)));
     assert_eq!(rs_outs[1].get("m"), Some(&FieldValue::f64_or_null(10.0)));
     assert_eq!(rs_outs[2].get("m"), Some(&FieldValue::Null));
+
+    // 12. Intraday resampling honors calendar session close (XNYS 4h winter session seals at 21:00 UTC).
+    let xnys_4h = compile(
+        "xnys_4h",
+        r#"emit { c: resample_closed(close, "4h", "XNYS") };"#,
+        &cat,
+    )
+    .expect("compile xnys_4h");
+    let (so, sc, _) = XnysCalendar
+        .session_bounds(NaiveDate::from_ymd_opt(2024, 1, 10).expect("date"))
+        .expect("xnys session");
+    let mut x_st = xnys_4h.init_state();
+    let mk_x = |o, c, px| {
+        ClosedBar::try_new(ClosedBarInput {
+            instrument_id: signed_id,
+            open_time: o,
+            close_time: c,
+            available_at: c,
+            open: px,
+            high: px,
+            low: px,
+            close: px,
+            volume: 10.0,
+            turnover: None,
+            mark_close: None,
+            funding_rate: None,
+        })
+        .expect("x bar")
+    };
+    let mid_4h = TimestampUs(so.0 + 4 * 3_600_000_000);
+    let b_first = mk_x(so, mid_4h, 101.0);
+    let b_close = mk_x(mid_4h, sc, 202.0);
+    let o1 = xnys_4h.update(&mut x_st, &b_first, NoAsOf.ctx_for(&b_first).as_ref());
+    let o2 = xnys_4h.update(&mut x_st, &b_close, NoAsOf.ctx_for(&b_close).as_ref());
+    assert_eq!(o1.get("c"), Some(&FieldValue::f64_or_null(101.0)));
+    assert_eq!(o2.get("c"), Some(&FieldValue::f64_or_null(202.0)));
+
+    // 13. Independent multi-universe emits in a single plan are rejected with E_T_CROSS_SECTION.
+    assert_rejected(
+        r#"emit { a: cs_rank(close, "us_eq_pit"), b: cs_rank(close, "crypto_pit") };"#,
+        &cat,
+        "E_T_CROSS_SECTION",
+        "multi_universe_emit",
+    );
+
+    // 14. Unsorted panel timestamps are normalized chronologically before folding.
+    let mut rev_panel = panel.clone();
+    rev_panel.timestamps.reverse();
+    assert_eq!(lag_cs.evaluate_cross_section(&rev_panel), full_lag);
 }
