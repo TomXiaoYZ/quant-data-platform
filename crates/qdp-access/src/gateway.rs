@@ -225,7 +225,7 @@ struct AuditLog {
     cut: Option<i64>,
     unl: bool,
     met: bool,
-    non_av_pit: bool,
+    pit_cols: BTreeSet<String>,
 }
 #[derive(Debug, Clone)]
 pub struct AccessGateway(
@@ -610,16 +610,16 @@ impl AccessGateway {
             .timed(async { st.try_collect().await.map_err(AE::from_df) })
             .await?;
         let mut log = audit.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if log.non_av_pit
-            || log.cols.is_empty()
-            || !log.cols.values().all(|cs| cs.contains("available_at"))
-        {
-            return Err(AE::InvalidArgument(
-                "export requires authoritative `available_at`".into(),
-            ));
-        }
+        let pit_col = (log.pit_cols.len() == 1)
+            .then(|| log.pit_cols.iter().next().cloned())
+            .flatten()
+            .filter(|c| !log.cols.is_empty() && log.cols.values().all(|cs| cs.contains(c)))
+            .ok_or_else(|| {
+                AE::InvalidArgument("export requires authoritative PIT column".into())
+            })?;
         log.met = true;
-        let (bars, cov, exposed) = extract_attested_bars(&batches, self.2.holdout_cutoff_us)?;
+        let (bars, cov, exposed) =
+            extract_attested_bars(&batches, &pit_col, self.2.holdout_cutoff_us)?;
         let pred = normalize_predicate_sha256(sql);
         let receipt = self.record(req, log, pred, now, exposed, Some(cov)).await?;
         Ok((receipt, bars))
@@ -1040,7 +1040,7 @@ impl TableProvider for GuardedTable {
             g.files.extend(files);
             g.unl |= self.2.1;
             g.met |= !matches!(own.access_class, AccessClass::Open);
-            g.non_av_pit |= own.pit_time_col != "available_at";
+            g.pit_cols.insert(own.pit_time_col.clone());
             if let Some(c) = self.2.0 {
                 g.cut = Some(g.cut.map_or(c, |x| x.min(c)));
             }
@@ -1323,22 +1323,17 @@ fn validate_attested_bar_sql(sql: &str) -> Res<()> {
                 if alias.as_ref().is_none_or(|a| a.columns.is_empty())
         )
         && matches!(&sel.group_by, GroupByExpr::Expressions(v, _) if v.is_empty());
-    let has = plain
-        && sel.projection.iter().try_fold(false, |acc, it| match it {
-            SelectItem::Wildcard(o) | SelectItem::QualifiedWildcard(_, o) if plain_wc(o) => {
-                Ok(true)
+    let ok = plain
+        && sel.projection.iter().all(|it| match it {
+            SelectItem::Wildcard(o) | SelectItem::QualifiedWildcard(_, o) => plain_wc(o),
+            SelectItem::UnnamedExpr(e) => ident(e).is_some(),
+            SelectItem::ExprWithAlias { expr, alias } => {
+                ident(expr).is_some_and(|c| c.eq_ignore_ascii_case(&alias.value))
             }
-            SelectItem::UnnamedExpr(e) => ident(e)
-                .map(|c| acc || c.eq_ignore_ascii_case("available_at"))
-                .ok_or(()),
-            SelectItem::ExprWithAlias { expr, alias } => ident(expr)
-                .filter(|c| c.eq_ignore_ascii_case(&alias.value))
-                .map(|c| acc || c.eq_ignore_ascii_case("available_at"))
-                .ok_or(()),
-            _ => Err(()),
-        }) == Ok(true);
-    has.then_some(())
-        .ok_or_else(|| bad("plain single-table column SELECT with `available_at` required"))
+            _ => false,
+        });
+    ok.then_some(())
+        .ok_or_else(|| bad("plain single-table column SELECT required"))
 }
 fn col_arr<'a>(b: &'a RecordBatch, name: &str, r: usize) -> Res<&'a dyn arrow::array::Array> {
     let a = b.column(b.schema().index_of(name).map_err(|_| bad_col(name))?);
@@ -1386,6 +1381,7 @@ fn col_f64(b: &RecordBatch, name: &str, r: usize) -> Res<Option<f64>> {
 }
 fn extract_attested_bars(
     batches: &[RecordBatch],
+    pit_col: &str,
     holdout_cutoff_us: Option<i64>,
 ) -> Res<(Vec<AttestedBar>, MarketSliceCoverage, u64)> {
     let (mut bars, mut syms, mut exp, mut delayed) = (Vec::new(), BTreeSet::new(), 0u64, 0u64);
@@ -1395,23 +1391,27 @@ fn extract_attested_bars(
         let n_av = sc
             .fields()
             .iter()
-            .filter(|f| f.name().eq_ignore_ascii_case("available_at"))
+            .filter(|f| f.name().eq_ignore_ascii_case(pit_col))
             .count();
         if n_av != 1 {
-            return Err(AE::InvalidArgument("unique `available_at` required".into()));
+            return Err(AE::InvalidArgument(format!("unique `{pit_col}` required")));
         }
-        let ev_c =
-            ["available_at", "timestamp_us"][usize::from(sc.index_of("timestamp_us").is_ok())];
+        let ev_c = ["timestamp_us", "close_time_us"]
+            .into_iter()
+            .find(|c| sc.index_of(c).is_ok())
+            .unwrap_or(pit_col);
         for r in 0..b.num_rows() {
             let (sym, ev, av) = (
                 col_str(b, "symbol", r)?,
                 col_ts_us(b, ev_c, r)?,
-                col_ts_us(b, "available_at", r)?,
+                col_ts_us(b, pit_col, r)?,
             );
             let tp = col_f64(b, "trade_price", r)?
                 .or(col_f64(b, "close", r)?)
                 .ok_or_else(|| AE::InvalidArgument("missing trade_price/close".into()))?;
-            let mp = col_f64(b, "mark_price", r)?.unwrap_or(tp);
+            let mp = col_f64(b, "mark_price", r)?
+                .or(col_f64(b, "mark_close", r)?)
+                .unwrap_or(tp);
             syms.insert(sym.clone());
             (min_ev, max_ev, max_av) = (min_ev.min(ev), max_ev.max(ev), max_av.max(av));
             exp += u64::from(holdout_cutoff_us.is_some_and(|c| av > c));
@@ -1420,8 +1420,12 @@ fn extract_attested_bars(
                 symbol: sym,
                 timestamp_us: ev,
                 trade_price: tp,
-                trade_high: col_f64(b, "trade_high", r)?.unwrap_or(tp),
-                trade_low: col_f64(b, "trade_low", r)?.unwrap_or(tp),
+                trade_high: col_f64(b, "trade_high", r)?
+                    .or(col_f64(b, "high", r)?)
+                    .unwrap_or(tp),
+                trade_low: col_f64(b, "trade_low", r)?
+                    .or(col_f64(b, "low", r)?)
+                    .unwrap_or(tp),
                 mark_price: mp,
                 mark_high: col_f64(b, "mark_high", r)?.unwrap_or(mp),
                 mark_low: col_f64(b, "mark_low", r)?.unwrap_or(mp),

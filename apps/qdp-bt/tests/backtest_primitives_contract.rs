@@ -785,77 +785,44 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
             },
         ];
         let rep_p57 = engine.run(&req_p57, &ledger, ts_now).await.expect("p57");
-        assert_close(
+        let ac = assert_close;
+        ac(
             rep_p57.steps[0].effective_margin_equity,
             90_000.0,
             1e-9,
-            "haircut",
+            "hc",
         );
-        assert_close(rep_p57.steps[1].yield_accrued, 20.0, 1e-9, "day 1 yield");
-        assert_close(
-            rep_p57.steps[1].unit_nav,
-            1.0002,
-            1e-12,
-            "unit_nav immune to +500k",
-        );
-        let exp_shares_d1 = 100_000.0 + 500_000.0 / 1.0002;
-        assert_close(
+        ac(rep_p57.steps[1].yield_accrued, 20.0, 1e-9, "y1");
+        ac(rep_p57.steps[1].unit_nav, 1.0002, 1e-12, "nav+500k");
+        let exp_s = 100_000.0 + 500_000.0 / 1.0002;
+        ac(
             rep_p57.steps[2].unit_nav,
-            (500_000.0 + 100_040.004) / exp_shares_d1,
+            (500_000.0 + 100_040.004) / exp_s,
             1e-12,
-            "unit_nav immune to -200k",
+            "nav-200k",
         );
 
         // Parallel Rayon batch determinism + paired bt_attempt/bt_result ledger chain verification.
+        let reqs = [req_p126, req_p34, req_p57];
         let batch = engine
-            .run_batch_parallel(
-                &[req_p126.clone(), req_p34.clone(), req_p57.clone()],
-                &ledger,
-                ts_now,
-            )
+            .run_batch_parallel(&reqs, &ledger, ts_now)
             .await
-            .expect("rayon batch");
+            .expect("batch");
         assert_eq!(batch.len(), 3);
-        assert_close(
-            batch[0].final_equity,
-            rep_p126.final_equity,
-            1e-12,
-            "batch[0]",
-        );
-        assert_close(
-            batch[1].final_equity,
-            rep_p34.final_equity,
-            1e-12,
-            "batch[1]",
-        );
-        assert_close(
-            batch[2].final_unit_nav,
-            rep_p57.final_unit_nav,
-            1e-12,
-            "batch[2]",
-        );
+        ac(batch[0].final_equity, rep_p126.final_equity, 1e-12, "b0");
+        ac(batch[1].final_equity, rep_p34.final_equity, 1e-12, "b1");
+        ac(batch[2].final_unit_nav, rep_p57.final_unit_nav, 1e-12, "b2");
 
-        let chain = ledger
-            .verify_ledger_chain(WS, FAM)
-            .await
-            .expect("verify chain");
-        // 8 on-chain read_receipts + 11 runs * 2 (bt_attempt + bt_result) = 30 entries.
+        let chain = ledger.verify_ledger_chain(WS, FAM).await.expect("chain");
+        let phase = |p: &str| {
+            chain
+                .iter()
+                .filter(|e| e.payload.get("phase").and_then(|v| v.as_str()) == Some(p))
+                .count()
+        };
         assert_eq!(chain.len(), 30);
         assert_eq!(chain.iter().filter(|e| e.kind == "read_receipt").count(), 8);
-        assert_eq!(
-            chain
-                .iter()
-                .filter(|e| e.payload.get("phase").and_then(|v| v.as_str()) == Some("bt_attempt"))
-                .count(),
-            11
-        );
-        assert_eq!(
-            chain
-                .iter()
-                .filter(|e| e.payload.get("phase").and_then(|v| v.as_str()) == Some("bt_result"))
-                .count(),
-            11
-        );
+        assert_eq!((phase("bt_attempt"), phase("bt_result")), (11, 11));
     })
     .await;
 }
