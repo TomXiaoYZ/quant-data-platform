@@ -2392,6 +2392,7 @@ fn multi_asof_staggered_probes_catch_gated_second_field_and_canceling_leaks() {
     ];
     for (nm, src) in timed {
         let ind = compile(nm, src, &cat).expect(nm);
+        auditor.audit_compiled(&ind, AuditMode::Fast).expect(nm); // untimed warm-up
         for _ in 0..3 {
             let ms = auditor
                 .audit_compiled(&ind, AuditMode::Fast)

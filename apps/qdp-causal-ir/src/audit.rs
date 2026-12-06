@@ -431,8 +431,7 @@ impl ThreeAxisAuditor {
         let tp = [&bp, &s_p][usize::from(fast && ni * ns < n3 * a3_end)];
         let (s_cnt, (t_cnt, _), a_cnt) = std::thread::scope(|sc| -> Res<_> {
             let h2 = sc.spawn(|| self.audit_survivorship(ind, &s_p));
-            let h3 = sc
-                .spawn(|| self.audit_asof_panel(ind, (&bp, &ind.evaluate_panel(&bp)), &refs, win));
+            let h3 = sc.spawn(|| self.audit_asof_panel(ind, &bp, &refs, win));
             let t = self.temporal_panel(ind, tp, mode);
             Ok((h2.join().expect("axis 2")?, t?, h3.join().expect("axis 3")?))
         })?;
@@ -463,46 +462,48 @@ impl ThreeAxisAuditor {
     fn audit_asof_panel(
         &self,
         ind: &dyn CrossSectionTarget,
-        (bp, o_p): (&Panel, &PanelOut),
+        bp: &Panel,
         refs: &[Ref],
         win: Win,
     ) -> Res<usize> {
-        let ids: Vec<_> = bp.bars.keys().copied().collect();
-        let put = |p: &mut Panel, ti: usize, t: TimestampUs| {
-            let (s, f, k) = &refs[ti];
-            for (i, &id) in ids.iter().enumerate() {
-                p.insert_asof_val(id, s, f, t, typed_val(*k, ti, i, ids.len(), true));
-            }
-        };
-        // Each ref is probed alone; multi-ref plans also probe it after all others disclosed early.
-        let n = refs.len();
-        let tasks = (0..n).flat_map(|k| [(k, false), (k, true)]);
-        let tasks: Vec<_> = tasks.filter(|t| !t.1 || n > 1).collect();
-        let probe = |&(k, staggered): &(usize, bool)| -> Res<usize> {
-            let mut c = bp.clone();
-            for j in (0..n).filter(|&j| staggered && j != k) {
-                put(&mut c, j, win.0);
-            }
-            let arm = |t| {
-                let mut p = c.clone();
-                put(&mut p, k, t);
+        let (ids, n) = (bp.bars.keys().copied().collect::<Vec<_>>(), refs.len());
+        // Per-ref disclosure configs (None = removed): each ref k is probed with the others removed
+        // and, for multi-ref plans, with the others already disclosed early; arms = [ctl, early, delayed].
+        let bgs = &[None, Some(win.0)][..1 + usize::from(n > 1)];
+        let sets: Vec<_> = (0..n)
+            .flat_map(|k| bgs.iter().map(move |&bg| (k, bg)))
+            .map(|(k, bg)| {
+                [None, Some(win.0), Some(win.1)].map(|t| {
+                    (0..n)
+                        .map(|j| if j == k { t } else { bg })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let cfgs: BTreeSet<_> = sets.iter().flatten().cloned().collect();
+        let cfgs: Vec<_> = cfgs.into_iter().collect();
+        let outs: Vec<PanelOut> = std::thread::scope(|sc| {
+            let run = |c: &Vec<Option<TimestampUs>>| {
+                let mut p = bp.clone();
+                for (ti, t) in c.iter().enumerate().filter_map(|(i, t)| t.map(|t| (i, t))) {
+                    let (s, f, k) = &refs[ti];
+                    for (i, &id) in ids.iter().enumerate() {
+                        p.insert_asof_val(id, s, f, t, typed_val(*k, ti, i, ids.len(), true));
+                    }
+                }
                 ind.evaluate_panel(&p)
             };
-            let o_c = staggered.then(|| ind.evaluate_panel(&c));
-            self.asof_cmp(
-                ind,
-                bp,
-                &ids,
-                [o_c.as_ref().unwrap_or(o_p), &arm(win.0), &arm(win.1)],
-                win,
-            )
-        };
-        std::thread::scope(|sc| {
-            let hs: Vec<_> = tasks.iter().map(|t| sc.spawn(|| probe(t))).collect();
-            let rs = hs.into_iter().map(|h| h.join().expect("axis 3 probe"));
-            rs.collect::<Res<Vec<_>>>()
-                .map(|v| v.into_iter().min().unwrap_or(0))
-        })
+            let hs: Vec<_> = cfgs.iter().map(|c| sc.spawn(move || run(c))).collect();
+            hs.into_iter()
+                .map(|h| h.join().expect("axis 3 arm"))
+                .collect()
+        });
+        let get = |c: &Vec<_>| &outs[cfgs.binary_search(c).expect("config")];
+        let rs = sets
+            .iter()
+            .map(|s| self.asof_cmp(ind, bp, &ids, s.each_ref().map(get), win));
+        rs.collect::<Res<Vec<_>>>()
+            .map(|v| v.into_iter().min().unwrap_or(0))
     }
     fn asof_cmp(
         &self,
