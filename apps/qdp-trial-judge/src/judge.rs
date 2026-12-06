@@ -7,8 +7,9 @@ use crate::{
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use qdp_access::{
-    LedgerEntry, PendingLedgerWrite, PublicLedgerProofEntry, PublicReadReceipt, ReadReceiptV2,
-    TrialLedger, canonical_json_string, returns_series_sha256, sha256_hex, trial_commitment_sha256,
+    LedgerEntry, LedgerHashScheme, PendingLedgerWrite, PublicLedgerProofEntry, PublicReadReceipt,
+    ReadReceiptV2, TrialLedger, canonical_json_string, is_sha256_hex, returns_series_sha256,
+    sha256_hex, trial_commitment_sha256,
 };
 use qdp_core::TimestampUs;
 use serde::{Deserialize, Serialize};
@@ -370,11 +371,6 @@ fn adjudicate_tx(
             "receipt missing from chain",
         )?;
     }
-    bad(
-        fch.iter()
-            .all(|e| e.compute_entry_sha256().is_ok_and(|h| h == e.entry_sha256)),
-        "legacy ledger entry cannot be exported in ProofBundle",
-    )?;
     let (done, uncom) = parse_family_trials(fch)?;
     let m = match_candidate_trial(&done, cid, inp.trial_id.as_deref(), clen, csha)?;
     let own = prs
@@ -624,7 +620,11 @@ pub fn verify_proof_bundle(
         jk.to_bytes() == judge_vk.to_bytes() && gk.to_bytes() == gate_vk.to_bytes(),
         "anchor mismatch",
     )?;
-    let raw = hex::decode(b.judge_signature_hex.trim()).map_err(|_| bv("bad sig"))?;
+    let raw = hex::decode(&b.judge_signature_hex).map_err(|_| bv("bad sig"))?;
+    bver(
+        hex::encode(&raw) == b.judge_signature_hex,
+        "non-canonical sig hex",
+    )?;
     let sig: [u8; 64] = raw.try_into().map_err(|_| bv("bad sig len"))?;
     judge_vk
         .verify_strict(
@@ -646,7 +646,10 @@ pub fn verify_proof_bundle(
             && e.family_id == b.family_id
             && e.seq == exp
             && e.prev_sha256 == prev
-            && e.compute_entry_sha256()? == e.entry_sha256;
+            && is_sha256_hex(&e.entry_sha256)
+            && e.receipt_digests.iter().all(|d| is_sha256_hex(d))
+            && (e.hash_scheme == LedgerHashScheme::V1LegacyAttested
+                || e.compute_entry_sha256()? == e.entry_sha256);
         bver(ok, "hash chain integrity break")?;
         prev = Some(e.entry_sha256.clone());
     }
@@ -746,14 +749,24 @@ pub fn verify_proof_bundle(
         && b.verdict == decide_verdict(s.dsr_passed, l.discovery, red);
     bver(ok, "statistical invariant or verdict consistency violated")
 }
-/// Strictly deserialize closed-schema `ProofBundle` directly from raw JSON bytes.
-pub fn verify_proof_bundle_json(
-    raw_json: &[u8],
+/// The single canonical `ProofBundle` file encoding: compact JSON, sorted keys, lowercase hex.
+pub fn proof_bundle_canonical_bytes(b: &ProofBundle) -> Result<Vec<u8>, JE> {
+    Ok(canonical_json_string(&serde_json::to_value(b)?)?.into_bytes())
+}
+/// Strictly deserialize a closed-schema `ProofBundle` and require `raw` to be byte-identical to its
+/// canonical encoding (one optional trailing `\n` is tolerated for POSIX text files).
+pub fn verify_proof_bundle_bytes(
+    raw: &[u8],
     gate_vk: &VerifyingKey,
     judge_vk: &VerifyingKey,
 ) -> Result<ProofBundle, JE> {
-    let bundle: ProofBundle = serde_json::from_slice(raw_json)
+    let bundle: ProofBundle = serde_json::from_slice(raw)
         .map_err(|e| JE::BundleVerification(format!("invalid ProofBundle JSON: {e}")))?;
+    let body = raw.strip_suffix(b"\n").unwrap_or(raw);
+    bver(
+        body == proof_bundle_canonical_bytes(&bundle)?.as_slice(),
+        "non-canonical ProofBundle bytes",
+    )?;
     verify_proof_bundle(&bundle, gate_vk, judge_vk)?;
     Ok(bundle)
 }

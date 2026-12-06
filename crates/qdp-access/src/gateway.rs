@@ -167,7 +167,24 @@ pub struct AccessRequestContext {
     pub as_of_cutoff_us: Option<i64>,
     pub unlock_token: Option<HoldoutUnlockToken>,
     pub allowed_licenses: Option<Vec<LicenseClass>>,
-    pub now_us: Option<i64>,
+}
+/// Trusted wall clock: receipt `issued_at`/`expires_at` are stamped only from the gateway-owned clock.
+pub trait Clock: Send + Sync + std::fmt::Debug {
+    fn now_us(&self) -> i64;
+}
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+impl Clock for SystemClock {
+    fn now_us(&self) -> i64 {
+        now_us()
+    }
+}
+#[derive(Debug, Clone, Copy)]
+pub struct FixedClock(pub i64);
+impl Clock for FixedClock {
+    fn now_us(&self) -> i64 {
+        self.0
+    }
 }
 impl AccessRequestContext {
     pub fn new(who: impl Into<String>, workspace_id: Uuid, fam: impl Into<String>) -> Self {
@@ -236,11 +253,17 @@ pub struct AccessGateway(
     pub(crate) GatewayConfig,
     TicketSigner,
     ExtraMap,
+    Arc<dyn Clock>,
 );
 impl AccessGateway {
     pub fn new(store: CatalogStore, eng: QueryEngine, cfg: GatewayConfig) -> Self {
         let s = TicketSigner::new(cfg.ticket_mac_key);
-        Self(store, eng, cfg, s, Arc::new(RwLock::new(HashMap::new())))
+        let x = Arc::new(RwLock::new(HashMap::new()));
+        Self(store, eng, cfg, s, x, Arc::new(SystemClock))
+    }
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.5 = clock;
+        self
     }
     pub fn verifying_key(&self) -> VerifyingKey {
         self.2.signing_key.verifying_key()
@@ -292,7 +315,7 @@ impl AccessGateway {
     #[instrument(name = "qdp.access.scan", skip(self, req, sql))]
     pub async fn plan_query(&self, req: &Req, sql: &str) -> Res<PlannedAccessQuery> {
         validate_sql(sql)?;
-        let now = req.now_us.unwrap_or_else(now_us);
+        let now = self.5.now_us();
         let mut log = AuditLog {
             cut: req.as_of_cutoff_us,
             ..Default::default()
@@ -326,7 +349,7 @@ impl AccessGateway {
         fqn: &str,
         p: Option<&[usize]>,
     ) -> Res<PlannedScanTasks> {
-        let now = req.now_us.unwrap_or_else(now_us);
+        let now = self.5.now_us();
         let ScanPlan(schema, receipt, base) = self.plan_scan(req, fqn, p, None, &[], now).await?;
         let mut signed_tickets = Vec::with_capacity(base.tasks.len());
         for t in &base.tasks {
@@ -347,7 +370,7 @@ impl AccessGateway {
     /// Shards a pruned table scan across `replicas` by file-level Rendezvous hash: one signed ticket
     /// (exact file set + clip + safe predicates) per replica, one `ReadReceiptV2` for the union.
     pub async fn plan_shards(&self, req: &Req, cmd: &ScanCommand) -> Res<PlannedScanTasks> {
-        let now = req.now_us.unwrap_or_else(now_us);
+        let now = self.5.now_us();
         let (cols, preds) = (cmd.columns.as_deref(), &cmd.predicates);
         let ScanPlan(schema, receipt, base) = self
             .plan_scan(req, &cmd.scan, None, cols, preds, now)
@@ -472,7 +495,7 @@ impl AccessGateway {
     pub fn issue_metadata_ticket(&self, who: &str, ws: Uuid, kind: MetaKind) -> Res<Vec<u8>> {
         self.sign_tkt(
             &Req::new(who, ws, "metadata"),
-            now_us(),
+            self.5.now_us(),
             None,
             TicketKind::Metadata(kind),
         )
@@ -483,7 +506,7 @@ impl AccessGateway {
         raw: &[u8],
         now_in: Option<i64>,
     ) -> Res<BatchStream> {
-        let now = now_in.unwrap_or_else(now_us);
+        let now = now_in.unwrap_or_else(|| self.5.now_us());
         let p = self.3.verify(raw, who, now)?;
         match p.kind {
             TicketKind::Query(sql, mut pins, as_of, ub64, was_metered) => {
@@ -497,7 +520,6 @@ impl AccessGateway {
                     .map(HoldoutUnlockToken::from_b64)
                     .transpose()?;
                 req.allowed_licenses = p.allowed_licenses;
-                req.now_us = Some(now);
                 let audit = Arc::new(Mutex::new(AuditLog {
                     cut: as_of,
                     ..AuditLog::default()
@@ -584,9 +606,7 @@ impl AccessGateway {
     pub async fn query_stream(&self, req: &Req, sql: &str) -> Res<(ReadReceiptV2, BatchStream)> {
         let p = self.plan_query(req, sql).await?;
         let t = &p.signed_ticket;
-        let st = self
-            .execute_signed_ticket(&req.principal, t, req.now_us)
-            .await?;
+        let st = self.execute_signed_ticket(&req.principal, t, None).await?;
         Ok((p.receipt, st))
     }
     /// Execute a guarded read-only SQL query and return the materialized [`AttestedBar`] slice
@@ -600,7 +620,7 @@ impl AccessGateway {
         use futures::TryStreamExt as _;
         validate_sql(sql)?;
         validate_attested_bar_sql(sql)?;
-        let now = req.now_us.unwrap_or_else(now_us);
+        let now = self.5.now_us();
         let audit = Arc::new(Mutex::new(AuditLog {
             cut: req.as_of_cutoff_us,
             ..Default::default()
@@ -1402,6 +1422,7 @@ fn extract_attested_bars(
 ) -> Res<(Vec<AttestedBar>, MarketSliceCoverage, u64)> {
     let (mut bars, mut syms, mut exp, mut delayed) = (Vec::new(), BTreeSet::new(), 0u64, 0u64);
     let (mut min_ev, mut max_ev, mut max_av, mut fund_ok) = (i64::MAX, i64::MIN, i64::MIN, true);
+    let mut mark_ok = true;
     for b in batches {
         let sc = b.schema();
         for rc in req_cols {
@@ -1428,7 +1449,11 @@ fn extract_attested_bars(
             let f2 = |c1, c2| -> Res<Option<f64>> { Ok(col_f64(b, c1, r)?.or(col_f64(b, c2, r)?)) };
             let tp = f2("trade_price", "close")?
                 .ok_or_else(|| AE::InvalidArgument("missing trade_price/close".into()))?;
-            let mp = f2("mark_price", "mark_close")?.unwrap_or(tp);
+            let mc = f2("mark_price", "mark_close")?;
+            let (mh, ml) = (col_f64(b, "mark_high", r)?, col_f64(b, "mark_low", r)?);
+            // Mark is attested only from independent, non-null, ordered mark columns (never trade close).
+            mark_ok &= matches!((mc, mh, ml), (Some(c), Some(h), Some(l)) if l.is_finite() && h.is_finite() && l <= c && c <= h);
+            let mp = mc.unwrap_or(tp);
             let fr = col_f64(b, "funding_rate", r)?;
             fund_ok &= fr.is_some();
             syms.insert(sym.clone());
@@ -1442,8 +1467,8 @@ fn extract_attested_bars(
                 trade_high: f2("trade_high", "high")?.unwrap_or(tp),
                 trade_low: f2("trade_low", "low")?.unwrap_or(tp),
                 mark_price: mp,
-                mark_high: col_f64(b, "mark_high", r)?.unwrap_or(mp),
-                mark_low: col_f64(b, "mark_low", r)?.unwrap_or(mp),
+                mark_high: mh.unwrap_or(mp),
+                mark_low: ml.unwrap_or(mp),
                 funding_rate: fr.unwrap_or(0.0),
             });
         }
@@ -1459,6 +1484,7 @@ fn extract_attested_bars(
         max_available_at_us: max_av,
         delayed_availability_rows: delayed,
         funding_attested: fund_ok,
+        mark_attested: mark_ok,
         rows_scanned: bars.len() as u64,
         bars_sha256: attested_bars_sha256(&bars),
         timeline_sha256: Some(timeline_sha256(&ts_list)),

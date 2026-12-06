@@ -6,6 +6,7 @@ use crate::{
     MarketTick, ReceiptEnvelope, StepSnapshot,
 };
 use ed25519_dalek::VerifyingKey;
+pub use qdp_access::{Clock, FixedClock, SystemClock};
 use qdp_access::{
     LedgerEntry, PendingLedgerWrite, TrialLedger, attested_bars_sha256, canonical_json_string,
     returns_series_sha256, sha256_hex, timeline_sha256, trial_commitment_sha256,
@@ -18,26 +19,12 @@ use uuid::Uuid;
 const US_PER_HOUR: i64 = 3_600_000_000;
 const US_PER_DAY: i64 = 86_400_000_000;
 const QTY_EPS: f64 = 1e-12;
-/// Trusted wall-clock source for receipt expiration verification.
-pub trait Clock: Send + Sync {
-    fn now_us(&self) -> i64;
-}
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SystemClock;
-impl Clock for SystemClock {
-    fn now_us(&self) -> i64 {
-        let d = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        i64::try_from(d.as_micros()).unwrap_or(i64::MAX)
-    }
-}
-#[derive(Debug, Clone, Copy)]
-pub struct FixedClock(pub i64);
-impl Clock for FixedClock {
-    fn now_us(&self) -> i64 {
-        self.0
-    }
+fn find_phase<'a>(ch: &'a [LedgerEntry], phase: &str, tid: &str) -> Option<&'a LedgerEntry> {
+    ch.iter().find(|e| {
+        e.kind == "evaluation"
+            && e.payload.get("phase").and_then(Value::as_str) == Some(phase)
+            && e.payload.get("trial_id").and_then(Value::as_str) == Some(tid)
+    })
 }
 fn bad(ok: bool, m: &str) -> Result<(), BE> {
     ok.then_some(()).ok_or_else(|| BE::InvalidInput(m.into()))
@@ -79,6 +66,10 @@ pub fn verify_receipt_guard(
     rej(
         mode != AssetMode::LinearPerp || cov.funding_attested,
         "unattested perp funding",
+    )?;
+    rej(
+        mode != AssetMode::LinearPerp || cov.mark_attested,
+        "unattested perp mark",
     )?;
     let (Some(first), Some(last)) = (ticks.first(), ticks.last()) else {
         return Err(BE::InvalidInput("empty ticks".into()));
@@ -199,28 +190,14 @@ impl BacktestEngine {
     pub fn with_clock(gate_vk: VerifyingKey, clock: Arc<dyn Clock>) -> Self {
         Self { gate_vk, clock }
     }
-    async fn append_eval(
-        (ledger, req, at): (&TrialLedger, &BacktestRequest, Option<TimestampUs>),
-        (payload, receipt_digests): (Value, Vec<String>),
-        check: impl FnOnce(&[LedgerEntry]) -> Result<(), BE>,
-    ) -> Result<String, BE> {
-        let c = &req.config;
-        let w = PendingLedgerWrite {
+    fn eval_write(req: &BacktestRequest, payload: Value, dg: Vec<String>) -> PendingLedgerWrite {
+        PendingLedgerWrite {
             kind: "evaluation".into(),
-            candidate_id: Some(c.candidate_id.clone()),
+            candidate_id: Some(req.config.candidate_id.clone()),
             verdict: None,
             payload,
-            receipt_digests,
-        };
-        let (ins, ()) = ledger
-            .append_checked::<_, (), BE>(c.workspace_id, &c.family_id, at, |ch| {
-                check(ch)?;
-                Ok((Some(w), ()))
-            })
-            .await?;
-        Ok(ins
-            .ok_or_else(|| BE::InvalidInput("missing entry".into()))?
-            .entry_sha256)
+            receipt_digests: dg,
+        }
     }
     fn receipt_entry_sha(req: &BacktestRequest) -> Result<String, BE> {
         req.receipt
@@ -234,7 +211,7 @@ impl BacktestEngine {
         req: &BacktestRequest,
         ledger: &TrialLedger,
         at: Option<TimestampUs>,
-    ) -> Result<(String, String, String), BE> {
+    ) -> Result<(String, String, String, Option<String>), BE> {
         validate_inputs(req)?;
         let c = &req.config;
         let (r_pub, b_sha) = verify_receipt_guard(
@@ -251,10 +228,17 @@ impl BacktestEngine {
             req.receipt.receipt.seq,
             req.receipt.receipt.claim.public_claim_sha256()?,
         );
-        let tid = c
-            .trial_id
-            .clone()
-            .unwrap_or_else(|| Uuid::now_v7().to_string());
+        // Every economic input except the idempotency key itself; receipt bound by its public digest.
+        let mut rv = serde_json::to_value(req)?;
+        (rv["config"]["trial_id"], rv["receipt"]) = (Value::Null, json!([r_pub, b_sha]));
+        let req_sha = sha256_hex(canonical_json_string(&rv)?.as_bytes());
+        let tid = match &c.trial_id {
+            Some(t) => t.clone(),
+            None => {
+                let k = json!([c.workspace_id, c.family_id, c.candidate_id, r_sha, req_sha]);
+                format!("bt:{}", sha256_hex(canonical_json_string(&k)?.as_bytes()))
+            }
+        };
         bad(!tid.trim().is_empty(), "empty trial_id")?;
         let in_dig = sha256_hex(
             canonical_json_string(&json!({
@@ -267,28 +251,40 @@ impl BacktestEngine {
             "source": "qdp-bt", "phase": "bt_attempt", "trial_id": tid,
             "candidate_id": c.candidate_id, "receipt_entry_sha256": r_sha,
             "receipt_public_sha256": r_pub, "bars_sha256": b_sha, "input_digest": in_dig,
-            "steps": req.ticks.len(), "holdout_rows_exposed": req.receipt.receipt.claim.holdout_rows_exposed,
+            "request_sha256": req_sha, "steps": req.ticks.len(),
+            "holdout_rows_exposed": req.receipt.receipt.claim.holdout_rows_exposed,
         });
-        let sha = Self::append_eval(
-            (ledger, req, at),
-            (payload, vec![r_pub.clone(), r_sha.clone()]),
-            |ch| {
+        let w = Self::eval_write(req, payload, vec![r_pub.clone(), r_sha.clone()]);
+        type Prior = Option<(String, Option<String>)>;
+        let (ins, prior) = ledger
+            .append_checked::<_, Prior, BE>(c.workspace_id, &c.family_id, at, |ch| {
                 let on = ch.iter().any(|e| {
                     e.kind == "read_receipt"
                         && e.seq == r_seq
                         && e.entry_sha256 == r_sha
                         && e.receipt_digests.contains(&pc_sha)
                 });
-                let dup = ch.iter().any(|e| {
-                    e.kind == "evaluation"
-                        && e.payload.get("trial_id").and_then(Value::as_str) == Some(tid.as_str())
-                });
                 rej(on, "receipt not on chain")?;
-                bad(!dup, "duplicate trial_id")
-            },
-        )
-        .await?;
-        Ok((tid, r_pub, sha))
+                let Some(a) = find_phase(ch, "bt_attempt", &tid) else {
+                    return Ok((Some(w), None));
+                };
+                // Same trial_id: identical request replays the committed trial, otherwise conflict.
+                if a.payload.get("request_sha256").and_then(Value::as_str) != Some(&req_sha) {
+                    return Err(BE::IdempotencyConflict(tid.clone()));
+                }
+                let done = find_phase(ch, "bt_result", &tid).map(|e| e.entry_sha256.clone());
+                Ok((None, Some((a.entry_sha256.clone(), done))))
+            })
+            .await?;
+        let (sha, done) = match prior {
+            Some(p) => p,
+            None => (
+                ins.ok_or_else(|| BE::InvalidInput("missing entry".into()))?
+                    .entry_sha256,
+                None,
+            ),
+        };
+        Ok((tid, r_pub, sha, done))
     }
     async fn record_result(
         req: &BacktestRequest,
@@ -319,21 +315,20 @@ impl BacktestEngine {
             "max_drawdown": rep.max_drawdown, "final_unit_nav": rep.final_unit_nav,
             "bankrupt": rep.bankrupt, "bankruptcy_deficit": rep.bankruptcy_deficit,
         });
-        Self::append_eval(
-            (ledger, req, at),
-            (payload, vec![r_pub.into(), r_sha, c]),
-            |ch| {
-                let ok = ch.iter().any(|e| {
-                    e.kind == "evaluation"
-                        && e.entry_sha256 == a_sha
-                        && e.payload.get("phase").and_then(Value::as_str) == Some("bt_attempt")
-                        && e.payload.get("trial_id").and_then(Value::as_str)
-                            == Some(rep.trial_id.as_str())
-                });
-                bad(ok, "missing bt_attempt for bt_result")
-            },
-        )
-        .await
+        let w = Self::eval_write(req, payload, vec![r_pub.into(), r_sha, c]);
+        let (cfg, tid) = (&req.config, rep.trial_id.as_str());
+        let (ins, prior) = ledger
+            .append_checked::<_, Option<String>, BE>(cfg.workspace_id, &cfg.family_id, at, |ch| {
+                let a_ok =
+                    find_phase(ch, "bt_attempt", tid).is_some_and(|e| e.entry_sha256 == a_sha);
+                bad(a_ok, "missing bt_attempt for bt_result")?;
+                let prior = find_phase(ch, "bt_result", tid).map(|e| e.entry_sha256.clone());
+                Ok((prior.is_none().then_some(w), prior))
+            })
+            .await?;
+        prior
+            .or(ins.map(|e| e.entry_sha256))
+            .ok_or_else(|| BE::InvalidInput("missing entry".into()))
     }
     pub async fn record_attempt(
         &self,
@@ -341,7 +336,7 @@ impl BacktestEngine {
         ledger: &TrialLedger,
         at: Option<TimestampUs>,
     ) -> Result<(String, String), BE> {
-        let (tid, _, sha) = self.pre_record_attempt(req, ledger, at).await?;
+        let (tid, _, sha, _) = self.pre_record_attempt(req, ledger, at).await?;
         Ok((tid, sha))
     }
     pub async fn run(
@@ -363,17 +358,19 @@ impl BacktestEngine {
     ) -> Result<Vec<BacktestReport>, BE> {
         let mut prep = Vec::with_capacity(reqs.len());
         for req in reqs {
-            let (tid, r_sha, a_sha) = self.pre_record_attempt(req, ledger, at).await?;
-            prep.push((req, tid, r_sha, a_sha));
+            prep.push((req, self.pre_record_attempt(req, ledger, at).await?));
         }
         let mut reps: Vec<BacktestReport> = prep
             .par_iter()
-            .map(|(req, tid, r, a)| {
+            .map(|(req, (tid, r, a, _))| {
                 self.execute_accounting(req, tid.clone(), r.clone(), Some(a.clone()))
             })
             .collect::<Result<_, _>>()?;
-        for ((req, _, r, a), rep) in prep.iter().zip(&mut reps) {
-            let s = Self::record_result(req, rep, (a, r), ledger, at).await?;
+        for ((req, (_, r, a, done)), rep) in prep.iter().zip(&mut reps) {
+            let s = match done {
+                Some(s) => s.clone(),
+                None => Self::record_result(req, rep, (a, r), ledger, at).await?,
+            };
             (rep.result_ledger_entry_sha256, rep.ledger_entry_sha256) = (Some(s.clone()), Some(s));
         }
         Ok(reps)

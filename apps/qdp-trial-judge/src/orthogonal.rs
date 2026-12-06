@@ -11,6 +11,8 @@ use num_traits::{ToPrimitive, Zero};
 use serde::{Deserialize, Serialize};
 const Q_SCALE: i128 = 1_000_000_000;
 const MAX_SCALED_ABS: f64 = 1e18;
+/// Residual energy below this ratio is 1e-9 grid quantization noise of a collinear clone, not alpha.
+const RESIDUAL_FLOOR: f64 = 1e-12;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OrthogonalGateConfig {
     pub max_crisis_corr: f64,
@@ -130,18 +132,20 @@ pub fn evaluate_orthogonal_gate(
         .iter()
         .chain(incs.iter().flat_map(|s| s.iter()))
         .fold(0.0_f64, |m, &v| m.max(v.abs()));
-    let inv = if scale > 0.0 && !(1e-3..=1e6).contains(&scale) {
-        2.0_f64.powi(scale.log2().ceil() as i32)
+    // Exact power-of-two normalization into [-1, 1]; two half-steps keep 2^±e finite up to e = 1074.
+    let e = if scale > 0.0 && !(1e-3..=1e6).contains(&scale) {
+        scale.log2().ceil() as i32
     } else {
-        1.0
+        0
     };
+    let (h1, h2) = (2.0_f64.powi(-(e / 2)), 2.0_f64.powi(-(e - e / 2)));
+    let norm = |s: &[f64]| -> Vec<f64> { s.iter().map(|&x| x * h1 * h2).collect() };
+    let (cand_n, incs_n) = (norm(cand), incs.iter().map(|s| norm(s)).collect::<Vec<_>>());
+    let (cand, incs) = (cand_n.as_slice(), incs_n.as_slice());
     let (mut basis, mut norms): (Vec<Vec<BigRational>>, Vec<BigRational>) =
         (Vec::new(), Vec::new());
     for inc in incs {
-        let mut v: Vec<BigRational> = inc
-            .iter()
-            .map(|&x| quantize(x / inv))
-            .collect::<Result<_, _>>()?;
+        let mut v: Vec<BigRational> = inc.iter().map(|&x| quantize(x)).collect::<Result<_, _>>()?;
         for (u, nsq) in basis.iter().zip(&norms) {
             let c = dot(&v, u) / nsq;
             for (vi, ui) in v.iter_mut().zip(u) {
@@ -156,7 +160,7 @@ pub fn evaluate_orthogonal_gate(
     }
     let r_cand: Vec<BigRational> = cand
         .iter()
-        .map(|&x| quantize(x / inv))
+        .map(|&x| quantize(x))
         .collect::<Result<_, _>>()?;
     let mut r_par = vec![BigRational::zero(); t];
     for (u, nsq) in basis.iter().zip(&norms) {
@@ -179,7 +183,7 @@ pub fn evaluate_orthogonal_gate(
         (&pe / &ce).to_f64().unwrap_or(0.0).clamp(0.0, 1.0)
     };
     let pf: Vec<f64> = r_perp.iter().map(|r| r.to_f64().unwrap_or(0.0)).collect();
-    let ortho_sr = if pe.is_zero() {
+    let ortho_sr = if pe.is_zero() || ratio <= RESIDUAL_FLOOR {
         0.0
     } else {
         sample_sharpe_moments(&pf)?.0 * cfg.periods_per_year.sqrt()

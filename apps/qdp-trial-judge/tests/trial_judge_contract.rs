@@ -22,6 +22,7 @@ use qdp_lake::{
     write_data_file,
 };
 use qdp_query::{QueryEngine, QueryEngineConfig};
+use qdp_trial_judge::judge::proof_bundle_canonical_bytes;
 use qdp_trial_judge::{
     CONSERVATION_EPS, CandidateEvaluationInput, EValueDriftMonitor, JudgeConfig, JudgeError,
     LordPlusPlus, OrthogonalGateConfig, ReceiptAttestation, TelescopeSnapshot, TrialJudge,
@@ -83,16 +84,30 @@ async fn on_every_backend(test: &str, check: impl AsyncFn(&CatalogStore)) {
 
 /// Build an Iceberg table with 120 pre-holdout bars (plus 2 holdout bars clipped by gateway)
 /// and export a gateway-signed `ReadReceiptV2` + `AttestedBar` slice.
-async fn setup_gateway_and_bars(
-    store: &CatalogStore,
-    gate_key: &SigningKey,
-    family_id: &str,
-) -> (
+type Setup = (
     TempDir,
     AccessGateway,
     qdp_access::ReadReceiptV2,
     Vec<AttestedBar>,
-) {
+);
+
+async fn setup_gateway_and_bars(
+    store: &CatalogStore,
+    gate_key: &SigningKey,
+    family_id: &str,
+) -> Setup {
+    seed_bars(store, gate_key, family_id, "market.bars_m3", 1).await
+}
+
+/// `mark`: 0 = close+funding only (no mark columns), 1 = independent mark tracking close,
+/// 2 = independent flat mark while bar 60 trade close spikes down 99%.
+async fn seed_bars(
+    store: &CatalogStore,
+    gate_key: &SigningKey,
+    family_id: &str,
+    fqn: &str,
+    mark: u8,
+) -> Setup {
     let dir = TempDir::new().expect("lake dir");
     let wh = format!(
         "file://{}/wh",
@@ -109,9 +124,20 @@ async fn setup_gateway_and_bars(
             f(5, "timestamp_us", PrimitiveType::Timestamptz),
             f(6, "funding_rate", PrimitiveType::Double),
         ])
+        .with_fields(
+            (mark > 0)
+                .then(|| {
+                    [
+                        f(7, "mark_close", PrimitiveType::Double),
+                        f(8, "mark_high", PrimitiveType::Double),
+                        f(9, "mark_low", PrimitiveType::Double),
+                    ]
+                })
+                .into_iter()
+                .flatten(),
+        )
         .build()
         .expect("schema");
-    let fqn = "market.bars_m3";
     store
         .register_table_owner(&TableOwner {
             table_fqn: fqn.into(),
@@ -157,9 +183,14 @@ async fn setup_gateway_and_bars(
         syms.push("BTC-PERP");
         tss.push(Some(ts));
         evs.push(Some(ts));
-        closes.push(px);
+        closes.push(if mark == 2 && i == 60 { px * 0.01 } else { px });
         frs.push(0.0);
     }
+    let marks = closes
+        .iter()
+        .enumerate()
+        .map(|(i, c)| if mark == 2 && i == 61 { closes[60] } else { *c })
+        .collect::<Vec<_>>();
     for j in 1..=2 {
         let ts = HOLDOUT_US + (j as i64) * BAR_US;
         ids.push((n + j) as i64);
@@ -169,18 +200,25 @@ async fn setup_gateway_and_bars(
         closes.push(999_999.0);
         frs.push(0.0);
     }
-    let batch = RecordBatch::try_new(
-        arrow_schema(&schema).expect("arrow schema"),
-        vec![
-            Arc::new(Int64Array::from(ids)),
-            Arc::new(StringArray::from(syms)),
-            Arc::new(TimestampMicrosecondArray::from(tss).with_timezone("+00:00")),
-            Arc::new(Float64Array::from(closes)),
-            Arc::new(TimestampMicrosecondArray::from(evs).with_timezone("+00:00")),
-            Arc::new(Float64Array::from(frs)),
-        ],
-    )
-    .expect("batch");
+    let mut marks = marks;
+    marks.extend([999_999.0; 2]);
+    let mut cols: Vec<arrow::array::ArrayRef> = vec![
+        Arc::new(Int64Array::from(ids)),
+        Arc::new(StringArray::from(syms)),
+        Arc::new(TimestampMicrosecondArray::from(tss).with_timezone("+00:00")),
+        Arc::new(Float64Array::from(closes)),
+        Arc::new(TimestampMicrosecondArray::from(evs).with_timezone("+00:00")),
+        Arc::new(Float64Array::from(frs)),
+    ];
+    if mark > 0 {
+        for k in [1.0, 1.001, 0.999] {
+            cols.push(Arc::new(Float64Array::from_iter_values(
+                marks.iter().map(|m| m * k),
+            )));
+        }
+    }
+    let batch =
+        RecordBatch::try_new(arrow_schema(&schema).expect("arrow schema"), cols).expect("batch");
     let df = write_data_file(&meta, &batch, &ParquetWriteOptions::default())
         .await
         .expect("parquet");
@@ -205,14 +243,13 @@ async fn setup_gateway_and_bars(
         ObjectStoreResolver::new(),
     )
     .expect("qeng");
-    let gw = AccessGateway::new(store.clone(), qeng, cfg);
+    let gw = AccessGateway::new(store.clone(), qeng, cfg).with_clock(Arc::new(FixedClock(NOW_US)));
 
-    let mut req = AccessRequestContext::new("secret-principal-alice", WS, family_id);
-    req.now_us = Some(NOW_US);
+    let req = AccessRequestContext::new("secret-principal-alice", WS, family_id);
     let (rcpt, bars) = gw
         .export_attested_bars(
             &req,
-            "SELECT * FROM market.bars_m3 WHERE id > 0 ORDER BY id",
+            &format!("SELECT * FROM {fqn} WHERE id > 0 ORDER BY id"),
         )
         .await
         .expect("export attested bars");
@@ -423,8 +460,7 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
             .collect();
 
         // CRITICAL 1 negative regression: run a 2-bar backtest and try to pass 120 synthetic returns -> MUST REJECT!
-        let mut req2 = AccessRequestContext::new("secret-principal-alice", WS, "fam-tamper-c1");
-        req2.now_us = Some(NOW_US);
+        let req2 = AccessRequestContext::new("secret-principal-alice", WS, "fam-tamper-c1");
         let (rcpt_2, bars_2) = gw
             .export_attested_bars(&req2, "SELECT * FROM market.bars_m3 WHERE id BETWEEN 1 AND 2 ORDER BY id")
             .await
@@ -466,8 +502,7 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         ));
 
         // Record 3rd trial (`cand-weak-noise`) on `fam`, plus borrow-receipt negative test.
-        let mut req_other = AccessRequestContext::new("secret-principal-alice", WS, fam);
-        req_other.now_us = Some(NOW_US);
+        let req_other = AccessRequestContext::new("secret-principal-alice", WS, fam);
         let (rcpt_other, _) = gw
             .export_attested_bars(&req_other, "SELECT * FROM market.bars_m3 WHERE id > 0 ORDER BY id")
             .await
@@ -535,8 +570,7 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         // HIGH 2 (Uncommitted penalty): add an unreported metered read + abandoned bt_attempt on a fresh family
         // and assert trials_in_family and N_eff increase conservatively!
         let fam_pen = "fam-penalty";
-        let mut rp = AccessRequestContext::new("secret-principal-alice", WS, fam_pen);
-        rp.now_us = Some(NOW_US);
+        let rp = AccessRequestContext::new("secret-principal-alice", WS, fam_pen);
         let (r_used, b_used) = gw.export_attested_bars(&rp, "SELECT * FROM market.bars_m3 WHERE id > 0 ORDER BY id").await.expect("r1");
         let (_r_hidden, _) = gw.export_attested_bars(&rp, "SELECT * FROM market.bars_m3 WHERE id > 0 ORDER BY id").await.expect("r_hidden");
         bt.record_attempt(&bt_request(fam_pen, "cand-abandoned", r_used.clone(), &b_used), &ledger, None).await.expect("abandoned attempt");
@@ -567,8 +601,7 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         // Bankrupt sibling alignment: an early-bankrupt qdp-bt trial (truncated returns) must NOT brick
         // adjudication of surviving candidates in the same family, and must still penalize trials_in_family / N_eff.
         let fam_bk = "fam-bankrupt-align";
-        let mut rbk = AccessRequestContext::new("secret-principal-alice", WS, fam_bk);
-        rbk.now_us = Some(NOW_US);
+        let rbk = AccessRequestContext::new("secret-principal-alice", WS, fam_bk);
         let (rcpt_bk, bars_bk) = gw.export_attested_bars(&rbk, "SELECT * FROM market.bars_m3 WHERE id > 0 ORDER BY id").await.expect("r_bk");
         let mut bk_req = bt_request(fam_bk, "cand-early-bankrupt", rcpt_bk.clone(), &bars_bk);
         bk_req.config.initial_cash = 200.0;
@@ -601,8 +634,7 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         // Native 2-bar (short non-bankrupt) sibling on the same family as a 120-bar candidate must also
         // be counted conservatively without bricking the 120-bar candidate (while the 2-bar candidate itself fails).
         let fam_short = "fam-short-bt-sibling";
-        let mut rs = AccessRequestContext::new("secret-principal-alice", WS, fam_short);
-        rs.now_us = Some(NOW_US);
+        let rs = AccessRequestContext::new("secret-principal-alice", WS, fam_short);
         let (rcpt_s2, bars_s2) = gw.export_attested_bars(&rs, "SELECT * FROM market.bars_m3 WHERE id BETWEEN 1 AND 2 ORDER BY id").await.expect("r_s2");
         let (rcpt_s120, bars_s120) = gw.export_attested_bars(&rs, "SELECT * FROM market.bars_m3 WHERE id > 0 ORDER BY id").await.expect("r_s120");
         let rep_s2 = bt.run(&bt_request(fam_short, "cand-short-2bar", rcpt_s2.clone(), &bars_s2), &ledger, None).await.expect("2bar");
@@ -640,8 +672,7 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         assert!((ext_s_out.stats.n_eff - 2.0).abs() < 1e-9);
         // Non-overlapping equal-length native backtests (bars 1..=60 vs 61..=120) must NOT correlate by index!
         let fam_tl = "fam-disjoint-timeline";
-        let mut rtl = AccessRequestContext::new("secret-principal-alice", WS, fam_tl);
-        rtl.now_us = Some(NOW_US);
+        let rtl = AccessRequestContext::new("secret-principal-alice", WS, fam_tl);
         let (r_w1, b_w1) = gw.export_attested_bars(&rtl, "SELECT * FROM market.bars_m3 WHERE id BETWEEN 1 AND 60 ORDER BY id").await.expect("w1");
         let (r_w2, b_w2) = gw.export_attested_bars(&rtl, "SELECT * FROM market.bars_m3 WHERE id > 60 ORDER BY id").await.expect("w2");
         let rep_w1 = bt.run(&bt_request(fam_tl, "cand-w1", r_w1.clone(), &b_w1), &ledger, None).await.expect("rw1");
@@ -658,8 +689,7 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         // Constant nonzero committed sibling must not brick valid candidates in the same family,
         // while adjudicating the constant candidate itself still fails with InvalidInput.
         let fam_const = "fam-const-sibling";
-        let mut rco = AccessRequestContext::new("secret-principal-alice", WS, fam_const);
-        rco.now_us = Some(NOW_US);
+        let rco = AccessRequestContext::new("secret-principal-alice", WS, fam_const);
         let (rcpt_co, _) = gw.export_attested_bars(&rco, "SELECT * FROM market.bars_m3 WHERE id > 0 ORDER BY id").await.expect("r_co");
         let const_nz = vec![0.001_f64; 120];
         let att_co = ReceiptAttestation::from(rcpt_co);
@@ -687,8 +717,7 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         // while re-adjudicating that candidate_id in the SAME family remains blocked.
         let (fam_dup_a, fam_dup_b) = ("fam-shared-cid-a", "fam-shared-cid-b");
         for (f, ts_off) in [(fam_dup_a, 16), (fam_dup_b, 17)] {
-            let mut rf = AccessRequestContext::new("secret-principal-alice", WS, f);
-            rf.now_us = Some(NOW_US);
+            let rf = AccessRequestContext::new("secret-principal-alice", WS, f);
             let (rcpt_f, _) = gw.export_attested_bars(&rf, "SELECT * FROM market.bars_m3 WHERE id > 0 ORDER BY id").await.expect("r_dup");
             let att_f = ReceiptAttestation::from(rcpt_f);
             restarted.record_external_evaluation((WS, f, "cand-shared-id"), &surv_rep.returns, &att_f, false, Some(TimestampUs::from_micros(NOW_US + ts_off))).await.expect("ext dup");
@@ -837,7 +866,9 @@ async fn forward_watchdog_conservation_and_qdp_verify_cli_detects_single_bit_tam
         .expect("adjudicate");
 
     let bundle_path = tmp.path().join("bundle.json");
-    let bundle_json = serde_json::to_string_pretty(&outcome.proof_bundle).expect("ser");
+    let bundle_json =
+        String::from_utf8(proof_bundle_canonical_bytes(&outcome.proof_bundle).expect("canon"))
+            .expect("utf8");
     // HIGH 5 zero-leakage hard assertions: NO raw payload, secret string, principal, table, or column!
     for secret in [
         "TOP_SECRET_ALPHA_FORMULA_999",
@@ -1014,4 +1045,255 @@ async fn forward_watchdog_conservation_and_qdp_verify_cli_detects_single_bit_tam
     assert!(clone_res.redundant && clone_res.orthogonal_sharpe_delta == 0.0);
 
     store.close().await;
+}
+
+#[tokio::test]
+async fn perp_requires_independent_mark_and_legacy_ledger_upgrades_cleanly() {
+    on_every_backend("mark_legacy", async |store| {
+        let (gate_key, judge_key) = (signing_key(31), signing_key(32));
+        let bt = BacktestEngine::with_clock(gate_key.verifying_key(), Arc::new(FixedClock(NOW_US + 10)));
+        let ledger = TrialLedger::new(store.clone());
+        // H1(a): close + funding only (no independent mark columns) MUST NOT back a perp backtest.
+        let (_l0, _g0, r0, b0) = seed_bars(store, &gate_key, "fam-nomark", "market.bars_nomark", 0).await;
+        let cov0 = r0.claim.coverage.clone().expect("cov");
+        assert!(cov0.funding_attested && !cov0.mark_attested);
+        let e = bt.run(&bt_request("fam-nomark", "cand-nomark", r0, &b0), &ledger, None).await;
+        assert!(matches!(e, Err(qdp_bt::BacktestError::ReceiptGuard(ref m)) if m == "unattested perp mark"), "{e:?}");
+        // H1(b): a 99% trade-print spike with flat independent mark passes and never liquidates.
+        let (_l1, _g1, r1, b1) = seed_bars(store, &gate_key, "fam-spike", "market.bars_spike", 2).await;
+        assert!(r1.claim.coverage.as_ref().expect("cov").mark_attested);
+        assert!(b1[60].trade_price < 0.02 * b1[60].mark_price && b1[60].mark_low <= b1[60].mark_price);
+        let mut spike_req = bt_request("fam-spike", "cand-spike", r1, &b1);
+        spike_req.sleeve_targets.iter_mut().for_each(|t| t[0].target_qty = 3_000.0);
+        let spike = bt.run(&spike_req, &ledger, None).await.expect("flat-mark spike run");
+        assert!(spike.liquidations.is_empty(), "trade spike must not trigger mark-based liquidation");
+
+        // H2: immutable legacy v1 read_receipt (sensitive SQL payload) heads a family that must stay adjudicable.
+        let fam = "fam-legacy-up";
+        let mut leg = qdp_access::LedgerEntry {
+            entry_sha256: String::new(),
+            prev_sha256: None,
+            workspace_id: WS,
+            family_id: fam.into(),
+            seq: 1,
+            kind: "read_receipt".into(),
+            candidate_id: None,
+            verdict: None,
+            payload: json!({"principal": "legacy-desk-carol", "sql": "SELECT alpha_secret FROM desk_private"}),
+            receipt_digests: vec!["b".repeat(64)],
+            recorded_at: "2023-12-01T00:00:00.000000Z".into(),
+        };
+        leg.entry_sha256 = leg.compute_legacy_entry_sha256().expect("legacy sha");
+        assert_ne!(leg.entry_sha256, leg.compute_entry_sha256().expect("v2 sha"));
+        store
+            .execute_sql(&format!(
+                "INSERT INTO access_trial_ledger (entry_sha256, prev_sha256, workspace_id, family_id, seq, kind, candidate_id, verdict, payload_json, receipt_digests_json, recorded_at) \
+                 VALUES ('{}', NULL, '{WS}', '{fam}', 1, 'read_receipt', NULL, NULL, '{}', '[\"{}\"]', '{}')",
+                leg.entry_sha256, canonical_json(&leg.payload), "b".repeat(64), leg.recorded_at
+            ))
+            .await
+            .expect("insert legacy v1");
+        let (r2, out) = bt_and_judge(store, (&gate_key, &judge_key), fam, "market.bars_legacy").await;
+        assert_eq!(r2.seq, 2, "v2 receipt chains onto the legacy head");
+        assert_eq!(out.stats.trials_in_family, 2, "M counts the uncommitted legacy read");
+        let raw = proof_bundle_canonical_bytes(&out.proof_bundle).expect("canon");
+        let text = String::from_utf8(raw.clone()).expect("utf8");
+        for s in ["legacy-desk-carol", "alpha_secret", "desk_private", "secret-principal-alice"] {
+            assert!(!text.contains(s), "bundle leaked `{s}`");
+        }
+        assert!(text.contains("V1_LEGACY_ATTESTED") && text.contains("V2_PAYLOAD_COMMIT"));
+        let dir = TempDir::new().expect("tmp");
+        let bp = dir.path().join("legacy_bundle.json");
+        std::fs::write(&bp, &raw).expect("write");
+        let (gh, jh) = (hex::encode(gate_key.verifying_key().to_bytes()), hex::encode(judge_key.verifying_key().to_bytes()));
+        let ok = run_qdp_verify(&["verify", bp.to_str().expect("p"), "--gate-pubkey", &gh, "--judge-pubkey", &jh]);
+        assert_eq!(ok.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&ok.stderr));
+    })
+    .await;
+}
+
+fn canonical_json(v: &Value) -> String {
+    qdp_access::canonical_json_string(v).expect("canon")
+}
+
+async fn bt_and_judge(
+    store: &CatalogStore,
+    (gate_key, judge_key): (&SigningKey, &SigningKey),
+    fam: &str,
+    fqn: &str,
+) -> (qdp_access::ReadReceiptV2, qdp_trial_judge::JudgeOutcome) {
+    let (_lake, gw, rcpt, bars) = seed_bars(store, gate_key, fam, fqn, 1).await;
+    let bt =
+        BacktestEngine::with_clock(gate_key.verifying_key(), Arc::new(FixedClock(NOW_US + 10)));
+    let rep = bt
+        .run(
+            &bt_request(fam, "cand-j", rcpt.clone(), &bars),
+            &gw.ledger(),
+            None,
+        )
+        .await
+        .expect("bt");
+    let mut judge = TrialJudge::new(
+        gw.ledger(),
+        gate_key.verifying_key(),
+        judge_key.clone(),
+        JudgeConfig::default(),
+        LordPlusPlus::default(),
+    );
+    let out = judge
+        .judge_candidate(CandidateEvaluationInput {
+            workspace_id: WS,
+            family_id: fam.into(),
+            candidate_id: "cand-j".into(),
+            trial_id: Some(rep.trial_id.clone()),
+            candidate_returns: rep.returns.clone(),
+            family_returns: vec![rep.returns.clone()],
+            incumbent_returns: vec![],
+            crisis_mask: None,
+            receipts: vec![ReceiptAttestation::from(rcpt.clone())],
+            allow_holdout_ceremony: false,
+            recorded_at: Some(TimestampUs::from_micros(NOW_US + 20)),
+        })
+        .await
+        .expect("adjudicate");
+    (rcpt, out)
+}
+
+#[tokio::test]
+async fn orthogonal_extreme_scale_invariance_and_canonical_file_byte_integrity() {
+    // M3: 1x vs 1e308x (largest finite magnitude) yields identical rank / residual / redundant verdict.
+    let a = [1.0, -0.5, 0.25, 1.5, -1.0, 0.75, -0.25, 0.5];
+    let b = [0.3, 1.0, -1.2, 0.1, 0.9, -0.4, 0.6, -1.1];
+    let cfg = OrthogonalGateConfig::default();
+    for cand in [a.to_vec(), b.iter().map(|x| x * 1.25).collect()] {
+        let (c308, b308): (Vec<f64>, Vec<f64>) = (
+            cand.iter().map(|x| x * 1e308).collect(),
+            b.iter().map(|x| x * 1e308).collect(),
+        );
+        let g1 = evaluate_orthogonal_gate(&cand, &[b.to_vec()], None, &cfg).expect("1x");
+        let g308 = evaluate_orthogonal_gate(&c308, &[b308], None, &cfg).expect("1e308x");
+        assert!(c308.iter().all(|x| x.is_finite()));
+        assert_eq!(
+            (g1.basis_rank, g1.redundant),
+            (g308.basis_rank, g308.redundant),
+            "{g1:?} vs {g308:?}"
+        );
+        assert!(
+            (g1.residual_energy_ratio - g308.residual_energy_ratio).abs() <= 1e-9,
+            "{g1:?} vs {g308:?}"
+        );
+        assert!((g1.max_crisis_corr - g308.max_crisis_corr).abs() <= 1e-9);
+    }
+
+    on_every_backend("canon_bytes", async |store| {
+        let (gate_key, judge_key) = (signing_key(41), signing_key(42));
+        let fam = "fam-canon";
+        // M5: receipt_digests must be exactly 64 lowercase hex at append and public-proof construction.
+        let ledger = TrialLedger::new(store.clone());
+        for bad in [
+            "A".repeat(64),
+            "0".repeat(63),
+            "g".repeat(64),
+            "strategy-notes".into(),
+        ] {
+            assert!(
+                matches!(
+                    ledger
+                        .append(
+                            (WS, fam, "read_receipt"),
+                            json!({"x": 1}),
+                            vec![bad.clone()],
+                            None
+                        )
+                        .await,
+                    Err(qdp_access::AccessError::InvalidArgument(_))
+                ),
+                "append accepted `{bad}`"
+            );
+        }
+        assert!(ledger.list_entries(WS, fam).await.expect("list").is_empty());
+
+        // M4: issuance time comes only from the gateway-owned clock (no request-supplied time exists).
+        let (rcpt, out) =
+            bt_and_judge(store, (&gate_key, &judge_key), fam, "market.bars_canon").await;
+        assert_eq!(rcpt.claim.issued_at_us, NOW_US);
+        let (_lake, gw, _, _) =
+            seed_bars(store, &gate_key, "fam-clock", "market.bars_clock", 1).await;
+        let req = AccessRequestContext::new("secret-principal-alice", WS, "fam-clock");
+        let (r_late, _) = gw
+            .with_clock(Arc::new(FixedClock(NOW_US + 777)))
+            .export_attested_bars(
+                &req,
+                "SELECT * FROM market.bars_clock WHERE id > 0 ORDER BY id",
+            )
+            .await
+            .expect("late export");
+        assert_eq!(r_late.claim.issued_at_us, NOW_US + 777);
+
+        let mut bad_entry = ledger.list_entries(WS, fam).await.expect("list")[0].clone();
+        bad_entry.receipt_digests = vec!["F".repeat(64)];
+        assert!(
+            bad_entry.to_public_proof().is_err(),
+            "public proof must reject non-hex digests"
+        );
+
+        // M2: only the canonical bytes (plus one optional trailing LF) verify; any re-encoding fails.
+        let raw = proof_bundle_canonical_bytes(&out.proof_bundle).expect("canon");
+        let text = String::from_utf8(raw.clone()).expect("utf8");
+        let v: Value = serde_json::from_slice(&raw).expect("json");
+        let upper = |path: &[&str]| {
+            let mut m = v.clone();
+            let mut cur = &mut m;
+            for k in path {
+                cur = match k.parse::<usize>() {
+                    Ok(i) => &mut cur[i],
+                    Err(_) => &mut cur[*k],
+                };
+            }
+            *cur = Value::String(cur.as_str().expect("str").to_uppercase());
+            serde_json::to_vec(&m).expect("ser")
+        };
+        let dir = TempDir::new().expect("tmp");
+        let (gh, jh) = (
+            hex::encode(gate_key.verifying_key().to_bytes()),
+            hex::encode(judge_key.verifying_key().to_bytes()),
+        );
+        let verify = |name: &str, bytes: &[u8]| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, bytes).expect("write");
+            run_qdp_verify(&[
+                "verify",
+                p.to_str().expect("p"),
+                "--gate-pubkey",
+                &gh,
+                "--judge-pubkey",
+                &jh,
+            ])
+            .status
+            .success()
+        };
+        assert!(
+            verify("canon.json", &raw) && verify("canon_lf.json", format!("{text}\n").as_bytes())
+        );
+        let pretty = serde_json::to_vec_pretty(&v).expect("pretty");
+        let bad_cases: [(&str, Vec<u8>); 7] = [
+            ("pretty", pretty),
+            ("lead_space", format!(" {text}").into_bytes()),
+            ("inner_space", text.replacen("\":", "\": ", 1).into_bytes()),
+            ("double_lf", format!("{text}\n\n").into_bytes()),
+            ("crlf", format!("{text}\r\n").into_bytes()),
+            ("judge_sig_upper", upper(&["judge_signature_hex"])),
+            (
+                "digest_upper",
+                upper(&["ledger_chain", "0", "receipt_digests", "0"]),
+            ),
+        ];
+        for (name, bytes) in bad_cases {
+            assert!(
+                !verify(name, &bytes),
+                "qdp-verify accepted non-canonical `{name}`"
+            );
+        }
+    })
+    .await;
 }

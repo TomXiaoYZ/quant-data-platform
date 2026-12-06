@@ -18,6 +18,8 @@ pub enum BacktestError {
     ReceiptGuard(String),
     #[error("invalid backtest input: {0}")]
     InvalidInput(String),
+    #[error("idempotency conflict: trial_id `{0}` already bound to a different request")]
+    IdempotencyConflict(String),
     #[error("trial ledger error: {0}")]
     Ledger(#[from] qdp_access::AccessError),
     #[error("serialization error: {0}")]

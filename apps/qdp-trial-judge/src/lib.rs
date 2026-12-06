@@ -10,7 +10,7 @@ pub mod watchdog;
 pub use judge::{
     CandidateEvaluationInput, JudgeConfig, JudgeOutcome, LORD_CONTROLLER_FAMILY_ID, ProofBundle,
     ReceiptAttestation, TrialJudge, TrialVerdict, TrustAnchors, verify_proof_bundle,
-    verify_proof_bundle_json,
+    verify_proof_bundle_bytes,
 };
 pub use orthogonal::{OrthogonalGateConfig, OrthogonalGateResult, evaluate_orthogonal_gate};
 pub use stats::{

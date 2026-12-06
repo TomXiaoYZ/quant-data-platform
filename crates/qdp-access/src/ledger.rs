@@ -30,9 +30,28 @@ const INS_SQL: &str = "INSERT INTO access_trial_ledger (entry_sha256, prev_sha25
 const LIST_SQL: &str = "SELECT entry_sha256, prev_sha256, seq, kind, candidate_id, verdict, \
     payload_json, receipt_digests_json, recorded_at FROM access_trial_ledger \
     WHERE workspace_id = $1 AND family_id = $2 ORDER BY seq ASC";
+/// `true` iff `s` is exactly 64 lowercase hex characters (a canonical SHA-256 digest).
+pub fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+fn check_digests(d: &[String]) -> Res<()> {
+    d.iter()
+        .all(|x| is_sha256_hex(x))
+        .then_some(())
+        .ok_or_else(|| AE::InvalidArgument("receipt_digests must be 64 lowercase hex".into()))
+}
+/// Entry hash scheme: v2 commits `payload_sha256` (offline-recomputable); v1 legacy rows hashed the
+/// raw payload, so offline verifiers rely on chain linkage + the judge's outer Ed25519 signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum LedgerHashScheme {
+    V2PayloadCommit,
+    V1LegacyAttested,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublicLedgerProofEntry {
+    pub hash_scheme: LedgerHashScheme,
     pub entry_sha256: String,
     pub prev_sha256: Option<String>,
     pub workspace_id: Uuid,
@@ -50,6 +69,7 @@ impl PublicLedgerProofEntry {
         let mut v = serde_json::to_value(self)?;
         if let Some(o) = v.as_object_mut() {
             o.remove("entry_sha256");
+            o.remove("hash_scheme");
         }
         Ok(sha256_hex(canonical_json_string(&v)?.as_bytes()))
     }
@@ -72,8 +92,20 @@ impl LedgerEntry {
     pub fn payload_sha256(&self) -> Res<String> {
         Ok(sha256_hex(canonical_json_string(&self.payload)?.as_bytes()))
     }
+    /// Public projection; never carries payload plaintext. Rejects non-canonical receipt digests.
     pub fn to_public_proof(&self) -> Res<PublicLedgerProofEntry> {
+        check_digests(&self.receipt_digests)?;
+        let mut p = self.public_v2()?;
+        if p.compute_entry_sha256()? != self.entry_sha256
+            && self.compute_legacy_entry_sha256()? == self.entry_sha256
+        {
+            p.hash_scheme = LedgerHashScheme::V1LegacyAttested;
+        }
+        Ok(p)
+    }
+    fn public_v2(&self) -> Res<PublicLedgerProofEntry> {
         Ok(PublicLedgerProofEntry {
+            hash_scheme: LedgerHashScheme::V2PayloadCommit,
             entry_sha256: self.entry_sha256.clone(),
             prev_sha256: self.prev_sha256.clone(),
             workspace_id: self.workspace_id,
@@ -95,7 +127,7 @@ impl LedgerEntry {
         Ok(sha256_hex(canonical_json_string(&v)?.as_bytes()))
     }
     pub fn compute_entry_sha256(&self) -> Res<String> {
-        self.to_public_proof()?.compute_entry_sha256()
+        self.public_v2()?.compute_entry_sha256()
     }
     pub fn verify_entry_sha256(&self) -> Res<bool> {
         Ok(self.entry_sha256 == self.compute_entry_sha256()?
@@ -129,6 +161,7 @@ fn mk_entry(
     rec: String,
 ) -> Res<LedgerEntry> {
     normalize_neg_zero(&mut w.payload);
+    check_digests(&w.receipt_digests)?;
     let (seq, prev) = ch
         .last()
         .map_or((1, None), |t| (t.seq + 1, Some(t.entry_sha256.clone())));
@@ -228,6 +261,7 @@ impl TrialLedger {
             return Err(AE::InvalidArgument("reserved family_id".into()));
         }
         normalize_neg_zero(&mut payload);
+        check_digests(&digests)?;
         let ts = at.unwrap_or_else(|| TimestampUs::from_datetime_utc(Utc::now()));
         let rec_str = format_ts_us(ts)?;
         let is_pg = matches!(self.0.pool(), CatalogPool::Postgres(_));

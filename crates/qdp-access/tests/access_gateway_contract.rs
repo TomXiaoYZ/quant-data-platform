@@ -18,9 +18,10 @@ use ed25519_dalek::SigningKey;
 use futures::TryStreamExt;
 use iceberg::spec::{NestedField, PrimitiveType, Schema as IceSchema, SortOrder, Type};
 use qdp_access::{
-    AccessError, AccessGateway, AccessRequestContext, GatewayConfig, HEADER_ALLOWED_LICENSES,
-    HEADER_FAMILY_ID, HEADER_WORKSPACE_ID, HoldoutUnlockToken, ReadReceiptV2, SignedTicket,
-    canonical_json_string, normalize_predicate_sha256, sha256_hex, spawn_flight_server,
+    AccessError, AccessGateway, AccessRequestContext, FixedClock, GatewayConfig,
+    HEADER_ALLOWED_LICENSES, HEADER_FAMILY_ID, HEADER_WORKSPACE_ID, HoldoutUnlockToken,
+    ReadReceiptV2, SignedTicket, canonical_json_string, normalize_predicate_sha256, sha256_hex,
+    spawn_flight_server,
 };
 use qdp_catalog::{AccessClass, CatalogDbConfig, CatalogStore, ObjectStoreResolver, TableOwner};
 use qdp_core::LicenseClass;
@@ -172,7 +173,7 @@ fn gateway(store: &CatalogStore, tmp: &TempDir) -> AccessGateway {
         .with_basic_credential("analyst", "secret", "alice", "tok-alice")
         .with_basic_credential("bob", "secret2", "bob", "tok-bob");
     cfg.holdout_cutoff_us = Some(HOLDOUT_US);
-    AccessGateway::new(store.clone(), eng, cfg)
+    AccessGateway::new(store.clone(), eng, cfg).with_clock(Arc::new(FixedClock(NOW_US)))
 }
 
 async fn ids(
@@ -239,8 +240,7 @@ async fn protected_holdout_clipping_and_unowned_table_fail_closed() {
         seed_table(store, &c, "silver.protected_no_pit", Some((AccessClass::Protected, LicenseClass::InternalResearchOnly)), nopit_sc, &nopit_b).await;
 
         let gw = gateway(store, &tmp);
-        let mut req = AccessRequestContext::new("alice", WS, "fam-holdout");
-        req.now_us = Some(NOW_US);
+        let req = AccessRequestContext::new("alice", WS, "fam-holdout");
 
         // Unowned table, out-of-policy license (no privilege escalation!), EXPLAIN, and missing PIT fail closed.
         let e = gw.plan_query(&req, "SELECT id FROM silver.unowned_bars").await.expect_err("unowned");
@@ -260,7 +260,7 @@ async fn protected_holdout_clipping_and_unowned_table_fail_closed() {
         let mut rcfg = GatewayConfig::new("qdp", key(0x11), [0x42; 32])
             .with_basic_credential("analyst", "secret", "alice", "tok-alice");
         (rcfg.default_allowed_licenses, rcfg.holdout_cutoff_us) = (vec![LicenseClass::SyntheticPublic], Some(HOLDOUT_US));
-        let rgw = AccessGateway::new(store.clone(), QueryEngine::try_new(QueryEngineConfig::with_spill_dir(tmp.path().join("sp2")), ObjectStoreResolver::new()).expect("e"), rcfg);
+        let rgw = AccessGateway::new(store.clone(), QueryEngine::try_new(QueryEngineConfig::with_spill_dir(tmp.path().join("sp2")), ObjectStoreResolver::new()).expect("e"), rcfg).with_clock(Arc::new(FixedClock(NOW_US)));
         assert!(matches!(rgw.plan_query(&req, "SELECT id FROM silver.protected_bars").await, Err(AccessError::LicenseDenied { .. })));
         assert!(matches!(rgw.plan_query(&r_unk, "SELECT id FROM silver.protected_bars").await, Err(AccessError::LicenseDenied { .. })));
 
@@ -409,9 +409,8 @@ async fn protected_holdout_clipping_and_unowned_table_fail_closed() {
         assert!(matches!(gw.execute_signed_ticket("alice", &px.signed_ticket, Some(NOW_US)).await, Err(AccessError::PermissionDenied(_))));
 
         // Time-dependent now() replay stays pinned to plan_query timestamp; hierarchical ScanTask namespace works.
-        let mut r_now = req.clone();
-        r_now.now_us = Some(BASE_US + DAY_US);
-        let pn = gw.plan_query(&r_now, "SELECT id FROM silver.protected_bars WHERE available_at <= now() ORDER BY id").await.expect("pn");
+        let gw_now = gw.clone().with_clock(Arc::new(FixedClock(BASE_US + DAY_US)));
+        let pn = gw_now.plan_query(&req, "SELECT id FROM silver.protected_bars WHERE available_at <= now() ORDER BY id").await.expect("pn");
         let nbs: Vec<RecordBatch> = gw.execute_signed_ticket("alice", &pn.signed_ticket, Some(BASE_US + DAY_US + 60_000_000)).await.expect("exnow").try_collect().await.expect("cn");
         assert_eq!(nbs.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
         seed_table(store, &c, "reference.us.calendars", Some((AccessClass::Metered, LicenseClass::SyntheticPublic)), bar_schema(), &open_b).await;
@@ -584,8 +583,7 @@ async fn tampered_or_expired_ticket_rejected_and_receipt_v2_verifies() {
     bob.handshake("bob", "secret2").await.expect("bob");
     assert!(bob.do_get(valid_tkt.clone()).await.is_err());
 
-    let mut sreq = AccessRequestContext::new("alice", WS, "fam-tkt");
-    sreq.now_us = Some(NOW_US);
+    let sreq = AccessRequestContext::new("alice", WS, "fam-tkt");
     let sp = gw
         .plan_scan_tasks(&sreq, "silver.metered_t", Some(&[0, 3]))
         .await
@@ -669,8 +667,8 @@ async fn concurrent_sql_hash_chain_ledger_integrity_and_pycompat_jsonl_export() 
         for i in 0..16usize {
             let gwc = Arc::clone(&gw);
             hs.push(tokio::spawn(async move {
-                let mut r = AccessRequestContext::new(format!("研究员-{i}"), WS, "fam-conc");
-                r.now_us = Some(NOW_US + i as i64 * 1_000);
+                let r = AccessRequestContext::new(format!("研究员-{i}"), WS, "fam-conc");
+                let gwc = (*gwc).clone().with_clock(Arc::new(FixedClock(NOW_US + i as i64 * 1_000)));
                 gwc.plan_query(&r, "SELECT id, close FROM silver.metered_conc").await
             }));
         }
@@ -766,8 +764,7 @@ print("PY_LEDGER_OK")
         ));
         // export_attested_bars MUST meter into access_trial_ledger even when source table is AccessClass::Open.
         seed_table(store, &c, "silver.open_bars", Some((AccessClass::Open, LicenseClass::SyntheticPublic)), bar_schema(), &b).await;
-        let mut r_open = AccessRequestContext::new("alice", WS, "fam-open-export");
-        r_open.now_us = Some(NOW_US);
+        let r_open = AccessRequestContext::new("alice", WS, "fam-open-export");
         let (open_rcpt, open_bars) = gw.export_attested_bars(&r_open, "SELECT id, symbol, available_at, close FROM silver.open_bars ORDER BY id").await.expect("open export");
         assert_eq!(open_bars.len(), 1);
         assert!(open_rcpt.seq >= 1 && open_rcpt.ledger_entry_sha256.is_some(), "attested export on Open table must be metered");

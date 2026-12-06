@@ -1,8 +1,10 @@
 //! Offline zero-database verification CLI for `ProofBundle` JSON artifacts.
 //! Strictly requires independent external trust anchors (`--gate-pubkey` + `--judge-pubkey` or `--trust-anchors`).
+//! The file must equal the canonical encoding byte-for-byte (compact JSON, sorted keys, lowercase hex);
+//! exactly one optional trailing `\n` is accepted, any other whitespace, CR or hex-case change is rejected.
 
 use qdp_trial_judge::judge::parse_verifying_key_hex as parse_vk;
-use qdp_trial_judge::{TrustAnchors, verify_proof_bundle_json};
+use qdp_trial_judge::{TrustAnchors, verify_proof_bundle_bytes};
 use std::{env, fs, process::ExitCode};
 fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
@@ -33,7 +35,7 @@ fn run() -> Result<(), String> {
     let g = gate_vk.ok_or("missing required --gate-pubkey or --trust-anchors")?;
     let j = judge_vk.ok_or("missing required --judge-pubkey or --trust-anchors")?;
     let raw = fs::read(&path).map_err(|e| format!("read `{path}`: {e}"))?;
-    let b = verify_proof_bundle_json(&raw, &g, &j).map_err(|e| e.to_string())?;
+    let b = verify_proof_bundle_bytes(&raw, &g, &j).map_err(|e| e.to_string())?;
     println!(
         "OK: candidate={} family={} verdict={} n_eff={:.4} dsr={:.4} chain_len={} receipts={}",
         b.candidate_id,

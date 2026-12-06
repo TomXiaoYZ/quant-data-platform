@@ -83,6 +83,7 @@ async fn issue_receipt(
         max_available_at_us: ticks.last().map_or(BASE_TS, |t| t.timestamp_us),
         delayed_availability_rows: 0,
         funding_attested: true,
+        mark_attested: true,
         rows_scanned: ticks.len() as u64,
         bars_sha256: attested_bars_sha256(&bars),
         timeline_sha256: None,
@@ -821,7 +822,11 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
         );
 
         // Parallel Rayon batch determinism + paired bt_attempt/bt_result ledger chain verification.
-        let reqs = [req_p126, req_p34, req_p57];
+        // Explicit fresh trial_ids: identical requests without one replay idempotently (no new entries).
+        let mut reqs = [req_p126, req_p34, req_p57];
+        for (i, r) in reqs.iter_mut().enumerate() {
+            r.config.trial_id = Some(format!("batch-{i}"));
+        }
         let batch = engine
             .run_batch_parallel(&reqs, &ledger, ts_now)
             .await
@@ -841,6 +846,149 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
         assert_eq!(chain.len(), 31);
         assert_eq!(chain.iter().filter(|e| e.kind == "read_receipt").count(), 9);
         assert_eq!((phase("bt_attempt"), phase("bt_result")), (11, 11));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn idempotent_backtest_retry_preserves_trial_count_and_rejects_modified_payload() {
+    on_every_backend("idempotent", async |store| {
+        let ledger = TrialLedger::new(store.clone());
+        let gate_key = SigningKey::from_bytes(&[12u8; 32]);
+        let now = BASE_TS + 5 * DAY_US;
+        let engine =
+            BacktestEngine::with_clock(gate_key.verifying_key(), Arc::new(FixedClock(now)));
+        let ts = Some(TimestampUs::from_micros(now));
+        let sym = "BTC-USDT-PERP";
+        let ticks = vec![
+            tick(BASE_TS, 100.0, 100.0, 100.0, 100.0, 0.0),
+            tick(BASE_TS + HOUR_US, 105.0, 105.0, 104.0, 104.0, 0.0),
+        ];
+        let rcpt = issue_std(
+            &ledger,
+            &gate_key,
+            sym,
+            &ticks,
+            Some(BASE_TS + 10 * DAY_US),
+            now,
+        )
+        .await;
+        let one_tier = vec![MarginTier {
+            max_notional: f64::INFINITY,
+            mmr: 0.01,
+        }];
+        let req = BacktestRequest {
+            config: BacktestConfig {
+                workspace_id: WS,
+                family_id: FAM.into(),
+                candidate_id: "cand-idem".into(),
+                trial_id: None,
+                initial_cash: 100_000.0,
+                collateral: None,
+                periods_per_year: 252.0,
+            },
+            instrument: perp_spec(one_tier),
+            receipt: ReceiptEnvelope {
+                receipt: rcpt,
+                allow_holdout_ceremony: false,
+            },
+            ticks,
+            sleeve_targets: vec![vec![slv("a", 1.0, true)]; 2],
+            protective_stops: vec![],
+            cash_flows: vec![],
+        };
+        let count = async || ledger.list_entries(WS, FAM).await.expect("list").len();
+        let r1 = engine.run(&req, &ledger, ts).await.expect("first run");
+        let n1 = count().await;
+        assert_eq!(n1, 3, "read_receipt + bt_attempt + bt_result");
+        assert!(
+            r1.trial_id.starts_with("bt:") && r1.trial_id.len() == 3 + 64,
+            "deterministic trial_id"
+        );
+        let entries = ledger.list_entries(WS, FAM).await.expect("list");
+        let att = entries
+            .iter()
+            .find(|e| e.payload["phase"] == "bt_attempt")
+            .expect("attempt");
+        assert!(qdp_access::is_sha256_hex(
+            att.payload["request_sha256"]
+                .as_str()
+                .expect("request_sha256")
+        ));
+        assert_eq!(
+            att.entry_sha256.as_str(),
+            r1.attempt_ledger_entry_sha256.as_deref().expect("a")
+        );
+
+        // Identical retry (implicit or explicit trial_id, later clock) replays with zero new ledger entries.
+        let mut req_tid = req.clone();
+        req_tid.config.trial_id = Some(r1.trial_id.clone());
+        for (i, rq) in [&req, &req_tid].into_iter().enumerate() {
+            let r = engine
+                .run(
+                    rq,
+                    &ledger,
+                    Some(TimestampUs::from_micros(now + 1 + i as i64)),
+                )
+                .await
+                .expect("replay");
+            assert_eq!(
+                (
+                    &r.trial_id,
+                    &r.attempt_ledger_entry_sha256,
+                    &r.result_ledger_entry_sha256
+                ),
+                (
+                    &r1.trial_id,
+                    &r1.attempt_ledger_entry_sha256,
+                    &r1.result_ledger_entry_sha256
+                )
+            );
+            assert_eq!(r.final_equity.to_bits(), r1.final_equity.to_bits());
+        }
+        let batch = engine
+            .run_batch_parallel(&[req.clone(), req_tid.clone()], &ledger, ts)
+            .await
+            .expect("batch replay");
+        assert!(
+            batch
+                .iter()
+                .all(|r| r.result_ledger_entry_sha256 == r1.result_ledger_entry_sha256)
+        );
+        assert_eq!(
+            count().await,
+            n1,
+            "replays must not inflate the trial count"
+        );
+
+        // Same trial_id with any modified input (cash, sleeves, ticks) MUST fail closed with IdempotencyConflict.
+        let mut m_cash = req_tid.clone();
+        m_cash.config.initial_cash = 100_001.0;
+        let mut m_slv = req_tid.clone();
+        m_slv.sleeve_targets[1][0].target_qty = 2.0;
+        let mut m_fee = req_tid.clone();
+        m_fee.instrument.taker_fee_rate = 0.0011;
+        for bad in [m_cash, m_slv, m_fee] {
+            assert!(matches!(
+                engine.run(&bad, &ledger, ts).await,
+                Err(BacktestError::IdempotencyConflict(ref t)) if t == &r1.trial_id
+            ));
+        }
+        assert_eq!(count().await, n1);
+        // Without an explicit trial_id a modified request derives a fresh deterministic trial.
+        let mut alt = req.clone();
+        alt.config.initial_cash = 100_001.0;
+        let r_alt = engine.run(&alt, &ledger, ts).await.expect("fresh trial");
+        assert_ne!(r_alt.trial_id, r1.trial_id);
+        assert_eq!(count().await, n1 + 2);
+        assert_eq!(
+            ledger
+                .verify_ledger_chain(WS, FAM)
+                .await
+                .expect("chain")
+                .len(),
+            n1 + 2
+        );
     })
     .await;
 }
