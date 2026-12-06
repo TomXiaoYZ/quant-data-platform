@@ -119,11 +119,8 @@ fn enc_ty(o: &mut Vec<u8>, t: &CausalType) {
 }
 fn enc_op(o: &mut Vec<u8>, op: &IrOp) {
     match op {
-        IrOp::Literal(Fv::Null) => enc(o, &[1, 0], &[], &[]),
-        IrOp::Literal(v @ Fv::F64(_)) => match v.as_f64() {
-            Some(c) => enc(o, &[1, 1], &[c.to_bits()], &[]),
-            None => enc(o, &[1, 0], &[], &[]),
-        },
+        IrOp::Literal(Fv::F64(x)) if x.is_finite() => enc(o, &[1, 1], &[(x + 0.0).to_bits()], &[]),
+        IrOp::Literal(Fv::Null | Fv::F64(_)) => enc(o, &[1, 0], &[], &[]),
         IrOp::Literal(Fv::I64(n)) => enc(o, &[1, 2], &[*n as u64], &[]),
         IrOp::Literal(Fv::Bool(b)) => enc(o, &[1, 3, u8::from(*b)], &[], &[]),
         IrOp::Literal(Fv::Tag(s)) => enc(o, &[1, 4], &[], &[s]),

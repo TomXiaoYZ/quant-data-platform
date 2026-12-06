@@ -65,16 +65,18 @@ fn is_ext_op(op: &IrOp) -> bool {
 }
 impl CompiledIrIndicator {
     pub(crate) fn from_plan(name: &str, plan: CompiledPlan) -> Self {
-        let dig = Sha256::digest(plan.canonical_bytes());
-        let hex: String = dig.iter().map(|b| format!("{b:02x}")).collect();
+        let d = Sha256::digest(plan.canonical_bytes());
+        let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
         let outs = plan
             .emits
             .iter()
             .map(|(k, (_, t))| (k.clone(), t.value_kind))
             .collect();
-        let params = BTreeMap::from([("ir_sha256".into(), hex)]);
-        let spec = IndicatorSpecMeta::new(name, 1, plan.warmup_bars, params, outs);
-        Self { plan, spec }
+        let p = BTreeMap::from([("ir_sha256".into(), hex)]);
+        Self {
+            spec: IndicatorSpecMeta::new(name, 1, plan.warmup_bars, p, outs),
+            plan,
+        }
     }
     pub fn plan(&self) -> &CompiledPlan {
         &self.plan
@@ -83,15 +85,11 @@ impl CompiledIrIndicator {
         let node = &self.plan.nodes[i];
         match &node.op {
             IrOp::Literal(v) => v.clone(),
-            IrOp::BarField(bf) => V::from_opt_f64(match bf {
-                0 => Some(b.open),
-                1 => Some(b.high),
-                2 => Some(b.low),
-                3 => Some(b.close),
-                4 => Some(b.volume),
-                5 => b.mark_close,
-                _ => b.funding_rate,
-            }),
+            IrOp::BarField(bf) => match bf {
+                0..=4 => V::f64_or_null([b.open, b.high, b.low, b.close, b.volume][*bf as usize]),
+                5 => V::from_opt_f64(b.mark_close),
+                _ => V::from_opt_f64(b.funding_rate),
+            },
             IrOp::Unary(false, a) => match &r[*a] {
                 V::I64(n) => n.checked_neg().map_or(V::Null, V::I64),
                 v => V::from_opt_f64(as_f64(v).map(|x| -x)),
@@ -155,7 +153,8 @@ impl CompiledIrIndicator {
         work
     }
     pub fn panel_ctx_provider(&self, panel: &CrossSectionPanel) -> PanelCsCtx {
-        self.build_panel_ctx(panel, BTreeMap::new(), None, None)
+        let cs = self.compute_panel_cs(panel, BTreeMap::new(), None, None);
+        PanelCsCtx(panel.clone(), cs, None)
     }
     pub fn panel_ctx_provider_from_checkpoints(
         &self,
@@ -166,18 +165,22 @@ impl CompiledIrIndicator {
         for (&id, bytes) in ckpts {
             st.insert(id, decode_checkpoint(&self.spec, bytes)?);
         }
-        Ok(self.build_panel_ctx(panel, st, None, None))
+        let cs = self.compute_panel_cs(panel, st, None, None);
+        Ok(PanelCsCtx(panel.clone(), cs, None))
     }
-    fn build_panel_ctx(
+    fn compute_panel_cs(
         &self,
         panel: &CrossSectionPanel,
         mut st: BTreeMap<InstrumentId, CompiledIrState>,
         kw_ov: Option<TimestampUs>,
         max_ev: Option<TimestampUs>,
-    ) -> PanelCsCtx {
-        let (mut cs, n) = (BTreeMap::new(), self.plan.nodes.len());
+    ) -> CsMap {
+        let (mut cs, n) = (CsMap::new(), self.plan.nodes.len());
+        if self.plan.universes.is_empty() {
+            return cs;
+        }
         for ts in sorted_ts(&panel.timestamps) {
-            if max_ev.is_some_and(|m| ts > m) || self.plan.universes.is_empty() {
+            if max_ev.is_some_and(|m| ts > m) {
                 break;
             }
             let vis = |b: &&ClosedBar| kw_ov.is_none_or(|k| b.available_at <= k);
@@ -195,18 +198,21 @@ impl CompiledIrIndicator {
             }
             let avs: Vec<_> = act.iter().map(|(_, b)| b.available_at).collect();
             let cuts = kw_ov.map_or_else(|| sorted_ts(&avs), |k| vec![k]);
-            let mut pend = Vec::with_capacity(act.len());
+            let single = cuts.len() == 1;
+            let mut pend = Vec::new();
             for &cut in &cuts {
-                let mut work: Vec<_> = act
-                    .iter()
-                    .map(|&(id, b)| {
-                        if b.available_at <= cut {
-                            self.replay_visible(&st[&id], b.close_time, cut)
-                        } else {
-                            Vec::new()
-                        }
-                    })
-                    .collect();
+                let (mut fast, mut work) = (vec![false; act.len()], Vec::with_capacity(act.len()));
+                for (i, &(id, b)) in act.iter().enumerate() {
+                    let s = st.get_mut(&id).expect("st");
+                    if b.available_at > cut {
+                        work.push(Vec::new());
+                    } else if single && s.pending.is_empty() && b.available_at <= b.close_time {
+                        fast[i] = true;
+                        work.push(std::mem::take(&mut s.slots));
+                    } else {
+                        work.push(self.replay_visible(s, b.close_time, cut));
+                    }
+                }
                 let mut regs = vec![vec![V::Null; n]; act.len()];
                 for idx in 0..n {
                     let op = &self.plan.nodes[idx].op;
@@ -224,7 +230,9 @@ impl CompiledIrIndicator {
                     }
                 }
                 for (i, &(id, bar)) in act.iter().enumerate() {
-                    if kw_ov.is_some() || bar.available_at == cut {
+                    if fast[i] {
+                        st.get_mut(&id).expect("st").slots = std::mem::take(&mut work[i]);
+                    } else if kw_ov.is_some() || bar.available_at == cut {
                         let ext = (0..n)
                             .filter(|&j| is_ext_op(&self.plan.nodes[j].op) && !regs[i][j].is_null())
                             .map(|j| (j, regs[i][j].clone()))
@@ -234,12 +242,10 @@ impl CompiledIrIndicator {
                 }
             }
             for (id, pb) in pend {
-                if let Some(s) = st.get_mut(&id) {
-                    s.pending.push_back(pb);
-                }
+                st.get_mut(&id).expect("st").pending.push_back(pb);
             }
         }
-        PanelCsCtx(panel.clone(), cs, kw_ov)
+        cs
     }
     pub fn evaluate_cross_section(&self, panel: &CrossSectionPanel) -> PanelOut {
         self.eval_panel_inner(panel, None, None)
@@ -264,13 +270,14 @@ impl CompiledIrIndicator {
         kw: Option<TimestampUs>,
         max_ev: Option<TimestampUs>,
     ) -> PanelOut {
-        let ctxp = self.build_panel_ctx(p, BTreeMap::new(), kw, max_ev);
+        let cs = self.compute_panel_cs(p, BTreeMap::new(), kw, max_ev);
         let (mut outs, ts) = (PanelOut::new(), sorted_ts(&p.timestamps));
         for (&id, s) in &p.bars {
             let (mut st, row) = (self.init_state(), outs.entry(id).or_default());
             for &t in ts.iter().take_while(|&&t| max_ev.is_none_or(|m| t <= m)) {
                 if let Some(b) = s.get(&t).filter(|b| kw.is_none_or(|k| b.available_at <= k)) {
-                    row.insert(t, self.update(&mut st, b, ctxp.ctx_for(b).as_ref()));
+                    let ctx = PanelCtx(p, &cs, (id, t, kw.unwrap_or(b.available_at)));
+                    row.insert(t, self.update(&mut st, b, &ctx));
                 }
             }
         }
@@ -283,8 +290,10 @@ impl Indicator for CompiledIrIndicator {
         &self.spec
     }
     fn init_state(&self) -> Self::State {
-        let it = self.plan.nodes.iter();
-        let slots = it
+        let slots = self
+            .plan
+            .nodes
+            .iter()
             .filter_map(|n| match n.op {
                 IrOp::Rolling(6 | 7, ..) => Some(NodeState::Smoother(Smoother::default())),
                 IrOp::Lag(..) | IrOp::Rolling(..) => Some(NodeState::Ring(VecDeque::new())),
@@ -300,20 +309,25 @@ impl Indicator for CompiledIrIndicator {
     }
     fn update(&self, st: &mut Self::State, bar: &ClosedBar, ctx: &dyn AsOfCtx) -> IndicatorOutput {
         self.settle_up_to(st, bar.open_time);
-        let mut work =
-            self.replay_visible(st, bar.close_time, bar.available_at.max(ctx.cutoff_time()));
-        let (mut r, mut ext) = (vec![V::Null; self.plan.nodes.len()], Vec::new());
-        for i in 0..r.len() {
-            let v = self.eval(i, &mut work, bar, EvalSrc::Live(ctx), &r);
-            if !v.is_null() && is_ext_op(&self.plan.nodes[i].op) {
-                ext.push((i, v.clone()));
+        let mut r = vec![V::Null; self.plan.nodes.len()];
+        if st.pending.is_empty() && bar.available_at <= bar.close_time {
+            for i in 0..r.len() {
+                r[i] = self.eval(i, &mut st.slots, bar, EvalSrc::Live(ctx), &r);
             }
-            r[i] = v;
+        } else {
+            let kw = bar.available_at.max(ctx.cutoff_time());
+            let (mut work, mut ext) = (self.replay_visible(st, bar.close_time, kw), Vec::new());
+            for i in 0..r.len() {
+                let v = self.eval(i, &mut work, bar, EvalSrc::Live(ctx), &r);
+                if !v.is_null() && is_ext_op(&self.plan.nodes[i].op) {
+                    ext.push((i, v.clone()));
+                }
+                r[i] = v;
+            }
+            st.pending.push_back(PendingBar { bar: *bar, ext });
         }
-        st.pending.push_back(PendingBar { bar: *bar, ext });
-        let fields = self
-            .plan
-            .emits
+        let em = &self.plan.emits;
+        let fields = em
             .iter()
             .map(|(k, (i, _))| (k.clone(), r[*i].clone()))
             .collect();
@@ -474,9 +488,9 @@ fn step_cs(
         IrOp::CsStat(_, _, u) | IrOp::CsNeutralize(_, _, _, u) if u == &p.universe_id => {}
         _ => return,
     }
-    let ok =
-        |i: usize| act[i].1.available_at <= cut && p.is_member_at_bitemporal(act[i].0, ts, cut);
-    let ids: Vec<_> = (0..act.len()).filter(|&i| ok(i)).collect();
+    let ids: Vec<_> = (0..act.len())
+        .filter(|&i| act[i].1.available_at <= cut && p.is_member_at_bitemporal(act[i].0, ts, cut))
+        .collect();
     let mut tmp = vec![V::Null; act.len()];
     if let IrOp::CsStat(z, a, _) = op {
         let mut m: Vec<_> = ids
@@ -528,17 +542,15 @@ fn cs_neut(ids: &[usize], a: usize, by: usize, bk: FieldKind, r: &[Vec<V>], out:
             .iter()
             .filter_map(|&i| Some((i, as_f64(&r[i][by])?, as_f64(&r[i][a])?)))
             .collect();
-        let Some((n, m2x, _, cxy)) =
+        if let Some((n, m2x, _, cxy)) =
             co_moments(ps.iter().map(|&(_, x, y)| (x, y))).filter(|t| t.0 >= 2 && t.1 > 0.0)
-        else {
-            return;
-        };
-        let (mx, my) = (
-            ps.iter().map(|p| p.1).sum::<f64>() / n as f64,
-            ps.iter().map(|p| p.2).sum::<f64>() / n as f64,
-        );
-        ps.into_iter()
-            .for_each(|(row, x, y)| out[row] = V::f64_or_null(y - (my + (cxy / m2x) * (x - mx))));
+        {
+            let mx = ps.iter().map(|p| p.1).sum::<f64>() / n as f64;
+            let my = ps.iter().map(|p| p.2).sum::<f64>() / n as f64;
+            for (row, x, y) in ps {
+                out[row] = V::f64_or_null(y - (my + (cxy / m2x) * (x - mx)));
+            }
+        }
         return;
     }
     let mut g: BTreeMap<String, Vec<(usize, f64)>> = BTreeMap::new();
@@ -708,16 +720,13 @@ impl CrossSectionPanel {
         let Some(recs) = self.pit_membership.get(&id) else {
             return false;
         };
-        let mut by_eff = BTreeMap::new();
+        let mut best: Option<&PitMemberRecord> = None;
         for r in recs.iter().take_while(|r| r.available_at <= kw) {
-            if r.effective_from <= ev {
-                by_eff.insert(r.effective_from, r);
+            if r.effective_from <= ev && best.is_none_or(|b| r.effective_from >= b.effective_from) {
+                best = Some(r);
             }
         }
-        by_eff
-            .values()
-            .next_back()
-            .is_some_and(|r| r.is_member && r.effective_to.is_none_or(|e| ev < e))
+        best.is_some_and(|r| r.is_member && r.effective_to.is_none_or(|e| ev < e))
     }
     pub fn is_member_at(&self, inst: InstrumentId, ts: TimestampUs) -> bool {
         self.is_member_at_bitemporal(inst, ts, ts)

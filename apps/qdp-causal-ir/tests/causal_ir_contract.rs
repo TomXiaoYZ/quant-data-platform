@@ -1173,8 +1173,8 @@ fn three_axis_invariance_auditor_catches_poisoned_l2_indicators_and_fast_mode_un
         .expect("multi-type cross-section AsOf must pass Fast audit");
     assert!(m_rep.elapsed_ms < 150.0);
     assert!(m_rep.asof_window_bars_checked >= 35);
-    // Intraday & exchange-calendar resample plans must pass audit_compiled with aligned fixtures.
-    for (nm, code) in [
+    // Intraday/exchange-calendar resample & delayed stateful AsOf plans must pass audit_compiled.
+    let extra_cases = [
         (
             "rs_5m_a",
             r#"emit { x: resample_closed(close, "5m", "CRYPTO_24X7") };"#,
@@ -1183,7 +1183,12 @@ fn three_axis_invariance_auditor_catches_poisoned_l2_indicators_and_fast_mode_un
             "rs_xnys_a",
             r#"emit { x: resample_closed(close, "1D", "XNYS") };"#,
         ),
-    ] {
+        (
+            "lag_asof_a",
+            r#"emit { x: lag(asof(fundamentals.eps), 20) };"#,
+        ),
+    ];
+    for (nm, code) in extra_cases {
         let ind = compile(nm, code, &cat).expect(nm);
         let r = auditor.audit_compiled(&ind, AuditMode::Fast).expect(nm);
         assert!(r.elapsed_ms < 150.0);
@@ -1543,12 +1548,8 @@ fn review_regressions_fold_depth_asof_i64_and_signed_domain() {
 
     // 10. Resumed cross-sectional backfill using `panel_ctx_provider_from_checkpoints` on an
     //     incremental panel matches uninterrupted full-history execution for `cs_rank(lag(close, 1))`.
-    let lag_cs = compile(
-        "lag_cs",
-        r#"emit { r: cs_rank(lag(close, 1), "us_eq_pit") };"#,
-        &cat,
-    )
-    .expect("compile lag_cs");
+    let src_lag = r#"emit { r: cs_rank(lag(close, 1), "us_eq_pit") };"#;
+    let lag_cs = compile("lag_cs", src_lag, &cat).expect("compile lag_cs");
     let full_lag = lag_cs.evaluate_cross_section(&panel);
     let dyn_lag = erase(lag_cs.clone());
     let mut p1 = CrossSectionPanel::new("us_eq_pit", ts[..2].to_vec());
@@ -1577,12 +1578,8 @@ fn review_regressions_fold_depth_asof_i64_and_signed_domain() {
     }
 
     // 11. `resample_closed` clears sealed value to Null when a subsequent bucket seals with all Nulls.
-    let rs_ind = compile(
-        "rs_null",
-        r#"emit { m: resample_closed(mark_close, "5m", "CRYPTO_24X7") };"#,
-        &cat,
-    )
-    .expect("compile rs_null");
+    let src_rs = r#"emit { m: resample_closed(mark_close, "5m", "CRYPTO_24X7") };"#;
+    let rs_ind = compile("rs_null", src_rs, &cat).expect("compile rs_null");
     let mut rs_st = rs_ind.init_state();
     let mk_rs = |m0: i64, m1: i64, mc: Option<f64>| {
         ClosedBar::try_new(ClosedBarInput {
@@ -1615,12 +1612,8 @@ fn review_regressions_fold_depth_asof_i64_and_signed_domain() {
     assert_eq!(rs_outs[2].get("m"), Some(&FieldValue::Null));
 
     // 12. Intraday resampling honors calendar session close (XNYS 4h winter session seals at 21:00 UTC).
-    let xnys_4h = compile(
-        "xnys_4h",
-        r#"emit { c: resample_closed(close, "4h", "XNYS") };"#,
-        &cat,
-    )
-    .expect("compile xnys_4h");
+    let src_x = r#"emit { c: resample_closed(close, "4h", "XNYS") };"#;
+    let xnys_4h = compile("xnys_4h", src_x, &cat).expect("compile xnys_4h");
     let (so, sc, _) = XnysCalendar
         .session_bounds(NaiveDate::from_ymd_opt(2024, 1, 10).expect("date"))
         .expect("xnys session");

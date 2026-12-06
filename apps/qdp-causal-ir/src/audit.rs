@@ -177,17 +177,17 @@ struct AsOfAcc(usize, usize, bool, bool);
 impl AsOfAcc {
     fn step(
         &mut self,
-        ind: &str,
+        id: &str,
         bi: usize,
         av: TimestampUs,
-        (e, d): (TimestampUs, TimestampUs),
+        w: Win,
         [p, n, l]: Row<'_>,
     ) -> Res<bool> {
-        let fi = |m| (Ax::AsOf, ind, bi, m);
-        if av < e {
+        let fi = |m| (Ax::AsOf, id, bi, m);
+        if av < w.0 {
             cmp_one(fi("leaked < t_0+5d"), bi, p, n)?;
             cmp_one(fi("delayed leaked < t_0+5d"), bi, p, l)?;
-        } else if av < d {
+        } else if av < w.1 {
             cmp_one(fi("leaked in window"), bi, p, l)?;
             self.0 += usize::from(p.is_some_and(has_obs) || n.is_some_and(has_obs));
             self.2 |= p.map(Out::canonical_bytes) != n.map(Out::canonical_bytes);
@@ -289,11 +289,10 @@ impl ThreeAxisAuditor {
         let run = |ov: Option<Option<TimestampUs>>| {
             let mut facts = ds.prior_facts.clone();
             if let Some(av) = ov {
-                for f in &ds.probe_facts {
-                    let mut c = f.clone();
+                facts.extend(ds.probe_facts.iter().cloned().map(|mut c| {
                     c.available_at = av.unwrap_or(c.available_at);
-                    facts.push(c);
-                }
+                    c
+                }));
             }
             t.evaluate_asof(&AsOfRunView {
                 bars: ds.bars.clone(),
@@ -314,11 +313,7 @@ impl ThreeAxisAuditor {
     }
     pub fn audit_compiled(&self, ind: &CompiledIrIndicator, mode: AuditMode) -> Res<AuditReport> {
         let (t0, plan, fast) = (Instant::now(), ind.plan(), mode == AuditMode::Fast);
-        let (b_nb, ni, b_ns, b_t0d) = if fast {
-            (100, 10, 36, 20)
-        } else {
-            (240, 20, 72, 25)
-        };
+        let (b_nb, ni, b_ns, b_t0d) = [(240, 20, 72, 25), (80, 8, 36, 20)][usize::from(fast)];
         let mo = usize::from(
             plan.nodes
                 .iter()
@@ -326,7 +321,9 @@ impl ThreeAxisAuditor {
         );
         let ns = b_ns.max((plan.warmup_bars + 4) * 2).max(mo * 56);
         let t0d = b_t0d.max(plan.warmup_bars + 2).max(mo * 26);
-        let nb = b_nb.max(ns).max(t0d + 56);
+        let delay = t0d + 5 + 40.max(plan.warmup_bars + 6);
+        let a3_end = delay + (plan.warmup_bars + 4).max(11).max(mo * 35);
+        let nb = b_nb.max(ns).max(a3_end);
         let wins = synth_windows(plan, nb);
         let id = InstrumentId::from_canonical_key("AUDIT:SYNTH");
         let t_cnt =
@@ -341,16 +338,17 @@ impl ThreeAxisAuditor {
         }
         let u = plan.universes.first().map_or("audit_pit", String::as_str);
         let s_cnt = self.audit_survivorship(ind, &self.build_panel(u, &wins[..ns], ni, &refs))?;
-        let win = (wins[t0d + 5].1, wins[t0d + 45].1);
+        let win = (wins[t0d + 5].1, wins[delay].1);
         let n3 = if plan.universes.is_empty() {
             1
         } else {
-            6 + 4 * usize::from(!fast)
+            4 + 6 * usize::from(!fast)
         };
-        let bp = self.build_panel(u, &wins[..(t0d + 56).min(nb)], n3, &refs);
+        let bp = self.build_panel(u, &wins[..a3_end], n3, &refs);
+        let o_p = ind.evaluate_cross_section(&bp);
         let mut a_cnt = usize::MAX;
-        for ti in 0..refs.len() {
-            a_cnt = a_cnt.min(self.audit_asof_panel(ind, &bp, &refs, ti, win)?);
+        for (ti, r) in refs.iter().enumerate() {
+            a_cnt = a_cnt.min(self.audit_asof_panel(ind, (&bp, &o_p), (r, ti), win)?);
         }
         Ok(AuditReport {
             indicator: ind.spec().name().to_owned(),
@@ -378,29 +376,27 @@ impl ThreeAxisAuditor {
     fn audit_asof_panel(
         &self,
         ind: &CompiledIrIndicator,
-        bp: &Panel,
-        refs: &[Ref],
-        ti: usize,
+        (bp, o_p): (&Panel, &PanelOut),
+        ((s, f, k), ti): (&Ref, usize),
         win: Win,
     ) -> Res<usize> {
-        let ((s, f, k), ids) = (&refs[ti], bp.bars.keys().copied().collect::<Vec<_>>());
-        let arm = |av: Option<TimestampUs>| {
+        let ids: Vec<_> = bp.bars.keys().copied().collect();
+        let arm = |t: TimestampUs| {
             let mut p = bp.clone();
-            if let Some(t) = av {
-                for (i, &id) in ids.iter().enumerate() {
-                    p.insert_asof_val(id, s, f, t, typed_val(*k, ti, i, ids.len(), true));
-                }
+            for (i, &id) in ids.iter().enumerate() {
+                p.insert_asof_val(id, s, f, t, typed_val(*k, ti, i, ids.len(), true));
             }
             ind.evaluate_cross_section(&p)
         };
-        let arms = [arm(None), arm(Some(win.0)), arm(Some(win.1))];
+        let (o_e, o_d) = (arm(win.0), arm(win.1));
+        let arms = [o_p, &o_e, &o_d];
         let (mut acc, mut win_ts) = (AsOfAcc::default(), BTreeSet::new());
         for &id in &ids {
             for (bi, &ts) in bp.timestamps.iter().enumerate() {
                 let Some(bar) = bp.bars.get(&id).and_then(|m| m.get(&ts)) else {
                     continue;
                 };
-                let row = arms.each_ref().map(|o| o.get(&id).and_then(|m| m.get(&ts)));
+                let row = arms.map(|o| o.get(&id).and_then(|m| m.get(&ts)));
                 if acc.step(ind.spec().name(), bi, bar.available_at, win, row)? {
                     win_ts.insert(ts);
                 }
@@ -415,11 +411,7 @@ fn typed_val(k: FieldKind, r: usize, i: usize, n: usize, pr: bool) -> V {
         FieldKind::F64 => V::f64_or_null(12.5 + r as f64 * 3.0 + n.saturating_sub(i) as f64 * 2.25),
         FieldKind::Tag if pr && n <= 1 => V::Tag(format!("probe_g{r}")),
         FieldKind::Tag => {
-            let g = if pr {
-                i.div_ceil(2) % (n / 2).max(1)
-            } else {
-                i / 2
-            };
+            let g = [i / 2, i.div_ceil(2) % (n / 2).max(1)][usize::from(pr)];
             V::Tag(format!("grp_{r}_{g}"))
         }
         FieldKind::Bool => V::Bool(pr ^ (i % 2 == 1)),
@@ -479,12 +471,11 @@ fn perturb_bars(bars: &[ClosedBar], cut: usize, rng: &mut Rng) -> Vec<ClosedBar>
 }
 fn perturb_panel(p0: &Panel, ts: &[TimestampUs], mid: usize, rng: &mut Rng) -> Panel {
     let (mut p, t_mid, t_next) = (p0.clone(), ts[mid], ts[mid + 1]);
-    let mut mc = t_next;
-    for s in p0.bars.values() {
-        for (_, b) in s.range(..=t_mid) {
-            mc = mc.max(b.available_at);
-        }
-    }
+    let mc = p0
+        .bars
+        .values()
+        .flat_map(|s| s.range(..=t_mid))
+        .fold(t_next, |m, (_, b)| m.max(b.available_at));
     let t_ev = TimestampUs(mc.0 + 1);
     let keys = p0.bars.keys().copied();
     let mut act: Vec<_> = keys
@@ -537,11 +528,11 @@ fn synth_windows(plan: &CompiledPlan, n: usize) -> Vec<Win> {
     while out.len() < n {
         if let Some((mut cur, sc, _)) = c.session_bounds(d) {
             while cur < sc && out.len() < n {
-                let end = if step == 0 {
-                    sc
+                let end = TimestampUs(if step == 0 {
+                    sc.0
                 } else {
-                    TimestampUs((cur.0 + step).min(sc.0))
-                };
+                    (cur.0 + step).min(sc.0)
+                });
                 out.push((cur, end));
                 cur = end;
             }
