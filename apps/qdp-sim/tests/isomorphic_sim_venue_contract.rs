@@ -14,9 +14,9 @@ use qdp_access::{
     canonical_json_string, sha256_hex,
 };
 use qdp_bt::{
-    AssetMode, BacktestConfig, BacktestEngine, BacktestError, FixedClock, InstrumentSpec,
-    MarginTier, MarketTick, ReceiptEnvelope, StrategyBacktestRequest, StrategyBarFrame,
-    build_frame_ctx,
+    AssetMode, BacktestConfig, BacktestEngine, BacktestError, CashFlowEvent, FixedClock,
+    InstrumentSpec, MarginTier, MarketTick, ReceiptEnvelope, StrategyBacktestRequest,
+    StrategyBarFrame, build_frame_ctx,
 };
 use qdp_catalog::{CatalogDbConfig, CatalogStore};
 use qdp_core::{ClosedBar, ClosedBarInput, InstrumentId, PriceDomain, TimestampUs};
@@ -111,6 +111,11 @@ fn venue_rules() -> VenueRules {
         mode: AssetMode::LinearPerp,
         funding_interval_h: 8,
         contract_size: 1.0,
+        margin_tiers: vec![MarginTier {
+            max_notional: f64::INFINITY,
+            mmr: 0.01,
+        }],
+        bankruptcy_fee_rate: 0.005,
         lot_size: 0.25,
         min_notional: 50.0,
         tick_size: 0.01,
@@ -387,6 +392,7 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
         assert!(matches!(
             sim.authorize_batch(
                 &gap_frames,
+                &[],
                 &ReceiptEnvelope {
                     receipt: gap_rcpt,
                     allow_holdout_ceremony: false,
@@ -401,6 +407,7 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
         let sim_commit = sim
             .authorize_batch(
                 &frames,
+                &[],
                 &ReceiptEnvelope {
                     receipt: receipt.clone(),
                     allow_holdout_ceremony: false,
@@ -413,7 +420,7 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
         assert_eq!(sim_commit.frames_authorized, frames.len());
         assert_eq!(sim_commit.candidate_attempt_sha256s.len(), 20);
 
-        // Varying execution config (e.g. initial_cash) produces distinct trial_id in TrialLedger.
+        // Varying execution config OR cash-flow schedule produces distinct trial_id in TrialLedger.
         let mut alt_sim = PaperSimEngine::with_clock(
             PaperSimConfig {
                 workspace_id: WS,
@@ -421,7 +428,7 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
                 arena_id: "arena-m4-1".into(),
                 instrument_id: inst,
                 instrument: spec.clone(),
-                initial_cash: 250_000.0,
+                initial_cash: 100_000.0,
                 collateral: None,
             },
             gate_key.verifying_key(),
@@ -437,6 +444,10 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
         let alt_commit = alt_sim
             .authorize_batch(
                 &frames,
+                &[CashFlowEvent {
+                    timestamp_us: frames[0].tick.timestamp_us,
+                    amount: 5_000.0,
+                }],
                 &ReceiptEnvelope {
                     receipt: receipt.clone(),
                     allow_holdout_ceremony: false,
@@ -450,6 +461,11 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
             alt_commit.candidate_attempt_sha256s["cand-00"],
             sim_commit.candidate_attempt_sha256s["cand-00"]
         );
+        // Supplying an unauthorized cash flow to on_closed_bar is rejected.
+        assert!(matches!(
+            sim.on_closed_bar(&frames[0], 500.0, None),
+            Err(SimError::ReceiptGuard(_))
+        ));
 
         // Paper-Sim commitments must remain 100% compatible with TrialJudge on the same family.
         let judge_key = SigningKey::from_bytes(&[11u8; 32]);
@@ -616,6 +632,35 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
             .await
             .expect("concurrent chain valid");
         assert_eq!(conc_chain.len(), 6);
+
+        // PostgreSQL JSONB float type preservation for exponents 16..20 round-trips cleanly.
+        shadow_ledger
+            .append(
+                ShadowLedgerWrite {
+                    workspace_id: WS,
+                    arena_id: "arena-pg-float".into(),
+                    candidate_id: "cand-float".into(),
+                    strategy_spec_hash: "e".repeat(64),
+                    trading_day: "2024-03-01".into(),
+                    decision_time: TimestampUs(BASE_TS),
+                    target_sha256: "f".repeat(64),
+                    unit_nav: 1.0,
+                    total_equity: 100_000.0,
+                    l1_drift: 0.0,
+                    l2_drift: 0.0,
+                    l3_drift: 0.0,
+                    l4_drift: 0.0,
+                    payload: json!({"e16": 1e16, "e18": 5e18, "neg_e17": -2.5e17}),
+                },
+                Some(TimestampUs(BASE_TS + 5)),
+            )
+            .await
+            .expect("append float payload");
+        let flt_chain = shadow_ledger
+            .verify_chain(WS, "arena-pg-float", "cand-float")
+            .await
+            .expect("pg jsonb float chain valid");
+        assert_eq!(flt_chain.len(), 1);
 
         // 3. Paper-Venue replay over deterministic sandbox using the EXACT SAME strategy.
         let sbx_venue = Arc::new(InMemorySandboxVenue::new(
@@ -899,6 +944,111 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
         // Bar 0 opened (+1 fill), bar 1 triggered stop close (+1 fill) and suppressed same-bar re-entry -> 2 fills total, 0 diffs.
         assert_eq!(sh_res.gate1_input.rebalance_count, 2);
         assert!(sh_res.reconciliation_diffs.is_empty());
+
+        // Intrabar maintenance-margin liquidation closes leveraged perp before DecisionCtx even when stop is unreached.
+        struct LevStrat(StrategySpec, InstrumentId);
+        impl Strategy for LevStrat {
+            type State = u64;
+            fn spec(&self) -> &StrategySpec {
+                &self.0
+            }
+            fn init_state(&self) -> u64 {
+                0
+            }
+            fn on_bar(&self, st: &mut u64, ctx: &dyn DecisionCtx) -> TargetPortfolio {
+                *st += 1;
+                if *st == 2 {
+                    // Must already be liquidated to 0.0 before bar 2 DecisionCtx!
+                    assert_eq!(
+                        ctx.portfolio()
+                            .positions
+                            .get(&self.1)
+                            .copied()
+                            .unwrap_or(0.0),
+                        0.0
+                    );
+                }
+                let mut t = TargetPortfolio::new(ctx.decision_time());
+                let _ = t.set_sleeve_qty(self.1, "lev", 20.0, ExecutionPreference::Taker);
+                if let Ok(sl) = StopLossHint::new(40.0, true, true) {
+                    let _ = t.set_stop_loss(self.1, sl);
+                }
+                t
+            }
+        }
+        let mk_liq_frame = |idx: i64, mark_low: f64| {
+            let open_t = BASE_TS + idx * BAR_US;
+            let close_t = open_t + BAR_US;
+            StrategyBarFrame {
+                bar: ClosedBar::try_new_with_domain(
+                    ClosedBarInput {
+                        instrument_id: inst,
+                        open_time: TimestampUs(open_t),
+                        close_time: TimestampUs(close_t),
+                        available_at: TimestampUs(close_t),
+                        open: 100.0,
+                        high: 100.0,
+                        low: mark_low,
+                        close: 100.0,
+                        volume: 100.0,
+                        turnover: Some(10_000.0),
+                        mark_close: Some(100.0),
+                        funding_rate: Some(0.0),
+                    },
+                    PriceDomain::PositiveOnly,
+                )
+                .expect("liq bar"),
+                tick: MarketTick {
+                    timestamp_us: close_t,
+                    trade_price: 100.0,
+                    trade_high: 100.0,
+                    trade_low: mark_low,
+                    mark_price: 100.0,
+                    mark_high: 100.0,
+                    mark_low,
+                    funding_rate: 0.0,
+                },
+                indicators: BTreeMap::new(),
+                degraded: false,
+            }
+        };
+        let liq_rules = VenueRules {
+            maker_fee_rate: 0.0,
+            taker_fee_rate: 0.0,
+            half_spread_bps: 0.0,
+            slippage_bps: 0.0,
+            bankruptcy_fee_rate: 0.0,
+            ..venue_rules()
+        };
+        let liq_venue = Arc::new(InMemorySandboxVenue::new(
+            "liq-sbx",
+            SandboxEndpoint::parse("memory://sandbox/liq", true).expect("ep"),
+            liq_rules.clone(),
+            SandboxFaults::default(),
+        ));
+        let liq_res = PaperVenueRunner::new(
+            PaperVenueConfig {
+                instrument_id: inst,
+                rules: liq_rules,
+                initial_cash: 1_000.0,
+                page_size: 2,
+            },
+            liq_venue,
+        )
+        .expect("liq runner")
+        .run_replay(
+            erase_strategy(LevStrat(
+                StrategySpec::new("lev-liq", 1, vec![inst], vec![], BTreeMap::new()),
+                inst,
+            ))
+            .as_ref(),
+            &[mk_liq_frame(0, 100.0), mk_liq_frame(1, 45.0)],
+            None,
+        )
+        .await
+        .expect("liq replay");
+        assert_eq!(liq_res.gate1_input.rebalance_count, 2);
+        assert!(liq_res.reconciliation_diffs.is_empty());
 
         // 3. Full 16-day (>= 14d), >= 20 rebalances run over multi-page cursor pagination passes Gate 1.
         let frames = build_frames(inst, 96); // 16 days

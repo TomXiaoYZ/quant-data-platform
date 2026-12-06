@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use qdp_bt::{
-    AssetMode, StrategyBarFrame, build_frame_ctx, frame_bar_matches_tick, frame_decision_time,
+    AssetMode, MarginTier, StrategyBarFrame, build_frame_ctx, frame_bar_matches_tick,
+    frame_decision_time, tiered_maintenance_margin,
 };
 use qdp_core::{InstrumentId, TimestampUs};
 use qdp_strategy::{DynStrategy, PortfolioSnapshot, StopLossHint, TargetPortfolio};
@@ -74,6 +75,8 @@ pub struct VenueRules {
     pub mode: AssetMode,
     pub funding_interval_h: u8,
     pub contract_size: f64,
+    pub margin_tiers: Vec<MarginTier>,
+    pub bankruptcy_fee_rate: f64,
     pub lot_size: f64,
     pub min_notional: f64,
     pub tick_size: f64,
@@ -276,15 +279,32 @@ pub trait SandboxVenueAdapter: Send + Sync {
     async fn cancel_mark_stops(&self, symbol: &str) -> Result<usize, SimError>;
     /// Evaluate server-side `MARK_PRICE` stops against the bar's mark envelope and execute any
     /// triggered protective stop fills prior to strategy decision construction.
+    #[allow(clippy::too_many_arguments)]
     async fn evaluate_mark_stops(
         &self,
         _symbol: &str,
         _mark_high: f64,
         _mark_low: f64,
+        _prev_mark: f64,
+        _cash: f64,
         _trade_price: f64,
         _timestamp_us: i64,
     ) -> Result<Vec<VenueFill>, SimError> {
         Ok(Vec::new())
+    }
+    /// Evaluate tiered maintenance-margin liquidation on leveraged perpetual positions and execute
+    /// a forced liquidation fill when equity at `check_mark` breaches maintenance margin.
+    #[allow(clippy::too_many_arguments)]
+    async fn evaluate_liquidation(
+        &self,
+        _symbol: &str,
+        _check_mark: f64,
+        _ref_mark: f64,
+        _cash: f64,
+        _trade_price: f64,
+        _timestamp_us: i64,
+    ) -> Result<Option<VenueFill>, SimError> {
+        Ok(None)
     }
     async fn list_page(
         &self,
@@ -424,6 +444,8 @@ impl SandboxVenueAdapter for InMemorySandboxVenue {
         sym: &str,
         mark_high: f64,
         mark_low: f64,
+        prev_mark: f64,
+        cash: f64,
         trade_price: f64,
         timestamp_us: i64,
     ) -> Result<Vec<VenueFill>, SimError> {
@@ -432,15 +454,30 @@ impl SandboxVenueAdapter for InMemorySandboxVenue {
         if pos.abs() <= QTY_EPS {
             return Ok(Vec::new());
         }
-        let hit = st.stops.iter().any(|s| {
-            s.active
-                && s.req.symbol == sym
-                && ((pos > 0.0 && s.req.is_long_stop_below && mark_low <= s.req.trigger_mark_price)
+        let mut triggered = false;
+        for s in &st.stops {
+            if !s.active || s.req.symbol != sym {
+                continue;
+            }
+            let hit =
+                (pos > 0.0 && s.req.is_long_stop_below && mark_low <= s.req.trigger_mark_price)
                     || (pos < 0.0
                         && !s.req.is_long_stop_below
-                        && mark_high >= s.req.trigger_mark_price))
-        });
-        if !hit {
+                        && mark_high >= s.req.trigger_mark_price);
+            if !hit {
+                continue;
+            }
+            let beyond = self.rules.mode == AssetMode::LinearPerp && {
+                let sn = pos.abs() * self.rules.contract_size * s.req.trigger_mark_price.abs();
+                let mm = tiered_maintenance_margin(sn, &self.rules.margin_tiers)?;
+                cash + pos * self.rules.contract_size * (s.req.trigger_mark_price - prev_mark) < mm
+            };
+            if !beyond {
+                triggered = true;
+                break;
+            }
+        }
+        if !triggered {
             return Ok(Vec::new());
         }
         for s in &mut st.stops {
@@ -465,6 +502,53 @@ impl SandboxVenueAdapter for InMemorySandboxVenue {
         };
         st.fills.push(fill.clone());
         Ok(vec![fill])
+    }
+    async fn evaluate_liquidation(
+        &self,
+        sym: &str,
+        check_mark: f64,
+        ref_mark: f64,
+        cash: f64,
+        trade_price: f64,
+        timestamp_us: i64,
+    ) -> Result<Option<VenueFill>, SimError> {
+        if self.rules.mode != AssetMode::LinearPerp {
+            return Ok(None);
+        }
+        let mut st = self.lock()?;
+        let pos = st.positions.get(sym).copied().unwrap_or(0.0);
+        if pos.abs() <= QTY_EPS {
+            return Ok(None);
+        }
+        let cs = self.rules.contract_size;
+        let eq = norm_finite(cash + pos * cs * (check_mark - ref_mark), "liq_eq")?;
+        let notional = norm_finite(pos.abs() * cs * check_mark.abs(), "liq_notional")?;
+        let mm = tiered_maintenance_margin(notional, &self.rules.margin_tiers)?;
+        if eq >= mm {
+            return Ok(None);
+        }
+        for s in &mut st.stops {
+            if s.req.symbol == sym && s.active {
+                s.active = false;
+            }
+        }
+        st.next_id += 1;
+        let slip = (self.rules.half_spread_bps + self.rules.slippage_bps) / 10_000.0;
+        let cq = -pos;
+        let fill_price = trade_price - pos.signum() * trade_price.abs() * slip;
+        let fee = cq.abs() * cs * fill_price.abs() * self.rules.taker_fee_rate;
+        let bfee = notional * self.rules.bankruptcy_fee_rate;
+        st.positions.insert(sym.to_owned(), 0.0);
+        let fill = VenueFill {
+            order_id: format!("sbx-liq-fill-{}", st.next_id),
+            symbol: sym.to_owned(),
+            signed_qty: cq,
+            fill_price,
+            fee_paid: norm_finite(fee + bfee, "liq_fee")?,
+            timestamp_us,
+        };
+        st.fills.push(fill.clone());
+        Ok(Some(fill))
     }
     async fn list_page(
         &self,
@@ -554,10 +638,13 @@ impl PaperVenueRunner {
         if config.page_size == 0
             || config.rules.lot_size <= 0.0
             || config.rules.contract_size <= 0.0
+            || !config.rules.bankruptcy_fee_rate.is_finite()
+            || config.rules.bankruptcy_fee_rate < 0.0
             || !funding_ok
         {
             return Err(SimError::InvalidInput("invalid PaperVenueConfig".into()));
         }
+        let _ = tiered_maintenance_margin(0.0, &config.rules.margin_tiers)?;
         Ok(Self { config, adapter })
     }
 
@@ -608,6 +695,7 @@ impl PaperVenueRunner {
             frames[0].tick.mark_price,
         );
         let mut last_fund: Option<i64> = None;
+        let mut bankrupt = false;
         let mut active_stop: Option<(f64, StopLossHint)> = None;
         let (mut fills, mut s_exp, mut s_ok) = (0usize, 0usize, 0usize);
         let (mut s_fails, mut diffs, mut targets, mut digests) = (
@@ -622,14 +710,16 @@ impl PaperVenueRunner {
         );
 
         for (idx, f) in frames.iter().enumerate() {
-            let mut stop_triggered = false;
-            if pos.abs() > QTY_EPS {
+            let (mut stop_triggered, mut liquidated) = (false, false);
+            if !bankrupt && pos.abs() > QTY_EPS {
                 let stop_fills = self
                     .adapter
                     .evaluate_mark_stops(
                         sym,
                         f.tick.mark_high,
                         f.tick.mark_low,
+                        pm,
+                        cash,
                         f.tick.trade_price,
                         f.tick.timestamp_us,
                     )
@@ -649,6 +739,37 @@ impl PaperVenueRunner {
                     }
                     stop_triggered = true;
                 }
+                if !stop_triggered && r.mode == AssetMode::LinearPerp && pos.abs() > QTY_EPS {
+                    let wm = if pos > 0.0 {
+                        f.tick.mark_low
+                    } else {
+                        f.tick.mark_high
+                    };
+                    if let Some(lf) = self
+                        .adapter
+                        .evaluate_liquidation(
+                            sym,
+                            wm,
+                            pm,
+                            cash,
+                            f.tick.trade_price,
+                            f.tick.timestamp_us,
+                        )
+                        .await?
+                    {
+                        cash = norm_finite(
+                            cash + (-lf.signed_qty) * r.contract_size * (lf.fill_price - pm)
+                                - lf.fee_paid,
+                            "cash",
+                        )?;
+                        pos = norm_finite(pos + lf.signed_qty, "pos")?;
+                        fills += 1;
+                        if pos.abs() <= QTY_EPS {
+                            active_stop = None;
+                        }
+                        liquidated = true;
+                    }
+                }
                 if pos.abs() > QTY_EPS {
                     cash = norm_finite(
                         cash + pos * r.contract_size * (f.tick.mark_price - pm),
@@ -661,7 +782,7 @@ impl PaperVenueRunner {
             } else {
                 BTreeMap::new()
             };
-            let eq = cash.max(0.0);
+            let eq = if bankrupt { 0.0 } else { cash.max(0.0) };
             let nav = if self.config.initial_cash > 0.0 {
                 eq / self.config.initial_cash
             } else {
@@ -689,7 +810,12 @@ impl PaperVenueRunner {
                 r,
             )?;
             let mut changed = false;
-            if !stop_triggered && plan.disposition == OrderPlanDisposition::Submit {
+            if !bankrupt
+                && !stop_triggered
+                && !liquidated
+                && cash > 0.0
+                && plan.disposition == OrderPlanDisposition::Submit
+            {
                 let ack = self
                     .adapter
                     .place_order(&VenueOrderRequest {
@@ -705,7 +831,8 @@ impl PaperVenueRunner {
                 pos = norm_finite(pos + ack.signed_qty, "pos")?;
                 (fills, changed) = (fills + 1, true);
             }
-            if chk_fund
+            if !bankrupt
+                && chk_fund
                 && f.tick.timestamp_us.rem_euclid(fs) == 0
                 && last_fund != Some(f.tick.timestamp_us)
                 && pos.abs() > QTY_EPS
@@ -714,7 +841,37 @@ impl PaperVenueRunner {
                 cash = norm_finite(cash + f_cf, "cash")?;
                 last_fund = Some(f.tick.timestamp_us);
             }
-            if pos.abs() <= QTY_EPS {
+            if !bankrupt
+                && r.mode == AssetMode::LinearPerp
+                && pos.abs() > QTY_EPS
+                && let Some(lf) = self
+                    .adapter
+                    .evaluate_liquidation(
+                        sym,
+                        f.tick.mark_price,
+                        f.tick.mark_price,
+                        cash,
+                        f.tick.trade_price,
+                        f.tick.timestamp_us,
+                    )
+                    .await?
+            {
+                cash = norm_finite(
+                    cash + (-lf.signed_qty) * r.contract_size * (lf.fill_price - f.tick.mark_price)
+                        - lf.fee_paid,
+                    "cash",
+                )?;
+                pos = norm_finite(pos + lf.signed_qty, "pos")?;
+                fills += 1;
+                if pos.abs() <= QTY_EPS {
+                    active_stop = None;
+                }
+                liquidated = true;
+            }
+            if !bankrupt && cash <= 0.0 {
+                bankrupt = true;
+            }
+            if bankrupt || pos.abs() <= QTY_EPS {
                 if changed || active_stop.is_some() {
                     let _ = self.adapter.cancel_mark_stops(sym).await?;
                     active_stop = None;
@@ -787,7 +944,7 @@ impl PaperVenueRunner {
                     }
                 }
             }
-            if changed || stop_triggered || idx + 1 == frames.len() {
+            if changed || stop_triggered || liquidated || idx + 1 == frames.len() {
                 let vp: Vec<VenuePosition> =
                     fetch_all_pages(self.adapter.as_ref(), VenueResource::Positions, None, ps)
                         .await?;

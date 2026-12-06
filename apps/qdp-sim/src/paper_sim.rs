@@ -9,9 +9,9 @@ use qdp_access::{
     PendingLedgerWrite, TrialLedger, attested_bars_sha256, canonical_json_string, sha256_hex,
 };
 use qdp_bt::{
-    AccountingStepper, AssetMode, BacktestError, Clock, InstrumentSpec, ProtectiveStop,
-    ReceiptEnvelope, StepSnapshot, StrategyBarFrame, SystemClock, YieldCollateral, build_frame_ctx,
-    frame_bar_matches_tick, frame_decision_time, target_portfolio_to_bt_inputs,
+    AccountingStepper, AssetMode, BacktestError, CashFlowEvent, Clock, InstrumentSpec,
+    ProtectiveStop, ReceiptEnvelope, StepSnapshot, StrategyBarFrame, SystemClock, YieldCollateral,
+    build_frame_ctx, frame_bar_matches_tick, frame_decision_time, target_portfolio_to_bt_inputs,
     verify_receipt_guard,
 };
 use qdp_core::{InstrumentId, TimestampUs};
@@ -133,6 +133,7 @@ pub struct SimAttemptCommitment {
     pub receipt_public_sha256: String,
     pub bars_sha256: String,
     pub frames_inputs_sha256: String,
+    pub cash_flows_sha256: String,
     pub frames_authorized: usize,
 }
 
@@ -141,6 +142,7 @@ struct AuthorizedFrame {
     timestamp_us: i64,
     bar_sha256: String,
     frame_sha256: String,
+    authorized_cf: f64,
     candidate_attempts: BTreeMap<String, String>,
 }
 
@@ -307,6 +309,7 @@ impl PaperSimEngine {
     pub async fn authorize_batch(
         &mut self,
         frames: &[StrategyBarFrame],
+        cash_flows: &[CashFlowEvent],
         receipt: &ReceiptEnvelope,
         trial_ledger: &TrialLedger,
         at: Option<TimestampUs>,
@@ -327,6 +330,33 @@ impl PaperSimEngine {
             prev = Some(f.tick.timestamp_us);
             ticks.push(f.tick.clone());
         }
+        let mut cf_by_ts: BTreeMap<i64, f64> = BTreeMap::new();
+        for cf in cash_flows {
+            let amt = norm_finite(cf.amount, "cash_flow")?;
+            if ticks
+                .binary_search_by_key(&cf.timestamp_us, |t| t.timestamp_us)
+                .is_err()
+            {
+                return Err(SimError::InvalidInput(format!(
+                    "cash_flow timestamp {} not in authorized batch",
+                    cf.timestamp_us
+                )));
+            }
+            let e = cf_by_ts.entry(cf.timestamp_us).or_insert(0.0);
+            *e = norm_finite(*e + amt, "cash_flow")?;
+        }
+        let per_bar_cfs: Vec<(i64, f64)> = frames
+            .iter()
+            .map(|f| {
+                let ts = f.tick.timestamp_us;
+                (ts, cf_by_ts.get(&ts).copied().unwrap_or(0.0))
+            })
+            .collect();
+        let cf_bits: Vec<(i64, String)> = per_bar_cfs
+            .iter()
+            .map(|&(ts, v)| (ts, format!("0x{:016x}", v.to_bits())))
+            .collect();
+        let cash_flows_sha256 = sha256_hex(canonical_json_string(&json!(cf_bits))?.as_bytes());
         let now = self.clock.now_us();
         let (r_pub, b_sha) = verify_receipt_guard(
             receipt,
@@ -367,6 +397,7 @@ impl PaperSimEngine {
                 next_batch,
                 r_sha,
                 frames_inputs_sha256,
+                cash_flows_sha256,
             ]);
             let tid = format!(
                 "psim:{}",
@@ -389,6 +420,7 @@ impl PaperSimEngine {
                     "receipt_public_sha256": r_pub,
                     "bars_sha256": b_sha,
                     "frames_inputs_sha256": frames_inputs_sha256,
+                    "cash_flows_sha256": cash_flows_sha256,
                     "frame_count": frames.len(),
                     "holdout_rows_exposed": receipt.receipt.claim.holdout_rows_exposed,
                 }),
@@ -419,12 +451,13 @@ impl PaperSimEngine {
             candidate_attempt_sha256s.insert(s.id.clone(), entry_sha);
         }
         let sym = self.cfg.instrument.symbol.as_str();
-        for (f, f_sha) in frames.iter().zip(frame_shas) {
+        for ((f, f_sha), (_, authorized_cf)) in frames.iter().zip(frame_shas).zip(per_bar_cfs) {
             let bar_sha256 = attested_bars_sha256(&[f.tick.to_attested_bar(sym)]);
             self.authorized.push_back(AuthorizedFrame {
                 timestamp_us: f.tick.timestamp_us,
                 bar_sha256,
                 frame_sha256: f_sha,
+                authorized_cf,
                 candidate_attempts: candidate_attempt_sha256s.clone(),
             });
         }
@@ -435,6 +468,7 @@ impl PaperSimEngine {
             receipt_public_sha256: r_pub,
             bars_sha256: b_sha,
             frames_inputs_sha256,
+            cash_flows_sha256,
             frames_authorized: frames.len(),
         })
     }
@@ -481,9 +515,10 @@ impl PaperSimEngine {
         if f.tick.timestamp_us != auth.timestamp_us
             || bar_sha != auth.bar_sha256
             || f_sha != auth.frame_sha256
+            || cf.to_bits() != auth.authorized_cf.to_bits()
         {
             return Err(SimError::ReceiptGuard(
-                "frame does not match authorized ReadReceiptV2 batch".into(),
+                "frame or cash_flow does not match authorized ReadReceiptV2 batch".into(),
             ));
         }
         let (inst, cs, dt) = (

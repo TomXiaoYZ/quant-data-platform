@@ -54,6 +54,57 @@ fn norm_nz(v: &mut Value) {
     }
 }
 
+/// Preserve floating-point numeric types through PostgreSQL JSONB for exponents 16..20
+/// (where JSONB otherwise expands `1e+16` into an integer literal).
+fn storage_json_string(v: &Value, is_pg: bool) -> Result<String, SimError> {
+    if !is_pg {
+        return Ok(canonical_json_string(v)?);
+    }
+    Ok(match v {
+        Value::Number(n) => {
+            if !n.is_i64()
+                && !n.is_u64()
+                && let Some(f) = n.as_f64()
+            {
+                let abs = f.abs();
+                if abs == 0.0 {
+                    "0.0".into()
+                } else {
+                    let sci = format!("{abs:e}");
+                    if let Some((_, Some(exp))) =
+                        sci.split_once('e').map(|(m, e)| (m, e.parse::<i32>().ok()))
+                        && (16..20).contains(&exp)
+                    {
+                        format!("{f:.1}")
+                    } else {
+                        canonical_json_string(v)?
+                    }
+                }
+            } else {
+                canonical_json_string(v)?
+            }
+        }
+        Value::Array(xs) => {
+            let ps: Vec<_> = xs
+                .iter()
+                .map(|x| storage_json_string(x, true))
+                .collect::<Result<_, _>>()?;
+            format!("[{}]", ps.join(","))
+        }
+        Value::Object(m) => {
+            let mut ks: Vec<_> = m.iter().collect();
+            ks.sort_by_key(|(k, _)| *k);
+            let mut ps = Vec::with_capacity(ks.len());
+            for (k, x) in ks {
+                let k_s = canonical_json_string(&Value::String(k.clone()))?;
+                ps.push(format!("{k_s}:{}", storage_json_string(x, true)?));
+            }
+            format!("{{{}}}", ps.join(","))
+        }
+        _ => canonical_json_string(v)?,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShadowLedgerWrite {
     pub workspace_id: Uuid,
@@ -176,7 +227,7 @@ impl ShadowForwardLedger {
              unit_nav, total_equity, l1_drift, l2_drift, l3_drift, l4_drift, payload_json, \
              recorded_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17{cast},$18)"
         );
-        let p_s = canonical_json_string(&w.payload)?;
+        let p_s = storage_json_string(&w.payload, is_pg)?;
         let entry = with_backend!(&self.0, |pool, c| {
             let mut tx = pool.begin_with(c::BEGIN_WRITE).await?;
             if is_pg {
