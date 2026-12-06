@@ -17,7 +17,6 @@ pub fn validate_disclosure_time_col(col: &str, sp: Span) -> Result<(), CompileEr
     let ok = DISCLOSE.split(' ').any(|w| w == l);
     Dc::AsOf.req(ok, sp, "bad disclosure col")
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PitUniverseMeta {
     pub universe_id: String,
@@ -43,10 +42,9 @@ pub struct AsOfTableMeta {
 }
 impl AsOfTableMeta {
     pub fn new(fqn: impl Into<String>, col: impl Into<String>) -> Self {
-        let (table_fqn, pit_time_col) = (fqn.into(), col.into());
         Self {
-            table_fqn,
-            pit_time_col,
+            table_fqn: fqn.into(),
+            pit_time_col: col.into(),
             fields: BTreeMap::new(),
         }
     }
@@ -55,7 +53,6 @@ impl AsOfTableMeta {
         self
     }
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResampleFreq {
     Min5,
@@ -80,7 +77,6 @@ impl ResampleFreq {
         })
     }
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResampleCalendar {
     Xnys,
@@ -97,13 +93,11 @@ impl ResampleCalendar {
         })
     }
 }
-
 #[derive(Debug, Clone, Default)]
 pub struct CausalCatalog {
     universes: BTreeMap<String, PitUniverseMeta>,
     asof_tables: BTreeMap<String, AsOfTableMeta>,
 }
-
 impl CausalCatalog {
     pub fn new() -> Self {
         Self::default()
@@ -119,6 +113,7 @@ impl CausalCatalog {
     pub fn register_asof_table(&mut self, m: AsOfTableMeta) -> Result<(), CompileError> {
         Dc::AsOf.req(!m.table_fqn.trim().is_empty(), Span::default(), "empty fqn")?;
         validate_disclosure_time_col(&m.pit_time_col, Span::default())?;
+        Dc::AsOf.req(!m.fields.is_empty(), Span::default(), "empty asof fields")?;
         let ok = m
             .fields
             .values()
@@ -126,6 +121,15 @@ impl CausalCatalog {
         Dc::AsOf.req(ok, Span::default(), "asof kind must be F64 or Tag")?;
         self.asof_tables.insert(m.table_fqn.clone(), m);
         Ok(())
+    }
+    pub fn register_table_owner_with_fields(
+        &mut self,
+        o: &TableOwner,
+        fields: impl IntoIterator<Item = (String, FieldKind)>,
+    ) -> Result<(), CompileError> {
+        let mut m = AsOfTableMeta::new(o.table_fqn.clone(), o.pit_time_col.clone());
+        m.fields.extend(fields);
+        self.register_asof_table(m)
     }
     pub fn register_table_owner_unchecked(&mut self, o: &TableOwner) {
         let m = AsOfTableMeta::new(o.table_fqn.clone(), o.pit_time_col.clone());

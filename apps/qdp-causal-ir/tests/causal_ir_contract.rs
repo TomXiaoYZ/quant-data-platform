@@ -8,18 +8,43 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{Datelike, Duration, NaiveDate, TimeZone, Utc};
 use qdp_catalog::{AccessClass, TableOwner};
 use qdp_causal_ir::{
-    AsOfDataset, AsOfTableMeta, AsOfTarget, AuditAxis, AuditMode, CausalCatalog, CompileLimits,
-    CrossSectionPanel, CrossSectionTarget, DiagnosticCode, FundamentalFact, PitUniverseMeta,
-    TemporalTarget, ThreeAxisAuditor, compile, compile_with_limits, synth_bars_on,
+    AsOfDataset, AsOfRunView, AsOfTableMeta, AsOfTarget, AuditAxis, AuditMode, CausalCatalog,
+    CompileLimits, CrossSectionPanel, CrossSectionTarget, DiagnosticCode, FundamentalFact,
+    PitUniverseMeta, TemporalTarget, ThreeAxisAuditor, compile, compile_with_limits, synth_bars_on,
 };
 use qdp_core::{
-    ClosedBar, ClosedBarInput, InstrumentId, LicenseClass, PriceDomain, TimestampUs,
-    TradingCalendar, XnysCalendar,
+    ClosedBar, ClosedBarInput, InMemoryAsOfCtx, InstrumentId, LicenseClass, PriceDomain,
+    TimestampUs, TradingCalendar, XnysCalendar,
 };
 use qdp_indicators::{
-    AsOfSeries, BackfillRunner, CtxProvider, FieldKind, FieldValue, Indicator, IndicatorOutput,
-    NoAsOf, Sma, assert_checkpoint_equivalence, erase, random_split_pairs,
+    AsOfSeries, BackfillRunner, CtxProvider, FieldKind, FieldValue, Indicator, IndicatorError,
+    IndicatorOutput, NoAsOf, Sma, assert_checkpoint_equivalence, erase, random_split_pairs,
 };
+
+fn mk_bar(
+    id: InstrumentId,
+    o: TimestampUs,
+    c: TimestampUs,
+    av: TimestampUs,
+    px: f64,
+    vol: f64,
+) -> ClosedBar {
+    ClosedBar::try_new(ClosedBarInput {
+        instrument_id: id,
+        open_time: o,
+        close_time: c,
+        available_at: av,
+        open: px,
+        high: px,
+        low: px,
+        close: px,
+        volume: vol,
+        turnover: None,
+        mark_close: None,
+        funding_rate: None,
+    })
+    .expect("valid bar")
+}
 
 fn demo_catalog() -> CausalCatalog {
     let mut cat = CausalCatalog::new();
@@ -173,9 +198,53 @@ fn static_typechecker_blocks_all_six_lookahead_classes_with_exact_codes() {
         assert_rejected(src, &cat, "E_T_ASOF", label);
     }
     let reg_err = CausalCatalog::new()
-        .register_asof_table(AsOfTableMeta::new("sec_10q", "period_end"))
+        .register_asof_table(
+            AsOfTableMeta::new("sec_10q", "period_end").with_field("eps", FieldKind::F64),
+        )
         .expect_err("catalog must reject period_end at registration boundary");
     assert_eq!(reg_err.code, DiagnosticCode::AsOf);
+
+    // M1: Reject empty-field AsOf tables, empty TableOwner, undeclared fields, and duplicate named args.
+    let empty_err = CausalCatalog::new()
+        .register_asof_table(AsOfTableMeta::new("empty_tbl", "available_at"))
+        .expect_err("catalog must reject AsOfTableMeta with no declared fields");
+    assert_eq!(empty_err.code, DiagnosticCode::AsOf);
+    let mut owner_cat = demo_catalog();
+    let ok_owner = TableOwner {
+        table_fqn: "owner_no_fields".to_owned(),
+        table_owner: "qdp-etl".to_owned(),
+        access_class: AccessClass::Metered,
+        pit_time_col: "available_at".to_owned(),
+        license_class: LicenseClass::SyntheticPublic,
+    };
+    owner_cat.register_table_owner_unchecked(&ok_owner);
+    assert_rejected(
+        "emit { x: asof(owner_no_fields.eps) };",
+        &owner_cat,
+        "E_T_ASOF",
+        "empty_table_owner_rejected",
+    );
+    owner_cat
+        .register_table_owner_with_fields(&ok_owner, [("eps".to_owned(), FieldKind::F64)])
+        .expect("register owner with explicit fields");
+    compile(
+        "owner_with_fields",
+        "emit { x: asof(owner_no_fields.eps) };",
+        &owner_cat,
+    )
+    .expect("compile after registering explicit fields");
+    assert_rejected(
+        "emit { x: asof(fundamentals.misspelled_col) };",
+        &cat,
+        "E_T_ASOF",
+        "undeclared_asof_field",
+    );
+    assert_rejected(
+        "emit { x: asof(\"fundamentals\", \"eps\", join_on = \"period_end\", join_on = \"available_at\") };",
+        &cat,
+        "E_SYNTAX",
+        "duplicate_join_on_named_arg",
+    );
 
     // 6. T-BarBoundary (unsealed/partial/future bar fields)
     let boundary_cases = [
@@ -249,6 +318,16 @@ fn static_typechecker_blocks_all_six_lookahead_classes_with_exact_codes() {
     )
     .expect_err("must enforce max_ast_nodes");
     assert_eq!(limit_err.code_str(), "E_LIMIT_EXCEEDED");
+
+    // M3: Long left-associative binary chain exceeding max_ast_depth must fail with E_LIMIT_EXCEEDED.
+    let chain_terms = vec!["close"; 70].join(" + ");
+    let chain_src = format!("emit {{ x: {chain_terms} }};");
+    assert_rejected(
+        &chain_src,
+        &cat,
+        "E_LIMIT_EXCEEDED",
+        "left_assoc_depth_chain",
+    );
 }
 
 fn xnys_daily_bars(inst: InstrumentId, count: usize) -> Vec<ClosedBar> {
@@ -404,6 +483,374 @@ fn compiled_ast_executes_on_fold_kernel_and_passes_checkpoint_equivalence() {
         Some(&FieldValue::f64_or_null(bars[w3_fri_idx].close)),
         "Friday session close must seal the week's resample_closed value"
     );
+
+    // H4: Canonical spec_hash is whitespace/comment-invariant and changes on catalog column edits
+    // (rejecting checkpoints from a different disclosure or PIT column binding).
+    let src_a = r#"emit { pe: close / asof(fundamentals.eps), r: cs_rank(close, "us_eq_pit") };"#;
+    let src_ws = "// comment\nemit {\n  pe:   close  /  asof( fundamentals.eps ),\n  r: cs_rank(  close ,\n    \"us_eq_pit\" )\n};\n";
+    let i_a = compile("canon_hash", src_a, &cat).expect("i_a");
+    let i_ws = compile("canon_hash", src_ws, &cat).expect("i_ws");
+    assert_eq!(i_a.spec().spec_hash(), i_ws.spec().spec_hash());
+    let mut cat_filed = demo_catalog();
+    cat_filed
+        .register_asof_table(
+            AsOfTableMeta::new("fundamentals", "filed_at").with_field("eps", FieldKind::F64),
+        )
+        .expect("filed_at");
+    let i_filed = compile("canon_hash", src_a, &cat_filed).expect("i_filed");
+    assert_ne!(i_a.spec().spec_hash(), i_filed.spec().spec_hash());
+    let dyn_a = erase(i_a);
+    let dyn_filed = erase(i_filed);
+    let ckpt_a = dyn_a
+        .dump_state(&dyn_a.init_state())
+        .expect("dump checkpoint");
+    assert!(matches!(
+        dyn_filed.load_state(&ckpt_a),
+        Err(IndicatorError::SpecMismatch { .. })
+    ));
+    let mut cat_pit = demo_catalog();
+    let mut u_alt = PitUniverseMeta::new("us_eq_pit");
+    u_alt.available_at_col = "disclosed_at".into();
+    cat_pit.register_pit_universe(u_alt).expect("alt pit");
+    let i_pit = compile("canon_hash", src_a, &cat_pit).expect("i_pit");
+    assert_ne!(dyn_a.spec().spec_hash(), i_pit.spec().spec_hash());
+    assert!(matches!(
+        erase(i_pit).load_state(&ckpt_a),
+        Err(IndicatorError::SpecMismatch { .. })
+    ));
+
+    // H1: Late old bar (Mon close disclosed Wed, Tue close disclosed Tue) must NOT leak into Tue
+    // for lag, rolling, ema, expanding, or cross-section, and checkpoint resume must match.
+    let late_ind = compile(
+        "late_guard",
+        r#"emit { l1: lag(close, 1), r2: rolling_mean(close, 2), e2: rolling_ema(close, 2), em: expanding_mean(close) };"#,
+        &cat,
+    )
+    .expect("compile late_guard");
+    let d0 = Utc
+        .with_ymd_and_hms(2024, 4, 1, 0, 0, 0)
+        .single()
+        .expect("d0")
+        .timestamp_micros();
+    let day = 86_400_000_000i64;
+    let mk_b = |id, od: i64, avd: i64, px: f64| {
+        let (o, c, av) = (
+            TimestampUs(d0 + od * day),
+            TimestampUs(d0 + (od + 1) * day),
+            TimestampUs(d0 + avd * day),
+        );
+        mk_bar(id, o, c, av, px, 100.0)
+    };
+    let run_late = |mon_px: f64| {
+        let bs = [
+            mk_b(inst, 0, 3, mon_px), // Mon bar, disclosed Wed!
+            mk_b(inst, 1, 2, 200.0),  // Tue bar, disclosed Tue!
+            mk_b(inst, 2, 3, 300.0),  // Wed bar, disclosed Wed!
+        ];
+        let mut st = late_ind.init_state();
+        let outs: Vec<_> = bs
+            .iter()
+            .map(|b| late_ind.update(&mut st, b, NoAsOf.ctx_for(b).as_ref()))
+            .collect();
+        // Verify checkpoint round-trip between Bar 0 and Bar 1 matches bit-for-bit.
+        let dyn_l = erase(late_ind.clone());
+        let mut ds1 = dyn_l.init_state();
+        let o0 = dyn_l
+            .update(&mut ds1, &bs[0], NoAsOf.ctx_for(&bs[0]).as_ref())
+            .expect("o0");
+        let ck = dyn_l.dump_state(&ds1).expect("ck");
+        let mut ds2 = dyn_l.load_state(&ck).expect("load");
+        let o1 = dyn_l
+            .update(&mut ds2, &bs[1], NoAsOf.ctx_for(&bs[1]).as_ref())
+            .expect("o1");
+        let o2 = dyn_l
+            .update(&mut ds2, &bs[2], NoAsOf.ctx_for(&bs[2]).as_ref())
+            .expect("o2");
+        assert_eq!(vec![o0, o1, o2], outs);
+        outs
+    };
+    let l_lo = run_late(100.0);
+    let l_hi = run_late(9_999.0);
+    // Tue (index 1) must be byte-identical regardless of Mon's Wed-disclosed close!
+    assert_eq!(l_lo[1].canonical_bytes(), l_hi[1].canonical_bytes());
+    assert_eq!(l_lo[1].get("l1"), Some(&FieldValue::Null));
+    assert_eq!(l_lo[1].get("r2"), Some(&FieldValue::Null));
+    assert_eq!(l_lo[1].get("e2"), Some(&FieldValue::Null));
+    assert_eq!(l_lo[1].get("em"), Some(&FieldValue::f64_or_null(200.0)));
+    // Wed (index 2) now legally sees Mon + Tue + Wed.
+    assert_eq!(l_lo[2].get("l1"), Some(&FieldValue::f64_or_null(200.0)));
+    assert_ne!(l_lo[2].get("em"), l_hi[2].get("em"));
+
+    // H1 panel: Late Mon bar on A must NOT leak into Tue's `cs_rank(lag(close, 1))`.
+    let cs_lag = compile(
+        "cs_lag",
+        r#"emit { r: cs_rank(lag(close, 1), "us_eq_pit") };"#,
+        &cat,
+    )
+    .expect("cs_lag");
+    let run_panel_late = |mon_a: f64| {
+        let ts = vec![TimestampUs(d0), TimestampUs(d0 + day)];
+        let mut p = CrossSectionPanel::new("us_eq_pit", ts.clone());
+        let (a, b, c) = (
+            InstrumentId::from_canonical_key("LATE:A"),
+            InstrumentId::from_canonical_key("LATE:B"),
+            InstrumentId::from_canonical_key("LATE:C"),
+        );
+        for id in [a, b, c] {
+            p.set_pit_member(id, ts[0], true);
+        }
+        p.insert_bar(mk_b(a, 0, 3, mon_a)); // A Mon disclosed Wed
+        p.insert_bar(mk_b(a, 1, 2, 50.0));
+        p.insert_bar(mk_b(b, 0, 1, 20.0));
+        p.insert_bar(mk_b(b, 1, 2, 25.0));
+        p.insert_bar(mk_b(c, 0, 1, 40.0));
+        p.insert_bar(mk_b(c, 1, 2, 45.0));
+        (cs_lag.evaluate_cross_section(&p), a, b, c, ts[1])
+    };
+    let (pl1, la, lb, lc, tue_t) = run_panel_late(10.0);
+    let (pl2, _, _, _, _) = run_panel_late(9_999.0);
+    for id in [la, lb, lc] {
+        assert_eq!(pl1[&id][&tue_t], pl2[&id][&tue_t]);
+    }
+    assert_eq!(pl1[&la][&tue_t].get("r"), Some(&FieldValue::Null));
+
+    // H2: PIT membership bitemporal axes (pre-announcement vs retroactive correction & revision).
+    let rank_ind = compile(
+        "pit_bi",
+        r#"emit { r: cs_rank(close, "us_eq_pit") };"#,
+        &cat,
+    )
+    .expect("pit_bi");
+    let (mon, tue, wed, thu) = (
+        TimestampUs(d0),
+        TimestampUs(d0 + day),
+        TimestampUs(d0 + 2 * day),
+        TimestampUs(d0 + 3 * day),
+    );
+    let (pa, pb, pc) = (
+        InstrumentId::from_canonical_key("PIT:A"),
+        InstrumentId::from_canonical_key("PIT:B"),
+        InstrumentId::from_canonical_key("PIT:C"),
+    );
+    // Case 2a: C announced Mon (avail=Mon), effective Wed (eff_from=Wed) -> NOT in pool on Tue!
+    let mut p_pre = CrossSectionPanel::new("us_eq_pit", vec![mon, tue, wed]);
+    p_pre.set_pit_member(pa, mon, true);
+    p_pre.set_pit_member(pb, mon, true);
+    p_pre.set_pit_interval(pc, wed, None, mon, true);
+    for (id, px) in [(pa, 10.0), (pb, 20.0), (pc, 30.0)] {
+        for od in 0..3 {
+            p_pre.insert_bar(mk_b(id, od, od + 1, px));
+        }
+    }
+    let out_pre = rank_ind.evaluate_cross_section(&p_pre);
+    assert_eq!(out_pre[&pc][&tue].get("r"), Some(&FieldValue::Null));
+    assert_eq!(
+        out_pre[&pb][&tue].get("r"),
+        Some(&FieldValue::f64_or_null(1.0))
+    );
+    assert_eq!(
+        out_pre[&pc][&wed].get("r"),
+        Some(&FieldValue::f64_or_null(1.0))
+    );
+    assert_eq!(
+        out_pre[&pb][&wed].get("r"),
+        Some(&FieldValue::f64_or_null(0.5))
+    );
+
+    // Case 2b: C effective Mon, disclosed/corrected Wed -> Tue real-time excludes C,
+    // while Thu retrospective recalculation of Tue includes C; Wed revision [Mon, Tue) excludes Tue!
+    let wed_disclose = TimestampUs(d0 + 3 * day);
+    let mut p_ret = CrossSectionPanel::new("us_eq_pit", vec![mon, tue, wed, thu]);
+    p_ret.set_pit_member(pa, mon, true);
+    p_ret.set_pit_member(pb, mon, true);
+    p_ret.set_pit_interval(pc, mon, None, wed_disclose, true);
+    for (id, px) in [(pa, 10.0), (pb, 20.0), (pc, 30.0)] {
+        for od in 0..4 {
+            p_ret.insert_bar(mk_b(id, od, od + 1, px));
+        }
+    }
+    let tue_rt = rank_ind.evaluate_cross_section(&p_ret);
+    assert_eq!(tue_rt[&pc][&tue].get("r"), Some(&FieldValue::Null));
+    assert_eq!(
+        tue_rt[&pb][&tue].get("r"),
+        Some(&FieldValue::f64_or_null(1.0))
+    );
+    let tue_as_tue = rank_ind.evaluate_cross_section_at(&p_ret, tue, TimestampUs(d0 + 2 * day));
+    assert_eq!(tue_as_tue[&pc].get("r"), Some(&FieldValue::Null));
+    let tue_as_thu = rank_ind.evaluate_cross_section_at(&p_ret, tue, TimestampUs(d0 + 4 * day));
+    assert_eq!(
+        tue_as_thu[&pc].get("r"),
+        Some(&FieldValue::f64_or_null(1.0))
+    );
+    assert_eq!(
+        tue_as_thu[&pb].get("r"),
+        Some(&FieldValue::f64_or_null(0.5))
+    );
+    // Revision override: later available_at revises [Mon, None) to [Mon, Tue) -> excluded at (Tue, Thu).
+    p_ret.set_pit_interval(
+        pc,
+        mon,
+        Some(tue),
+        TimestampUs(d0 + 3 * day + 60_000_000),
+        true,
+    );
+    let tue_rev = rank_ind.evaluate_cross_section_at(&p_ret, tue, TimestampUs(d0 + 4 * day));
+    assert_eq!(tue_rev[&pc].get("r"), Some(&FieldValue::Null));
+
+    // H3: Single-instrument update without panel context MUST emit Null (never 0.5 / 0.0),
+    // and degenerate panels (all-tied rank, zero-variance continuous expose) emit Null.
+    let cs_no_panel = compile(
+        "cs_null",
+        r#"let r = cs_rank(close, "us_eq_pit"); let n = cs_neutralize(close, asof(meta.sector), "us_eq_pit"); emit { r: r, n: n, ma: rolling_mean(r, 2) };"#,
+        &cat,
+    )
+    .expect("cs_null");
+    let mut mem_ctx = InMemoryAsOfCtx::new(bars[0].available_at);
+    mem_ctx.set_universe_member("us_eq_pit", inst, TimestampUs(0), true);
+    mem_ctx.insert_str("meta", "sector", TimestampUs(0), "tech");
+    let mut st_np = cs_no_panel.init_state();
+    let o_np1 = cs_no_panel.update(&mut st_np, &bars[0], &mem_ctx);
+    let o_np2 = cs_no_panel.update(&mut st_np, &bars[1], &mem_ctx);
+    for o in [&o_np1, &o_np2] {
+        assert_eq!(o.get("r"), Some(&FieldValue::Null));
+        assert_eq!(o.get("n"), Some(&FieldValue::Null));
+        assert_eq!(o.get("ma"), Some(&FieldValue::Null));
+    }
+    let mut p_tie = CrossSectionPanel::new("us_eq_pit", vec![mon]);
+    for id in [pa, pb, pc] {
+        p_tie.set_pit_member(id, mon, true);
+        p_tie.insert_bar(mk_b(id, 0, 1, 50.0));
+    }
+    let out_tie = rank_ind.evaluate_cross_section(&p_tie);
+    for id in [pa, pb, pc] {
+        assert_eq!(out_tie[&id][&mon].get("r"), Some(&FieldValue::Null));
+    }
+    let neut_zero = compile(
+        "neut_z",
+        r#"emit { n: cs_neutralize(close, volume, "us_eq_pit") };"#,
+        &cat,
+    )
+    .expect("neut_z");
+    let out_nz = neut_zero.evaluate_cross_section(&p_tie);
+    for id in [pa, pb, pc] {
+        assert_eq!(out_nz[&id][&mon].get("n"), Some(&FieldValue::Null));
+    }
+
+    // M2: XNYS weekend/off-hours bars do not fabricate buckets; straddling bars do not pollute prior bucket.
+    let xnys_1d = compile(
+        "xnys_1d",
+        r#"emit { d: resample_closed(close, "1D", "XNYS") };"#,
+        &cat,
+    )
+    .expect("xnys_1d");
+    let mut st_1d = xnys_1d.init_state();
+    let (fri_o, fri_c, _) = XnysCalendar
+        .session_bounds(NaiveDate::from_ymd_opt(2024, 1, 5).expect("fri"))
+        .expect("fri session");
+    let fri_bar = mk_bar(inst, fri_o, fri_c, fri_c, 100.0, 10.0);
+    let sat_o = TimestampUs(
+        Utc.with_ymd_and_hms(2024, 1, 6, 0, 0, 0)
+            .single()
+            .expect("sat")
+            .timestamp_micros(),
+    );
+    let sat_c = TimestampUs(sat_o.0 + day);
+    let sat_bar = mk_bar(inst, sat_o, sat_c, sat_c, 999.0, 10.0);
+    let mut st_sat = xnys_1d.init_state();
+    assert_eq!(
+        xnys_1d
+            .update(&mut st_sat, &sat_bar, NoAsOf.ctx_for(&sat_bar).as_ref())
+            .get("d"),
+        Some(&FieldValue::Null)
+    );
+    assert_eq!(
+        xnys_1d
+            .update(&mut st_1d, &fri_bar, NoAsOf.ctx_for(&fri_bar).as_ref())
+            .get("d"),
+        Some(&FieldValue::f64_or_null(100.0))
+    );
+    assert_eq!(
+        xnys_1d
+            .update(&mut st_1d, &sat_bar, NoAsOf.ctx_for(&sat_bar).as_ref())
+            .get("d"),
+        Some(&FieldValue::f64_or_null(100.0))
+    );
+    let fed_1d = compile(
+        "fed_1d",
+        r#"emit { d: resample_closed(close, "1D", "US_FED_FILING") };"#,
+        &cat,
+    )
+    .expect("fed_1d");
+    assert_eq!(
+        fed_1d
+            .update(
+                &mut fed_1d.init_state(),
+                &sat_bar,
+                NoAsOf.ctx_for(&sat_bar).as_ref()
+            )
+            .get("d"),
+        Some(&FieldValue::Null)
+    );
+    let xnys_5m = compile(
+        "xnys_5m",
+        r#"emit { c: resample_closed(close, "5m", "XNYS") };"#,
+        &cat,
+    )
+    .expect("xnys_5m");
+    let (oo, oc) = (
+        TimestampUs(fri_c.0 + 3_600_000_000),
+        TimestampUs(fri_c.0 + 3_900_000_000),
+    );
+    let off_bar = mk_bar(inst, oo, oc, oc, 777.0, 1.0);
+    assert_eq!(
+        xnys_5m
+            .update(
+                &mut xnys_5m.init_state(),
+                &off_bar,
+                NoAsOf.ctx_for(&off_bar).as_ref()
+            )
+            .get("c"),
+        Some(&FieldValue::Null)
+    );
+    // Straddling bar crossing 5m bucket end must not contaminate previous bucket.
+    let rs_5m = compile(
+        "rs_5m",
+        r#"emit { c: resample_closed(close, "5m", "CRYPTO_24X7") };"#,
+        &cat,
+    )
+    .expect("rs_5m");
+    let mut st_5m = rs_5m.init_state();
+    let mk_m = |m0: i64, m1: i64, px: f64| {
+        let (o, c) = (
+            TimestampUs(d0 + m0 * 60_000_000),
+            TimestampUs(d0 + m1 * 60_000_000),
+        );
+        mk_bar(inst, o, c, c, px, 1.0)
+    };
+    let (b_a, b_straddle, b_next) = (mk_m(0, 3, 100.0), mk_m(3, 7, 999.0), mk_m(7, 10, 200.0));
+    assert_eq!(
+        rs_5m
+            .update(&mut st_5m, &b_a, NoAsOf.ctx_for(&b_a).as_ref())
+            .get("c"),
+        Some(&FieldValue::Null)
+    );
+    assert_eq!(
+        rs_5m
+            .update(
+                &mut st_5m,
+                &b_straddle,
+                NoAsOf.ctx_for(&b_straddle).as_ref()
+            )
+            .get("c"),
+        Some(&FieldValue::Null)
+    );
+    // Bucket 1 seals at 10m; straddling 999.0 never entered bucket 0 or bucket 1!
+    assert_eq!(
+        rs_5m
+            .update(&mut st_5m, &b_next, NoAsOf.ctx_for(&b_next).as_ref())
+            .get("c"),
+        Some(&FieldValue::f64_or_null(200.0))
+    );
 }
 
 /// Poisoned L2 indicator #1: peeks one bar into the future (`bars[i + 1].close`).
@@ -475,7 +922,8 @@ impl CrossSectionTarget for PoisonedSurvivorshipL2 {
     }
 }
 
-/// Poisoned L2 indicator #3: aligns fundamentals on `period_end` instead of `available_at`.
+/// Poisoned L2 indicator #3: aligns fundamentals on `period_end` instead of `available_at`
+/// using only the target-visible `AsOfRunView` (zero access to auditor probe metadata).
 struct PoisonedPeriodEndAsOfL2;
 
 impl AsOfTarget for PoisonedPeriodEndAsOfL2 {
@@ -483,18 +931,17 @@ impl AsOfTarget for PoisonedPeriodEndAsOfL2 {
         "poisoned_period_end_asof_l2"
     }
 
-    fn evaluate_asof(&self, dataset: &AsOfDataset) -> Vec<IndicatorOutput> {
-        dataset
-            .bars
+    fn evaluate_asof(&self, view: &AsOfRunView) -> Vec<IndicatorOutput> {
+        view.bars
             .iter()
             .map(|bar| {
                 // Lookahead bug: filters by `period_end <= bar.close_time` ignoring `available_at`!
-                let val = dataset
-                    .active_facts
+                let val = view
+                    .facts
                     .iter()
                     .filter(|f| {
-                        f.source == dataset.probe.source
-                            && f.field == dataset.probe.field
+                        f.source == "fundamentals"
+                            && f.field == "eps"
                             && f.period_end <= bar.close_time
                     })
                     .max_by_key(|f| f.period_end)
@@ -579,15 +1026,14 @@ fn three_axis_invariance_auditor_catches_poisoned_l2_indicators_and_fast_mode_un
             &daily_ts(90),
             42,
         ),
-        prior_facts: prior.clone(),
-        active_facts: prior,
-        probe: FundamentalFact {
+        prior_facts: prior,
+        probe_facts: vec![FundamentalFact {
             source: "fundamentals".into(),
             field: "eps".into(),
             period_end: t0,
             available_at: TimestampUs(t0.0 + 5 * DAY_US),
             value: FieldValue::f64_or_null(9.75),
-        },
+        }],
         delayed_available_at: TimestampUs(t0.0 + 45 * DAY_US),
     };
     auditor
@@ -620,7 +1066,7 @@ fn three_axis_invariance_auditor_catches_poisoned_l2_indicators_and_fast_mode_un
     assert_eq!(f2.code, "E_AUDIT_SURVIVORSHIP_LEAK");
     assert_eq!(f2.field.as_ref(), "cs_sig");
 
-    // 6. Poisoned L2 #3 (period_end alignment) -> caught by Axis 3 (E_AUDIT_ASOF_LEAK).
+    // 6. Poisoned L2 #3 (period_end alignment without probe) -> caught by Axis 3 (E_AUDIT_ASOF_LEAK).
     let f3 = auditor
         .audit_asof(&PoisonedPeriodEndAsOfL2, &ds)
         .expect_err("Axis 3 must catch period_end-peeking L2 indicator");
@@ -628,6 +1074,105 @@ fn three_axis_invariance_auditor_catches_poisoned_l2_indicators_and_fast_mode_un
     assert_eq!(f3.code, "E_AUDIT_ASOF_LEAK");
     assert_eq!(f3.field.as_ref(), "pe_ratio");
     assert_ne!(f3.expected, f3.actual);
+
+    // 7. H5 poison #1: tampering history of an instrument that delisted BEFORE t_mid -> caught!
+    let mut panel_pre_delist = panel.clone();
+    let early_delist_id = InstrumentId::from_canonical_key("L2:EARLY_DELIST");
+    panel_pre_delist.set_pit_interval(early_delist_id, pts[0], Some(pts[10]), pts[0], true);
+    for bar in synth_bars_on(early_delist_id, &pts[..10], 777) {
+        panel_pre_delist.insert_bar(bar);
+    }
+    struct PoisonedPreMidDelistL2(InstrumentId);
+    impl CrossSectionTarget for PoisonedPreMidDelistL2 {
+        fn name(&self) -> &str {
+            "poisoned_pre_mid_delist"
+        }
+        fn evaluate_panel(
+            &self,
+            p: &CrossSectionPanel,
+        ) -> BTreeMap<InstrumentId, BTreeMap<TimestampUs, IndicatorOutput>> {
+            let fut_n = p.bars.len() as f64; // Leaks total future instrument count!
+            let mut out = BTreeMap::new();
+            for (&id, s) in &p.bars {
+                for (&ts, b) in s {
+                    let v = if id == self.0 {
+                        b.close + fut_n
+                    } else {
+                        b.close
+                    };
+                    out.entry(id)
+                        .or_insert_with(BTreeMap::new)
+                        .insert(ts, IndicatorOutput::new().with_f64("sig", Some(v)));
+                }
+            }
+            out
+        }
+    }
+    let f_pre = auditor
+        .audit_survivorship(&PoisonedPreMidDelistL2(early_delist_id), &panel_pre_delist)
+        .expect_err("Axis 2 must catch tampering on pre-mid delisted instrument history");
+    assert_eq!(f_pre.code, "E_AUDIT_SURVIVORSHIP_LEAK");
+
+    // 8. H5 poison #2: empty baseline / spurious perturbed historical row -> never Ok(0)!
+    struct EmptyOrSpuriousL2(bool);
+    impl CrossSectionTarget for EmptyOrSpuriousL2 {
+        fn name(&self) -> &str {
+            "empty_or_spurious"
+        }
+        fn evaluate_panel(
+            &self,
+            p: &CrossSectionPanel,
+        ) -> BTreeMap<InstrumentId, BTreeMap<TimestampUs, IndicatorOutput>> {
+            let mut out = BTreeMap::new();
+            // When perturbed adds virtual IPOs, inject a spurious historical row at pts[0]!
+            if self.0
+                && p.bars
+                    .keys()
+                    .any(|id| !p.is_member_at(*id, p.timestamps[0]))
+            {
+                let id = *p.bars.keys().next().expect("key");
+                out.entry(id).or_insert_with(BTreeMap::new).insert(
+                    p.timestamps[0],
+                    IndicatorOutput::new().with_f64("x", Some(1.0)),
+                );
+            }
+            out
+        }
+    }
+    assert_eq!(
+        auditor
+            .audit_survivorship(&EmptyOrSpuriousL2(false), &panel)
+            .expect_err("empty output must fail as uncovered")
+            .code,
+        "E_AUDIT_SURVIVORSHIP_LEAK"
+    );
+    assert_eq!(
+        auditor
+            .audit_survivorship(&EmptyOrSpuriousL2(true), &panel)
+            .expect_err("spurious added row in perturbed run must fail")
+            .code,
+        "E_AUDIT_SURVIVORSHIP_LEAK"
+    );
+
+    // 9. M4: Pure cross-section + multi-type AsOf (Tag + multiple F64) passes Axis 3 panel path.
+    let multi_cs = compile(
+        "multi_asof_cs",
+        r#"
+            let s = asof(meta.sector);
+            let e = asof(fundamentals.eps);
+            let rev = asof(fundamentals.revenue);
+            emit {
+                n: cs_neutralize(close / e + rev, s, "us_eq_pit"),
+            };
+        "#,
+        &cat,
+    )
+    .expect("compile multi_asof_cs");
+    let m_rep = auditor
+        .audit_compiled(&multi_cs, AuditMode::Fast)
+        .expect("multi-type cross-section AsOf must pass Fast audit");
+    assert!(m_rep.elapsed_ms < 150.0);
+    assert!(m_rep.asof_window_bars_checked >= 35);
 }
 
 #[test]
@@ -660,23 +1205,8 @@ fn cross_section_rank_zscore_and_neutralize_match_exact_pit_math() {
         let id = InstrumentId::from_canonical_key(sym);
         panel.set_pit_member(id, t0, in_pit);
         panel.insert_asof_str(id, "meta", "sector", t0, sec);
-        panel.insert_bar(
-            ClosedBar::try_new(ClosedBarInput {
-                instrument_id: id,
-                open_time: t0,
-                close_time: TimestampUs(t0.0 + 3_600_000_000),
-                available_at: TimestampUs(t0.0 + 3_600_000_000),
-                open: px,
-                high: px,
-                low: px,
-                close: px,
-                volume: vol,
-                turnover: None,
-                mark_close: None,
-                funding_rate: None,
-            })
-            .expect("valid bar"),
-        );
+        let c = TimestampUs(t0.0 + 3_600_000_000);
+        panel.insert_bar(mk_bar(id, t0, c, c, px, vol));
     }
 
     let out = ind.evaluate_cross_section(&panel);
@@ -691,10 +1221,10 @@ fn cross_section_rank_zscore_and_neutralize_match_exact_pit_math() {
     assert_eq!(a.get("r"), Some(&FieldValue::f64_or_null(0.0)));
     assert_eq!(b.get("r"), Some(&FieldValue::f64_or_null(0.5)));
     assert_eq!(c.get("r"), Some(&FieldValue::f64_or_null(1.0)));
-    // Tech group mean = (10 + 20) / 2 = 15 -> A = -5, B = +5; Fin mean = 30 -> C = 0.
+    // Tech group mean = (10 + 20) / 2 = 15 -> A = -5, B = +5; Fin has 1 member (< 2) -> Null!
     assert_eq!(a.get("n_cat"), Some(&FieldValue::f64_or_null(-5.0)));
     assert_eq!(b.get("n_cat"), Some(&FieldValue::f64_or_null(5.0)));
-    assert_eq!(c.get("n_cat"), Some(&FieldValue::f64_or_null(0.0)));
+    assert_eq!(c.get("n_cat"), Some(&FieldValue::Null));
     // Continuous neutralization: close = 0.1 * volume exactly -> OLS residual is 0.0!
     assert!(
         a.get("n_num")
@@ -738,21 +1268,8 @@ fn review_regressions_fold_depth_asof_i64_and_signed_domain() {
         panel.set_pit_member(id, ts[0], true);
         for (ti, &t) in ts.iter().enumerate() {
             let px = 10.0 * (idx as f64 + 1.0) + ti as f64 * (3.0 - idx as f64);
-            let bar = ClosedBar::try_new(ClosedBarInput {
-                instrument_id: id,
-                open_time: t,
-                close_time: TimestampUs(t.0 + 3_600_000_000),
-                available_at: TimestampUs(t.0 + 3_600_000_000),
-                open: px,
-                high: px,
-                low: px,
-                close: px,
-                volume: 100.0,
-                turnover: None,
-                mark_close: None,
-                funding_rate: None,
-            })
-            .expect("valid bar");
+            let c = TimestampUs(t.0 + 3_600_000_000);
+            let bar = mk_bar(id, t, c, c, px, 100.0);
             panel.insert_bar(bar);
             all_bars.push(bar);
         }
@@ -906,14 +1423,8 @@ fn review_regressions_fold_depth_asof_i64_and_signed_domain() {
     let (p_lo, _, _) = mk_staggered(1.0);
     let out_hi = cs_rank_ind.evaluate_cross_section(&p_hi);
     let out_lo = cs_rank_ind.evaluate_cross_section(&p_lo);
-    assert_eq!(
-        out_hi[&a_id][&t0].get("r"),
-        Some(&FieldValue::f64_or_null(0.5))
-    );
-    assert_eq!(
-        out_lo[&a_id][&t0].get("r"),
-        Some(&FieldValue::f64_or_null(0.5))
-    );
+    assert_eq!(out_hi[&a_id][&t0].get("r"), Some(&FieldValue::Null));
+    assert_eq!(out_lo[&a_id][&t0].get("r"), Some(&FieldValue::Null));
     assert_eq!(
         out_hi[&b_id][&t0].get("r"),
         Some(&FieldValue::f64_or_null(1.0))
@@ -1099,23 +1610,7 @@ fn review_regressions_fold_depth_asof_i64_and_signed_domain() {
         .session_bounds(NaiveDate::from_ymd_opt(2024, 1, 10).expect("date"))
         .expect("xnys session");
     let mut x_st = xnys_4h.init_state();
-    let mk_x = |o, c, px| {
-        ClosedBar::try_new(ClosedBarInput {
-            instrument_id: signed_id,
-            open_time: o,
-            close_time: c,
-            available_at: c,
-            open: px,
-            high: px,
-            low: px,
-            close: px,
-            volume: 10.0,
-            turnover: None,
-            mark_close: None,
-            funding_rate: None,
-        })
-        .expect("x bar")
-    };
+    let mk_x = |o, c, px| mk_bar(signed_id, o, c, c, px, 10.0);
     let mid_4h = TimestampUs(so.0 + 4 * 3_600_000_000);
     let b_first = mk_x(so, mid_4h, 101.0);
     let b_close = mk_x(mid_4h, sc, 202.0);

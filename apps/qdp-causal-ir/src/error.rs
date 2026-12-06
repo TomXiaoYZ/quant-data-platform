@@ -19,12 +19,11 @@ pub struct Span {
 }
 impl Span {
     pub const fn merge(self, o: Self) -> Self {
-        let (start_byte, end_byte, start, end) = (self.start_byte, o.end_byte, self.start, o.end);
         Self {
-            start_byte,
-            end_byte,
-            start,
-            end,
+            start_byte: self.start_byte,
+            end_byte: o.end_byte,
+            start: self.start,
+            end: o.end,
         }
     }
 }
@@ -34,7 +33,6 @@ impl fmt::Display for Span {
         write!(f, "{}:{}-{}:{}", a.line, a.col, b.line, b.col)
     }
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DiagnosticCode {
     Lag,
@@ -52,7 +50,6 @@ pub enum DiagnosticCode {
     TypeMismatch,
     LimitExceeded,
 }
-
 impl DiagnosticCode {
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -79,13 +76,11 @@ impl DiagnosticCode {
         if ok { Ok(()) } else { self.err(span, m) }
     }
 }
-
 impl fmt::Display for DiagnosticCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("[{code}] at {span}: {message}")]
 pub struct CompileError {
@@ -93,7 +88,6 @@ pub struct CompileError {
     pub span: Span,
     pub message: String,
 }
-
 impl CompileError {
     pub fn new(code: DiagnosticCode, span: Span, msg: impl Into<String>) -> Self {
         Self {
@@ -106,7 +100,6 @@ impl CompileError {
         self.code.as_str()
     }
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AuditAxis {
     Temporal,

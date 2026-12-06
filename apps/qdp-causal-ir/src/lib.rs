@@ -8,13 +8,16 @@ pub mod error;
 pub mod runtime;
 
 pub use audit::{
-    AsOfDataset, AsOfTarget, AuditMode, AuditReport, CrossSectionTarget, FundamentalFact,
-    TemporalTarget, ThreeAxisAuditor, synth_bars_on,
+    AsOfDataset, AsOfRunView, AsOfTarget, AuditMode, AuditReport, CrossSectionTarget,
+    FundamentalFact, TemporalTarget, ThreeAxisAuditor, synth_bars_on,
 };
 pub use catalog::{AsOfTableMeta, CausalCatalog, PitUniverseMeta, ResampleCalendar, ResampleFreq};
 pub use compiler::{CausalDomain, CausalType, CompileLimits, CompiledPlan, compile_plan};
 pub use error::{AuditAxis, AuditFailure, CompileError, DiagnosticCode, LineCol, Span};
-pub use runtime::{CompiledIrIndicator, CompiledIrState, CrossSectionPanel, PanelCsCtx, PanelOut};
+pub use runtime::{
+    CompiledIrIndicator, CompiledIrState, CrossSectionPanel, PanelCsCtx, PanelOut, PendingBar,
+    PitMemberRecord,
+};
 
 pub fn compile(
     name: &str,
@@ -31,5 +34,5 @@ pub fn compile_with_limits(
     lim: CompileLimits,
 ) -> Result<CompiledIrIndicator, CompileError> {
     let plan = compile_plan(src, cat, lim)?;
-    Ok(CompiledIrIndicator::from_plan(name, src.trim(), plan))
+    Ok(CompiledIrIndicator::from_plan(name, plan))
 }
