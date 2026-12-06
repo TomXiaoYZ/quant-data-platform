@@ -7,8 +7,8 @@ use axum::{Json, Router};
 use ed25519_dalek::SigningKey;
 use qdp_access::{AccessGateway, GatewayConfig};
 use qdp_api::{
-    ApiError, ExtensionHealth, PlatformApiBuilder, PlatformApiConfig, RouteExtension,
-    spawn_platform_server,
+    ApiError, ExtensionHealth, McpToolError, McpToolExtension, McpToolSpec, PlatformApiBuilder,
+    PlatformApiConfig, RouteExtension, spawn_platform_server,
 };
 use qdp_catalog::iceberg::spec::{
     NestedField, PrimitiveType, Schema as IceSchema, SortOrder, Type,
@@ -690,6 +690,119 @@ async fn route_extension_mounts_cleanly_and_rejects_reserved_prefix_collision() 
     assert_eq!(body2["status"], "not_ready");
     assert_eq!(body2["extensions"]["custom"]["healthy"], false);
 
+    srv.shutdown().await;
+    store.close().await;
+}
+
+struct MockMcpExt {
+    name: String,
+    tool_name: String,
+}
+
+#[async_trait::async_trait]
+impl McpToolExtension for MockMcpExt {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn tools(&self) -> Vec<McpToolSpec> {
+        vec![McpToolSpec {
+            name: self.tool_name.clone(),
+            description: "echo test tool".into(),
+            input_schema: json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+        }]
+    }
+    async fn call_tool(
+        &self,
+        tool_name: &str,
+        principal: Option<&str>,
+        arguments: Value,
+    ) -> Option<Result<Value, McpToolError>> {
+        if tool_name != self.tool_name {
+            return None;
+        }
+        if arguments.get("fail").and_then(Value::as_bool) == Some(true) {
+            return Some(Err(McpToolError::ToolError(
+                "simulated tool failure".into(),
+            )));
+        }
+        Some(Ok(json!({ "echo": arguments, "principal": principal })))
+    }
+}
+
+#[tokio::test]
+async fn mcp_tool_extension_merges_tools_dispatches_calls_and_rejects_collisions() {
+    let dir = TempDir::new().expect("tmp");
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("mcp.db").display());
+    let store = CatalogStore::connect(&url).await.expect("sqlite");
+    store.run_migrations().await.expect("mig");
+    let res = ObjectStoreResolver::new();
+    let eng = QueryEngine::try_new(QueryEngineConfig::with_spill_dir(dir.path()), res.clone())
+        .expect("eng");
+    let gw = AccessGateway::new(
+        store.clone(),
+        eng,
+        GatewayConfig::new("qdp", SigningKey::from_bytes(&[8u8; 32]), [4u8; 32]),
+    );
+    let cfg = PlatformApiConfig::new("qdp", "file:///tmp/wh", "grpc://127.0.0.1:50051");
+
+    let clash = PlatformApiBuilder::new(store.clone(), res.clone(), gw.clone(), cfg.clone())
+        .with_mcp_extension(Arc::new(MockMcpExt {
+            name: "bad".into(),
+            tool_name: "list_tables".into(),
+        }))
+        .build()
+        .expect_err("must reject builtin MCP tool collision");
+    assert!(matches!(clash, ApiError::ExtensionConflict(_)));
+
+    let router = PlatformApiBuilder::new(store.clone(), res, gw, cfg)
+        .with_mcp_extension(Arc::new(MockMcpExt {
+            name: "ext-echo".into(),
+            tool_name: "custom.echo".into(),
+        }))
+        .build()
+        .expect("build");
+    let srv = spawn_platform_server(router, ([127, 0, 0, 1], 0).into(), CancellationToken::new())
+        .await
+        .expect("spawn");
+    let cli = Client::new();
+    let list: Value = cli
+        .post(format!("{}/mcp", srv.base_url()))
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .send()
+        .await
+        .expect("list")
+        .json()
+        .await
+        .expect("json");
+    let tools = list["result"]["tools"].as_array().expect("tools");
+    assert!(tools.iter().any(|t| t["name"] == "custom.echo"));
+    assert!(tools.iter().any(|t| t["name"] == "preview_query"));
+
+    let ok: Value = cli
+        .post(format!("{}/mcp", srv.base_url()))
+        .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "custom.echo", "arguments": {"query": "preserved"}}}))
+        .send()
+        .await
+        .expect("call")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(ok["result"]["isError"], false);
+    assert_eq!(
+        ok["result"]["structuredContent"]["echo"]["query"],
+        "preserved"
+    );
+
+    let err_r: Value = cli
+        .post(format!("{}/mcp", srv.base_url()))
+        .json(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "custom.echo", "arguments": {"fail": true}}}))
+        .send()
+        .await
+        .expect("err")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(err_r["result"]["isError"], true);
     srv.shutdown().await;
     store.close().await;
 }

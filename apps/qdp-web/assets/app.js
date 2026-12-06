@@ -1,6 +1,8 @@
 import { renderLakehouseView, openTableDrawer } from "/assets/views/lakehouse.js";
 import { renderPipelinesView } from "/assets/views/pipelines.js";
 import { renderLineageView } from "/assets/views/lineage.js";
+import { renderIdeView } from "/assets/views/ide.js";
+import { renderLabView } from "/assets/views/lab.js";
 
 const NBSP = "\u00A0";
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -15,6 +17,10 @@ const ICONS = {
   clock: "M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm0 4v4.5l3 1.5",
   lock: "M7 11V8a5 5 0 0 1 10 0v3M5 11h14v9H5z",
   table: "M3 5h18v14H3zM3 10h18M9 10v9",
+  shield: "M12 3l7 3v6c0 5-3.5 8-7 9-3.5-1-7-4-7-9V6l7-3zm-2.5 9.5l2 2 3.5-4",
+  play: "M7 5l12 7-12 7V5z",
+  copy: "M9 9h10v10H9zM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1",
+  download: "M12 4v11m0 0l-4-4m4 4l4-4M4 19h16",
 };
 
 export function el(tag, attrs = {}, ...children) {
@@ -74,7 +80,30 @@ export async function apiJson(url, { signal } = {}) {
   } else if (resp.ok) {
     throw new Error("响应格式无效（空响应体）");
   }
-  if (!resp.ok) { const err = new Error(data?.error?.message || `HTTP ${resp.status}`); err.status = resp.status; throw err; }
+  if (!resp.ok) { const err = new Error(data?.error?.message || `HTTP ${resp.status}`); err.status = resp.status; err.data = data; throw err; }
+  return data;
+}
+
+export async function apiPost(url, payload, { signal } = {}) {
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  const text = await resp.text();
+  let data = null;
+  if (text) {
+    try { data = JSON.parse(text); } catch {
+      if (resp.ok) throw new Error("响应格式无效（非 JSON）");
+    }
+  }
+  if (!resp.ok) {
+    const err = new Error(data?.error?.message || `HTTP ${resp.status}`);
+    err.status = resp.status;
+    err.data = data;
+    throw err;
+  }
   return data;
 }
 
@@ -96,10 +125,13 @@ const VIEWS = {
   lakehouse: { title: "Lakehouse Operations", render: (r, c, s) => renderLakehouseView(r, c, s) },
   pipelines: { title: "Pipelines", render: (r, c, s) => renderPipelinesView(r, c, s) },
   lineage: { title: "Catalog & Lineage", render: (r, c, s) => renderLineageView(r, c, s) },
+  ide: { title: "Query & Indicator IDE", render: (r, c, s) => renderIdeView(r, c, s) },
+  lab: { title: "Strategy Lab", render: (r, c, s) => renderLabView(r, c, s) },
 };
 const viewOf = (p) => (Object.hasOwn(VIEWS, p.get("view") || "") ? p.get("view") : "lakehouse");
-const state = { view: "lakehouse", params: new URLSearchParams(window.location.search), returnFocus: null, returnFocusFqn: null, drawerOpen: false, drawerSeq: 0, renderSeq: 0, viewAbort: null, drawerAbort: null };
+const state = { view: "lakehouse", params: new URLSearchParams(window.location.search), returnFocus: null, returnFocusFqn: null, drawerOpen: false, drawerSeq: 0, modalOpen: false, modalReturnFocus: null, quantEnabled: true, renderSeq: 0, viewAbort: null, drawerAbort: null };
 export const getParam = (k, fb = "") => state.params.get(k) ?? fb;
+export const isQuantEnabled = () => state.quantEnabled;
 export const isDrawerCurrent = (seq) => state.drawerOpen && state.drawerSeq === seq;
 export const resetDrawerSignal = () => { state.drawerAbort?.abort(); state.drawerAbort = new AbortController(); return state.drawerAbort.signal; };
 export const announce = (msg) => { const b = document.getElementById("live-announcer"); if (b) b.textContent = msg; };
@@ -144,7 +176,10 @@ async function refreshReadyz(signal) {
         const v = !info.active ? "neutral" : info.healthy ? "ok" : "danger";
         roleList.append(badge(v, info.active ? `${name} ${info.healthy ? "正常" : "异常"}` : `${name} 停用`, v === "ok" ? "ok" : v === "danger" ? "danger" : "clock"));
       }
-      for (const [en, ei] of Object.entries(data?.extensions || {})) roleList.append(badge(ei.healthy ? "info" : "danger", `扩展 ${en}`, ei.healthy ? "ok" : "danger"));
+      const exts = data?.extensions || {};
+      state.quantEnabled = Boolean(exts["qdp-quant-lab"]);
+      document.querySelectorAll("[data-quant-tab]").forEach((a) => { a.hidden = !state.quantEnabled; });
+      for (const [en, ei] of Object.entries(exts)) roleList.append(badge(ei.healthy ? "info" : "danger", `扩展 ${en}`, ei.healthy ? "ok" : "danger"));
     }
     if (syncTime) syncTime.textContent = `更新于 ${timeFmt.format(new Date())}`;
   } catch (err) {
@@ -195,6 +230,32 @@ export function closeDrawer({ clearParam = true } = {}) {
   state.returnFocusFqn = null;
 }
 
+export function showModal(titleText, metaNodes, bodyNode, triggerEl = null) {
+  const modal = document.getElementById("promo-modal");
+  const backdrop = document.getElementById("modal-backdrop");
+  if (!modal || !backdrop) return;
+  if (!state.modalOpen) state.modalReturnFocus = triggerEl || document.activeElement;
+  document.getElementById("modal-title").textContent = titleText;
+  document.getElementById("modal-meta").replaceChildren(...(metaNodes || []).filter(Boolean));
+  document.getElementById("modal-body").replaceChildren(bodyNode);
+  modal.hidden = false; backdrop.hidden = false;
+  requestAnimationFrame(() => { modal.classList.add("is-open"); backdrop.classList.add("is-open"); });
+  state.modalOpen = true;
+  document.getElementById("modal-close")?.focus();
+}
+
+export function closeModal() {
+  if (!state.modalOpen) return;
+  const modal = document.getElementById("promo-modal");
+  const backdrop = document.getElementById("modal-backdrop");
+  modal.classList.remove("is-open"); backdrop.classList.remove("is-open");
+  state.modalOpen = false;
+  window.setTimeout(() => { if (!state.modalOpen) { modal.hidden = true; backdrop.hidden = true; } }, 260);
+  const target = state.modalReturnFocus?.isConnected ? state.modalReturnFocus : document.getElementById("main-content");
+  if (typeof target?.focus === "function") target.focus();
+  state.modalReturnFocus = null;
+}
+
 export async function refreshCurrentView() {
   const btn = document.getElementById("btn-refresh");
   const root = document.getElementById("view-root");
@@ -235,7 +296,19 @@ function bootstrap() {
   document.getElementById("btn-refresh")?.addEventListener("click", () => refreshCurrentView());
   document.getElementById("drawer-close")?.addEventListener("click", () => closeDrawer());
   document.getElementById("drawer-backdrop")?.addEventListener("click", () => closeDrawer());
+  document.getElementById("modal-close")?.addEventListener("click", () => closeModal());
+  document.getElementById("modal-backdrop")?.addEventListener("click", () => closeModal());
   document.addEventListener("keydown", (ev) => {
+    if (state.modalOpen) {
+      if (ev.key === "Escape") { ev.preventDefault(); closeModal(); return; }
+      if (ev.key === "Tab") {
+        const f = [...document.getElementById("promo-modal").querySelectorAll('button:not(:disabled), a[href], input, select, textarea, [tabindex="0"]')];
+        if (!f.length) return;
+        if (ev.shiftKey && document.activeElement === f[0]) { ev.preventDefault(); f[f.length - 1].focus(); }
+        else if (!ev.shiftKey && document.activeElement === f[f.length - 1]) { ev.preventDefault(); f[0].focus(); }
+      }
+      return;
+    }
     if (!state.drawerOpen) return;
     if (ev.key === "Escape") { ev.preventDefault(); closeDrawer(); return; }
     if (ev.key === "Tab") {

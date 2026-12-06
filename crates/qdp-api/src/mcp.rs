@@ -16,6 +16,7 @@ use std::str::FromStr;
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
+use crate::extension::McpToolError;
 use crate::routes::{
     Qp, query_commits, query_lineage, query_streams, query_table_detail, query_visible_tables,
 };
@@ -131,7 +132,14 @@ pub(crate) async fn mcp_handler(
         ),
         "ping" => rpc_ok(id, json!({})),
         "tools/list" => {
-            let tools: Value = serde_json::from_str(TOOLS_JSON).unwrap_or(Value::Array(Vec::new()));
+            let mut tools: Vec<Value> = serde_json::from_str(TOOLS_JSON).unwrap_or_default();
+            for ext in st.mcp_extensions.iter() {
+                for spec in ext.tools() {
+                    if let Ok(v) = serde_json::to_value(spec) {
+                        tools.push(v);
+                    }
+                }
+            }
             rpc_ok(id, json!({ "tools": tools }))
         }
         "tools/call" => {
@@ -166,15 +174,15 @@ async fn dispatch(
     st: &PlatformState,
     who: Option<&str>,
     name: &str,
-    mut raw: Value,
+    raw: Value,
 ) -> Result<Value, McpErr> {
     let auth = who.is_some();
-    if let Some(m) = raw.as_object_mut()
-        && let Some(q) = m.remove("query")
-    {
-        m.entry("q").or_insert(q);
-    }
-    let to_qp = |v: Value| {
+    let to_qp = |mut v: Value| {
+        if let Some(m) = v.as_object_mut()
+            && let Some(q) = m.remove("query")
+        {
+            m.entry("q").or_insert(q);
+        }
         serde_json::from_value::<Qp>(v).map_err(|_| McpErr::Params("invalid arguments".into()))
     };
     match name {
@@ -207,7 +215,19 @@ async fn dispatch(
                 .map_err(|_| McpErr::Params("invalid arguments".into()))?;
             run_preview(st, who, a).await
         }
-        other => Err(McpErr::Unknown(other.to_owned())),
+        other => {
+            for ext in st.mcp_extensions.iter() {
+                if let Some(res) = ext.call_tool(other, who, raw.clone()).await {
+                    return match res {
+                        Ok(v) => Ok(tool_ok(v)),
+                        Err(McpToolError::ToolError(m)) => Ok(tool_err(m)),
+                        Err(McpToolError::InvalidParams(m)) => Err(McpErr::Params(m)),
+                        Err(McpToolError::Internal) => Err(McpErr::Internal),
+                    };
+                }
+            }
+            Err(McpErr::Unknown(other.to_owned()))
+        }
     }
 }
 

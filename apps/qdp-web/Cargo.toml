@@ -8,20 +8,45 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["quant-suite"]
+quant-suite = [
+    "dep:arrow",
+    "dep:ed25519-dalek",
+    "dep:futures",
+    "dep:hex",
+    "dep:qdp-bt",
+    "dep:qdp-causal-ir",
+    "dep:qdp-indicators",
+    "dep:qdp-lake",
+    "dep:qdp-trial-judge",
+    "dep:sha2",
+]
+
 [dependencies]
+arrow = { version = "58.4", default-features = false, optional = true }
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio"] }
 chrono.workspace = true
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"], optional = true }
+futures = { version = "0.3", optional = true }
+hex = { version = "0.4", optional = true }
 qdp-access = { path = "../../crates/qdp-access", version = "0.1.0" }
 qdp-api = { path = "../../crates/qdp-api", version = "0.1.0" }
+qdp-bt = { path = "../qdp-bt", version = "0.1.0", optional = true }
 qdp-catalog.workspace = true
+qdp-causal-ir = { path = "../qdp-causal-ir", version = "0.1.0", optional = true }
 qdp-core.workspace = true
+qdp-indicators = { path = "../qdp-indicators", version = "0.1.0", optional = true }
+qdp-lake = { path = "../../crates/qdp-lake", version = "0.1.0", optional = true }
 qdp-quality = { path = "../../crates/qdp-quality", version = "0.1.0" }
 qdp-query.workspace = true
 qdp-scheduler = { path = "../../crates/qdp-scheduler", version = "0.1.0" }
+qdp-trial-judge = { path = "../qdp-trial-judge", version = "0.1.0", optional = true }
 rust-embed = "8"
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2 = { workspace = true, optional = true }
 sqlx.workspace = true
 thiserror.workspace = true
 tracing = "0.1"

@@ -1131,18 +1131,43 @@ fn zero_trading_coupling_and_layer_gate_preserved() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = manifest_dir.join("../..").canonicalize().expect("root");
     let cargo_toml = std::fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("Cargo.toml");
-    for forbidden in [
+    for always_forbidden in ["qdp-strategy", "qdp-sim", "qdp-exec"] {
+        assert!(
+            !cargo_toml.contains(always_forbidden),
+            "apps/qdp-web must never depend on execution/strategy crate `{always_forbidden}`"
+        );
+    }
+    // Pure lakehouse mode (--no-default-features) must have zero quant-suite crate dependencies and compile cleanly.
+    let tree = Command::new("cargo")
+        .args([
+            "tree",
+            "-p",
+            "qdp-web",
+            "--no-default-features",
+            "--edges",
+            "normal",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("run cargo tree --no-default-features");
+    assert!(
+        tree.status.success(),
+        "cargo tree failed: {}",
+        String::from_utf8_lossy(&tree.stderr)
+    );
+    let tree_out = String::from_utf8_lossy(&tree.stdout);
+    for opt_quant in [
         "qdp-bt",
-        "qdp-strategy",
-        "qdp-sim",
-        "qdp-exec",
         "qdp-indicators",
         "qdp-causal-ir",
         "qdp-trial-judge",
+        "qdp-strategy",
+        "qdp-sim",
+        "qdp-exec",
     ] {
         assert!(
-            !cargo_toml.contains(forbidden),
-            "apps/qdp-web must not depend on trading crate `{forbidden}`"
+            !tree_out.contains(opt_quant),
+            "--no-default-features pure lakehouse tree must not include `{opt_quant}`:\n{tree_out}"
         );
     }
 
