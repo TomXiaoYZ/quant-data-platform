@@ -1876,7 +1876,7 @@ async fn codex_r6_intermediate_accounting_missing_baseline_and_dual_ma_dedup() {
     let trial_ledger = TrialLedger::new(store.clone());
     let gate_key = SigningKey::from_bytes(&[73u8; 32]);
     let now = frames[3].tick.timestamp_us + 1000;
-    let rcpt = issue_receipt(&trial_ledger, &gate_key, &spec.symbol, &frames[..2], now).await;
+    let rcpt = issue_receipt(&trial_ledger, &gate_key, &spec.symbol, &frames[..3], now).await;
     let bt_engine = BacktestEngine::with_clock(gate_key.verifying_key(), Arc::new(FixedClock(now)));
     let spy = SpyStrat(
         StrategySpec::new("spy-pre-mtm", 1, vec![inst], vec![], BTreeMap::new()),
@@ -1891,7 +1891,7 @@ async fn codex_r6_intermediate_accounting_missing_baseline_and_dual_ma_dedup() {
                 inst,
                 spec.clone(),
                 rcpt,
-                frames[..2].to_vec(),
+                frames[..3].to_vec(),
             ),
             &trial_ledger,
             Some(TimestampUs(now)),
@@ -1899,7 +1899,7 @@ async fn codex_r6_intermediate_accounting_missing_baseline_and_dual_ma_dedup() {
         .await
         .expect("ok");
     let obs = seen_eq.lock().expect("ok").clone();
-    assert_eq!(obs.len(), 3);
+    assert_eq!(obs.len(), 4);
     assert_eq!(obs[1].0, mid_ts.as_micros());
     assert!(
         (obs[1].1 - obs[0].1).abs() < 50.0,
@@ -1910,9 +1910,10 @@ async fn codex_r6_intermediate_accounting_missing_baseline_and_dual_ma_dedup() {
         "bar-close decision should see bar-1 MTM: {obs:?}"
     );
 
-    // P2 #5: Missing baseline timestamp keeps counterfactual auth aligned on later bars.
+    // P2: Missing baseline timestamp keeps counterfactual auth aligned, stays Unbound until
+    // return intervals re-align, and supports binding baseline after authorize_batch.
     let bl = out.freeze_baseline().expect("ok");
-    let mut sim_frames = build_frames(inst, 3);
+    let mut sim_frames = build_frames(inst, 4);
     sim_frames[0] = frames[0].clone();
     sim_frames[1].tick.timestamp_us = frames[0].tick.timestamp_us + BAR_US / 2;
     sim_frames[1].bar = ClosedBar::try_new_with_domain(
@@ -1927,6 +1928,7 @@ async fn codex_r6_intermediate_accounting_missing_baseline_and_dual_ma_dedup() {
     .expect("ok");
     sim_frames[2] = frames[1].clone();
     sim_frames[2].auxiliary_bars.clear();
+    sim_frames[3] = frames[2].clone();
     let sim_rcpt = issue_receipt(&trial_ledger, &gate_key, &spec.symbol, &sim_frames, now).await;
     let mut sim = PaperSimEngine::with_clock(
         PaperSimConfig {
@@ -1949,7 +1951,6 @@ async fn codex_r6_intermediate_accounting_missing_baseline_and_dual_ma_dedup() {
         erase_strategy(DualMaFundingStrategy::try_new(strat_cfg.clone()).expect("ok")),
     )
     .expect("ok");
-    sim.bind_candidate_baseline("cand-cf", bl).expect("ok");
     let _ = sim
         .authorize_batch(
             &sim_frames,
@@ -1963,6 +1964,8 @@ async fn codex_r6_intermediate_accounting_missing_baseline_and_dual_ma_dedup() {
         )
         .await
         .expect("ok");
+    // Bind baseline AFTER authorize_batch (before first frame): cf_tracks must initialize cleanly.
+    sim.bind_candidate_baseline("cand-cf", bl).expect("ok");
     for f in &sim_frames {
         sim.on_closed_bar(f, 0.0).expect("aligned cf");
     }
@@ -1977,6 +1980,10 @@ async fn codex_r6_intermediate_accounting_missing_baseline_and_dual_ma_dedup() {
     ));
     assert!(matches!(
         rep.drift_series[2].attribution,
+        DriftAttribution::Unbound { .. }
+    ));
+    assert!(matches!(
+        rep.drift_series[3].attribution,
         DriftAttribution::Bound { .. }
     ));
 

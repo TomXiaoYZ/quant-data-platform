@@ -344,27 +344,21 @@ impl Slot {
         let (mut bound, mut max_l1) = (false, 0.0_f64);
         for d in &self.drifts {
             if let DriftAttribution::Bound { attr, .. } = &d.attribution {
-                bound = true;
-                max_l1 = max_l1.max(attr.l1_signal_logic.abs());
+                (bound, max_l1) = (true, max_l1.max(attr.l1_signal_logic.abs()));
             }
         }
+        let stp = self.stp.as_ref();
         CandidateSummary {
             candidate_id: self.id.clone(),
             strategy_spec_hash: self.strat.spec().spec_hash().into(),
             bars_processed: self.navs.len(),
-            final_unit_nav: self.stp.as_ref().map_or(1.0, AccountingStepper::unit_nav),
-            final_equity: self
-                .stp
-                .as_ref()
-                .map_or(0.0, AccountingStepper::total_equity),
+            final_unit_nav: stp.map_or(1.0, AccountingStepper::unit_nav),
+            final_equity: stp.map_or(0.0, AccountingStepper::total_equity),
             intraday_unit_nav: self.intraday.map(|x| x.2),
             max_abs_l1_drift: bound.then_some(max_l1),
             e_value: bound.then(|| self.mon.e_value()),
             e_value_triggered: bound && self.mon.is_triggered(),
-            bankrupt: self
-                .stp
-                .as_ref()
-                .is_some_and(AccountingStepper::is_bankrupt),
+            bankrupt: stp.is_some_and(AccountingStepper::is_bankrupt),
         }
     }
 }
@@ -419,14 +413,13 @@ impl PaperSimEngine {
         id: impl Into<String>,
         strat: Arc<dyn DynStrategy>,
     ) -> Result<(), SimError> {
-        if self.last_authorized_ts.is_some() || self.last_tick_ts.is_some() {
-            return Err(SimError::InvalidInput(
-                "cannot register candidate after batch authorization".into(),
-            ));
-        }
         let id = id.into();
-        if id.trim().is_empty() || self.slots.iter().any(|c| c.id == id) {
-            return Err(SimError::InvalidInput(format!("invalid/duplicate `{id}`")));
+        if self.last_authorized_ts.is_some()
+            || self.last_tick_ts.is_some()
+            || id.trim().is_empty()
+            || self.slots.iter().any(|c| c.id == id)
+        {
+            return Err(SimError::InvalidInput(format!("cannot register `{id}`")));
         }
         self.slots.push(Slot {
             id,
@@ -464,6 +457,9 @@ impl PaperSimEngine {
             .iter_mut()
             .find(|c| c.id == candidate_id)
             .ok_or_else(|| SimError::InvalidInput(format!("unknown `{candidate_id}`")))?;
+        if let Some(ref stp) = slot.stp {
+            slot.cf_tracks = Some(CounterfactualTracks::fork(stp, baseline.instrument())?);
+        }
         slot.baseline = Some(baseline);
         Ok(())
     }
@@ -494,11 +490,8 @@ impl PaperSimEngine {
                 "authorize_batch requires >= 1 candidate and frame".into(),
             ));
         }
-        let (mut prev, mut ticks, mut frame_shas) = (
-            self.last_authorized_ts,
-            Vec::with_capacity(frames.len()),
-            Vec::with_capacity(frames.len()),
-        );
+        let (mut prev, mut ticks, mut frame_shas) =
+            (self.last_authorized_ts, Vec::new(), Vec::new());
         for f in frames {
             validate_frame_step(&self.cfg, prev, f)?;
             frame_shas.push(frame_inputs_sha256(f)?);
@@ -590,12 +583,8 @@ impl PaperSimEngine {
             .as_bytes(),
         );
         let auth_engine = BacktestEngine::with_clock(self.gate_vk, self.clock.clone());
-        let (mut auths, mut candidate_attempt_sha256s, mut r_pub, mut b_sha) = (
-            Vec::with_capacity(self.slots.len()),
-            BTreeMap::new(),
-            String::new(),
-            String::new(),
-        );
+        let (mut auths, mut candidate_attempt_sha256s, mut r_pub, mut b_sha) =
+            (Vec::new(), BTreeMap::new(), String::new(), String::new());
         for s in &self.slots {
             let tid_key = json!([
                 self.cfg.workspace_id,
@@ -837,17 +826,21 @@ impl PaperSimEngine {
                 };
                 let (staged_cf, attribution, e_val, e_trig) = match (&s.baseline, &s.cf_tracks) {
                     (Some(bl), Some(tracks)) => {
-                        let (mut cf_t, bf) =
-                            (tracks.clone_heads(), bl.funding_at_ts(f.tick.timestamp_us));
-                        let r_l0_opt = bl.return_at_ts(f.tick.timestamp_us);
-                        let bt_t = (r_l0_opt.is_some() && !due.is_empty() && !any_deg)
-                            .then(|| bl.target_at_decision_time(TimestampUs(f.tick.timestamp_us)))
+                        let ts = f.tick.timestamp_us;
+                        let (mut cf_t, bf) = (tracks.clone_heads(), bl.funding_at_ts(ts));
+                        let bl_idx = bl.step_timestamps().binary_search(&ts).ok();
+                        let aligned_r_l0 = bl_idx.and_then(|idx| {
+                            (idx.checked_sub(1).map(|i| bl.step_timestamps()[i]) == prev_tick_ts)
+                                .then(|| bl.returns()[idx])
+                        });
+                        let bt_t = (bl_idx.is_some() && !due.is_empty() && !any_deg)
+                            .then(|| bl.target_at_decision_time(exec_dt))
                             .flatten();
                         let s1 = step_cf(
                             &mut cf_t.0[0],
                             &cfc,
                             bt_t,
-                            r_l0_opt.is_some() && !due.is_empty() && any_deg,
+                            bl_idx.is_some() && !due.is_empty() && any_deg,
                             (None, None, bf),
                         )?;
                         let s2 =
@@ -859,7 +852,7 @@ impl PaperSimEngine {
                             false,
                             (lot_size, bbo_opt, bf),
                         )?;
-                        match r_l0_opt {
+                        match aligned_r_l0 {
                             Some(r_l0) => {
                                 let attr = evaluate_telescope(TelescopeSnapshot {
                                     r_l0,
@@ -872,7 +865,7 @@ impl PaperSimEngine {
                                 let sources = DriftReturnSources {
                                     baseline_sha256: bl.baseline_sha256().to_owned(),
                                     decision_time: exec_dt,
-                                    execution_timestamp_us: f.tick.timestamp_us,
+                                    execution_timestamp_us: ts,
                                     bbo_observed_at: bbo_obs_at,
                                     r_l0_ideal_baseline: r_l0,
                                     r_obs_bt_delay_degraded: s1.unit_return,
@@ -890,7 +883,7 @@ impl PaperSimEngine {
                             None => (
                                 Some(cf_t),
                                 DriftAttribution::Unbound {
-                                    reason: format!("baseline missing ts {}", f.tick.timestamp_us),
+                                    reason: format!("baseline interval unaligned at ts {ts}"),
                                 },
                                 None,
                                 false,
@@ -966,15 +959,18 @@ impl PaperSimEngine {
             let day = dt
                 .to_datetime_utc()
                 .map_or_else(|| "1970-01-01".into(), |x| x.format("%Y-%m-%d").to_string());
-            let (attr_status, l1, l2, l3, l4) = match &d.attribution {
-                DriftAttribution::Bound { attr, .. } => (
+            let (attr_status, [l1, l2, l3, l4]) = match &d.attribution {
+                DriftAttribution::Bound { attr: a, .. } => (
                     "bound".into(),
-                    Some(attr.l1_signal_logic),
-                    Some(attr.l2_execution_slippage),
-                    Some(attr.l3_funding_and_carry),
-                    Some(attr.l4_data_revision),
+                    [
+                        a.l1_signal_logic,
+                        a.l2_execution_slippage,
+                        a.l3_funding_and_carry,
+                        a.l4_data_revision,
+                    ]
+                    .map(Some),
                 ),
-                DriftAttribution::Unbound { .. } => ("unbound".into(), None, None, None, None),
+                DriftAttribution::Unbound { .. } => ("unbound".into(), [None; 4]),
             };
             out.push(ledger.append(ShadowLedgerWrite {
                 workspace_id: self.cfg.workspace_id, arena_id: self.cfg.arena_id.clone(), candidate_id: s.id.clone(),
