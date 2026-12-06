@@ -385,6 +385,39 @@ fn step_cf(
     Ok(snap)
 }
 
+fn step_strat_cf(
+    tr: &mut (AccountingStepper, Option<ProtectiveStop>),
+    c: &CfCtx<'_>,
+    st: &mut DynStrategyState,
+    (strat, sched, pre_as_of, due, bf): (
+        &dyn DynStrategy,
+        &CausalFrameScheduler,
+        TimestampUs,
+        &[TimestampUs],
+        Option<f64>,
+    ),
+) -> Result<StepSnapshot, SimError> {
+    tr.0.arm_cf(c.primary, c.tick)?;
+    let (m, pre) = (
+        c.tick.mark_price,
+        tr.0.portfolio_snapshot(c.inst, pre_as_of, c.tick.mark_price)?,
+    );
+    let open = tr.0.begin_bar(c.tick, tr.1, c.cf)?;
+    let mut tgt = None;
+    for &dt in due {
+        let mut pf = pre.clone();
+        if dt.as_micros() >= c.tick.timestamp_us {
+            pf = tr.0.portfolio_snapshot(c.inst, dt, m)?;
+        }
+        tgt = Some(strat.on_bar(st, &sched.build_ctx(dt, pf)?)?);
+    }
+    let (sv, ht, ns) = target_to_sleeves(tgt.as_ref(), c.inst, m, c.cs, tr.0.total_equity())?;
+    let snap =
+        tr.0.finish_bar_counterfactual(c.tick, open, &sv, None, bf)?;
+    tr.1 = next_stop(&snap, ht, ns, tr.1);
+    Ok(snap)
+}
+
 struct CounterfactualTracks([(AccountingStepper, Option<ProtectiveStop>); 3]);
 
 impl CounterfactualTracks {
@@ -413,6 +446,7 @@ struct Slot {
     strat: Arc<dyn DynStrategy>,
     st: DynStrategyState,
     obs_st: DynStrategyState,
+    theo_st: DynStrategyState,
     stp: Option<AccountingStepper>,
     stop: Option<ProtectiveStop>,
     baseline: Option<FrozenBacktestBaseline>,
@@ -513,6 +547,7 @@ impl PaperSimEngine {
             id,
             st: strat.init_state(),
             obs_st: strat.init_state(),
+            theo_st: strat.init_state(),
             strat,
             stp: None,
             stop: None,
@@ -530,16 +565,32 @@ impl PaperSimEngine {
         self.slots.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(())
     }
-    pub fn bind_candidate_baseline(
+    pub async fn bind_candidate_baseline(
         &mut self,
         candidate_id: &str,
         baseline: FrozenBacktestBaseline,
+        trial_ledger: &TrialLedger,
     ) -> Result<(), SimError> {
         if self.last_tick_ts.is_some()
+            || baseline.workspace_id() != self.cfg.workspace_id
+            || baseline.family_id() != self.cfg.family_id
             || baseline.instrument_id() != self.cfg.instrument_id
             || baseline.instrument().symbol != self.cfg.instrument.symbol
         {
             return Err(SimError::InvalidInput("invalid baseline binding".into()));
+        }
+        baseline.verify_against_ledger(trial_ledger).await?;
+        if let Some(a_sha) = self
+            .authorized
+            .front()
+            .and_then(|f| f.candidate_attempts.get(candidate_id))
+        {
+            let ch = trial_ledger
+                .verify_ledger_chain(self.cfg.workspace_id, &self.cfg.family_id)
+                .await?;
+            if !ch.iter().any(|e| e.entry_sha256 == *a_sha) {
+                return Err(SimError::ReceiptGuard("baseline ledger mismatch".into()));
+            }
         }
         let slot = self
             .slots
@@ -690,6 +741,9 @@ impl PaperSimEngine {
         let (mut auths, mut candidate_attempt_sha256s, mut r_pub, mut b_sha) =
             (Vec::new(), BTreeMap::new(), String::new(), String::new());
         for s in &self.slots {
+            if let Some(ref bl) = s.baseline {
+                bl.verify_against_ledger(trial_ledger).await?;
+            }
             let tid_key = json!([
                 self.cfg.workspace_id,
                 self.cfg.family_id,
@@ -863,9 +917,11 @@ impl PaperSimEngine {
                             .into(),
                     ));
                 }
-                let (mut st, mut obs_st, mut stp, mut mon) = (
-                    s.strat.load_state(&s.strat.dump_state(&s.st)?)?,
-                    s.strat.load_state(&s.strat.dump_state(&s.obs_st)?)?,
+                let cp = |x: &DynStrategyState| s.strat.load_state(&s.strat.dump_state(x)?);
+                let (mut st, mut obs_st, mut theo_st, mut stp, mut mon) = (
+                    cp(&s.st)?,
+                    cp(&s.obs_st)?,
+                    cp(&s.theo_st)?,
                     base_stp.clone_head_without_history(),
                     s.mon.clone(),
                 );
@@ -931,44 +987,31 @@ impl PaperSimEngine {
                             (idx.checked_sub(1).map(|i| bl.step_timestamps()[i]) == prev_tick_ts)
                                 .then(|| bl.returns()[idx])
                         });
-                        let s1 = if s.strat.spec().spec_hash() == bl.strategy_spec_hash() {
-                            let (m, tr) = (f.tick.mark_price, &mut cf_t.0[0]);
-                            tr.0.arm_cf(&stp, &f.tick)?;
-                            let ob_pre = tr.0.portfolio_snapshot(inst, pre_as_of, m)?;
-                            let ob_open = tr.0.begin_bar(&f.tick, tr.1, cf)?;
-                            let mut ob_tgt = None;
-                            for &dt in &due {
-                                let mut pf = ob_pre.clone();
-                                if dt.as_micros() >= ts {
-                                    pf = tr.0.portfolio_snapshot(inst, dt, m)?;
-                                }
-                                let ctx = next_sched.build_ctx(dt, pf)?;
-                                ob_tgt = Some(s.strat.on_bar(&mut obs_st, &ctx)?);
-                            }
-                            let eq = tr.0.total_equity();
-                            let (sv, ht, ns) = target_to_sleeves(ob_tgt.as_ref(), inst, m, cs, eq)?;
-                            let s1 =
-                                tr.0.finish_bar_counterfactual(&f.tick, ob_open, &sv, None, bf)?;
-                            tr.1 = next_stop(&s1, ht, ns, tr.1);
-                            s1
-                        } else {
-                            let ok = bl_idx.is_some() && !due.is_empty();
-                            let bt_t = (ok && !last_deg)
-                                .then(|| bl.target_at_decision_time(exec_dt))
-                                .flatten();
-                            step_cf(&mut cf_t.0[0], &cfc, bt_t, ok && last_deg, (None, None, bf))?
+                        let sc = (s.strat.as_ref(), &next_sched, pre_as_of, &due[..], bf);
+                        let mut run_cf = || -> Result<_, SimError> {
+                            let s1 = if s.strat.spec().spec_hash() == bl.strategy_spec_hash() {
+                                step_strat_cf(&mut cf_t.0[0], &cfc, &mut obs_st, sc)?
+                            } else {
+                                let ok = bl_idx.is_some() && !due.is_empty();
+                                let bt = (ok && !last_deg)
+                                    .then(|| bl.target_at_decision_time(exec_dt))
+                                    .flatten();
+                                step_cf(&mut cf_t.0[0], &cfc, bt, ok && last_deg, (None, None, bf))?
+                            };
+                            let s2 = step_strat_cf(&mut cf_t.0[1], &cfc, &mut theo_st, sc)?;
+                            let b3 = (lot_size, bbo_opt, bf);
+                            let s3 = step_cf(&mut cf_t.0[2], &cfc, latest_tgt, false, b3)?;
+                            Ok((s1, s2, s3))
                         };
-                        let s2 =
-                            step_cf(&mut cf_t.0[1], &cfc, latest_tgt, false, (None, None, bf))?;
-                        let s3 = step_cf(
-                            &mut cf_t.0[2],
-                            &cfc,
-                            latest_tgt,
-                            false,
-                            (lot_size, bbo_opt, bf),
-                        )?;
-                        match aligned_r_l0 {
-                            Some(r_l0) => {
+                        match (run_cf(), aligned_r_l0) {
+                            (Err(SimError::Backtest(BacktestError::InvalidInput(ref m))), _)
+                                if m.contains("cash flow") =>
+                            {
+                                let reason = "counterfactual cannot afford cash flow".into();
+                                (None, DriftAttribution::Unbound { reason }, None, false)
+                            }
+                            (Err(e), _) => return Err(e),
+                            (Ok((s1, s2, s3)), Some(r_l0)) => {
                                 let attr = evaluate_telescope(TelescopeSnapshot {
                                     r_l0,
                                     r_obs_bt: s1.unit_return,
@@ -995,7 +1038,7 @@ impl PaperSimEngine {
                                     trig,
                                 )
                             }
-                            None => (
+                            (Ok(_), None) => (
                                 Some(cf_t),
                                 DriftAttribution::Unbound {
                                     reason: format!("baseline interval unaligned at ts {ts}"),
@@ -1024,7 +1067,7 @@ impl PaperSimEngine {
                     e_value: e_val,
                     e_value_triggered: e_trig,
                 };
-                let st = (st, obs_st);
+                let st = (st, obs_st, theo_st);
                 Ok((
                     st, stp, staged_cf, mon, next_st, nav_pt, drift_pt, new_tgts, new_digs, exec_dt,
                 ))
@@ -1041,12 +1084,13 @@ impl PaperSimEngine {
             (st, stp, staged_cf, mon, next_st, nav_pt, drift_pt, new_tgts, new_digs, exec_dt),
         ) in self.slots.iter_mut().zip(staged)
         {
-            (s.st, s.obs_st) = st;
+            (s.st, s.obs_st, s.theo_st) = st;
             if let Some(ref mut live_stp) = s.stp {
                 live_stp.apply_head_from(stp);
             }
-            if let (Some(tr), Some(sc)) = (&mut s.cf_tracks, staged_cf) {
-                tr.apply_heads(sc);
+            match (&mut s.cf_tracks, staged_cf) {
+                (Some(tr), Some(sc)) => tr.apply_heads(sc),
+                _ => s.cf_tracks = None,
             }
             (s.mon, s.stop, s.last_dt, s.intraday) = (mon, next_st, Some(exec_dt), None);
             s.navs.push(nav_pt);

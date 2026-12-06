@@ -493,7 +493,8 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
             erase_strategy(DualMaFundingStrategy::try_new(champion_cfg.clone()).expect("s0")),
         )
         .expect("reg 0");
-        sim.bind_candidate_baseline("cand-00", baseline.clone())
+        sim.bind_candidate_baseline("cand-00", baseline.clone(), &trial_ledger)
+            .await
             .expect("bind baseline");
         for k in 1..20usize {
             let mut cfg = base_strategy_cfg(inst, &format!("variant-{k:02}"), 2 + (k % 4), 8 + k);
@@ -1364,7 +1365,7 @@ async fn h1_h2_h7_m2_cleanroom_causal_clock_univariate_drift_and_idempotent_reco
                 )
                 .expect("sim");
                 sim.register_candidate("c", strat_live).expect("ok");
-                sim.bind_candidate_baseline("c", bl).expect("ok");
+                sim.bind_candidate_baseline("c", bl, &tl).await.expect("ok");
                 let quotes: Vec<(i64, IntradayQuote)> = if use_wide_bbo {
                     live_frames
                         .iter()
@@ -1994,7 +1995,9 @@ async fn codex_r6_intermediate_accounting_missing_baseline_and_dual_ma_dedup() {
         .await
         .expect("ok");
     // Bind baseline AFTER authorize_batch (before first frame): cf_tracks must initialize cleanly.
-    sim.bind_candidate_baseline("cand-cf", bl).expect("ok");
+    sim.bind_candidate_baseline("cand-cf", bl, &trial_ledger)
+        .await
+        .expect("ok");
     for f in &sim_frames {
         sim.on_closed_bar(f, 0.0).expect("aligned cf");
     }
@@ -2372,7 +2375,8 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         assert!(ev.issue_gate1_promotion_certificate(store, &forged_bl, &rem_art, &rem_obs, &ovk).await.is_err());
         let mut bl_bad_fee = serde_json::to_value(&bl).expect("ser");
         bl_bad_fee["body"]["instrument"]["taker_fee_rate"] = json!(0.09);
-        assert!(ev.evaluate_simulated(store, &rehash_bl(bl_bad_fee), &mem_art).await.is_err());
+        let forged_fee_bl = rehash_bl(bl_bad_fee);
+        assert!(ev.evaluate_simulated(store, &forged_fee_bl, &mem_art).await.is_err());
         let mut bl_bad_fund = serde_json::to_value(&bl).expect("ser");
         bl_bad_fund["body"]["step_funding_rates"][0] = json!(0.1234);
         assert!(ev.evaluate_simulated(store, &rehash_bl(bl_bad_fund), &mem_art).await.is_err());
@@ -2397,10 +2401,12 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         let bbo_ok = export_bbo_via_gateway(store, &gate_sk, WS, FAM, &spec.symbol, inst, &quotes, q_now, Some(q_now)).await.expect("gw bbo ok");
         let mut q_sim = PaperSimEngine::with_clock(mk_sim_cfg("h7-bbo"), gate_sk.verifying_key(), Arc::new(FixedClock(q_now))).expect("qsim");
         q_sim.register_candidate("c-bbo", g_strat.clone()).expect("reg");
+        assert!(q_sim.bind_candidate_baseline("c-bbo", forged_fee_bl.clone(), &tl).await.is_err());
         let bar_env = ReceiptEnvelope { receipt: q_rcpt, allow_holdout_ceremony: false };
         assert!(q_sim.authorize_batch_with_quotes(&q_frames, &[], Some(&bbo_wrong_k), &bar_env, &tl, Some(TimestampUs(q_now))).await.is_err());
         assert!(q_sim.authorize_batch_with_quotes(&q_frames, &[], Some(&bbo_wrong_fam), &bar_env, &tl, Some(TimestampUs(q_now))).await.is_err());
         q_sim.authorize_batch_with_quotes(&q_frames, &[], Some(&bbo_ok), &bar_env, &tl, Some(TimestampUs(q_now))).await.expect("gateway BBO passes");
+        assert!(q_sim.bind_candidate_baseline("c-bbo", forged_fee_bl, &tl).await.is_err());
 
         // 6. Codex Thread 3 (revised bars keep L1=0, L4>0) & Thread 4 (exhausted baseline + cashflow never blocks solvent primary).
         let mut rev_frames = build_frames(inst, 12);
@@ -2423,7 +2429,7 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         let rev_rcpt = issue_receipt(&tl, &gate_sk, &spec.symbol, &rev_frames, r_now).await;
         let mut r_sim = PaperSimEngine::with_clock(mk_sim_cfg("rev-exh"), gate_sk.verifying_key(), Arc::new(FixedClock(r_now))).expect("rsim");
         r_sim.register_candidate("c-rev", g_strat.clone()).expect("reg");
-        r_sim.bind_candidate_baseline("c-rev", short_bl).expect("bind");
+        r_sim.bind_candidate_baseline("c-rev", short_bl, &tl).await.expect("bind");
         let post_cf = CashFlowEvent { timestamp_us: rev_frames[10].tick.timestamp_us, amount: 5_000.0 };
         r_sim.authorize_batch(&rev_frames, &[post_cf], &ReceiptEnvelope { receipt: rev_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(r_now))).await.expect("auth rev");
         for f in &rev_frames {
@@ -2439,6 +2445,111 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         }
         assert!(l1 < 1e-12 && l4 > 1e-6, "revised bars must stay in L4 (l1={l1}, l4={l4})");
         assert!(matches!(r_rep.drift_series[10].attribution, DriftAttribution::Unbound { .. }));
+
+        // 7. Codex R2: portfolio-dependent lot rounding stays in L2 (L1=0) + unaffordable CF withdrawal -> Unbound + filtered flatten keeps stop.
+        struct AddPosStrat(StrategySpec, InstrumentId);
+        impl Strategy for AddPosStrat {
+            type State = u64;
+            fn spec(&self) -> &StrategySpec { &self.0 }
+            fn init_state(&self) -> u64 { 0 }
+            fn on_bar(&self, st: &mut u64, ctx: &dyn DecisionCtx) -> TargetPortfolio {
+                *st += 1;
+                let mut t = TargetPortfolio::new(ctx.decision_time());
+                let cur = ctx.portfolio().position_qty(self.1);
+                let _ = t.set_sleeve_qty(self.1, "add", cur + 0.6, ExecutionPreference::Taker);
+                t
+            }
+        }
+        let pf_strat = erase_strategy(AddPosStrat(StrategySpec::new("add-pos", 1, vec![inst], vec![], BTreeMap::new()), inst));
+        let mut z_spec = spec.clone();
+        (
+            z_spec.maker_fee_rate,
+            z_spec.taker_fee_rate,
+            z_spec.half_spread_bps,
+            z_spec.slippage_bps,
+        ) = (0.0, 0.0, 0.0, 0.0);
+        let pf_frames = build_frames(inst, 4);
+        let p_now = pf_frames.last().expect("last").tick.timestamp_us + 1000;
+        let pf_rcpt = issue_receipt(&tl, &gate_sk, &z_spec.symbol, &pf_frames, p_now).await;
+        let pf_bl = BacktestEngine::with_clock(gate_sk.verifying_key(), Arc::new(FixedClock(p_now)))
+            .run_dyn_strategy(pf_strat.as_ref(), &bt_req("pf-lot-bl", inst, z_spec.clone(), pf_rcpt.clone(), pf_frames.clone()), &tl, Some(TimestampUs(p_now)))
+            .await.expect("pf bl").freeze_baseline().expect("freeze");
+        let mut pf_cfg = mk_sim_cfg("pf-lot");
+        (pf_cfg.instrument, pf_cfg.lot_size) = (z_spec.clone(), Some(1.0));
+        let mut pf_sim = PaperSimEngine::with_clock(pf_cfg, gate_sk.verifying_key(), Arc::new(FixedClock(p_now))).expect("pfsim");
+        pf_sim.register_candidate("c-lot", pf_strat).expect("reg");
+        pf_sim.bind_candidate_baseline("c-lot", pf_bl, &tl).await.expect("bind");
+        pf_sim.authorize_batch(&pf_frames, &[], &ReceiptEnvelope { receipt: pf_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(p_now))).await.expect("auth");
+        for f in &pf_frames { pf_sim.on_closed_bar(f, 0.0).expect("step"); }
+        let pf_rep = pf_sim.query_candidate_report("c-lot").expect("rep");
+        let (mut pf_l1, mut pf_l2) = (0.0_f64, 0.0_f64);
+        for d in &pf_rep.drift_series {
+            if let DriftAttribution::Bound { attr, .. } = &d.attribution {
+                (pf_l1, pf_l2) = (pf_l1 + attr.l1_signal_logic.abs(), pf_l2 + attr.l2_execution_slippage.abs());
+            }
+        }
+        assert!(pf_l1 < 1e-12 && pf_l2 > 1e-6, "lot-rounding feedback must stay in L2 (l1={pf_l1}, l2={pf_l2})");
+
+        // Unaffordable CF withdrawal (solvent primary 1000 withdraws 975 while high-fee CF has <975) -> Unbound, primary advances.
+        let mut hi_fee = z_spec.clone();
+        hi_fee.taker_fee_rate = 0.05;
+        let mut w_frames = build_frames(inst, 4);
+        for f in &mut w_frames {
+            let mut inp: ClosedBarInput = *f.bar;
+            (inp.open, inp.high, inp.low, inp.close, inp.mark_close, inp.funding_rate) = (100.0, 100.0, 100.0, 100.0, Some(100.0), Some(0.0));
+            f.bar = ClosedBar::try_new_with_domain(inp, PriceDomain::PositiveOnly).expect("flat bar");
+            (f.tick.trade_price, f.tick.trade_high, f.tick.trade_low, f.tick.mark_price, f.tick.mark_high, f.tick.mark_low, f.tick.funding_rate) = (100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 0.0);
+        }
+        struct OneShotStrat(StrategySpec, InstrumentId);
+        impl Strategy for OneShotStrat {
+            type State = u64;
+            fn spec(&self) -> &StrategySpec { &self.0 }
+            fn init_state(&self) -> u64 { 0 }
+            fn on_bar(&self, st: &mut u64, ctx: &dyn DecisionCtx) -> TargetPortfolio {
+                *st += 1;
+                let mut t = TargetPortfolio::new(ctx.decision_time());
+                let _ = t.set_sleeve_qty(self.1, "s", if *st == 1 { 10.0 } else { 0.0 }, ExecutionPreference::Taker);
+                if *st == 1 { let _ = t.set_stop_loss(self.1, StopLossHint::new(50.0, true, true).expect("sl")); }
+                t
+            }
+        }
+        let os_strat = erase_strategy(OneShotStrat(StrategySpec::new("one-shot", 1, vec![inst], vec![], BTreeMap::new()), inst));
+        let w_now = w_frames.last().expect("last").tick.timestamp_us + 1000;
+        let w_rcpt = issue_receipt(&tl, &gate_sk, &z_spec.symbol, &w_frames, w_now).await;
+        let mut w_req = bt_req("wd-bl", inst, hi_fee, w_rcpt.clone(), w_frames.clone());
+        w_req.config.initial_cash = 1_000.0;
+        let w_bl = BacktestEngine::with_clock(gate_sk.verifying_key(), Arc::new(FixedClock(w_now)))
+            .run_dyn_strategy(os_strat.as_ref(), &w_req, &tl, Some(TimestampUs(w_now)))
+            .await.expect("w bl").freeze_baseline().expect("freeze");
+        let mut w_cfg = mk_sim_cfg("wd-cf");
+        (w_cfg.instrument, w_cfg.initial_cash) = (z_spec.clone(), 1_000.0);
+        let mut w_sim = PaperSimEngine::with_clock(w_cfg, gate_sk.verifying_key(), Arc::new(FixedClock(w_now))).expect("wsim");
+        w_sim.register_candidate("c-wd", os_strat.clone()).expect("reg");
+        w_sim.bind_candidate_baseline("c-wd", w_bl, &tl).await.expect("bind");
+        let wd = CashFlowEvent { timestamp_us: w_frames[2].tick.timestamp_us, amount: -975.0 };
+        w_sim.authorize_batch(&w_frames, &[wd], &ReceiptEnvelope { receipt: w_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(w_now))).await.expect("auth wd");
+        for f in &w_frames {
+            w_sim.on_closed_bar(f, if f.tick.timestamp_us == wd.timestamp_us { -975.0 } else { 0.0 }).expect("solvent primary advances");
+        }
+        let w_rep = w_sim.query_candidate_report("c-wd").expect("rep");
+        assert!(matches!(w_rep.drift_series[1].attribution, DriftAttribution::Bound { .. }));
+        assert!(matches!(w_rep.drift_series[2].attribution, DriftAttribution::Unbound { .. }));
+        assert!(matches!(w_rep.drift_series[3].attribution, DriftAttribution::Unbound { .. }));
+        assert!(!w_rep.summary.bankrupt && (w_rep.summary.final_equity - 25.0).abs() < 1e-6);
+
+        // Filtered flatten order below min_notional preserves existing venue protective stop.
+        let mut fl_frames = w_frames[..2].to_vec();
+        let mut inp1: ClosedBarInput = *fl_frames[1].bar;
+        (inp1.open, inp1.high, inp1.low, inp1.close, inp1.mark_close) = (99.0, 99.0, 99.0, 99.0, Some(99.0));
+        fl_frames[1].bar = ClosedBar::try_new_with_domain(inp1, PriceDomain::PositiveOnly).expect("b1");
+        (fl_frames[1].tick.trade_price, fl_frames[1].tick.trade_high, fl_frames[1].tick.trade_low, fl_frames[1].tick.mark_price, fl_frames[1].tick.mark_high, fl_frames[1].tick.mark_low) = (99.0, 99.0, 99.0, 99.0, 99.0, 99.0);
+        let fl_rules = VenueRules { lot_size: 1.0, min_notional: 1000.0, maker_fee_rate: 0.0, taker_fee_rate: 0.0, half_spread_bps: 0.0, slippage_bps: 0.0, ..venue_rules() };
+        let fl_venue = Arc::new(InMemorySandboxVenue::new("fl-sbx", SandboxEndpoint::parse("in-memory://sandbox/fl", true).expect("ok"), fl_rules.clone(), SandboxFaults::default()));
+        let fl_art = PaperVenueRunner::new(pv_cfg(inst, fl_rules, 1_000.0, 2), fl_venue.clone()).expect("pv").run_replay(os_strat.as_ref(), &fl_frames, None).await.expect("run");
+        assert!(fl_art.stop_readback_failures().is_empty(), "filtered flatten must keep stop: {:?}", fl_art.stop_readback_failures());
+        assert_eq!(fl_art.gate1_input().stop_orders_confirmed, 2);
+        let stops: Vec<MarkStopOrder> = qdp_sim::fetch_all_pages(fl_venue.as_ref(), VenueResource::MarkStops, None, 10).await.expect("stops");
+        assert_eq!(stops.len(), 1);
     })
     .await;
 }

@@ -1375,7 +1375,7 @@ impl PaperVenueRunner {
                 sched.compact_through(last_dt);
             }
 
-            let mut changed = false;
+            let (mut changed, mut retain_stop) = (false, false);
             if let Some(ref tgt) = latest_tgt {
                 let plan = net_and_quantize_order(
                     tgt,
@@ -1409,6 +1409,11 @@ impl PaperVenueRunner {
                     acc.acked.push(ack);
                     acc.active_reb += 1;
                     changed = true;
+                } else if plan.disposition != OrderPlanDisposition::HoldOmitted
+                    && acc.pos.abs() > flat
+                    && plan.quantized_target_qty * acc.pos <= 0.0
+                {
+                    retain_stop = true;
                 }
             }
             if !bankrupt
@@ -1448,7 +1453,7 @@ impl PaperVenueRunner {
             self.verify_stops(
                 (idx, ts, f.tick.mark_price),
                 (bankrupt, changed, s_hit || liq),
-                latest_tgt.as_ref(),
+                (!retain_stop).then_some(latest_tgt.as_ref()).flatten(),
                 &mut acc,
             )
             .await?;
