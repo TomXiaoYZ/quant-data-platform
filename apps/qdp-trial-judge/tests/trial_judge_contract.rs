@@ -1688,7 +1688,7 @@ fn near_collinear_multi_basis_clones_and_rescaled_units_are_rejected_while_prese
     );
     let mut dup_real = dup_clone;
     dup_real[0] += 1e-7;
-    let g_real = evaluate_orthogonal_gate(&dup_real, &[b1, dup_b2], Some(&mask), &cfg)
+    let g_real = evaluate_orthogonal_gate(&dup_real, &[b1.clone(), dup_b2], Some(&mask), &cfg)
         .expect("dup basis real");
     let exp_4096 = (252.0 / (len as f64)).sqrt();
     assert!(
@@ -1697,5 +1697,78 @@ fn near_collinear_multi_basis_clones_and_rescaled_units_are_rejected_while_prese
             && !g_real.redundant
             && (g_real.orthogonal_sharpe_delta - exp_4096).abs() < 1e-6,
         "dup basis real: {g_real:?}"
+    );
+
+    // 7 (MEDIUM 1). Sparse 1e-15 day-0 alpha atop [0, 0, ±0.75...] must keep exact Sharpe, while
+    // resolvable ±1e-4 uniform constant offsets still fail with zero-variance error.
+    let mut m1_inc = vec![0.0_f64; len];
+    for (i, v) in m1_inc.iter_mut().enumerate().skip(2) {
+        *v = if i % 2 == 0 { 0.75 } else { -0.75 };
+    }
+    let mut m1_cand = m1_inc.clone();
+    m1_cand[0] += 1e-15;
+    let g_m1 = evaluate_orthogonal_gate(&m1_cand, std::slice::from_ref(&m1_inc), Some(&mask), &cfg)
+        .expect("MEDIUM 1 sparse 1e-15");
+    assert!(
+        g_m1.exact_orthogonality_verified
+            && g_m1.basis_rank == 1
+            && !g_m1.redundant
+            && (g_m1.orthogonal_sharpe_delta - exp_4096).abs() < 1e-9,
+        "MEDIUM 1: {g_m1:?}"
+    );
+    for shift in [1e-4, -1e-4] {
+        let shifted: Vec<f64> = m1_inc.iter().map(|v| v + shift).collect();
+        assert!(
+            matches!(
+                evaluate_orthogonal_gate(
+                    &shifted,
+                    std::slice::from_ref(&m1_inc),
+                    Some(&mask),
+                    &cfg
+                ),
+                Err(JudgeError::InvalidInput(_))
+            ),
+            "constant offset {shift:e} must fail zero-variance check"
+        );
+    }
+
+    // 8 (MEDIUM 2). Tiny 1e-180 orthogonal component (norm^2 = 1e-360 < f64::MIN_POSITIVE) must
+    // yield identical rank=2, Sharpe=0, redundant=true under both [b1, b2] and [b2, b1] orders.
+    let mut b2_180 = b1.clone();
+    b2_180[0] = 1e-180;
+    let lin_180 = lin(&b1, &b2_180, pi, -e);
+    for (label, cand_v, incs_v) in [
+        ("m2_b1_b2_clone", &b2_180, vec![b1.clone(), b2_180.clone()]),
+        ("m2_b2_b1_clone", &b2_180, vec![b2_180.clone(), b1.clone()]),
+        ("m2_b1_b2_lin", &lin_180, vec![b1.clone(), b2_180.clone()]),
+        ("m2_b2_b1_lin", &lin_180, vec![b2_180.clone(), b1]),
+    ] {
+        let g = evaluate_orthogonal_gate(cand_v, &incs_v, Some(&mask), &cfg).expect(label);
+        assert!(
+            g.exact_orthogonality_verified
+                && g.basis_rank == 2
+                && g.redundant
+                && g.orthogonal_sharpe_delta == 0.0,
+            "{label}: {g:?}"
+        );
+    }
+
+    // 9 (MEDIUM 3). Single-column 323+ decade span ([0, ±7.5e307...] + day-0 1e-16) must preserve
+    // the exact day-0 increment without f64 prescaling underflow.
+    let mut m3_inc = vec![0.0_f64; len];
+    for (i, v) in m3_inc.iter_mut().enumerate().skip(1) {
+        *v = if i % 2 == 1 { 7.5e307 } else { -7.5e307 };
+    }
+    let mut m3_cand = m3_inc.clone();
+    m3_cand[0] += 1e-16;
+    let g_m3 = evaluate_orthogonal_gate(&m3_cand, &[m3_inc], Some(&mask), &cfg)
+        .expect("MEDIUM 3 7.5e307 + 1e-16");
+    assert!(
+        g_m3.exact_orthogonality_verified
+            && g_m3.basis_rank == 1
+            && !g_m3.redundant
+            && g_m3.residual_energy_ratio.is_finite()
+            && (g_m3.orthogonal_sharpe_delta - exp_4096).abs() < 1e-9,
+        "MEDIUM 3: {g_m3:?}"
     );
 }

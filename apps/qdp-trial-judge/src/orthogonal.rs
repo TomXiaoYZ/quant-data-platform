@@ -1,4 +1,4 @@
-//! Exact `BigRational::from_float` dyadic Gram orthogonal incremental alpha gate.
+//! Exact `BigRational` Gram-Schmidt orthogonal incremental alpha gate.
 
 use crate::{
     JudgeError as JE,
@@ -6,17 +6,11 @@ use crate::{
     validate_finite_series,
 };
 use num_bigint::BigInt;
-use num_rational::BigRational;
+use num_rational::BigRational as Q;
 use num_traits::{Signed, ToPrimitive, Zero};
 use serde::{Deserialize, Serialize};
-type Dyadic = (Vec<BigInt>, usize);
-struct BasisCol<'a>(
-    &'a Dyadic,
-    &'a [f64],
-    Vec<BigRational>,
-    BigRational,
-    Vec<f64>,
-);
+type Dyadic = (Vec<BigInt>, i32);
+type Basis<'a> = (usize, &'a Dyadic, &'a [f64], Vec<Q>, Q, Vec<f64>);
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OrthogonalGateConfig {
     pub max_crisis_corr: f64,
@@ -45,147 +39,184 @@ pub struct OrthogonalGateResult {
     pub exact_orthogonality_verified: bool,
     pub redundant: bool,
 }
+fn split_f64(x: f64) -> (i64, i32) {
+    let b = x.to_bits();
+    let (re, f) = (((b >> 52) & 0x7ff) as i32, (b & ((1u64 << 52) - 1)) as i64);
+    let m = if re == 0 { f } else { (1 << 52) | f };
+    let e = if re == 0 { -1074 } else { re - 1075 };
+    (if (b >> 63) != 0 { -m } else { m }, e)
+}
+fn pow2(e: i32) -> f64 {
+    let e = e.clamp(-2100, 2100);
+    2.0_f64.powi(e / 2) * 2.0_f64.powi(e - e / 2)
+}
+fn rat_top(n: &BigInt, d: &BigInt) -> (f64, i32) {
+    let top = |x: &BigInt| {
+        let b = x.bits() as i32;
+        let s = (b - 54).max(0);
+        (
+            (x.abs() >> s as usize).to_f64().unwrap_or(0.0) * pow2(s - b),
+            b,
+        )
+    };
+    let ((mn, en), (md, ed)) = (top(n), top(d));
+    (if md == 0.0 { 0.0 } else { mn / md }, en - ed)
+}
+fn rat_f64(n: &BigInt, d: &BigInt) -> f64 {
+    let (m, e) = rat_top(n, d);
+    m * pow2(e)
+}
 fn to_dyadic(xs: &[f64]) -> Dyadic {
-    let rs: Vec<_> = xs
+    let ps: Vec<_> = xs.iter().map(|&x| split_f64(x)).collect();
+    let me = ps
         .iter()
-        .map(|&x| BigRational::from_float(x).expect("finite"))
-        .collect();
-    let db = |r: &BigRational| r.denom().bits() as usize - 1;
-    let sh = rs.iter().map(db).max().unwrap_or(0);
-    (rs.iter().map(|r| r.numer() << (sh - db(r))).collect(), sh)
+        .fold(i32::MAX, |a, p| if p.0 == 0 { a } else { a.min(p.1) });
+    let me = if me == i32::MAX { 0 } else { me };
+    let f = |(m, e)| BigInt::from(m) << if m == 0 { 0 } else { (e - me) as usize };
+    (ps.into_iter().map(f).collect(), me)
 }
 fn int_dot(a: &[BigInt], b: &[BigInt]) -> BigInt {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
-fn dyadic_dot(a: &Dyadic, b: &Dyadic) -> BigRational {
-    BigRational::new(int_dot(&a.0, &b.0), BigInt::from(1u8) << (a.1 + b.1))
+fn dyadic_dot(a: &Dyadic, b: &Dyadic) -> Q {
+    match (int_dot(&a.0, &b.0), a.1 + b.1) {
+        (s, _) if s.is_zero() => Q::zero(),
+        (s, e) if e >= 0 => Q::from_integer(s << e as usize),
+        (s, e) => Q::new(s, BigInt::from(1u8) << (-e) as usize),
+    }
 }
-fn project(y: &Dyadic, basis: &[BasisCol]) -> (Vec<BigRational>, BigRational, BigInt, Vec<BigInt>) {
-    let h: Vec<_> = basis.iter().map(|b| dyadic_dot(y, b.0)).collect();
-    let (mut beta, mut par_e) = (vec![BigRational::zero(); basis.len()], BigRational::zero());
-    for b in basis {
-        let p: BigRational = b.2.iter().zip(&h).map(|(x, y)| x * y).sum();
+fn project((yi, ye): &Dyadic, bs: &[Basis], h: &[Q]) -> (Vec<Q>, Q, BigInt, i32, Vec<BigInt>) {
+    let (mut bt, mut pe) = (vec![Q::zero(); bs.len()], Q::zero());
+    for b in bs {
+        let p: Q = b.3.iter().zip(h).map(|(x, y)| x * y).sum();
         if !p.is_zero() {
-            let c = &p / &b.3;
-            par_e += &c * &p;
-            for (bi, ui) in beta.iter_mut().zip(&b.2) {
+            let c = &p / &b.4;
+            pe += &c * &p;
+            for (bi, ui) in bt.iter_mut().zip(&b.3) {
                 *bi += &c * ui;
             }
         }
     }
-    let sh = basis.iter().map(|b| b.0.1).fold(y.1, usize::max);
+    let me = bs
+        .iter()
+        .zip(&bt)
+        .fold(*ye, |a, (b, c)| if c.is_zero() { a } else { a.min(b.1.1) });
     let mut den = BigInt::from(1u8);
-    for c in &beta {
+    for c in &bt {
         if !(&den % c.denom()).is_zero() {
             den *= c.denom();
         }
     }
-    let mut out: Vec<BigInt> = y.0.iter().map(|v| (v * &den) << (sh - y.1)).collect();
-    for (b, c) in basis.iter().zip(&beta) {
-        let (s, dsh) = (c.numer() * (&den / c.denom()), sh - b.0.1);
-        for (o, bv) in out.iter_mut().zip(&b.0.0) {
+    let mut out: Vec<_> = yi
+        .iter()
+        .map(|v| (v * &den) << (ye - me) as usize)
+        .collect();
+    for (b, c) in bs.iter().zip(&bt).filter(|(_, c)| !c.is_zero()) {
+        let (s, dsh) = (c.numer() * (&den / c.denom()), (b.1.1 - me) as usize);
+        for (o, bv) in out.iter_mut().zip(&b.1.0) {
             *o -= (bv * &s) << dsh;
         }
     }
-    (beta, par_e, den << sh, out)
+    (bt, pe, den, me, out)
 }
-fn all_le_tol(ints: &[BigInt], den: &BigInt, ts: &[f64], extra: f64) -> bool {
-    ints.iter().zip(ts).all(|(n, &t)| {
-        n.is_zero()
-            || BigRational::from_float(t + extra)
-                .is_some_and(|r| r.is_positive() && n.abs() * r.denom() <= den * r.numer())
-    })
+fn le_tol(n: &BigInt, den: &BigInt, re: i32, tol: f64) -> bool {
+    if n.is_zero() {
+        return true;
+    }
+    let (tm, te) = split_f64(tol);
+    let (l, r, sh) = (n.abs(), BigInt::from(tm) * den, te - re);
+    let (lb, rb) = (l.bits() as i64, r.bits() as i64 + sh as i64);
+    lb < rb || (lb == rb && (l << (-sh).max(0) as usize) <= (r << sh.max(0) as usize))
 }
-fn ulp_tols(
-    (y, sh): (&[f64], i32),
-    basis: &[BasisCol],
-    coeffs: &[BigRational],
-) -> Option<Vec<f64>> {
-    let ab: Vec<f64> = coeffs
+fn all_le(is: &[BigInt], den: &BigInt, re: i32, ts: &[f64]) -> bool {
+    is.iter().zip(ts).all(|(n, &t)| le_tol(n, den, re, t))
+}
+fn const_tol(is: &[BigInt], den: &BigInt, re: i32, ts: &[f64]) -> bool {
+    let neg = is[0].is_negative();
+    if is
         .iter()
-        .map(|b| b.to_f64().filter(|v| v.is_finite()).map(f64::abs))
-        .collect::<Option<_>>()?;
-    let cf = 16.0 * ((1 + basis.len()) as f64);
-    let ef = (-1074 - sh).clamp(-2100, 2100);
-    let fl = cf * 2.0_f64.powi(ef / 2) * 2.0_f64.powi(ef - ef / 2);
-    let delta: Vec<f64> = (0..y.len())
+        .zip(ts)
+        .any(|(n, &t)| le_tol(n, den, re, t) || n.is_negative() != neg)
+    {
+        return false;
+    }
+    let me = ts.iter().map(|&t| split_f64(t).1).fold(re, i32::min);
+    let (mut lo, mut hi) = (None::<BigInt>, None::<BigInt>);
+    for (n, &t) in is.iter().zip(ts) {
+        let (tm, te) = split_f64(t);
+        let rv = n << (re - me) as usize;
+        let tv = (BigInt::from(tm) * den) << (te - me) as usize;
+        let (a, b) = (&rv - &tv, rv + tv);
+        lo = Some(lo.map_or(a.clone(), |c| c.max(a)));
+        hi = Some(hi.map_or(b.clone(), |c| c.min(b)));
+    }
+    lo <= hi
+}
+fn ulp_tols(y: &[f64], bs: &[Basis], cs: &[Q]) -> Option<Vec<f64>> {
+    let ab: Vec<_> = cs.iter().map(|c| rat_top(c.numer(), c.denom())).collect();
+    let (cf, sub) = (16.0 * ((1 + bs.len()) as f64), pow2(-1074));
+    let term = |bm: f64, be: i32, x: f64| {
+        let (xm, xe) = split_f64(x);
+        if xm == 0 {
+            return 0.0;
+        }
+        let xb = (64 - xm.abs().leading_zeros()) as i32;
+        bm * ((xm.abs() as f64) * pow2(-xb) * pow2(be + xe + xb - 52)).max(pow2(be - 1074))
+    };
+    let dl: Vec<f64> = (0..y.len())
         .map(|t| {
-            let bs: f64 = basis.iter().zip(&ab).map(|(b, &a)| a * b.1[t].abs()).sum();
-            cf * f64::EPSILON * (y[t].abs() + bs) + fl
+            let mut s = term(1.0, 0, y[t]) + sub;
+            for (b, &(m, e)) in bs.iter().zip(&ab) {
+                s += term(m, e, b.2[t]);
+            }
+            cf * s
         })
         .collect();
-    let ws: Vec<f64> = basis
+    let ws: Vec<f64> = bs
         .iter()
-        .map(|b| b.4.iter().zip(&delta).map(|(&q, &d)| q.abs() * d).sum())
+        .map(|b| b.5.iter().zip(&dl).map(|(&q, &d)| q * d).sum())
         .collect();
-    Some(
-        delta
-            .iter()
-            .enumerate()
-            .map(|(t, &d)| {
-                1.25 * (d + basis
-                    .iter()
-                    .zip(&ws)
-                    .map(|(b, &w)| b.4[t].abs() * w)
-                    .sum::<f64>())
-            })
-            .collect(),
-    )
+    let out: Vec<f64> = dl
+        .iter()
+        .enumerate()
+        .map(|(t, &d)| 1.25 * (d + bs.iter().zip(&ws).map(|(b, &w)| b.5[t] * w).sum::<f64>()))
+        .collect();
+    out.iter().all(|v| v.is_finite() && *v > 0.0).then_some(out)
 }
 fn max_abs(s: &[f64]) -> f64 {
     s.iter().fold(0.0_f64, |m, &v| m.max(v.abs()))
 }
-fn pow2_exp(s: f64) -> i32 {
-    if s > 0.0 { s.log2().ceil() as i32 } else { 0 }
-}
 /// Exact power-of-two scaling to `(0.5, 1.0]`; two half-steps keep `2^±e` finite up to `e = 1074`.
 fn scale_pow2(s: &[f64], scale: f64) -> Vec<f64> {
-    let e = pow2_exp(scale);
+    let e = if scale > 0.0 {
+        scale.log2().ceil() as i32
+    } else {
+        0
+    };
     let (h1, h2) = (2.0_f64.powi(-(e / 2)), 2.0_f64.powi(-(e - e / 2)));
     s.iter().map(|&x| x * h1 * h2).collect()
 }
 fn residual_annualized_sharpe(
-    (ints, den): (&[BigInt], &BigInt),
-    tols: Option<&[f64]>,
-    periods_per_year: f64,
+    (is, den, re): (&[BigInt], &BigInt, i32),
+    ts: Option<&[f64]>,
+    py: f64,
 ) -> Result<f64, JE> {
-    let t = ints.len();
-    let (sum, t_big): (BigInt, BigInt) = (ints.iter().sum(), BigInt::from(t));
-    let devs: Vec<BigInt> = ints.iter().map(|r| r * &t_big - &sum).collect();
-    let max_d = devs.iter().fold(BigInt::zero(), |m, d| m.max(d.abs()));
-    let ulp_const = tols.is_some_and(|ts| {
-        let mt = ts.iter().sum::<f64>() / t as f64;
-        all_le_tol(&devs, &(den * &t_big), ts, mt)
-    });
-    if max_d.is_zero() || ulp_const {
+    let t = is.len();
+    let sum: BigInt = is.iter().sum();
+    let var_num = BigInt::from(t) * int_dot(is, is) - &sum * &sum;
+    if var_num.is_zero() || ts.is_some_and(|ts| const_tol(is, den, re, ts)) {
         return Err(JE::InvalidInput(
             "degenerate zero-variance return series".into(),
         ));
     }
-    let to_fin = |n: &BigInt| {
-        BigRational::new_raw(n.clone(), max_d.clone())
-            .to_f64()
-            .filter(|v| v.is_finite())
-            .ok_or_else(|| JE::InvalidInput("non-finite orthogonal residual".into()))
-    };
-    let z: Vec<f64> = devs.iter().map(to_fin).collect::<Result<_, _>>()?;
-    let mu_d = to_fin(&sum)?;
-    let m2: f64 = z.iter().map(|&v| v * v).sum();
-    let sr = (mu_d / (m2 / ((t - 1) as f64)).sqrt()) * periods_per_year.sqrt();
+    let (sn, sd) = (BigInt::from(t - 1) * &sum * &sum, BigInt::from(t) * var_num);
+    let (m, e) = rat_top(&sn, &sd);
+    let sgn = if sum.is_negative() { -1.0 } else { 1.0 };
+    let sr = (m * pow2(e & 1)).sqrt() * pow2(e >> 1) * py.sqrt() * sgn;
     if !sr.is_finite() {
         return Err(JE::InvalidInput("non-finite orthogonal residual".into()));
     }
     Ok(sr)
-}
-fn norm_series(s: &[f64]) -> Result<Vec<f64>, JE> {
-    let sm = max_abs(s);
-    let out = scale_pow2(s, sm);
-    if !out.iter().all(|v| v.is_finite()) || (sm > 0.0 && max_abs(&out) == 0.0) {
-        return Err(JE::InvalidInput(
-            "orthogonal scale normalization underflow".into(),
-        ));
-    }
-    Ok(out)
 }
 fn crisis_indices(incs: &[Vec<f64>], mask: Option<&[bool]>, q: f64) -> Result<Vec<usize>, JE> {
     let n = incs[0].len();
@@ -257,64 +288,68 @@ pub fn evaluate_orthogonal_gate(
     }
     let inc_scale = incs.iter().fold(0.0_f64, |m, s| m.max(max_abs(s)));
     let incs_c: Vec<Vec<f64>> = incs.iter().map(|s| scale_pow2(s, inc_scale)).collect();
-    let cand_sh = pow2_exp(max_abs(cand));
-    let inc_shs: Vec<i32> = incs.iter().map(|s| pow2_exp(max_abs(s))).collect();
-    let cand_n = norm_series(cand)?;
-    let incs_n: Vec<Vec<f64>> = incs
-        .iter()
-        .map(|s| norm_series(s))
-        .collect::<Result<_, _>>()?;
-    let (cand, incs) = (cand_n.as_slice(), incs_n.as_slice());
-    let cand_d = to_dyadic(cand);
+    let (cand_d, m) = (to_dyadic(cand), incs.len());
     let inc_ds: Vec<Dyadic> = incs.iter().map(|s| to_dyadic(s)).collect();
-    let mut basis: Vec<BasisCol> = Vec::new();
-    for ((col, cf), sh) in inc_ds.iter().zip(incs).zip(inc_shs) {
-        let (alpha, par_e, w_den, w_ints) = project(col, &basis);
-        let norm = dyadic_dot(col, col) - par_e;
-        let sd = norm.to_f64().unwrap_or(0.0).sqrt();
-        if !norm.is_positive()
-            || !sd.is_finite()
-            || sd == 0.0
-            || (!basis.is_empty()
-                && ulp_tols((cf, sh), &basis, &alpha)
-                    .is_some_and(|ts| all_le_tol(&w_ints, &w_den, &ts, 0.0)))
-        {
+    let mut g = vec![vec![Q::zero(); m]; m];
+    for i in 0..m {
+        for j in i..m {
+            let d = dyadic_dot(&inc_ds[i], &inc_ds[j]);
+            (g[i][j], g[j][i]) = (d.clone(), d);
+        }
+    }
+    let mut diag: Vec<_> = (0..m).map(|i| g[i][i].clone()).collect();
+    let mut act: Vec<_> = (0..m).map(|i| g[i][i].is_positive()).collect();
+    let mut basis: Vec<Basis> = Vec::new();
+    while let Some(piv) = (0..m)
+        .filter(|&i| act[i] && diag[i].is_positive())
+        .max_by(|&a, &b| {
+            (&diag[a] / &g[a][a])
+                .cmp(&(&diag[b] / &g[b][b]))
+                .then_with(|| b.cmp(&a))
+        })
+    {
+        act[piv] = false;
+        let h: Vec<_> = basis.iter().map(|b| g[piv][b.0].clone()).collect();
+        let (a, pe, wd, we, wi) = project(&inc_ds[piv], &basis, &h);
+        let norm = &g[piv][piv] - &pe;
+        let dup = !basis.is_empty()
+            && ulp_tols(&incs[piv], &basis, &a).is_some_and(|ts| all_le(&wi, &wd, we, &ts));
+        if !norm.is_positive() || dup {
             continue;
         }
-        let q = w_ints
-            .iter()
-            .map(|n| {
-                BigRational::new_raw(n.clone(), w_den.clone())
-                    .to_f64()
-                    .unwrap_or(0.0)
-                    / sd
-            })
-            .collect();
-        let mut u: Vec<BigRational> = alpha.into_iter().map(|a| -a).collect();
-        u.push(BigRational::from_integer(BigInt::from(1u8)));
-        basis.push(BasisCol(col, cf, u, norm, q));
+        let max_w = wi.iter().fold(BigInt::zero(), |a, v| a.max(v.abs()));
+        let mut qn: Vec<f64> = wi.iter().map(|v| rat_f64(v, &max_w)).collect();
+        let q_sd = qn.iter().map(|&q| q * q).sum::<f64>().sqrt();
+        qn.iter_mut().for_each(|q| *q /= q_sd);
+        let mut u: Vec<_> = a.into_iter().map(|x| -x).collect();
+        u.push(Q::from_integer(BigInt::from(1u8)));
+        basis.push((piv, &inc_ds[piv], &incs[piv], u, norm, qn));
+        let col = basis.last().expect("pushed");
+        for i in (0..m).filter(|&i| act[i]) {
+            let p: Q = col.3.iter().zip(&basis).map(|(u, b)| u * &g[i][b.0]).sum();
+            diag[i] -= (&p * &p) / &col.4;
+        }
     }
-    let (beta, par_e, r_den, r_ints) = project(&cand_d, &basis);
-    let exact_ok = basis.iter().all(|b| int_dot(&r_ints, &b.0.0).is_zero());
+    let ch: Vec<_> = basis.iter().map(|b| dyadic_dot(&cand_d, b.1)).collect();
+    let (beta, par_e, rd, re, ri) = project(&cand_d, &basis, &ch);
+    let exact_ok = basis.iter().all(|b| int_dot(&ri, &b.1.0).is_zero());
     let ce = dyadic_dot(&cand_d, &cand_d);
     let pe = &ce - &par_e;
     let ratio = if ce.is_zero() {
         0.0
     } else {
-        (&pe / &ce).to_f64().unwrap_or(0.0).clamp(0.0, 1.0)
+        let r = &pe / &ce;
+        rat_f64(r.numer(), r.denom()).clamp(0.0, 1.0)
     };
     let tols = (!basis.is_empty())
-        .then(|| ulp_tols((cand, cand_sh), &basis, &beta))
+        .then(|| ulp_tols(cand, &basis, &beta))
         .flatten();
-    let ortho_sr = if ce.is_zero()
-        || pe.is_zero()
-        || tols
-            .as_deref()
-            .is_some_and(|ts| all_le_tol(&r_ints, &r_den, ts, 0.0))
-    {
+    let zero_res =
+        ce.is_zero() || pe.is_zero() || tols.as_deref().is_some_and(|ts| all_le(&ri, &rd, re, ts));
+    let ortho_sr = if zero_res {
         0.0
     } else {
-        residual_annualized_sharpe((&r_ints, &r_den), tols.as_deref(), cfg.periods_per_year)?
+        residual_annualized_sharpe((&ri, &rd, re), tols.as_deref(), cfg.periods_per_year)?
     };
     let c_idx = crisis_indices(&incs_c, crisis_mask, cfg.crisis_quantile)?;
     let cc: Vec<f64> = c_idx.iter().map(|&i| cand[i]).collect();
