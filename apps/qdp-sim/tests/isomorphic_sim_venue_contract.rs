@@ -10,15 +10,17 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use qdp_access::{
     MarketSliceCoverage, ReadReceiptClaim, ReadReceiptV2, TrialLedger, attested_bars_sha256,
     canonical_json_string, sha256_hex,
 };
 use qdp_bt::{
-    AccountingStepper, AssetMode, BacktestConfig, BacktestEngine, BacktestError, FixedClock,
+    AccountingStepper, AssetMode, BacktestConfig, BacktestEngine, BacktestError, Clock, FixedClock,
     FrozenBacktestBaseline, InstrumentSpec, MarginTier, MarketTick, ReceiptEnvelope,
     StrategyBacktestRequest, StrategyBarFrame, build_frame_ctx,
 };
@@ -28,10 +30,12 @@ use qdp_indicators::{FieldValue, IndicatorOutput};
 use qdp_sim::{
     DEFAULT_MAX_OBSERVATION_GAP_US, DriftAttribution, ExecutionMode, Gate1DiagnosticConfig,
     Gate1DiagnosticEvaluator, Gate1Evaluator, Gate1FailureReason, InMemorySandboxVenue,
-    IntradayQuote, OrderPlanDisposition, PaperSimConfig, PaperSimEngine, PaperVenueConfig,
-    PaperVenueRunner, QUANT_APPS_MIGRATIONS, SandboxEndpoint, SandboxFaults, ShadowForwardLedger,
-    ShadowLedgerWrite, SimError, VenueFill, VenueRules, compare_target_signals,
-    net_and_quantize_order, round_down_lot_size, verify_shadow_chain,
+    IntradayQuote, MarkStopOrder, MarkStopRequest, OrderPlanDisposition, PaginatedPage,
+    PaperSimConfig, PaperSimEngine, PaperVenueConfig, PaperVenueRunArtifact, PaperVenueRunner,
+    QUANT_APPS_MIGRATIONS, SandboxEndpoint, SandboxFaults, SandboxVenueAdapter,
+    ShadowForwardLedger, ShadowLedgerWrite, SimError, VenueFill, VenueOrderAck, VenueOrderRequest,
+    VenueResource, VenueRules, compare_target_signals, net_and_quantize_order, round_down_lot_size,
+    verify_shadow_chain,
 };
 use qdp_strategy::{
     DecisionCtx, DegradedSignal, DualMaFundingConfig, DualMaFundingStrategy, ExecutionPreference,
@@ -129,6 +133,88 @@ fn venue_rules() -> VenueRules {
         taker_fee_rate: 0.0006,
         half_spread_bps: 1.0,
         slippage_bps: 1.0,
+    }
+}
+
+#[derive(Debug)]
+struct StepObservationClock {
+    times: Vec<i64>,
+    idx: AtomicUsize,
+}
+impl StepObservationClock {
+    fn from_frames(frames: &[StrategyBarFrame]) -> Self {
+        Self {
+            times: frames.iter().map(|f| f.tick.timestamp_us + 500).collect(),
+            idx: AtomicUsize::new(0),
+        }
+    }
+}
+impl Clock for StepObservationClock {
+    fn now_us(&self) -> i64 {
+        let i = self.idx.fetch_add(1, Ordering::SeqCst);
+        self.times
+            .get(i)
+            .copied()
+            .unwrap_or(*self.times.last().expect("times"))
+    }
+}
+
+/// Test-only live sandbox wrapper around [`InMemorySandboxVenue`] to exercise the non-replay
+/// `LiveSandboxBurnIn` Gate 1 path without contacting external exchanges.
+struct LiveSandboxHarness(InMemorySandboxVenue);
+#[async_trait]
+impl SandboxVenueAdapter for LiveSandboxHarness {
+    fn endpoint(&self) -> &SandboxEndpoint {
+        self.0.endpoint()
+    }
+    fn venue_name(&self) -> &str {
+        self.0.venue_name()
+    }
+    fn is_live_sandbox_adapter(&self) -> bool {
+        true
+    }
+    async fn place_order(&self, r: &VenueOrderRequest) -> Result<VenueOrderAck, SimError> {
+        self.0.place_order(r).await
+    }
+    async fn place_mark_stop(&self, r: &MarkStopRequest) -> Result<MarkStopOrder, SimError> {
+        self.0.place_mark_stop(r).await
+    }
+    async fn cancel_mark_stops(&self, sym: &str) -> Result<usize, SimError> {
+        self.0.cancel_mark_stops(sym).await
+    }
+    async fn evaluate_mark_stops(
+        &self,
+        sym: &str,
+        mh: f64,
+        ml: f64,
+        pm: f64,
+        cash: f64,
+        tp: f64,
+        ts: i64,
+    ) -> Result<Vec<VenueFill>, SimError> {
+        self.0
+            .evaluate_mark_stops(sym, mh, ml, pm, cash, tp, ts)
+            .await
+    }
+    async fn evaluate_liquidation(
+        &self,
+        sym: &str,
+        cm: f64,
+        rm: f64,
+        cash: f64,
+        tp: f64,
+        ts: i64,
+    ) -> Result<Option<VenueFill>, SimError> {
+        self.0.evaluate_liquidation(sym, cm, rm, cash, tp, ts).await
+    }
+    async fn list_page(
+        &self,
+        r: VenueResource,
+        sym: Option<&str>,
+        cur: Option<&str>,
+        lim: usize,
+    ) -> Result<PaginatedPage<serde_json::Value>, SimError> {
+        self.0.list_page(r, sym, cur, lim).await
     }
 }
 
@@ -612,7 +698,7 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
             .expect("concurrent chain valid");
         assert_eq!(conc_chain.len(), 6);
 
-        // 3. Paper-Venue burn-in over deterministic sandbox using the EXACT SAME strategy.
+        // 3. Paper-Venue replay over deterministic sandbox using the EXACT SAME strategy.
         let sbx_venue = Arc::new(InMemorySandboxVenue::new(
             "local-sandbox",
             SandboxEndpoint::parse("in-memory://sandbox/local", true).expect("mem sbx"),
@@ -625,9 +711,9 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
         let champion_venue =
             erase_strategy(DualMaFundingStrategy::try_new(champion_cfg).expect("sv"));
         let venue_out = venue_runner
-            .run_burn_in(champion_venue.as_ref(), &frames, &baseline)
+            .run_replay(champion_venue.as_ref(), &frames, Some(&baseline))
             .await
-            .expect("venue burn-in");
+            .expect("venue replay");
         assert_eq!(venue_out.gate1_input().l1_bars_compared, frames.len());
         assert_eq!(venue_out.gate1_input().max_abs_l1_drift, 0.0);
         assert_eq!(venue_out.gate1_input().l1_digest_mismatches, 0);
@@ -786,19 +872,32 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
         let baseline = bt_out.freeze_baseline().expect("freeze baseline");
         let evaluator = Gate1Evaluator::strict();
 
-        // H6: DeterministicReplay CANNOT earn a Gate 1 promotion certificate!
+        // H6: Replay-only InMemorySandboxVenue is rejected by run_burn_in, AND DeterministicReplay
+        // CANNOT earn a Gate 1 promotion certificate!
         let replay_venue = Arc::new(InMemorySandboxVenue::new(
             "demo-sandbox",
             SandboxEndpoint::parse("in-memory://sandbox/replay", true).expect("ep"),
             venue_rules(),
             SandboxFaults::default(),
         ));
-        let replay_art =
+        let replay_runner =
             PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), replay_venue)
-                .expect("r")
-                .run_replay(strat.as_ref(), &frames, Some(&baseline))
+                .expect("r");
+        assert!(
+            replay_runner
+                .run_burn_in(
+                    strat.as_ref(),
+                    &frames,
+                    &baseline,
+                    &StepObservationClock::from_frames(&frames),
+                )
                 .await
-                .expect("replay");
+                .is_err()
+        );
+        let replay_art = replay_runner
+            .run_replay(strat.as_ref(), &frames, Some(&baseline))
+            .await
+            .expect("replay");
         assert_eq!(
             replay_art.execution_mode(),
             ExecutionMode::DeterministicReplay
@@ -814,8 +913,31 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
                 .contains(&Gate1FailureReason::ReplayOnlyNotLiveBurnIn)
         );
 
-        // Positive Gate 1: LiveSandboxBurnIn with reverse fill order (H4 order-independence!) passes 100%.
-        let ok_venue = Arc::new(InMemorySandboxVenue::new(
+        // Instantaneous wall-clock burn-in (< 14d observed span) MUST be rejected by Gate 1!
+        let fast_venue = Arc::new(LiveSandboxHarness(InMemorySandboxVenue::new(
+            "demo-sandbox",
+            SandboxEndpoint::parse("in-memory://sandbox/fast", true).expect("ep"),
+            venue_rules(),
+            SandboxFaults::default(),
+        )));
+        let fast_art = PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), fast_venue)
+            .expect("fast")
+            .run_burn_in(strat.as_ref(), &frames, &baseline, &FixedClock(now))
+            .await
+            .expect("fast burn-in");
+        let fast_v = evaluator
+            .evaluate_gate1_promotion(&baseline, &fast_art)
+            .expect("eval fast");
+        assert!(!fast_v.passed);
+        assert!(
+            fast_v
+                .failure_reasons
+                .iter()
+                .any(|r| matches!(r, Gate1FailureReason::InsufficientDuration { .. }))
+        );
+
+        // Positive Gate 1: LiveSandboxBurnIn with real measured observation clock & reverse fill order passes 100%.
+        let ok_venue = Arc::new(LiveSandboxHarness(InMemorySandboxVenue::new(
             "demo-sandbox",
             SandboxEndpoint::parse("in-memory://sandbox/demo", true).expect("ep"),
             venue_rules(),
@@ -823,12 +945,23 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
                 reverse_fills_order: true,
                 ..SandboxFaults::default()
             },
-        ));
+        )));
         let ok_art = PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), ok_venue)
             .expect("ok")
-            .run_burn_in(strat.as_ref(), &frames, &baseline)
+            .run_burn_in(
+                strat.as_ref(),
+                &frames,
+                &baseline,
+                &StepObservationClock::from_frames(&frames),
+            )
             .await
             .expect("burn-in");
+        // Tampering body.targets in serialized PaperVenueRunArtifact JSON MUST fail deserialization!
+        let mut art_val = serde_json::to_value(&ok_art).expect("ser art");
+        art_val["body"]["targets"][0] =
+            serde_json::to_value(TargetPortfolio::new(TimestampUs(BASE_TS))).expect("t");
+        assert!(serde_json::from_value::<PaperVenueRunArtifact>(art_val).is_err());
+
         assert!(ok_art.gate1_input().elapsed_days >= 14.0);
         assert!(ok_art.gate1_input().active_rebalance_count >= 20);
         assert_eq!(
@@ -850,7 +983,7 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
         assert!(pass_v.promotion_certificate.is_some());
 
         // Negative A: Drop stop readback -> Gate 1 blocks 100%.
-        let stop_fault_venue = Arc::new(InMemorySandboxVenue::new(
+        let stop_fault_venue = Arc::new(LiveSandboxHarness(InMemorySandboxVenue::new(
             "demo-sandbox",
             SandboxEndpoint::parse("in-memory://sandbox/stop-fault", true).expect("ep"),
             venue_rules(),
@@ -858,11 +991,16 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
                 drop_stop_readback: true,
                 ..SandboxFaults::default()
             },
-        ));
+        )));
         let stop_art =
             PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), stop_fault_venue)
                 .expect("r")
-                .run_burn_in(strat.as_ref(), &frames, &baseline)
+                .run_burn_in(
+                    strat.as_ref(),
+                    &frames,
+                    &baseline,
+                    &StepObservationClock::from_frames(&frames),
+                )
                 .await
                 .expect("stop fault");
         let stop_blocked = evaluator
@@ -883,7 +1021,7 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
         )));
 
         // Negative B: Position drift + truncated pagination -> Gate 1 blocks.
-        let drift_venue = Arc::new(InMemorySandboxVenue::new(
+        let drift_venue = Arc::new(LiveSandboxHarness(InMemorySandboxVenue::new(
             "demo-sandbox",
             SandboxEndpoint::parse("in-memory://sandbox/drift-fault", true).expect("ep"),
             venue_rules(),
@@ -892,11 +1030,16 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
                 truncate_fills_page: true,
                 ..SandboxFaults::default()
             },
-        ));
+        )));
         let drift_art =
             PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), drift_venue)
                 .expect("r")
-                .run_burn_in(strat.as_ref(), &frames, &baseline)
+                .run_burn_in(
+                    strat.as_ref(),
+                    &frames,
+                    &baseline,
+                    &StepObservationClock::from_frames(&frames),
+                )
                 .await
                 .expect("drift");
         let drift_v = evaluator
@@ -1204,25 +1347,62 @@ async fn h1_h2_h7_m2_cleanroom_causal_clock_univariate_drift_and_idempotent_reco
                 .expect("sim");
                 sim.register_candidate("c", strat_live).expect("ok");
                 sim.bind_candidate_baseline("c", bl).expect("ok");
-                sim.authorize_batch(
+                let quotes: Vec<(i64, IntradayQuote)> = if use_wide_bbo {
+                    live_frames
+                        .iter()
+                        .map(|f| {
+                            (
+                                f.tick.timestamp_us,
+                                IntradayQuote {
+                                    instrument_id: inst_a,
+                                    observed_at: TimestampUs(f.bar.close_time.as_micros() - 1000),
+                                    mark_price: f.tick.mark_price,
+                                    bid_price: Some(f.tick.trade_price * 0.99),
+                                    ask_price: Some(f.tick.trade_price * 1.01),
+                                },
+                            )
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                sim.authorize_batch_with_quotes(
                     &live_frames,
                     &[],
+                    &quotes,
                     &ReceiptEnvelope { receipt: r, allow_holdout_ceremony: false },
                     &tl,
                     Some(TimestampUs(now)),
                 )
                 .await
                 .expect("ok");
-                for f in &live_frames {
+                if !use_wide_bbo {
+                    // Injecting an unauthorized execution BBO MUST be rejected by ReceiptGuard!
+                    sim.on_intraday_quote(IntradayQuote {
+                        instrument_id: inst_a,
+                        observed_at: TimestampUs(live_frames[0].bar.close_time.as_micros() - 1000),
+                        mark_price: live_frames[0].tick.mark_price,
+                        bid_price: Some(live_frames[0].tick.trade_price * 0.98),
+                        ask_price: Some(live_frames[0].tick.trade_price * 1.02),
+                    })
+                    .expect("ok");
+                    assert!(matches!(
+                        sim.on_closed_bar(&live_frames[0], 0.0),
+                        Err(SimError::ReceiptGuard(_))
+                    ));
+                    // Restore mark-only quote (no execution BBO override).
+                    sim.on_intraday_quote(IntradayQuote {
+                        instrument_id: inst_a,
+                        observed_at: TimestampUs(live_frames[0].bar.close_time.as_micros() - 1000),
+                        mark_price: live_frames[0].tick.mark_price,
+                        bid_price: None,
+                        ask_price: None,
+                    })
+                    .expect("ok");
+                }
+                for (i, f) in live_frames.iter().enumerate() {
                     if use_wide_bbo {
-                        sim.on_intraday_quote(IntradayQuote {
-                            instrument_id: inst_a,
-                            observed_at: TimestampUs(f.bar.close_time.as_micros() - 1000),
-                            mark_price: f.tick.mark_price,
-                            bid_price: Some(f.tick.trade_price * 0.99),
-                            ask_price: Some(f.tick.trade_price * 1.01),
-                        })
-                        .expect("ok");
+                        sim.on_intraday_quote(quotes[i].1).expect("ok");
                     }
                     sim.on_closed_bar(f, 0.0).expect("ok");
                 }
@@ -1623,4 +1803,196 @@ async fn h3_h4_h6_adversarial_stops_reconciliation_and_spot_gap_probes() {
     assert!(
         gap_art.gate1_input().max_observation_gap_us > gap_art.gate1_input().max_allowed_gap_us
     );
+}
+
+#[tokio::test]
+async fn codex_r6_intermediate_accounting_missing_baseline_and_dual_ma_dedup() {
+    let inst = InstrumentId(61);
+    let spec = perp_spec();
+    let mut frames = build_frames(inst, 4);
+    let mid_ts = TimestampUs(frames[1].bar.open_time.as_micros() + BAR_US / 4);
+    let aux_bar = ClosedBar::try_new_with_domain(
+        ClosedBarInput {
+            instrument_id: InstrumentId(99),
+            open_time: frames[1].bar.open_time,
+            close_time: mid_ts,
+            available_at: mid_ts,
+            open: 100.0,
+            high: 100.0,
+            low: 100.0,
+            close: 100.0,
+            volume: 1.0,
+            turnover: None,
+            mark_close: Some(100.0),
+            funding_rate: None,
+        },
+        frames[1].bar.price_domain(),
+    )
+    .expect("ok");
+    frames[1].auxiliary_bars.push(aux_bar);
+    frames[1].tick.mark_price = frames[0].tick.mark_price * 1.5;
+    frames[1].tick.mark_high = frames[1].tick.mark_price;
+    frames[1].tick.trade_price = frames[1].tick.mark_price;
+    frames[1].tick.trade_high = frames[1].tick.trade_price;
+    frames[1].bar = ClosedBar::try_new_with_domain(
+        ClosedBarInput {
+            close: frames[1].tick.trade_price,
+            high: frames[1].tick.trade_price,
+            mark_close: Some(frames[1].tick.mark_price),
+            ..*frames[1].bar
+        },
+        frames[1].bar.price_domain(),
+    )
+    .expect("ok");
+
+    let seen_eq = Arc::new(std::sync::Mutex::new(Vec::<(i64, f64)>::new()));
+    struct SpyStrat(
+        StrategySpec,
+        InstrumentId,
+        Arc<std::sync::Mutex<Vec<(i64, f64)>>>,
+    );
+    impl Strategy for SpyStrat {
+        type State = ();
+        fn spec(&self) -> &StrategySpec {
+            &self.0
+        }
+        fn init_state(&self) {}
+        fn on_bar(&self, _: &mut (), ctx: &dyn DecisionCtx) -> TargetPortfolio {
+            self.2.lock().expect("ok").push((
+                ctx.decision_time().as_micros(),
+                ctx.portfolio().total_equity,
+            ));
+            let mut t = TargetPortfolio::new(ctx.decision_time());
+            let _ = t.set_sleeve_qty(self.1, "s", 1.0, ExecutionPreference::Taker);
+            t
+        }
+    }
+    let store = CatalogStore::connect("sqlite::memory:").await.expect("ok");
+    store.run_migrations().await.expect("ok");
+    store
+        .apply_migrations(&QUANT_APPS_MIGRATIONS)
+        .await
+        .expect("ok");
+    let trial_ledger = TrialLedger::new(store.clone());
+    let gate_key = SigningKey::from_bytes(&[73u8; 32]);
+    let now = frames[3].tick.timestamp_us + 1000;
+    let rcpt = issue_receipt(&trial_ledger, &gate_key, &spec.symbol, &frames[..2], now).await;
+    let bt_engine = BacktestEngine::with_clock(gate_key.verifying_key(), Arc::new(FixedClock(now)));
+    let spy = SpyStrat(
+        StrategySpec::new("spy-pre-mtm", 1, vec![inst], vec![], BTreeMap::new()),
+        inst,
+        Arc::clone(&seen_eq),
+    );
+    let out = bt_engine
+        .run_strategy(
+            spy,
+            &bt_req(
+                "cand-pre-mtm",
+                inst,
+                spec.clone(),
+                rcpt,
+                frames[..2].to_vec(),
+            ),
+            &trial_ledger,
+            Some(TimestampUs(now)),
+        )
+        .await
+        .expect("ok");
+    let obs = seen_eq.lock().expect("ok").clone();
+    assert_eq!(obs.len(), 3);
+    assert_eq!(obs[1].0, mid_ts.as_micros());
+    assert!(
+        (obs[1].1 - obs[0].1).abs() < 50.0,
+        "mid-bar decision leaked post-begin_bar MTM: {obs:?}"
+    );
+    assert!(
+        obs[2].1 > obs[1].1 + 400.0,
+        "bar-close decision should see bar-1 MTM: {obs:?}"
+    );
+
+    // P2 #5: Missing baseline timestamp keeps counterfactual auth aligned on later bars.
+    let bl = out.freeze_baseline().expect("ok");
+    let mut sim_frames = build_frames(inst, 3);
+    sim_frames[0] = frames[0].clone();
+    sim_frames[1].tick.timestamp_us = frames[0].tick.timestamp_us + BAR_US / 2;
+    sim_frames[1].bar = ClosedBar::try_new_with_domain(
+        ClosedBarInput {
+            open_time: frames[0].bar.close_time,
+            close_time: TimestampUs(sim_frames[1].tick.timestamp_us),
+            available_at: TimestampUs(sim_frames[1].tick.timestamp_us),
+            ..*sim_frames[1].bar
+        },
+        sim_frames[1].bar.price_domain(),
+    )
+    .expect("ok");
+    sim_frames[2] = frames[1].clone();
+    sim_frames[2].auxiliary_bars.clear();
+    let sim_rcpt = issue_receipt(&trial_ledger, &gate_key, &spec.symbol, &sim_frames, now).await;
+    let mut sim = PaperSimEngine::with_clock(
+        PaperSimConfig {
+            workspace_id: WS,
+            family_id: FAM.into(),
+            arena_id: "r6-cf-align".into(),
+            instrument_id: inst,
+            instrument: spec.clone(),
+            initial_cash: 100_000.0,
+            collateral: None,
+            lot_size: None,
+        },
+        gate_key.verifying_key(),
+        Arc::new(FixedClock(now)),
+    )
+    .expect("ok");
+    let strat_cfg = base_strategy_cfg(inst, "r6-cf", 2, 3);
+    sim.register_candidate(
+        "cand-cf",
+        erase_strategy(DualMaFundingStrategy::try_new(strat_cfg.clone()).expect("ok")),
+    )
+    .expect("ok");
+    sim.bind_candidate_baseline("cand-cf", bl).expect("ok");
+    let _ = sim
+        .authorize_batch(
+            &sim_frames,
+            &[],
+            &ReceiptEnvelope {
+                receipt: sim_rcpt,
+                allow_holdout_ceremony: false,
+            },
+            &trial_ledger,
+            Some(TimestampUs(now)),
+        )
+        .await
+        .expect("ok");
+    for f in &sim_frames {
+        sim.on_closed_bar(f, 0.0).expect("aligned cf");
+    }
+    let rep = sim.query_candidate_report("cand-cf").expect("ok");
+    assert!(matches!(
+        rep.drift_series[0].attribution,
+        DriftAttribution::Bound { .. }
+    ));
+    assert!(matches!(
+        rep.drift_series[1].attribution,
+        DriftAttribution::Unbound { .. }
+    ));
+    assert!(matches!(
+        rep.drift_series[2].attribution,
+        DriftAttribution::Bound { .. }
+    ));
+
+    // P2 #6: DualMaFundingStrategy does not double-fold EMAs on repeated decision for same bar close_time.
+    let strat = DualMaFundingStrategy::try_new(strat_cfg).expect("ok");
+    let mut s_state = strat.init_state();
+    let mut sched = qdp_bt::CausalFrameScheduler::new();
+    let _ = sched.ingest_and_drain_due(&frames[0]);
+    let pf = PortfolioSnapshot::empty(frames[0].bar.close_time, 100_000.0).expect("ok");
+    let c1 = sched
+        .build_ctx(frames[0].bar.close_time, pf.clone())
+        .expect("ok");
+    let _ = strat.on_bar(&mut s_state, &c1);
+    let c2 = sched
+        .build_ctx(TimestampUs(frames[0].bar.close_time.as_micros() + 1000), pf)
+        .expect("ok");
+    let _ = strat.on_bar(&mut s_state, &c2);
+    assert_eq!(s_state.bars_seen, 1);
 }

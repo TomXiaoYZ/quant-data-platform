@@ -163,6 +163,12 @@ pub struct DualMaFundingState {
     pub fast_ema_state: Smoother,
     pub slow_ema_state: Smoother,
     pub last_regime: i8,
+    #[serde(default)]
+    pub last_primary_bar_close_us: Option<i64>,
+    #[serde(default)]
+    pub last_fast_ema: Option<f64>,
+    #[serde(default)]
+    pub last_slow_ema: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -262,14 +268,20 @@ impl Strategy for DualMaFundingStrategy {
         let Some(bar) = ctx.last_bar(inst) else {
             return tgt;
         };
-        st.bars_seen += 1;
-        let empty_asof = InMemoryAsOfCtx::default();
-        let f_ind = self
-            .fast_ema
-            .update(&mut st.fast_ema_state, bar, &empty_asof);
-        let s_ind = self
-            .slow_ema
-            .update(&mut st.slow_ema_state, bar, &empty_asof);
+        let bar_ts = bar.close_time.as_micros();
+        if st.last_primary_bar_close_us != Some(bar_ts) {
+            st.bars_seen += 1;
+            let empty_asof = InMemoryAsOfCtx::default();
+            let f_ind = self
+                .fast_ema
+                .update(&mut st.fast_ema_state, bar, &empty_asof);
+            let s_ind = self
+                .slow_ema
+                .update(&mut st.slow_ema_state, bar, &empty_asof);
+            st.last_primary_bar_close_us = Some(bar_ts);
+            st.last_fast_ema = f_ind.get("ema").and_then(|v| v.as_f64());
+            st.last_slow_ema = s_ind.get("ema").and_then(|v| v.as_f64());
+        }
         if ctx.is_degraded(inst) {
             st.last_regime = 0;
             let _ = tgt.set_sleeve_qty(inst, "trend", 0.0, EP::Taker);
@@ -286,10 +298,7 @@ impl Strategy for DualMaFundingStrategy {
         };
         let (fv, sv) = match (ext(&c.fast_indicator_hash), ext(&c.slow_indicator_hash)) {
             (Some(f), Some(s)) => (Some(f), Some(s)),
-            _ if st.bars_seen >= c.slow_period as u64 => (
-                f_ind.get("ema").and_then(|v| v.as_f64()),
-                s_ind.get("ema").and_then(|v| v.as_f64()),
-            ),
+            _ if st.bars_seen >= c.slow_period as u64 => (st.last_fast_ema, st.last_slow_ema),
             _ => (None, None),
         };
         let tq = match (fv, sv) {

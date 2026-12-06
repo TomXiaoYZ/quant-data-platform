@@ -166,16 +166,8 @@ impl TargetPortfolio {
                 write_len_str(&mut o, k);
                 o.extend_from_slice(&cf64(s.target_value, "sleeve.val")?.to_bits().to_be_bytes());
                 o.extend_from_slice(&[
-                    if s.units == TargetUnits::Quantity {
-                        1
-                    } else {
-                        2
-                    },
-                    if s.execution == ExecutionPreference::Maker {
-                        1
-                    } else {
-                        2
-                    },
+                    1 + u8::from(s.units == TargetUnits::Weight),
+                    1 + u8::from(s.execution == ExecutionPreference::Taker),
                 ]);
             }
             match e.stop_loss {
@@ -239,7 +231,19 @@ impl TryFrom<RawStrategySpec> for StrategySpec {
     }
 }
 
+macro_rules! spec_get {
+    ($s:ident; $($n:ident : $t:ty => $e:expr),* $(,)?) => { $( pub fn $n(&$s) -> $t { $e } )* };
+}
+
 impl StrategySpec {
+    spec_get!(self;
+        strategy_id: &str => &self.strategy_id,
+        version: u32 => self.version,
+        instruments: &[InstrumentId] => &self.instruments,
+        indicator_specs: &[String] => &self.indicator_specs,
+        params: &BTreeMap<String, String> => &self.params,
+        spec_hash: &str => &self.spec_hash,
+    );
     pub fn new(
         id: impl Into<String>,
         version: u32,
@@ -275,24 +279,6 @@ impl StrategySpec {
             params,
             spec_hash: hex::encode(Sha256::digest(&b)),
         }
-    }
-    pub fn strategy_id(&self) -> &str {
-        &self.strategy_id
-    }
-    pub fn version(&self) -> u32 {
-        self.version
-    }
-    pub fn instruments(&self) -> &[InstrumentId] {
-        &self.instruments
-    }
-    pub fn indicator_specs(&self) -> &[String] {
-        &self.indicator_specs
-    }
-    pub fn params(&self) -> &BTreeMap<String, String> {
-        &self.params
-    }
-    pub fn spec_hash(&self) -> &str {
-        &self.spec_hash
     }
     pub fn spec_hash_bytes(&self) -> [u8; 32] {
         let mut out = [0u8; 32];

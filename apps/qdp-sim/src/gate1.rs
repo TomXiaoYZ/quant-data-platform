@@ -140,7 +140,9 @@ impl Gate1Evaluator {
     ) -> Result<Gate1Verdict, SimError> {
         use Gate1FailureReason as F;
         let (mut fails, mut inp) = (Vec::new(), artifact.gate1_input().clone());
-        if artifact.execution_mode() != ExecutionMode::LiveSandboxBurnIn {
+        if artifact.execution_mode() != ExecutionMode::LiveSandboxBurnIn
+            || !artifact.adapter_is_live_sandbox()
+        {
             fails.push(F::ReplayOnlyNotLiveBurnIn);
         }
         if baseline.strategy_spec_hash() != artifact.strategy_spec_hash()
@@ -322,49 +324,58 @@ impl Gate1DiagnosticEvaluator {
             return Err(SimError::InvalidInput("invalid Gate1Input".into()));
         }
         let (c, mut notes) = (&self.0, Vec::new());
-        if days < c.min_elapsed_days {
-            notes.push(F::InsufficientDuration {
+        let mut push_if = |cond: bool, f: F| {
+            if cond {
+                notes.push(f);
+            }
+        };
+        push_if(
+            days < c.min_elapsed_days,
+            F::InsufficientDuration {
                 elapsed_days: days,
                 required_days: c.min_elapsed_days,
-            });
-        }
-        if i.active_rebalance_count < c.min_active_rebalance_count {
-            notes.push(F::InsufficientRebalances {
+            },
+        );
+        push_if(
+            i.active_rebalance_count < c.min_active_rebalance_count,
+            F::InsufficientRebalances {
                 count: i.active_rebalance_count,
                 required: c.min_active_rebalance_count,
-            });
-        }
-        if c.check_zero_l1_drift
-            && (i.l1_bars_compared == 0 || l1 != 0.0 || i.l1_digest_mismatches > 0)
-        {
-            notes.push(if i.l1_bars_compared == 0 {
+            },
+        );
+        push_if(
+            c.check_zero_l1_drift
+                && (i.l1_bars_compared == 0 || l1 != 0.0 || i.l1_digest_mismatches > 0),
+            if i.l1_bars_compared == 0 {
                 F::MissingL1SignalComparison
             } else {
                 F::NonZeroL1SignalDrift {
                     max_abs_l1_drift: l1,
                     digest_mismatches: i.l1_digest_mismatches,
                 }
-            });
-        }
+            },
+        );
         let rate = if i.stop_orders_expected == 0 {
             1.0
         } else {
             i.stop_orders_confirmed as f64 / i.stop_orders_expected as f64
         };
-        if i.stop_orders_expected > 0 && rate < c.target_stop_readback_rate {
-            notes.push(F::IncompleteStopReadback {
+        push_if(
+            i.stop_orders_expected > 0 && rate < c.target_stop_readback_rate,
+            F::IncompleteStopReadback {
                 confirmed: i.stop_orders_confirmed,
                 expected: i.stop_orders_expected,
                 rate,
                 required_rate: c.target_stop_readback_rate,
-            });
-        }
-        if i.reconciliation_discrepancies > c.max_reconciliation_discrepancies {
-            notes.push(F::UnreconciledDiscrepancies {
+            },
+        );
+        push_if(
+            i.reconciliation_discrepancies > c.max_reconciliation_discrepancies,
+            F::UnreconciledDiscrepancies {
                 count: i.reconciliation_discrepancies,
                 max_allowed: c.max_reconciliation_discrepancies,
-            });
-        }
+            },
+        );
         Ok(Gate1DiagnosticReport {
             is_promotion_eligible: false,
             diagnostic_passed: notes.is_empty(),

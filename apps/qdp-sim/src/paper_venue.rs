@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use qdp_access::{canonical_json_string, sha256_hex};
 use qdp_bt::{
-    AssetMode, CausalFrameScheduler, FrozenBacktestBaseline, MarginTier, StrategyBarFrame,
+    AssetMode, CausalFrameScheduler, Clock, FrozenBacktestBaseline, MarginTier, StrategyBarFrame,
     frame_bar_matches_tick, tiered_maintenance_margin,
 };
 use qdp_core::{InstrumentId, TimestampUs};
@@ -144,12 +144,7 @@ pub fn round_down_lot_size(raw_qty: f64, lot_size: f64) -> Result<f64, SimError>
         return Ok(0.0);
     }
     let (dr, ds) = (to_dec(raw, "raw")?, to_dec(step, "step")?);
-    let sign = if raw.is_sign_negative() {
-        -Decimal::ONE
-    } else {
-        Decimal::ONE
-    };
-    let q = (dr.abs() / ds).trunc() * ds * sign;
+    let q = (dr.abs() / ds).trunc() * ds * Decimal::from(if raw < 0.0 { -1 } else { 1 });
     norm_finite(
         q.to_f64()
             .ok_or_else(|| SimError::InvalidInput("f64".into()))?,
@@ -320,6 +315,10 @@ pub struct MarkStopOrder {
 pub trait SandboxVenueAdapter: Send + Sync {
     fn endpoint(&self) -> &SandboxEndpoint;
     fn venue_name(&self) -> &str;
+    /// Returns `true` only for non-replay live sandbox venue adapters eligible for Gate 1 burn-in.
+    fn is_live_sandbox_adapter(&self) -> bool {
+        false
+    }
     async fn place_order(&self, req: &VenueOrderRequest) -> Result<VenueOrderAck, SimError>;
     async fn place_mark_stop(&self, req: &MarkStopRequest) -> Result<MarkStopOrder, SimError>;
     async fn cancel_mark_stops(&self, symbol: &str) -> Result<usize, SimError>;
@@ -608,16 +607,16 @@ impl SandboxVenueAdapter for InMemorySandboxVenue {
     ) -> Result<PaginatedPage<Value>, SimError> {
         let st = self.lock()?;
         match res {
-            VenueResource::OpenOrders => {
-                let xs: Vec<_> = st
-                    .faults
+            VenueResource::OpenOrders => Self::page(
+                &st.faults
                     .extra_open_orders
                     .iter()
                     .filter(|o| sym.is_none_or(|s| o.symbol == s))
-                    .cloned()
-                    .collect();
-                Self::page(&xs, cur, lim, false)
-            }
+                    .collect::<Vec<_>>(),
+                cur,
+                lim,
+                false,
+            ),
             VenueResource::Fills => {
                 let d = st.faults.fill_price_drift;
                 let mut xs: Vec<_> = st
@@ -658,10 +657,12 @@ impl SandboxVenueAdapter for InMemorySandboxVenue {
                     .stops
                     .iter()
                     .filter(|x| x.active && sym.is_none_or(|s| x.req.symbol == s))
-                    .map(|x| {
-                        let mut c = x.clone();
-                        c.req.qty = (c.req.qty - sf).max(0.0);
-                        c
+                    .map(|x| MarkStopOrder {
+                        req: MarkStopRequest {
+                            qty: (x.req.qty - sf).max(0.0),
+                            ..x.req.clone()
+                        },
+                        ..x.clone()
                     })
                     .collect();
                 Self::page(&xs, cur, lim, false)
@@ -693,6 +694,7 @@ fn default_max_gap() -> i64 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct ArtifactBody {
     execution_mode: ExecutionMode,
+    adapter_is_live_sandbox: bool,
     strategy_spec_hash: String,
     instrument_id: InstrumentId,
     contract_size: f64,
@@ -724,14 +726,24 @@ pub struct PaperVenueRunArtifact {
     artifact_sha256: String,
 }
 
+fn f64_bits_hex(xs: &[f64], label: &str) -> Result<Vec<String>, SimError> {
+    xs.iter()
+        .map(|&v| Ok(format!("0x{:016x}", norm_finite(v, label)?.to_bits())))
+        .collect()
+}
+
 fn artifact_hash(b: &ArtifactBody) -> Result<String, SimError> {
+    let m_bits = f64_bits_hex(&b.decision_marks, "decision_mark")?;
+    let e_bits = f64_bits_hex(&b.decision_equities, "decision_equity")?;
     let pre = json!({
-        "domain": "qdp.paper_venue_run_artifact.v1", "execution_mode": b.execution_mode,
+        "domain": "qdp.paper_venue_run_artifact.v2", "execution_mode": b.execution_mode,
+        "adapter_is_live_sandbox": b.adapter_is_live_sandbox,
         "strategy_spec_hash": b.strategy_spec_hash, "instrument_id": b.instrument_id,
         "contract_size": b.contract_size, "venue_name": b.venue_name,
         "sandbox_endpoint": b.sandbox_endpoint, "baseline_sha256": b.baseline_sha256,
         "started_at": b.started_at.as_micros(), "ended_at": b.ended_at.as_micros(),
-        "target_digests": b.target_digests, "stop_readback_failures": b.stop_readback_failures,
+        "target_digests": b.target_digests, "decision_marks_bits": m_bits,
+        "decision_equities_bits": e_bits, "stop_readback_failures": b.stop_readback_failures,
         "reconciliation_diffs": b.reconciliation_diffs, "gate1_input": b.gate1_input,
     });
     Ok(sha256_hex(canonical_json_string(&pre)?.as_bytes()))
@@ -740,11 +752,27 @@ fn artifact_hash(b: &ArtifactBody) -> Result<String, SimError> {
 impl TryFrom<RawPaperVenueRunArtifact> for PaperVenueRunArtifact {
     type Error = SimError;
     fn try_from(raw: RawPaperVenueRunArtifact) -> Result<Self, Self::Error> {
-        if raw.artifact_sha256 != artifact_hash(&raw.body)? {
+        let b = raw.body;
+        if b.targets.len() != b.target_digests.len()
+            || b.targets.len() != b.decision_marks.len()
+            || b.targets.len() != b.decision_equities.len()
+        {
+            return Err(SimError::InvalidInput(
+                "artifact vector length mismatch".into(),
+            ));
+        }
+        for (tgt, dig) in b.targets.iter().zip(&b.target_digests) {
+            if tgt.canonical_sha256()? != *dig {
+                return Err(SimError::InvalidInput(
+                    "artifact target digest mismatch".into(),
+                ));
+            }
+        }
+        if raw.artifact_sha256 != artifact_hash(&b)? {
             return Err(SimError::InvalidInput("artifact_sha256 mismatch".into()));
         }
         Ok(Self {
-            b: raw.body,
+            b,
             artifact_sha256: raw.artifact_sha256,
         })
     }
@@ -756,6 +784,7 @@ macro_rules! art_get {
 impl PaperVenueRunArtifact {
     art_get!(self;
         execution_mode: ExecutionMode => self.b.execution_mode,
+        adapter_is_live_sandbox: bool => self.b.adapter_is_live_sandbox,
         strategy_spec_hash: &str => &self.b.strategy_spec_hash,
         instrument_id: InstrumentId => self.b.instrument_id,
         contract_size: f64 => self.b.contract_size,
@@ -788,16 +817,32 @@ fn mk_diff(ts: i64, kind: &str, detail: impl Into<String>) -> ReconciliationDiff
     }
 }
 
-fn is_valid_stop(sl: StopLossHint, is_long: bool, mark: f64) -> bool {
-    sl.reduce_only
-        && sl.is_long_stop_below == is_long
-        && if is_long {
-            sl.trigger_mark_price < mark
-        } else {
-            sl.trigger_mark_price > mark
-        }
+fn make_pf(
+    inst: InstrumentId,
+    (cash, init, pos, flat): (f64, f64, f64, f64),
+    bk: bool,
+    as_of: TimestampUs,
+) -> PortfolioSnapshot {
+    let total_equity = if bk { 0.0 } else { cash.max(0.0) };
+    let unit_nav = if init > 0.0 { total_equity / init } else { 0.0 };
+    let mut positions = BTreeMap::new();
+    if pos.abs() > flat {
+        positions.insert(inst, pos);
+    }
+    PortfolioSnapshot {
+        as_of,
+        cash,
+        total_equity,
+        unit_nav,
+        positions,
+    }
 }
 
+fn stop_side_ok(reduce_only: bool, below: bool, trig: f64, is_long: bool, mark: f64) -> bool {
+    reduce_only && below == is_long && if is_long { trig < mark } else { trig > mark }
+}
+
+#[derive(Default)]
 struct RunAcc {
     cash: f64,
     pos: f64,
@@ -813,6 +858,9 @@ struct RunAcc {
 }
 
 impl RunAcc {
+    fn diff(&mut self, ts: i64, kind: &str, detail: impl Into<String>) {
+        self.diffs.push(mk_diff(ts, kind, detail));
+    }
     fn settle_passive(
         &mut self,
         ref_m: f64,
@@ -870,21 +918,36 @@ impl PaperVenueRunner {
         frames: &[StrategyBarFrame],
         baseline: Option<&FrozenBacktestBaseline>,
     ) -> Result<PaperVenueRunArtifact, SimError> {
-        self.execute(strat, frames, baseline, ExecutionMode::DeterministicReplay)
-            .await
+        self.execute(
+            strat,
+            frames,
+            baseline,
+            ExecutionMode::DeterministicReplay,
+            None,
+        )
+        .await
     }
 
+    /// Execute a live-sandbox burn-in: rejects replay-only adapters and measures real observation
+    /// cadence & calendar span from an independent `observation_clock`.
     pub async fn run_burn_in(
         &self,
         strat: &dyn DynStrategy,
         frames: &[StrategyBarFrame],
         baseline: &FrozenBacktestBaseline,
+        observation_clock: &dyn Clock,
     ) -> Result<PaperVenueRunArtifact, SimError> {
+        if !self.adapter.is_live_sandbox_adapter() {
+            return Err(SimError::InvalidInput(
+                "LiveSandboxBurnIn rejects replay-only sandbox adapters".into(),
+            ));
+        }
         self.execute(
             strat,
             frames,
             Some(baseline),
             ExecutionMode::LiveSandboxBurnIn,
+            Some(observation_clock),
         )
         .await
     }
@@ -910,11 +973,7 @@ impl PaperVenueRunner {
                     acc.s_exp += 1;
                     acc.s_fails
                         .push(format!("bar {idx}: cancel removed 0 stops"));
-                    acc.diffs.push(mk_diff(
-                        ts,
-                        "stop_cancel_zero_removed",
-                        format!("bar {idx}"),
-                    ));
+                    acc.diff(ts, "stop_cancel_zero_removed", format!("bar {idx}"));
                 }
                 acc.active_stop = None;
             }
@@ -924,13 +983,13 @@ impl PaperVenueRunner {
                 acc.s_exp += 1;
                 acc.s_fails
                     .push(format!("bar {idx}: {} residual stop(s)", res.len()));
-                res.into_iter().for_each(|rs| {
-                    acc.diffs.push(mk_diff(
+                for rs in res {
+                    acc.diff(
                         ts,
                         "residual_active_stop",
                         format!("{} ({})", rs.stop_id, rs.req.symbol),
-                    ))
-                });
+                    );
+                }
             }
             return Ok(());
         }
@@ -945,7 +1004,15 @@ impl PaperVenueRunner {
             _ => acc.active_stop.as_ref().map(|(_, _, s)| *s),
         };
         acc.s_exp += 1;
-        let Some(sl) = desired.filter(|&s| is_valid_stop(s, is_long, mark)) else {
+        let Some(sl) = desired.filter(|s| {
+            stop_side_ok(
+                s.reduce_only,
+                s.is_long_stop_below,
+                s.trigger_mark_price,
+                is_long,
+                mark,
+            )
+        }) else {
             if acc.active_stop.is_some() {
                 let _ = self.adapter.cancel_mark_stops(sym).await?;
                 acc.active_stop = None;
@@ -964,11 +1031,7 @@ impl PaperVenueRunner {
         let eid = if replace {
             let had = acc.active_stop.is_some();
             if self.adapter.cancel_mark_stops(sym).await? == 0 && had {
-                acc.diffs.push(mk_diff(
-                    ts,
-                    "stop_cancel_zero_removed",
-                    format!("bar {idx} replace"),
-                ));
+                acc.diff(ts, "stop_cancel_zero_removed", format!("bar {idx} replace"));
             }
             let p = self
                 .adapter
@@ -987,43 +1050,36 @@ impl PaperVenueRunner {
         };
         let all: Vec<MarkStopOrder> =
             fetch_all_pages(self.adapter.as_ref(), VenueResource::MarkStops, None, ps).await?;
-        let (mut ss, mut os) = (Vec::new(), Vec::new());
-        for s in all {
-            if s.req.symbol == *sym {
-                ss.push(s);
-            } else {
-                os.push(s);
-            }
-        }
-        os.iter().for_each(|x| {
-            acc.diffs.push(mk_diff(
+        let (ss, os): (Vec<_>, Vec<_>) = all.into_iter().partition(|s| s.req.symbol == *sym);
+        for x in &os {
+            acc.diff(
                 ts,
                 "unexpected_symbol_stop",
                 format!("{} ({})", x.stop_id, x.req.symbol),
-            ))
-        });
+            );
+        }
         if ss.len() != 1 {
             acc.active_stop = None;
             acc.s_fails
                 .push(format!("bar {idx}: expected 1 stop, found {}", ss.len()));
             if ss.len() > 1 {
-                acc.diffs.push(mk_diff(
+                acc.diff(
                     ts,
                     "residual_active_stop",
                     format!("bar {idx}: {} stops", ss.len()),
-                ));
+                );
             }
             return Ok(());
         }
         let s = &ss[0];
         let sl_lots = qty_to_exact_lots(s.req.qty, r.lot_size)?;
-        let side_ok = s.req.reduce_only
-            && s.req.is_long_stop_below == is_long
-            && if is_long {
-                s.req.trigger_mark_price < mark
-            } else {
-                s.req.trigger_mark_price > mark
-            };
+        let side_ok = stop_side_ok(
+            s.req.reduce_only,
+            s.req.is_long_stop_below,
+            s.req.trigger_mark_price,
+            is_long,
+            mark,
+        );
         let px_ok = (s.req.trigger_mark_price - sl.trigger_mark_price).abs()
             <= (r.tick_size * 0.5).max(RECON_EPS);
         let lots_ok = pos_lots.is_some_and(|el| el > 0 && sl_lots == Some(el));
@@ -1060,15 +1116,10 @@ impl PaperVenueRunner {
         match fetch_all_pages::<Value>(self.adapter.as_ref(), VenueResource::OpenOrders, None, ps)
             .await
         {
-            Ok(oos) => oos.into_iter().for_each(|oo| {
-                acc.diffs
-                    .push(mk_diff(ts, "unexpected_open_order", oo.to_string()))
-            }),
-            Err(e) => acc.diffs.push(mk_diff(
-                ts,
-                "pagination_failure",
-                format!("open_orders: {e}"),
-            )),
+            Ok(oos) => oos
+                .into_iter()
+                .for_each(|oo| acc.diff(ts, "unexpected_open_order", oo.to_string())),
+            Err(e) => acc.diff(ts, "pagination_failure", format!("open_orders: {e}")),
         }
         match fetch_all_pages::<VenuePosition>(
             self.adapter.as_ref(),
@@ -1084,19 +1135,19 @@ impl PaperVenueRunner {
                     let c = seen.entry(p.symbol.clone()).or_insert(0);
                     *c += 1;
                     if *c > 1 {
-                        acc.diffs.push(mk_diff(
+                        acc.diff(
                             ts,
                             "duplicate_position_row",
                             format!("{} x{}", p.symbol, *c),
-                        ));
+                        );
                     }
                     if p.symbol != *sym {
                         if p.signed_qty.abs() > flat {
-                            acc.diffs.push(mk_diff(
+                            acc.diff(
                                 ts,
                                 "unexpected_symbol_position",
                                 format!("{} {:.12}", p.symbol, p.signed_qty),
-                            ));
+                            );
                         }
                     } else if *c == 1 {
                         found = Some(p.signed_qty);
@@ -1107,16 +1158,14 @@ impl PaperVenueRunner {
                     .zip(qty_to_exact_lots(vq, r.lot_size)?)
                     .is_some_and(|(a, b)| a == b);
                 if !ok_l || (vq - acc.pos).abs() > tol {
-                    acc.diffs.push(mk_diff(
+                    acc.diff(
                         ts,
                         "position_mismatch",
                         format!("{:.12} != {vq:.12}", acc.pos),
-                    ));
+                    );
                 }
             }
-            Err(e) => acc
-                .diffs
-                .push(mk_diff(ts, "pagination_failure", format!("positions: {e}"))),
+            Err(e) => acc.diff(ts, "pagination_failure", format!("positions: {e}")),
         }
         match fetch_all_pages::<VenueFill>(self.adapter.as_ref(), VenueResource::Fills, None, ps)
             .await
@@ -1125,8 +1174,7 @@ impl PaperVenueRunner {
                 let mut amap = BTreeMap::new();
                 for f in &xs {
                     if amap.insert(f.order_id.as_str(), f).is_some() {
-                        acc.diffs
-                            .push(mk_diff(ts, "duplicate_fill_id", f.order_id.clone()));
+                        acc.diff(ts, "duplicate_fill_id", f.order_id.clone());
                     }
                 }
                 let mut eids = HashSet::with_capacity(acc.acked.len());
@@ -1162,9 +1210,7 @@ impl PaperVenueRunner {
                     }
                 }
             }
-            Err(e) => acc
-                .diffs
-                .push(mk_diff(ts, "pagination_failure", format!("fills: {e}"))),
+            Err(e) => acc.diff(ts, "pagination_failure", format!("fills: {e}")),
         }
         Ok(())
     }
@@ -1175,6 +1221,7 @@ impl PaperVenueRunner {
         frames: &[StrategyBarFrame],
         baseline: Option<&FrozenBacktestBaseline>,
         mode: ExecutionMode,
+        obs_clock: Option<&dyn Clock>,
     ) -> Result<PaperVenueRunArtifact, SimError> {
         if frames.is_empty() {
             return Err(SimError::InvalidInput("empty frames".into()));
@@ -1228,22 +1275,34 @@ impl PaperVenueRunner {
         );
         let mut acc = RunAcc {
             cash: self.config.initial_cash,
-            pos: 0.0,
-            active_stop: None,
-            acked: Vec::new(),
-            active_reb: 0,
-            stop_fills: 0,
-            liq_fills: 0,
-            s_exp: 0,
-            s_ok: 0,
-            s_fails: Vec::new(),
-            diffs: Vec::new(),
+            ..RunAcc::default()
         };
         let (mut targets, mut digests, mut marks, mut eqs) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-
+        let (mut prev_tick_ts, mut obs) = (None::<i64>, (None::<i64>, None::<i64>, 0i64));
         for (idx, f) in frames.iter().enumerate() {
             let (mut s_hit, mut liq, ts) = (false, false, f.tick.timestamp_us);
+            if let Some(clk) = obs_clock {
+                let now = clk.now_us();
+                if now < ts || obs.1.is_some_and(|po| now < po) {
+                    return Err(SimError::InvalidInput(
+                        "invalid live burn-in observation clock".into(),
+                    ));
+                }
+                if let Some(po) = obs.1 {
+                    obs.2 = obs.2.max(now - po);
+                } else {
+                    obs.0 = Some(now);
+                }
+                obs.1 = Some(now);
+            }
+            let pre_as_of = TimestampUs(prev_tick_ts.unwrap_or(f.bar.open_time.as_micros()));
+            let pre_pf = make_pf(
+                inst,
+                (acc.cash, self.config.initial_cash, acc.pos, flat),
+                bankrupt,
+                pre_as_of,
+            );
             if !bankrupt && acc.pos.abs() > flat {
                 let sfs = self
                     .adapter
@@ -1285,26 +1344,22 @@ impl PaperVenueRunner {
                     )?;
                 }
             }
-            let positions = if acc.pos.abs() > flat {
-                BTreeMap::from([(inst, acc.pos)])
-            } else {
-                BTreeMap::new()
-            };
             let eq = if bankrupt { 0.0 } else { acc.cash.max(0.0) };
-            let nav = if self.config.initial_cash > 0.0 {
-                eq / self.config.initial_cash
-            } else {
-                0.0
-            };
             let due = sched.ingest_and_drain_due(f);
             let mut latest_tgt = None;
             for &dt in &due {
-                let pf = PortfolioSnapshot {
-                    as_of: dt,
-                    cash: acc.cash,
-                    total_equity: eq,
-                    unit_nav: nav,
-                    positions: positions.clone(),
+                let pf = if dt.as_micros() < ts {
+                    PortfolioSnapshot {
+                        as_of: pre_pf.as_of.min(dt),
+                        ..pre_pf.clone()
+                    }
+                } else {
+                    make_pf(
+                        inst,
+                        (acc.cash, self.config.initial_cash, acc.pos, flat),
+                        bankrupt,
+                        dt,
+                    )
                 };
                 let tgt = strat.on_bar(&mut st, &sched.build_ctx(dt, pf)?)?;
                 digests.push(tgt.canonical_sha256()?);
@@ -1398,6 +1453,7 @@ impl PaperVenueRunner {
                 self.reconcile_account(ts, &mut acc).await?;
             }
             pm = f.tick.mark_price;
+            prev_tick_ts = Some(ts);
         }
         let (l1_n, max_l1, mis) = match baseline {
             Some(bl) if bl.targets().len() == targets.len() && !targets.is_empty() => {
@@ -1413,14 +1469,29 @@ impl PaperVenueRunner {
             }
             _ => (0, 0.0, 0),
         };
-        let (started_at, ended_at) = (
-            frames[0].bar.open_time,
-            frames[frames.len() - 1].bar.close_time,
-        );
-        let elapsed_days =
-            (ended_at.as_micros() - started_at.as_micros()) as f64 / 86_400_000_000.0;
+        let (started_at, ended_at, eff_span_us, eff_max_gap) = match (obs.0, obs.1) {
+            (Some(o0), Some(o1)) => {
+                let f_span = frames[frames.len() - 1].bar.close_time.as_micros()
+                    - frames[0].bar.open_time.as_micros();
+                (
+                    TimestampUs(o0),
+                    TimestampUs(o1),
+                    (o1 - o0).min(f_span).max(0),
+                    max_gap.max(obs.2),
+                )
+            }
+            _ => {
+                let (s, e) = (
+                    frames[0].bar.open_time,
+                    frames[frames.len() - 1].bar.close_time,
+                );
+                (s, e, (e.as_micros() - s.as_micros()).max(0), max_gap)
+            }
+        };
+        let elapsed_days = eff_span_us as f64 / 86_400_000_000.0;
         let body = ArtifactBody {
             execution_mode: mode,
+            adapter_is_live_sandbox: self.adapter.is_live_sandbox_adapter(),
             strategy_spec_hash: strat.spec().spec_hash().to_owned(),
             instrument_id: inst,
             contract_size: r.contract_size,
@@ -1439,7 +1510,7 @@ impl PaperVenueRunner {
                 execution_mode: mode,
                 elapsed_days,
                 observation_count: frames.len(),
-                max_observation_gap_us: max_gap,
+                max_observation_gap_us: eff_max_gap,
                 max_allowed_gap_us: self.config.max_allowed_gap_us,
                 active_rebalance_count: acc.active_reb,
                 protective_stop_fills: acc.stop_fills,

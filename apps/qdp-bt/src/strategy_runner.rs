@@ -579,12 +579,19 @@ impl BacktestEngine {
         req.cash_flows
             .iter()
             .for_each(|cf| *cfs.entry(cf.timestamp_us).or_default() += cf.amount);
-        let (mut st, mut stop, mut sched) = (strat.init_state(), None, CausalFrameScheduler::new());
+        let (mut st, mut stop, mut sched, mut prev_tick_ts) = (
+            strat.init_state(),
+            None,
+            CausalFrameScheduler::new(),
+            None::<i64>,
+        );
         let (mut targets, mut digests) = (
             Vec::with_capacity(req.frames.len()),
             Vec::with_capacity(req.frames.len()),
         );
         for f in &req.frames {
+            let pre_as_of = TimestampUs(prev_tick_ts.unwrap_or(f.bar.open_time.as_micros()));
+            let pre_pf = stp.portfolio_snapshot(req.instrument_id, pre_as_of, f.tick.mark_price)?;
             let open = stp.begin_bar(
                 &f.tick,
                 stop,
@@ -593,7 +600,14 @@ impl BacktestEngine {
             let due = sched.ingest_and_drain_due(f);
             let mut latest_tgt: Option<TargetPortfolio> = None;
             for &dt in &due {
-                let pf = stp.portfolio_snapshot(req.instrument_id, dt, f.tick.mark_price)?;
+                let pf = if dt.as_micros() < f.tick.timestamp_us {
+                    PortfolioSnapshot {
+                        as_of: pre_pf.as_of.min(dt),
+                        ..pre_pf.clone()
+                    }
+                } else {
+                    stp.portfolio_snapshot(req.instrument_id, dt, f.tick.mark_price)?
+                };
                 let tgt = strat.on_bar(&mut st, &sched.build_ctx(dt, pf)?)?;
                 digests.push(tgt.canonical_sha256()?);
                 targets.push(tgt.clone());
@@ -629,6 +643,7 @@ impl BacktestEngine {
             } else {
                 None
             };
+            prev_tick_ts = Some(f.tick.timestamp_us);
         }
         let final_checkpoint = strat.dump_state(&st)?;
         let mut report = stp.build_report(c, tid.clone(), r_pub.clone(), Some(a_sha.clone()))?;

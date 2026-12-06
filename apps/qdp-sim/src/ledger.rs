@@ -88,47 +88,38 @@ fn storage_json_string(v: &Value, is_pg: bool) -> Result<String, SimError> {
         return Ok(canonical_json_string(v)?);
     }
     Ok(match v {
-        Value::Number(n) => {
-            if !n.is_i64()
-                && !n.is_u64()
-                && let Some(f) = n.as_f64()
+        Value::Number(n) if !n.is_i64() && !n.is_u64() => match n.as_f64() {
+            Some(0.0) => "0.0".into(),
+            Some(f)
+                if format!("{:e}", f.abs())
+                    .split_once('e')
+                    .and_then(|(_, e)| e.parse::<i32>().ok())
+                    .is_some_and(|exp| (16..20).contains(&exp)) =>
             {
-                let abs = f.abs();
-                if abs == 0.0 {
-                    "0.0".into()
-                } else {
-                    let sci = format!("{abs:e}");
-                    if let Some((_, Some(exp))) =
-                        sci.split_once('e').map(|(m, e)| (m, e.parse::<i32>().ok()))
-                        && (16..20).contains(&exp)
-                    {
-                        format!("{f:.1}")
-                    } else {
-                        canonical_json_string(v)?
-                    }
-                }
-            } else {
-                canonical_json_string(v)?
+                format!("{f:.1}")
             }
-        }
-        Value::Array(xs) => {
-            let ps: Vec<_> = xs
-                .iter()
+            _ => canonical_json_string(v)?,
+        },
+        Value::Array(xs) => format!(
+            "[{}]",
+            xs.iter()
                 .map(|x| storage_json_string(x, true))
-                .collect::<Result<_, _>>()?;
-            format!("[{}]", ps.join(","))
-        }
+                .collect::<Result<Vec<_>, _>>()?
+                .join(",")
+        ),
         Value::Object(m) => {
             let mut ks: Vec<_> = m.iter().collect();
             ks.sort_by_key(|(k, _)| *k);
-            let mut ps = Vec::with_capacity(ks.len());
-            for (k, x) in ks {
-                ps.push(format!(
-                    "{}:{}",
-                    canonical_json_string(&Value::String(k.clone()))?,
-                    storage_json_string(x, true)?
-                ));
-            }
+            let ps = ks
+                .into_iter()
+                .map(|(k, x)| {
+                    Ok::<_, SimError>(format!(
+                        "{}:{}",
+                        canonical_json_string(&Value::String(k.clone()))?,
+                        storage_json_string(x, true)?
+                    ))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             format!("{{{}}}", ps.join(","))
         }
         _ => canonical_json_string(v)?,
@@ -166,24 +157,30 @@ impl ShadowLedgerWrite {
         norm_nz(&mut p);
         Ok(sha256_hex(canonical_json_string(&p)?.as_bytes()))
     }
+    fn semantic_key(&self) -> Result<String, SimError> {
+        let b = |v: Option<f64>| v.map(f64::to_bits);
+        Ok(canonical_json_string(&json!([
+            self.workspace_id,
+            self.arena_id,
+            self.candidate_id,
+            self.event_kind,
+            self.idempotency_key,
+            self.strategy_spec_hash,
+            self.trading_day,
+            self.decision_time.as_micros(),
+            self.target_sha256,
+            self.unit_nav.to_bits(),
+            self.total_equity.to_bits(),
+            self.attribution_status,
+            b(self.l1_drift),
+            b(self.l2_drift),
+            b(self.l3_drift),
+            b(self.l4_drift),
+            self.payload_sha256()?
+        ]))?)
+    }
     fn matches_semantically(&self, o: &Self) -> Result<bool, SimError> {
-        Ok(self.workspace_id == o.workspace_id
-            && self.arena_id == o.arena_id
-            && self.candidate_id == o.candidate_id
-            && self.event_kind == o.event_kind
-            && self.idempotency_key == o.idempotency_key
-            && self.strategy_spec_hash == o.strategy_spec_hash
-            && self.trading_day == o.trading_day
-            && self.decision_time == o.decision_time
-            && self.target_sha256 == o.target_sha256
-            && self.unit_nav.to_bits() == o.unit_nav.to_bits()
-            && self.total_equity.to_bits() == o.total_equity.to_bits()
-            && self.attribution_status == o.attribution_status
-            && self.l1_drift.map(f64::to_bits) == o.l1_drift.map(f64::to_bits)
-            && self.l2_drift.map(f64::to_bits) == o.l2_drift.map(f64::to_bits)
-            && self.l3_drift.map(f64::to_bits) == o.l3_drift.map(f64::to_bits)
-            && self.l4_drift.map(f64::to_bits) == o.l4_drift.map(f64::to_bits)
-            && self.payload_sha256()? == o.payload_sha256()?)
+        Ok(self.semantic_key()? == o.semantic_key()?)
     }
 }
 
@@ -253,38 +250,34 @@ impl ShadowForwardLedger {
         mut w: ShadowLedgerWrite,
         at: Option<TimestampUs>,
     ) -> Result<ShadowLedgerEntry, SimError> {
+        let drifts = [w.l1_drift, w.l2_drift, w.l3_drift, w.l4_drift];
         let attr_ok = match w.attribution_status.as_str() {
-            "bound" => [w.l1_drift, w.l2_drift, w.l3_drift, w.l4_drift]
-                .iter()
-                .all(Option::is_some),
-            "unbound" => [w.l1_drift, w.l2_drift, w.l3_drift, w.l4_drift]
-                .iter()
-                .all(Option::is_none),
+            "bound" => drifts.iter().all(Option::is_some),
+            "unbound" => drifts.iter().all(Option::is_none),
             _ => false,
         };
-        if w.arena_id.trim().is_empty()
-            || w.candidate_id.trim().is_empty()
-            || w.event_kind.trim().is_empty()
-            || w.idempotency_key.trim().is_empty()
-            || w.trading_day.trim().is_empty()
+        let non_empty = [
+            &w.arena_id,
+            &w.candidate_id,
+            &w.event_kind,
+            &w.idempotency_key,
+            &w.trading_day,
+        ]
+        .iter()
+        .all(|s| !s.trim().is_empty());
+        if !non_empty
             || !is_sha256_hex(&w.strategy_spec_hash)
             || !is_sha256_hex(&w.target_sha256)
             || !attr_ok
         {
             return Err(SimError::InvalidInput("invalid shadow ledger write".into()));
         }
-        (w.unit_nav, w.total_equity) = (
-            norm_finite(w.unit_nav, "unit_nav")?,
-            norm_finite(w.total_equity, "total_equity")?,
-        );
-        (w.l1_drift, w.l2_drift) = (
-            norm_opt(w.l1_drift, "l1_drift")?,
-            norm_opt(w.l2_drift, "l2_drift")?,
-        );
-        (w.l3_drift, w.l4_drift) = (
-            norm_opt(w.l3_drift, "l3_drift")?,
-            norm_opt(w.l4_drift, "l4_drift")?,
-        );
+        w.unit_nav = norm_finite(w.unit_nav, "unit_nav")?;
+        w.total_equity = norm_finite(w.total_equity, "total_equity")?;
+        w.l1_drift = norm_opt(w.l1_drift, "l1_drift")?;
+        w.l2_drift = norm_opt(w.l2_drift, "l2_drift")?;
+        w.l3_drift = norm_opt(w.l3_drift, "l3_drift")?;
+        w.l4_drift = norm_opt(w.l4_drift, "l4_drift")?;
         norm_nz(&mut w.payload);
         let rec_ts = at.unwrap_or_else(|| TimestampUs::from_datetime_utc(Utc::now()));
         let (rec_s, is_pg) = (
