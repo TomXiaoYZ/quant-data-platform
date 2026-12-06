@@ -24,7 +24,7 @@ pub type PanelOut = BTreeMap<InstrumentId, BTreeMap<TimestampUs, IndicatorOutput
 type OptTs = Option<TimestampUs>;
 type StMap = BTreeMap<InstrumentId, CompiledIrState>;
 type Act<'a> = [(InstrumentId, &'a ClosedBar)];
-type CsStep = (TimestampUs, TimestampUs, usize, bool);
+type CsStep = (TimestampUs, TimestampUs, usize, bool, TimestampUs);
 fn canon(v: f64) -> Option<f64> {
     v.is_finite().then_some(v + 0.0)
 }
@@ -242,29 +242,41 @@ impl CompiledIrIndicator {
                         work.push(self.replay_visible(s, b.close_time, cut));
                     }
                 }
-                let mut regs = vec![vec![V::Null; n]; act.len()];
-                for idx in 0..n {
-                    let op = &self.plan.nodes[idx].op;
-                    if matches!(op, IrOp::CsStat(..) | IrOp::CsNeutralize(..)) {
-                        let k = (ts, cut, idx, kw_ov.is_some());
-                        step_cs(op, &act, panel, &mut regs, &mut cs, k);
-                        continue;
-                    }
-                    for (i, &(id, bar)) in act.iter().enumerate() {
-                        if bar.available_at <= cut {
-                            let ctx = PanelCtx(panel, &cs, (id, ts, cut));
-                            regs[i][idx] =
-                                self.eval(idx, &mut work[i], bar, EvalSrc::Live(&ctx), &regs[i]);
+                // One pass per receiver close time `ev`: peers are the rows already closed by `ev`.
+                let vis = act.iter().filter(|r| r.1.available_at <= cut);
+                let evs = sorted_ts(&vis.map(|r| r.1.close_time).collect::<Vec<_>>());
+                for (g, &ev) in evs.iter().enumerate() {
+                    let sub: Vec<_> = (0..act.len())
+                        .filter(|&i| act[i].1.close_time <= ev)
+                        .collect();
+                    let sact: Vec<_> = sub.iter().map(|&i| act[i]).collect();
+                    let last = g + 1 == evs.len();
+                    let mv = |w: &mut Vec<_>| if last { std::mem::take(w) } else { w.clone() };
+                    let mut wk: Vec<_> = sub.iter().map(|&i| mv(&mut work[i])).collect();
+                    let mut regs = vec![vec![V::Null; n]; sub.len()];
+                    for idx in 0..n {
+                        let op = &self.plan.nodes[idx].op;
+                        if matches!(op, IrOp::CsStat(..) | IrOp::CsNeutralize(..)) {
+                            let k = (ts, cut, idx, kw_ov.is_some(), ev);
+                            step_cs(op, &sact, panel, &mut regs, &mut cs, k);
+                            continue;
+                        }
+                        for (j, &(id, bar)) in sact.iter().enumerate() {
+                            if bar.available_at <= cut {
+                                let ctx = PanelCtx(panel, &cs, (id, ts, cut));
+                                regs[j][idx] =
+                                    self.eval(idx, &mut wk[j], bar, EvalSrc::Live(&ctx), &regs[j]);
+                            }
                         }
                     }
-                }
-                for (i, &(id, bar)) in act.iter().enumerate() {
-                    if kw_ov.is_some() || bar.available_at == cut {
-                        let (ext, hot) = (
-                            self.ext_of(&regs[i]),
-                            fast[i].then(|| std::mem::take(&mut work[i])),
-                        );
-                        pend.push((id, PendingBar { bar: *bar, ext }, hot));
+                    for (j, &(id, bar)) in sact.iter().enumerate() {
+                        if bar.close_time == ev && (kw_ov.is_some() || bar.available_at == cut) {
+                            let (ext, hot) = (
+                                self.ext_of(&regs[j]),
+                                fast[sub[j]].then(|| std::mem::take(&mut wk[j])),
+                            );
+                            pend.push((id, PendingBar { bar: *bar, ext }, hot));
+                        }
                     }
                 }
             }
@@ -499,7 +511,7 @@ fn step_cs(
     p: &CrossSectionPanel,
     regs: &mut [Vec<V>],
     cs: &mut CsMap,
-    (ts, cut, idx, all_rows): CsStep,
+    (ts, cut, idx, all_rows, ev): CsStep,
 ) {
     match op {
         IrOp::CsStat(_, _, u) | IrOp::CsNeutralize(_, _, _, u) if u == &p.universe_id => {}
@@ -522,6 +534,7 @@ fn step_cs(
         if b.available_at <= cut {
             regs[i][idx] = tmp[i].clone();
             if (all_rows || b.available_at == cut)
+                && b.close_time == ev
                 && let Some(v) = as_f64(&tmp[i])
             {
                 cs.insert((id, ts, cut, idx), v);

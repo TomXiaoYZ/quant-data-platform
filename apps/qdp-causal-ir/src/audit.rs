@@ -40,9 +40,11 @@ pub trait CrossSectionTarget: Send + Sync {
     fn name(&self) -> &str;
     fn evaluate_panel(&self, panel: &CrossSectionPanel) -> PanelOut;
 }
+/// Axis 3 output row keyed by its source bar `(open_time, close_time)`.
+pub type KeyedOut = ((TimestampUs, TimestampUs), IndicatorOutput);
 pub trait AsOfTarget: Send + Sync {
     fn name(&self) -> &str;
-    fn evaluate_asof(&self, view: &AsOfRunView) -> Vec<IndicatorOutput>;
+    fn evaluate_asof(&self, view: &AsOfRunView) -> Vec<KeyedOut>;
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct FundamentalFact {
@@ -107,8 +109,11 @@ impl<I: Indicator> AsOfTarget for I {
     fn name(&self) -> &str {
         self.spec().name()
     }
-    fn evaluate_asof(&self, view: &AsOfRunView) -> Vec<IndicatorOutput> {
-        self.evaluate_series(&view.bars, view)
+    fn evaluate_asof(&self, view: &AsOfRunView) -> Vec<KeyedOut> {
+        let out = self.evaluate_series(&view.bars, view).into_iter();
+        out.zip(&view.bars)
+            .map(|(o, b)| ((b.open_time, b.close_time), o))
+            .collect()
     }
 }
 impl CrossSectionTarget for CompiledIrIndicator {
@@ -296,10 +301,23 @@ impl ThreeAxisAuditor {
         let (mut rng, mut obs) = (Rng(self.seed ^ 0xA115_0001), 0usize);
         for &ci in &cuts {
             let (tc, mut pre, mut fut) = (ts[ci], p.clone(), p.clone());
+            // Prefix = what is knowable once every row `<= tc` is disclosed (`kc`): drop symbols
+            // with no visible bar and membership / AsOf records disclosed after `kc`.
             pre.timestamps.retain(|&x| x <= tc);
-            pre.bars
-                .values_mut()
-                .for_each(|s| s.retain(|&x, _| x <= tc));
+            pre.bars.retain(|_, s| {
+                s.retain(|&x, _| x <= tc);
+                !s.is_empty()
+            });
+            let kc =
+                (pre.bars.values().flat_map(|s| s.values())).fold(tc, |m, b| m.max(b.available_at));
+            pre.pit_membership.retain(|_, l| {
+                l.retain(|r| r.available_at <= kc);
+                !l.is_empty()
+            });
+            pre.asof.retain(|_, l| {
+                l.retain(|(t, _)| *t <= kc);
+                !l.is_empty()
+            });
             for s in fut.bars.values_mut() {
                 let bars: Vec<_> = s.values().copied().collect();
                 let nb = perturb_bars(&bars, s.range(..=tc).count(), &mut rng);
@@ -339,12 +357,22 @@ impl ThreeAxisAuditor {
             run(Some(None)),
             run(Some(Some(ds.delayed_available_at))),
         ];
-        if arms.iter().any(|a| a.len() != ds.bars.len()) {
-            return Err(fail(Ax::AsOf, t.name(), 0, 0, "uncovered: len"));
+        let key = |b: &ClosedBar| (b.open_time, b.close_time);
+        let aligned = |a: &Vec<KeyedOut>| {
+            a.len() == ds.bars.len() && a.iter().zip(&ds.bars).all(|(r, b)| r.0 == key(b))
+        };
+        if !arms.iter().all(aligned) {
+            return Err(fail(
+                Ax::AsOf,
+                t.name(),
+                0,
+                0,
+                "uncovered: row keys unaligned",
+            ));
         }
         let (mut acc, mut n, win) = (AsOfAcc::default(), 0, (early, ds.delayed_available_at));
         for (i, b) in ds.bars.iter().enumerate() {
-            let row = arms.each_ref().map(|o| o.get(i));
+            let row = arms.each_ref().map(|o| o.get(i).map(|r| &r.1));
             n += usize::from(acc.step(t.name(), i, b.available_at, win, row)?);
         }
         acc.finish(t.name(), n)

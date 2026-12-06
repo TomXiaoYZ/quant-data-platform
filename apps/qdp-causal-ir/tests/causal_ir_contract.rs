@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{Datelike, Duration, NaiveDate, TimeZone, Utc};
 use qdp_catalog::{AccessClass, TableOwner};
+use qdp_causal_ir::audit::KeyedOut;
 use qdp_causal_ir::{
     AsOfDataset, AsOfRunView, AsOfTableMeta, AsOfTarget, AuditAxis, AuditMode, CausalCatalog,
     CompileLimits, CrossSectionPanel, CrossSectionTarget, DiagnosticCode, FundamentalFact,
@@ -932,7 +933,7 @@ impl AsOfTarget for PoisonedPeriodEndAsOfL2 {
         "poisoned_period_end_asof_l2"
     }
 
-    fn evaluate_asof(&self, view: &AsOfRunView) -> Vec<IndicatorOutput> {
+    fn evaluate_asof(&self, view: &AsOfRunView) -> Vec<KeyedOut> {
         view.bars
             .iter()
             .map(|bar| {
@@ -948,7 +949,8 @@ impl AsOfTarget for PoisonedPeriodEndAsOfL2 {
                     .max_by_key(|f| f.period_end)
                     .and_then(|f| f.value.as_f64());
                 let ratio = val.map(|eps| bar.close / eps);
-                IndicatorOutput::new().with_f64("pe_ratio", ratio)
+                let o = IndicatorOutput::new().with_f64("pe_ratio", ratio);
+                ((bar.open_time, bar.close_time), o)
             })
             .collect()
     }
@@ -1733,6 +1735,25 @@ fn overlapping_bars_and_expired_pit_exclusions_preserve_bitemporal_causality() {
     }
     assert_eq!(ox[&day_ts(20)].get("m"), Some(&FieldValue::Null));
     assert!(!ox[&day_ts(21)].get("m").expect("m").is_null());
+    // Round 2 HIGH 1: same-open peer `B` closing at 20 is not yet closed at `A`'s event time 10.
+    let rk = compile(
+        "cs_close",
+        r#"emit { r: cs_rank(close, "us_eq_pit") };"#,
+        &cat,
+    )
+    .expect("rk");
+    let ids = ["ASYNC:A", "ASYNC:B"].map(InstrumentId::from_canonical_key);
+    let run = |b_close: i64, b_px: f64| {
+        let mut q = CrossSectionPanel::new("us_eq_pit", vec![t(0)]);
+        ids.iter().for_each(|&id| q.set_pit_member(id, t(0), true));
+        q.insert_bar(mk_bar(ids[0], t(0), t(10), t(30), 10.0, 1.0));
+        q.insert_bar(mk_bar(ids[1], t(0), t(b_close), t(20), b_px, 1.0));
+        rk.evaluate_cross_section(&q)[&ids[0]][&t(0)].clone()
+    };
+    assert_eq!(run(20, 5.0).get("r"), Some(&FieldValue::Null));
+    assert_eq!(run(20, 5.0), run(20, 20.0), "unclosed peer price moved A");
+    assert_eq!(run(10, 5.0).get("r"), Some(&FieldValue::F64(1.0)));
+    assert_eq!(run(10, 20.0).get("r"), Some(&FieldValue::F64(0.0)));
 }
 
 struct OffUniverseConst;
@@ -1780,10 +1801,41 @@ impl AsOfTarget for Truncated7 {
     fn name(&self) -> &str {
         "truncated_7"
     }
-    fn evaluate_asof(&self, v: &AsOfRunView) -> Vec<IndicatorOutput> {
-        let it = v.bars.iter().take(7);
-        it.map(|b| IndicatorOutput::new().with_f64("c", Some(b.close)))
-            .collect()
+    fn evaluate_asof(&self, v: &AsOfRunView) -> Vec<KeyedOut> {
+        keyed(v.bars.iter().take(7))
+    }
+}
+fn keyed<'a>(bars: impl Iterator<Item = &'a ClosedBar>) -> Vec<KeyedOut> {
+    let row = |b: &ClosedBar| IndicatorOutput::new().with_f64("c", Some(b.close));
+    bars.map(|b| ((b.open_time, b.close_time), row(b)))
+        .collect()
+}
+/// Honestly keyed rows that skip day 14 and optionally pad with a duplicate last day.
+struct DropDayPad(bool);
+impl AsOfTarget for DropDayPad {
+    fn name(&self) -> &str {
+        "drop_day_pad"
+    }
+    fn evaluate_asof(&self, v: &AsOfRunView) -> Vec<KeyedOut> {
+        let (n, pad) = (v.bars.len(), v.bars[v.bars.len() - 1..].iter());
+        let it = (v.bars.iter().enumerate()).filter_map(|(i, b)| (i != 14).then_some(b));
+        keyed(it.chain(pad.take(usize::from(self.0) * n)))
+    }
+}
+/// Cross-section poison: writes how many symbols (bar keys or PIT keys) the panel exposes.
+struct VisibleKeys(bool);
+impl CrossSectionTarget for VisibleKeys {
+    fn name(&self) -> &str {
+        "visible_keys"
+    }
+    fn evaluate_panel(&self, p: &CrossSectionPanel) -> PanelOut {
+        let n = [p.bars.len(), p.pit_membership.len()][usize::from(self.0)] as f64;
+        let row = |&ts: &TimestampUs| (ts, IndicatorOutput::new().with_f64("n", Some(n)));
+        let it = p
+            .bars
+            .iter()
+            .map(|(&id, s)| (id, s.keys().map(row).collect()));
+        it.collect()
     }
 }
 /// Legal signal: reacts to a disclosed fact only while it is fresh (< 30d after `period_end`).
@@ -1792,7 +1844,7 @@ impl AsOfTarget for ExpiringFresh {
     fn name(&self) -> &str {
         "expiring_fresh"
     }
-    fn evaluate_asof(&self, v: &AsOfRunView) -> Vec<IndicatorOutput> {
+    fn evaluate_asof(&self, v: &AsOfRunView) -> Vec<KeyedOut> {
         let sig = |b: &ClosedBar| {
             let fresh = v.facts.iter().filter(|f| {
                 f.available_at <= b.available_at && b.available_at.0 - f.period_end.0 < 30 * D_US
@@ -1802,8 +1854,11 @@ impl AsOfTarget for ExpiringFresh {
                 .and_then(|f| f.value.as_f64())
         };
         let it = v.bars.iter().map(|b| (b, sig(b).unwrap_or(0.0)));
-        it.map(|(b, s)| IndicatorOutput::new().with_f64("sig", Some(b.close * 0.0 + s)))
-            .collect()
+        it.map(|(b, s)| {
+            let o = IndicatorOutput::new().with_f64("sig", Some(b.close * 0.0 + s));
+            ((b.open_time, b.close_time), o)
+        })
+        .collect()
     }
 }
 
@@ -1854,6 +1909,43 @@ fn auditor_rejects_unaligned_or_off_universe_outputs_and_allows_expiring_causal_
         .audit_asof(&Truncated7, &ds(0))
         .expect_err("truncated");
     assert_eq!(e3.code, "E_AUDIT_ASOF_LEAK");
+    // Round 2 HIGH 2: 50 rows with day 14 dropped and the last day duplicated, or only dropped.
+    for pad in [true, false] {
+        let e = auditor
+            .audit_asof(&DropDayPad(pad), &ds(0))
+            .expect_err("row keys unaligned");
+        assert_eq!(
+            (e.code, &*e.detail),
+            ("E_AUDIT_ASOF_LEAK", "uncovered: row keys unaligned")
+        );
+    }
+    // Round 2 MEDIUM 1: `B` lists at the final timestamp; prefix panels must not expose its key.
+    let mut ipo = CrossSectionPanel::new("us_eq_pit", ts.clone());
+    for (key, from, seed) in [("IPO:A", 0, 11), ("IPO:C", 0, 12), ("IPO:B", 49, 13)] {
+        let id = InstrumentId::from_canonical_key(key);
+        ipo.set_pit_member(id, ts[from], true);
+        synth_bars_on(id, &ts[from..], seed)
+            .into_iter()
+            .for_each(|b| ipo.insert_bar(b));
+    }
+    for (by_pit, mode) in [false, true]
+        .into_iter()
+        .flat_map(|b| [(b, AuditMode::Fast), (b, AuditMode::Full)])
+    {
+        let e = auditor
+            .audit_temporal_panel(&VisibleKeys(by_pit), &ipo, mode)
+            .expect_err("future-listed key leaked into prefix");
+        assert_eq!((e.code, e.bar_index), ("E_AUDIT_TEMPORAL_LEAK", 0));
+    }
+    let rank = compile(
+        "ipo_rank",
+        r#"emit { r: cs_rank(close, "us_eq_pit") };"#,
+        &demo_catalog(),
+    )
+    .expect("rank");
+    auditor
+        .audit_temporal_panel(&rank, &ipo, AuditMode::Full)
+        .expect("honest rank passes");
     assert!(
         auditor
             .audit_asof(&ExpiringFresh, &ds(2))
