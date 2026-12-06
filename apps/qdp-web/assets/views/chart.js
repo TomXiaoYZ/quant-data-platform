@@ -61,7 +61,8 @@ export function createMarketChart() {
   const wrap = el("div", { class: "chart-canvas-wrap" }, canvas);
   const legend = el("div", { class: "chart-legend" });
   const root = el("div", {}, readout, wrap, legend);
-  const st = { candles: [], draft: null, zoom: 1, hoverIdx: -1 };
+  const st = { candles: [], draft: null, draftByTs: new Map(), zoom: 1, hoverIdx: -1 };
+  const pointFor = (c) => (c ? st.draftByTs.get(c.timestamp_us) || null : null);
 
   const visibleSlice = () => {
     const n = st.candles.length;
@@ -78,7 +79,7 @@ export function createMarketChart() {
     readout.append(el("strong", { class: "mono", text: fmtTsUs(c.timestamp_us) }));
     if (c.holdout_masked || !Number.isFinite(c.close)) { readout.append(el("span", { class: "badge badge-warn", text: "HOLDOUT LOCKED · 服务端物理置空 (null)" })); return; }
     for (const [k, v] of [["O", c.open], ["H", c.high], ["L", c.low], ["C", c.close]]) readout.append(el("span", { class: "mono", text: `${k} ${priceFmt.format(v)}` }));
-    const pt = st.draft?.points?.[idx];
+    const pt = pointFor(c);
     if (pt && !pt.holdout_masked && pt.values) {
       for (const f of [...cls.overlays, ...cls.subpanes]) {
         const v = pt.values[f];
@@ -132,7 +133,7 @@ export function createMarketChart() {
         if (bw >= 54) { ctx.fillStyle = tk.muted; ctx.font = `600 10px ${tk.fontMono}`; ctx.fillText(String(rv), x1 + 4, padT + 12); }
       };
       for (let i = 0; i < slice.length; i += 1) {
-        const pt = st.draft.points[start + i];
+        const pt = pointFor(slice[i]);
         const v = pt && !pt.holdout_masked && pt.values ? pt.values[tf] : null;
         const lbl = v === null || v === undefined ? null : String(v);
         if (lbl !== rv) { flush(i); rs = lbl === null ? -1 : i; rv = lbl; }
@@ -145,7 +146,7 @@ export function createMarketChart() {
     for (let i = 0; i < slice.length; i += 1) {
       const c = slice[i];
       if (!c.holdout_masked && Number.isFinite(c.close)) { pMin = Math.min(pMin, c.low); pMax = Math.max(pMax, c.high); }
-      const pt = st.draft?.points?.[start + i];
+      const pt = pointFor(c);
       if (pt && !pt.holdout_masked && pt.values) for (const f of cls.overlays) if (Number.isFinite(pt.values[f])) { pMin = Math.min(pMin, pt.values[f]); pMax = Math.max(pMax, pt.values[f]); }
     }
     if (!Number.isFinite(pMin) || !Number.isFinite(pMax)) { pMin = 90; pMax = 110; }
@@ -175,7 +176,7 @@ export function createMarketChart() {
       ctx.strokeStyle = tk.lines[(colorOffset + fi) % tk.lines.length]; ctx.lineWidth = 1.75; ctx.beginPath();
       let pen = false;
       for (let i = 0; i < slice.length; i += 1) {
-        const pt = st.draft?.points?.[start + i];
+        const pt = pointFor(slice[i]);
         const v = pt && !pt.holdout_masked && pt.values ? pt.values[field] : null;
         if (!Number.isFinite(v)) { pen = false; continue; }
         if (!pen) { ctx.moveTo(xOf(i), yFn(v)); pen = true; } else ctx.lineTo(xOf(i), yFn(v));
@@ -190,7 +191,7 @@ export function createMarketChart() {
       ctx.beginPath(); ctx.moveTo(padL, subTop - 6.5); ctx.lineTo(padL + plotW, subTop - 6.5); ctx.stroke();
       let sMin = Infinity, sMax = -Infinity;
       for (let i = 0; i < slice.length; i += 1) {
-        const pt = st.draft?.points?.[start + i];
+        const pt = pointFor(slice[i]);
         if (pt && !pt.holdout_masked && pt.values) for (const f of cls.subpanes) if (Number.isFinite(pt.values[f])) { sMin = Math.min(sMin, pt.values[f]); sMax = Math.max(sMax, pt.values[f]); }
       }
       if (!Number.isFinite(sMin) || !Number.isFinite(sMax)) { sMin = -1; sMax = 1; }
@@ -257,7 +258,14 @@ export function createMarketChart() {
 
   return {
     root,
-    setData(candles, draft) { st.candles = candles || []; st.draft = draft || null; st.hoverIdx = -1; draw(); },
+    setData(candles, draft) {
+      st.candles = candles || [];
+      st.draft = draft || null;
+      st.draftByTs = new Map();
+      for (const pt of st.draft?.points || []) st.draftByTs.set(pt.timestamp_us, pt);
+      st.hoverIdx = -1;
+      draw();
+    },
     zoomIn() { st.zoom = Math.min(4, st.zoom * 1.35); draw(); },
     zoomOut() { st.zoom = Math.max(1, st.zoom / 1.35); draw(); },
     resetZoom() { st.zoom = 1; draw(); },

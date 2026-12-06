@@ -175,7 +175,9 @@ export async function renderLabView(root, isCurrent = () => true, signal) {
     try {
       const sv = presetSel.value, isInd = sv.startsWith("ind:");
       const usedIndHash = isInd ? sv.slice(4) : null;
-      const res = await apiPost("/ext/quant-lab/backtests/run", { nl_session_id: sessionId, candidate_id: candInput.value.trim() || "cand-web", table_fqn: tblSel.value, symbol: symInput.value.trim() || "BTC-PERP", strategy_preset: isInd ? "indicator_signal" : sv, indicator_spec_hash: usedIndHash || undefined });
+      const indObj = usedIndHash ? indicators.find((x) => x.spec_hash === usedIndHash) : null;
+      const reqSessionId = usedIndHash ? (indObj?.nl_session_id || undefined) : sessionId;
+      const res = await apiPost("/ext/quant-lab/backtests/run", { nl_session_id: reqSessionId, candidate_id: candInput.value.trim() || "cand-web", table_fqn: tblSel.value, symbol: symInput.value.trim() || "BTC-PERP", strategy_preset: isInd ? "indicator_signal" : sv, indicator_spec_hash: usedIndHash || undefined });
       lastCompletedRun = { ...res, indicator_spec_hash: res.indicator_spec_hash || usedIndHash };
       renderVerdictCard(lastCompletedRun); announce(`受控回测完成，裁决：${res.verdict}`); await refreshCurrentView();
     } catch (err) { btFeedback.replaceChildren(errorBanner("受控回测或洁净室审判失败", err.message)); }
