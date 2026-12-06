@@ -493,9 +493,7 @@ impl BacktestEngine {
                         };
                         if hit && !beyond {
                             let cq = -pos_qty;
-                            let (tp, trig) = (tick.trade_price, stop.trigger_mark_price);
-                            let base = [tp.max(trig), tp.min(trig)][usize::from(pos_qty > 0.0)];
-                            let px = base + cq.signum() * base.abs() * slip;
+                            let px = tick.trade_price + cq.signum() * tick.trade_price.abs() * slip;
                             let fee = cq.abs() * cs * px.abs() * spec.taker_fee_rate;
                             cash += pos_qty * cs * (px - prev_mark) - fee;
                             (fee_paid, net_tr, pos_qty, stop_step, stops_hit) =

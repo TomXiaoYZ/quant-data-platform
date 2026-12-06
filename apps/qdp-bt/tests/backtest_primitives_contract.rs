@@ -577,37 +577,27 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
             neg_spec.half_spread_bps,
             neg_spec.slippage_bps,
         ) = (0.01, 0.0, 100.0);
-        let neg_ticks = vec![
-            tick(BASE_TS, -10.0, -10.0, -10.0, -10.0, 0.0),
-            tick(BASE_TS + HOUR_US, -10.0, -10.0, -10.0, -10.0, 0.0),
-        ];
-        let neg_rcpt = issue_std(&ledger, &gate_key, sym, &neg_ticks, cut, now).await;
+        let flat = |ts, p| tick(ts, p, p, p, p, 0.0);
+        let stop_b = |p| {
+            Some(ProtectiveStop {
+                trigger_mark_price: p,
+                is_long_stop_below: true,
+            })
+        };
+        let neg_t = vec![flat(BASE_TS, -10.0), flat(BASE_TS + HOUR_US, -10.0)];
+        let neg_r = issue_std(&ledger, &gate_key, sym, &neg_t, cut, now).await;
         let mut req_neg = mk_req(
             "cand-neg-price",
             neg_spec,
-            neg_rcpt,
+            neg_r,
             false,
-            neg_ticks,
+            neg_t,
             vec![vec![slv("n", 1.0, false)], vec![slv("n", 0.0, false)]],
         );
         req_neg.config.initial_cash = 100.0;
-        let rep_neg = engine
-            .run(&req_neg, &ledger, ts_now)
-            .await
-            .expect("neg price");
-        // Buy at -9.9 (slip cost 0.1, fee 0.099); sell at -10.1 (slip cost 0.1, fee 0.101) => total cost 0.40.
-        assert_close(
-            rep_neg.total_fees_paid,
-            0.20,
-            1e-12,
-            "neg price fees positive",
-        );
-        assert_close(
-            rep_neg.final_equity,
-            99.60,
-            1e-12,
-            "neg price slip + fee reduces equity",
-        );
+        let rep_neg = engine.run(&req_neg, &ledger, ts_now).await.expect("neg");
+        assert_close(rep_neg.total_fees_paid, 0.20, 1e-12, "neg fees");
+        assert_close(rep_neg.final_equity, 99.60, 1e-12, "neg equity");
 
         // --- Primitive 3 (Dual-Track Anti-Wick & Gap-Aware Stop) + Primitive 4 (Tiered MMR Liquidation) ---
         let tiers = MarginTier::parse_json(&json!([
@@ -620,33 +610,26 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
             tiered_maintenance_margin(250_000.0, &tiers).expect("mm"),
             4_750.0,
             1e-9,
-            "tiered MMR",
+            "mm",
         );
         let mut liq_spec = perp_spec(tiers);
         (liq_spec.maker_fee_rate, liq_spec.taker_fee_rate) = (0.0, 0.0);
-        let p34_ticks = vec![
-            tick(BASE_TS + HOUR_US, 1000.0, 1000.0, 1000.0, 1000.0, 0.0),
+        let p34_t = vec![
+            flat(BASE_TS + HOUR_US, 1000.0),
             tick(BASE_TS + 2 * HOUR_US, 990.0, 990.0, 980.0, 300.0, 0.0),
             tick(BASE_TS + 3 * HOUR_US, 970.0, 972.0, 970.0, 970.0, 0.0),
         ];
-        let p34_rcpt = issue_std(&ledger, &gate_key, sym, &p34_ticks, cut, now).await;
+        let p34_r = issue_std(&ledger, &gate_key, sym, &p34_t, cut, now).await;
         let mut req_p34 = mk_req(
             "cand-p34",
             liq_spec,
-            p34_rcpt,
+            p34_r,
             false,
-            p34_ticks,
+            p34_t,
             vec![vec![slv("s", 25.0, true)]; 3],
         );
-        req_p34.config.initial_cash = 10_000.0;
-        req_p34.protective_stops = vec![
-            None,
-            Some(ProtectiveStop {
-                trigger_mark_price: 950.0,
-                is_long_stop_below: true,
-            }),
-            None,
-        ];
+        (req_p34.config.initial_cash, req_p34.protective_stops) =
+            (10_000.0, vec![None, stop_b(950.0), None]);
         let rep_p34 = engine.run(&req_p34, &ledger, ts_now).await.expect("p34");
         assert_eq!(
             (
@@ -665,9 +648,42 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
             rep_p34.final_equity,
             2_500.0 - 242_500.0 * 0.005,
             1e-9,
-            "post-liq equity",
+            "post-liq eq",
         );
         assert!(rep_p34.breached_25pct_dd && rep_p34.breached_35pct_dd && !rep_p34.bankrupt);
+        // Protective stop triggers on MarkPrice (`mark_low=80 <= 90`) but fills on TradePrice (`100 - slip`), not mark threshold.
+        let mut ps_spec = perp_spec(one_tier.clone());
+        (
+            ps_spec.contract_size,
+            ps_spec.maker_fee_rate,
+            ps_spec.taker_fee_rate,
+        ) = (1.0, 0.0, 0.0);
+        (ps_spec.half_spread_bps, ps_spec.slippage_bps) = (5.0, 5.0);
+        let ps_t = vec![
+            flat(BASE_TS + HOUR_US, 100.0),
+            tick(BASE_TS + 2 * HOUR_US, 100.0, 100.0, 80.0, 100.0, 0.0),
+        ];
+        let ps_r = issue_std(&ledger, &gate_key, sym, &ps_t, cut, now).await;
+        let mut req_ps = mk_req(
+            "cand-stop-trade-track",
+            ps_spec,
+            ps_r,
+            false,
+            ps_t,
+            vec![vec![slv("s", 1.0, true)], vec![]],
+        );
+        (req_ps.config.initial_cash, req_ps.protective_stops) = (1_000.0, vec![None, stop_b(90.0)]);
+        let rep_ps = engine.run(&req_ps, &ledger, ts_now).await.expect("stop");
+        assert_eq!(
+            (rep_ps.protective_stops_triggered, rep_ps.liquidations.len()),
+            (1, 0)
+        );
+        assert_close(
+            rep_ps.final_equity,
+            999.9,
+            1e-9,
+            "stop fills on trade_price",
+        );
 
         // --- HIGH 6: Gap-down insolvency + bankruptcy-fee wipeout + post-bankruptcy reopen blocked ---
         let mut bk_spec = perp_spec(one_tier.clone());
@@ -677,18 +693,18 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
             bk_spec.taker_fee_rate,
             bk_spec.bankruptcy_fee_rate,
         ) = (1.0, 0.0, 0.0, 0.0);
-        let bk_ticks = vec![
-            tick(BASE_TS + HOUR_US, 100.0, 100.0, 100.0, 100.0, 0.0),
-            tick(BASE_TS + 2 * HOUR_US, 80.0, 80.0, 80.0, 80.0, 0.0), // 10x long drops 20% -> raw equity -100!
-            tick(BASE_TS + 3 * HOUR_US, 85.0, 85.0, 85.0, 85.0, 0.0), // tries to reopen 5.0 -> MUST stay 0!
+        let bk_t = vec![
+            flat(BASE_TS + HOUR_US, 100.0),
+            flat(BASE_TS + 2 * HOUR_US, 80.0),
+            flat(BASE_TS + 3 * HOUR_US, 85.0),
         ];
-        let bk_rcpt = issue_std(&ledger, &gate_key, sym, &bk_ticks, cut, now).await;
+        let bk_r = issue_std(&ledger, &gate_key, sym, &bk_t, cut, now).await;
         let mut req_bk = mk_req(
             "cand-bankrupt-gap",
             bk_spec.clone(),
-            bk_rcpt,
+            bk_r,
             false,
-            bk_ticks,
+            bk_t,
             vec![
                 vec![slv("s", 10.0, true)],
                 vec![slv("s", 10.0, true)],
@@ -696,86 +712,62 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
             ],
         );
         req_bk.config.initial_cash = 100.0;
-        let rep_bk = engine
-            .run(&req_bk, &ledger, ts_now)
-            .await
-            .expect("gap bankruptcy");
+        let rep_bk = engine.run(&req_bk, &ledger, ts_now).await.expect("gap bk");
         assert!(rep_bk.bankrupt && rep_bk.breached_25pct_dd && rep_bk.breached_35pct_dd);
-        assert_close(rep_bk.final_equity, 0.0, 1e-12, "equity == 0");
-        assert_close(rep_bk.final_unit_nav, 0.0, 1e-12, "unit_nav == 0");
-        assert_close(rep_bk.bankruptcy_deficit, 100.0, 1e-12, "deficit == 100");
-        assert_close(rep_bk.max_drawdown, -1.0, 1e-12, "dd == -100%");
-        assert_eq!(
-            rep_bk.returns.len(),
-            2,
-            "post-bankruptcy returns terminated"
-        );
-        assert_close(rep_bk.returns[1], -1.0, 1e-12, "wipeout return == -1.0");
+        assert_close(rep_bk.final_equity, 0.0, 1e-12, "eq");
+        assert_close(rep_bk.final_unit_nav, 0.0, 1e-12, "nav");
+        assert_close(rep_bk.bankruptcy_deficit, 100.0, 1e-12, "def");
+        assert_close(rep_bk.max_drawdown, -1.0, 1e-12, "dd");
+        assert_eq!(rep_bk.returns.len(), 2);
+        assert_close(rep_bk.returns[1], -1.0, 1e-12, "wipeout");
         let s1 = &rep_bk.steps[1];
         assert_close(
             s1.total_equity - s1.bankruptcy_deficit,
             s1.cash,
             1e-12,
-            "reconcile",
+            "rec",
         );
-        assert_close(rep_bk.steps[2].position_qty, 0.0, 1e-12, "reopen ignored");
-        assert_close(rep_bk.steps[2].net_traded_qty, 0.0, 1e-12, "zero trading");
+        assert_close(rep_bk.steps[2].position_qty, 0.0, 1e-12, "reopen");
+        assert_close(rep_bk.steps[2].net_traded_qty, 0.0, 1e-12, "zero tr");
 
-        // Bankruptcy caused by liquidation taker fee + bankruptcy fee (pre-fee equity +2, fee 0.902, bfee 4.51 -> deficit 3.412).
-        bk_spec.bankruptcy_fee_rate = 0.005;
-        bk_spec.taker_fee_rate = 0.001;
-        let bfee_ticks = vec![
-            tick(BASE_TS + HOUR_US, 100.0, 100.0, 100.0, 100.0, 0.0),
-            tick(BASE_TS + 2 * HOUR_US, 90.2, 90.2, 90.2, 90.2, 0.0),
+        // Bankruptcy caused by liquidation taker fee + bankruptcy fee.
+        (bk_spec.bankruptcy_fee_rate, bk_spec.taker_fee_rate) = (0.005, 0.001);
+        let bf_t = vec![
+            flat(BASE_TS + HOUR_US, 100.0),
+            flat(BASE_TS + 2 * HOUR_US, 90.2),
         ];
-        let bfee_rcpt = issue_std(&ledger, &gate_key, sym, &bfee_ticks, cut, now).await;
-        let mut req_bfee = mk_req(
+        let bf_r = issue_std(&ledger, &gate_key, sym, &bf_t, cut, now).await;
+        let mut req_bf = mk_req(
             "cand-bankrupt-fee",
             bk_spec,
-            bfee_rcpt,
+            bf_r,
             false,
-            bfee_ticks,
+            bf_t,
             vec![vec![slv("s", 10.0, true)]; 2],
         );
-        req_bfee.config.initial_cash = 100.0;
-        let rep_bfee = engine
-            .run(&req_bfee, &ledger, ts_now)
-            .await
-            .expect("bfee bankruptcy");
-        assert!(rep_bfee.bankrupt);
-        assert_close(rep_bfee.final_unit_nav, 0.0, 1e-12, "bfee unit_nav == 0");
+        req_bf.config.initial_cash = 100.0;
+        let rep_bf = engine.run(&req_bf, &ledger, ts_now).await.expect("bfee bk");
+        assert!(rep_bf.bankrupt);
+        assert_close(rep_bf.final_unit_nav, 0.0, 1e-12, "bfee nav");
+        assert_close(rep_bf.total_fees_paid, 902.0 * 0.001, 1e-9, "liq fee");
         assert_close(
-            rep_bfee.total_fees_paid,
-            902.0 * 0.001,
-            1e-9,
-            "liquidation taker fee",
-        );
-        assert_close(
-            rep_bfee.bankruptcy_deficit,
+            rep_bf.bankruptcy_deficit,
             902.0 * 0.006 - 2.0,
             1e-9,
-            "bfee+fee deficit",
+            "bfee def",
         );
 
         // --- Primitive 5 (Yield Collateral + Haircut) + Primitive 7 (Unit NAV Cash-Flow Immunity) ---
         let mut yield_spec = perp_spec(one_tier);
         yield_spec.maker_fee_rate = 0.0;
-        let p57_ticks = vec![
-            tick(BASE_TS, 100.0, 100.0, 100.0, 100.0, 0.0),
-            tick(BASE_TS + DAY_US, 100.0, 100.0, 100.0, 100.0, 0.0),
-            tick(BASE_TS + 2 * DAY_US, 100.0, 100.0, 100.0, 100.0, 0.0),
+        let p57_t = vec![
+            flat(BASE_TS, 100.0),
+            flat(BASE_TS + DAY_US, 100.0),
+            flat(BASE_TS + 2 * DAY_US, 100.0),
         ];
-        let p57_rcpt = issue_std(&ledger, &gate_key, sym, &p57_ticks, cut, now).await;
-        let mut req_p57 = mk_req(
-            "cand-p57",
-            yield_spec,
-            p57_rcpt,
-            false,
-            p57_ticks,
-            vec![vec![]; 3],
-        );
-        req_p57.config.initial_cash = 0.0;
-        req_p57.config.periods_per_year = 365.0;
+        let p57_r = issue_std(&ledger, &gate_key, sym, &p57_t, cut, now).await;
+        let mut req_p57 = mk_req("cand-p57", yield_spec, p57_r, false, p57_t, vec![vec![]; 3]);
+        (req_p57.config.initial_cash, req_p57.config.periods_per_year) = (0.0, 365.0);
         req_p57.config.collateral = Some(YieldCollateral {
             asset: "USDY".into(),
             balance: 100_000.0,
@@ -797,7 +789,7 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
             rep_p57.steps[0].effective_margin_equity,
             90_000.0,
             1e-9,
-            "haircut 10%",
+            "haircut",
         );
         assert_close(rep_p57.steps[1].yield_accrued, 20.0, 1e-9, "day 1 yield");
         assert_close(
@@ -847,22 +839,22 @@ async fn receipt_guard_and_seven_cross_asset_primitives_match_exact_accounting()
             .verify_ledger_chain(WS, FAM)
             .await
             .expect("verify chain");
-        // 7 on-chain read_receipts + 10 runs * 2 (bt_attempt + bt_result) = 27 entries.
-        assert_eq!(chain.len(), 27);
-        assert_eq!(chain.iter().filter(|e| e.kind == "read_receipt").count(), 7);
+        // 8 on-chain read_receipts + 11 runs * 2 (bt_attempt + bt_result) = 30 entries.
+        assert_eq!(chain.len(), 30);
+        assert_eq!(chain.iter().filter(|e| e.kind == "read_receipt").count(), 8);
         assert_eq!(
             chain
                 .iter()
                 .filter(|e| e.payload.get("phase").and_then(|v| v.as_str()) == Some("bt_attempt"))
                 .count(),
-            10
+            11
         );
         assert_eq!(
             chain
                 .iter()
                 .filter(|e| e.payload.get("phase").and_then(|v| v.as_str()) == Some("bt_result"))
                 .count(),
-            10
+            11
         );
     })
     .await;
