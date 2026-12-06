@@ -430,6 +430,8 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
             bt.run(&bt_request("fam-tamper-c1", "cand-delayed", rcpt_del, &bars_del), &ledger, None).await,
             Err(qdp_bt::BacktestError::ReceiptGuard(_))
         ));
+        // Omitting source `available_at` from attested export must fail closed (never assume available_at == timestamp_us).
+        assert!(gw.export_attested_bars(&req2, "SELECT id, symbol, close FROM market.bars_m3 WHERE id <= 3 ORDER BY id").await.is_err());
         let rep_2 = bt.run(&bt_request("fam-tamper-c1", "cand-2bar", rcpt_2.clone(), &bars_2), &ledger, None).await.expect("2-bar run");
         assert_eq!(rep_2.returns.len(), 2);
         assert!(matches!(

@@ -608,18 +608,15 @@ impl AccessGateway {
             .timed(async { st.try_collect().await.map_err(AE::from_df) })
             .await?;
         let mut log = audit.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if log.cols.is_empty() || !log.cols.values().all(|cs| cs.contains("available_at")) {
+            return Err(AE::InvalidArgument(
+                "export requires source `available_at`".into(),
+            ));
+        }
         log.met = true;
         let (bars, cov, exposed) = extract_attested_bars(&batches, self.2.holdout_cutoff_us)?;
-        let receipt = self
-            .record(
-                req,
-                log,
-                normalize_predicate_sha256(sql),
-                now,
-                exposed,
-                Some(cov),
-            )
-            .await?;
+        let pred = normalize_predicate_sha256(sql);
+        let receipt = self.record(req, log, pred, now, exposed, Some(cov)).await?;
         Ok((receipt, bars))
     }
     pub(crate) async fn build_meta_batch(&self, kind: &MetaKind) -> Res<RecordBatch> {
@@ -1343,15 +1340,13 @@ fn extract_attested_bars(
     let (mut bars, mut syms, mut exp, mut delayed) = (Vec::new(), BTreeSet::new(), 0u64, 0u64);
     let (mut min_ev, mut max_ev, mut max_av) = (i64::MAX, i64::MIN, i64::MIN);
     for b in batches {
-        let sc = b.schema();
-        let has = |k| sc.index_of(k).is_ok();
-        let ev_c = ["available_at", "timestamp_us"][usize::from(has("timestamp_us"))];
-        let av_c = [ev_c, "available_at"][usize::from(has("available_at"))];
+        let ev_c = ["available_at", "timestamp_us"]
+            [usize::from(b.schema().index_of("timestamp_us").is_ok())];
         for r in 0..b.num_rows() {
             let (sym, ev, av) = (
                 col_str(b, "symbol", r)?,
                 col_ts_us(b, ev_c, r)?,
-                col_ts_us(b, av_c, r)?,
+                col_ts_us(b, "available_at", r)?,
             );
             let tp = col_f64(b, "trade_price", r)?
                 .or(col_f64(b, "close", r)?)
