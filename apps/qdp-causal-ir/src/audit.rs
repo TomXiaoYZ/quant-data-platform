@@ -467,8 +467,7 @@ impl ThreeAxisAuditor {
         win: Win,
     ) -> Res<usize> {
         let (ids, n) = (bp.bars.keys().copied().collect::<Vec<_>>(), refs.len());
-        // Per-ref disclosure configs (None = removed): each ref k is probed with the others removed
-        // and, for multi-ref plans, with the others already disclosed early; arms = [ctl, early, delayed].
+        // Ref k is probed with the others removed and, for multi-ref plans, already disclosed early.
         let bgs = &[None, Some(win.0)][..1 + usize::from(n > 1)];
         let sets: Vec<_> = (0..n)
             .flat_map(|k| bgs.iter().map(move |&bg| (k, bg)))
@@ -480,34 +479,36 @@ impl ThreeAxisAuditor {
                 })
             })
             .collect();
-        let cfgs: BTreeSet<_> = sets.iter().flatten().cloned().collect();
-        let cfgs: Vec<_> = cfgs.into_iter().collect();
-        let outs: Vec<PanelOut> = std::thread::scope(|sc| {
-            let run = |c: &Vec<Option<TimestampUs>>| {
-                let mut p = bp.clone();
-                for (ti, t) in c.iter().enumerate().filter_map(|(i, t)| t.map(|t| (i, t))) {
-                    let (s, f, k) = &refs[ti];
-                    for (i, &id) in ids.iter().enumerate() {
-                        p.insert_asof_val(id, s, f, t, typed_val(*k, ti, i, ids.len(), true));
+        // Batches of 8 probe sets ([ctl, early, delayed]): dedup configs, evaluate, compare, release.
+        let rs = sets.chunks(8).map(|batch| {
+            let cfgs: BTreeSet<_> = batch.iter().flatten().cloned().collect();
+            let cfgs: Vec<_> = cfgs.into_iter().collect();
+            let outs: Vec<PanelOut> = std::thread::scope(|sc| {
+                let run = |c: &Vec<Option<TimestampUs>>| {
+                    let mut p = bp.clone();
+                    for (ti, t) in c.iter().enumerate().filter_map(|(i, t)| t.map(|t| (i, t))) {
+                        let (s, f, k) = &refs[ti];
+                        for (i, &id) in ids.iter().enumerate() {
+                            p.insert_asof_val(id, s, f, t, typed_val(*k, ti, i, ids.len(), true));
+                        }
                     }
-                }
-                ind.evaluate_panel(&p)
-            };
-            // At most 8 worker threads; each evaluates its config chunk sequentially.
-            let chunks = cfgs.chunks(cfgs.len().div_ceil(8));
-            let hs: Vec<_> = chunks
-                .map(|ch| sc.spawn(move || ch.iter().map(run).collect::<Vec<_>>()))
-                .collect();
-            hs.into_iter()
-                .flat_map(|h| h.join().expect("axis 3 arm"))
-                .collect()
+                    ind.evaluate_panel(&p)
+                };
+                // At most 8 worker threads; each evaluates its config chunk sequentially.
+                let hs: Vec<_> = cfgs
+                    .chunks(cfgs.len().div_ceil(8))
+                    .map(|ch| sc.spawn(move || ch.iter().map(run).collect::<Vec<_>>()))
+                    .collect();
+                hs.into_iter()
+                    .flat_map(|h| h.join().expect("axis 3 arm"))
+                    .collect()
+            });
+            let get = |c: &Vec<_>| &outs[cfgs.binary_search(c).expect("config")];
+            let cmp = |s: &[_; 3]| self.asof_cmp(ind, bp, &ids, s.each_ref().map(get), win);
+            batch.iter().map(cmp).collect::<Res<Vec<_>>>()
         });
-        let get = |c: &Vec<_>| &outs[cfgs.binary_search(c).expect("config")];
-        let rs = sets
-            .iter()
-            .map(|s| self.asof_cmp(ind, bp, &ids, s.each_ref().map(get), win));
         rs.collect::<Res<Vec<_>>>()
-            .map(|v| v.into_iter().min().unwrap_or(0))
+            .map(|v| v.into_iter().flatten().min().unwrap_or(0))
     }
     fn asof_cmp(
         &self,
