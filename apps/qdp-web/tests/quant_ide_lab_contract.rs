@@ -229,6 +229,92 @@ async fn seed_table_with_opts(
     .expect("commit");
 }
 
+async fn seed_xnys_ingest_table(store: &CatalogStore, dir: &Path, fqn: &str) {
+    let wh = format!("file://{}/wh", dir.canonicalize().expect("canon").display());
+    let comm = SqlLakeCommitter::from_pool(store.pool().clone(), "qdp", &wh);
+    let f = |id, n, t| Arc::new(NestedField::optional(id, n, Type::Primitive(t)));
+    let schema = IceSchema::builder()
+        .with_fields([
+            f(1, "symbol", PrimitiveType::String),
+            f(2, "event_time_us", PrimitiveType::Timestamptz),
+            f(3, "close_time_us", PrimitiveType::Timestamptz),
+            f(4, "available_at_us", PrimitiveType::Timestamptz),
+            f(5, "open", PrimitiveType::Double),
+            f(6, "high", PrimitiveType::Double),
+            f(7, "low", PrimitiveType::Double),
+            f(8, "close", PrimitiveType::Double),
+            f(9, "volume", PrimitiveType::Double),
+        ])
+        .build()
+        .expect("xnys schema");
+    store
+        .register_table_owner(&TableOwner {
+            table_fqn: fqn.into(),
+            table_owner: "qdp-worker".into(),
+            access_class: AccessClass::Metered,
+            pit_time_col: "available_at_us".into(),
+            license_class: LicenseClass::SyntheticPublic,
+        })
+        .await
+        .expect("owner");
+    comm.create_table_with_sort_order(
+        WriterRole::Worker,
+        fqn,
+        schema.clone(),
+        &[],
+        SortOrder::unsorted_order(),
+        BTreeMap::new(),
+    )
+    .await
+    .expect("create");
+    let (_, meta) = comm.load_table(fqn).await.expect("load");
+    // 2024-01-02..05 & 08..09 XNYS EST sessions: 09:30 EST = 14:30 UTC, 16:00 EST = 21:00 UTC
+    let days: [i64; 6] = [1, 2, 3, 4, 7, 8];
+    let day_us = 86_400_000_000_i64;
+    let opens: Vec<Option<i64>> = days
+        .iter()
+        .map(|&d| Some(BASE_US + d * day_us + 52_200_000_000))
+        .collect();
+    let closes_ts: Vec<Option<i64>> = days
+        .iter()
+        .map(|&d| Some(BASE_US + d * day_us + 75_600_000_000))
+        .collect();
+    let pxs: Vec<f64> = (0..6).map(|i| 100.0 + (i as f64) * 5.0).collect();
+    let batch = RecordBatch::try_new(
+        arrow_schema(&schema).expect("arrow"),
+        vec![
+            Arc::new(StringArray::from(vec!["AAPL"; 6])),
+            Arc::new(TimestampMicrosecondArray::from(opens).with_timezone("+00:00")),
+            Arc::new(TimestampMicrosecondArray::from(closes_ts.clone()).with_timezone("+00:00")),
+            Arc::new(TimestampMicrosecondArray::from(closes_ts).with_timezone("+00:00")),
+            Arc::new(Float64Array::from(pxs.clone())),
+            Arc::new(Float64Array::from(
+                pxs.iter().map(|p| p + 1.0).collect::<Vec<_>>(),
+            )),
+            Arc::new(Float64Array::from(
+                pxs.iter().map(|p| p - 1.0).collect::<Vec<_>>(),
+            )),
+            Arc::new(Float64Array::from(pxs)),
+            Arc::new(Float64Array::from(vec![1000.0; 6])),
+        ],
+    )
+    .expect("xnys batch");
+    let df = write_data_file(&meta, &batch, &ParquetWriteOptions::default())
+        .await
+        .expect("df");
+    comm.commit(
+        WriterRole::Worker,
+        fqn,
+        CommitOp::FastAppend {
+            branch: "main".into(),
+            added_files: vec![df],
+            properties_patch: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("commit");
+}
+
 async fn seed_partial_spot_table(store: &CatalogStore, dir: &Path, fqn: &str) {
     let wh = format!("file://{}/wh", dir.canonicalize().expect("canon").display());
     let comm = SqlLakeCommitter::from_pool(store.pool().clone(), "qdp", &wh);
@@ -591,6 +677,7 @@ async fn provenance_coverage_causal_lag_and_supplied_receipt_contracts() {
         // Identical table except ONLY bar index 24 funding_rate tampered to +0.05 (HIGH 5 proof)
         seed_table_with_opts(store, tmp.path(), "market.bars_tamper", AccessClass::Metered, Some((24, 0.05)), 999_999.0).await;
         seed_partial_spot_table(store, tmp.path(), "market.spot_close_only").await;
+        seed_xnys_ingest_table(store, tmp.path(), "market.xnys_ingest").await;
         let (res, gw) = make_gw(store, tmp.path(), Some(HOLDOUT_US));
         let srv = spawn_quant_server(store, tmp.path(), res.clone(), gw.clone(), 0, HOLDOUT_US).await;
         let base = srv.base_url();
@@ -645,11 +732,16 @@ async fn provenance_coverage_causal_lag_and_supplied_receipt_contracts() {
             assert!(jb["error"]["missing_fields"].to_string().contains(field), "{jb}");
         }
         assert_eq!(cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&json!({"candidate_id":"spot-fc","table_fqn":"qdp.market.spot_close_only","symbol":"SPOT-BTC","asset_mode":"spot","strategy_preset":"funding_carry"})).send().await.expect("fc").status(), StatusCode::UNPROCESSABLE_ENTITY);
-        // resample_closed requires authoritative open_time (rejects tables lacking open_time with 422 InsufficientCoverage)
+        // resample_closed requires authoritative open_time (rejects tables lacking open_time with 422,
+        // and succeeds with exact 0.0 daily close diff on canonical qdp-ingest event_time_us/close_time_us tables)
         let r_res = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&json!({"candidate_id":"no-open-ts","table_fqn":"qdp.market.bars_m3","symbol":"BTC-PERP","dsl_source":"emit { s: close - resample_closed(close, \"1D\", \"XNYS\") };"})).send().await.expect("rs");
         assert_eq!(r_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let j_res: Value = r_res.json().await.expect("j");
         assert!(j_res["error"]["missing_fields"].to_string().contains("open_time"), "{j_res}");
+        let xd: Value = cli.post(format!("{base}/ext/quant-lab/indicators/nl-draft")).bearer_auth(TOKEN).json(&json!({"name":"xnys_res","dsl_source":"emit { s: close - resample_closed(close, \"1D\", \"XNYS\") };","table_fqn":"qdp.market.xnys_ingest","symbol":"AAPL"})).send().await.expect("xd").json().await.expect("j");
+        assert_eq!(xd["field_coverage"]["open_time"], true, "{xd}");
+        let xpts = xd["points"].as_array().expect("pts");
+        assert!(xpts.iter().filter(|p| p["holdout_masked"] == false).all(|p| p["values"]["s"].as_f64().is_some_and(|v| v.abs() < 1e-9)), "every XNYS day must seal with 0.0 diff: {xd}");
         assert_eq!(cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&json!({"candidate_id":"spot-ok","table_fqn":"qdp.market.spot_close_only","symbol":"SPOT-BTC","asset_mode":"spot","dsl_source":"emit { m: ema(close, 5) };"})).send().await.expect("ok").status(), StatusCode::OK);
 
         // 3. HIGH 5: Strict 1-bar causal lag: tampering ONLY bar 24 funding_rate leaves bars 0..24 bit-identical & bar 24 pos reacts to bar 23 (long -> loses on +0.05 funding)

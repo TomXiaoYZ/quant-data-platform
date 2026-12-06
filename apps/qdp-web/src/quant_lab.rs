@@ -865,8 +865,8 @@ fn row_from_batch(b: &RecordBatch, pit: &str, r: usize) -> Option<RawBarRow> {
     ];
     Some(RawBarRow {
         ts,
-        av: col_ts(b, &[pit, "available_at"], r).unwrap_or(ts),
-        open_ts: col_ts(b, &["open_time_us", "open_time"], r),
+        av: col_ts(b, &[pit, "available_at_us", "available_at"], r).unwrap_or(ts),
+        open_ts: col_ts(b, &["open_time_us", "open_time", "event_time_us"], r),
         f,
     })
 }
