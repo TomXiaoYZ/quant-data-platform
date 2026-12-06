@@ -1570,3 +1570,132 @@ fn orthogonal_gate_preserves_small_exact_residual_sharpe_while_rejecting_scaled_
         );
     }
 }
+
+#[test]
+fn near_collinear_multi_basis_clones_and_rescaled_units_are_rejected_while_preserving_sparse_signal()
+ {
+    let cfg = OrthogonalGateConfig::default();
+    let (pi, e) = (std::f64::consts::PI, std::f64::consts::E);
+    let x = [0.7, -0.9, 0.37, 0.61, -0.48, 0.53, -0.29, 0.81];
+    let y = [0.6, 0.7, -0.2, 1.0, -0.75, 0.24, 0.85, -0.39];
+    let build = |len: usize| {
+        let (mut b1, mut b2_ord, mut b2_nc) = (vec![0.0; len], vec![0.0; len], vec![0.0; len]);
+        for t in 1..len {
+            let (xt, yt) = (x[t % 8], y[t % 8]);
+            b1[t] = 0.01 * xt;
+            b2_ord[t] = 0.01 * yt;
+            b2_nc[t] = 0.01 * ((pi / e - 0.001) * xt + 0.0001 * yt);
+        }
+        (b1, b2_ord, b2_nc)
+    };
+    let len = 4096usize;
+    let mask = vec![true; len];
+    let (b1, b2_ord, b2_nc) = build(len);
+    let lin = |a: &[f64], b: &[f64], ca: f64, cb: f64| -> Vec<f64> {
+        a.iter().zip(b).map(|(&u, &v)| ca * u + cb * v).collect()
+    };
+
+    // 1. Ordinary 2-basis clone: pi*b1 - e*b2_ord.
+    let ord_clone = lin(&b1, &b2_ord, pi, -e);
+    let g_ord =
+        evaluate_orthogonal_gate(&ord_clone, &[b1.clone(), b2_ord.clone()], Some(&mask), &cfg)
+            .expect("ord clone");
+    assert!(
+        g_ord.exact_orthogonality_verified
+            && g_ord.basis_rank == 2
+            && g_ord.redundant
+            && g_ord.orthogonal_sharpe_delta == 0.0,
+        "ord clone: {g_ord:?}"
+    );
+
+    // 2 & 3. Near-collinear 2-basis clone: both original sign and negated must be redundant with 0 Sharpe.
+    let nc_clone = lin(&b1, &b2_nc, pi, -e);
+    for (label, c, i1, i2) in [
+        ("nc_pos", nc_clone.clone(), b1.clone(), b2_nc.clone()),
+        (
+            "nc_neg",
+            nc_clone.iter().map(|v| -v).collect(),
+            b1.iter().map(|v| -v).collect(),
+            b2_nc.iter().map(|v| -v).collect(),
+        ),
+    ] {
+        let g = evaluate_orthogonal_gate(&c, &[i1, i2], Some(&mask), &cfg).expect(label);
+        assert!(
+            g.exact_orthogonality_verified
+                && g.basis_rank == 2
+                && g.redundant
+                && g.orthogonal_sharpe_delta == 0.0,
+            "{label}: {g:?}"
+        );
+    }
+
+    // 4. Near-collinear 2-basis with 2nd column unit-rescaled by 1e-100 (both signs & reversed column order).
+    let b2_tiny: Vec<f64> = b2_nc.iter().map(|v| v * 1e-100).collect();
+    let nc_tiny_clone = lin(&b1, &b2_tiny, pi, -(e * 1e100));
+    for (label, sign, rev) in [
+        ("nc_1e-100_pos", 1.0, false),
+        ("nc_1e-100_neg", -1.0, false),
+        ("nc_1e-100_rev", -1.0, true),
+    ] {
+        let c: Vec<f64> = nc_tiny_clone.iter().map(|v| sign * v).collect();
+        let i1: Vec<f64> = b1.iter().map(|v| sign * v).collect();
+        let i2: Vec<f64> = b2_tiny.iter().map(|v| sign * v).collect();
+        let incs = if rev { vec![i2, i1] } else { vec![i1, i2] };
+        let g = evaluate_orthogonal_gate(&c, &incs, Some(&mask), &cfg).expect(label);
+        assert!(
+            g.exact_orthogonality_verified
+                && g.basis_rank == 2
+                && g.redundant
+                && g.orthogonal_sharpe_delta == 0.0,
+            "{label}: {g:?}"
+        );
+    }
+
+    // 5. Real day-0 1e-7 orthogonal increment atop ordinary & near-collinear 2-basis across T=1024/4096/8192.
+    for n in [1024usize, 4096, 8192] {
+        let (sb1, sb2_ord, sb2_nc) = build(n);
+        let smask = vec![true; n];
+        let exp_sr = (252.0 / (n as f64)).sqrt();
+        for (label, b2) in [("ord_sparse", &sb2_ord), ("nc_sparse", &sb2_nc)] {
+            let mut sc = lin(&sb1, b2, pi, -e);
+            sc[0] += 1e-7;
+            let g = evaluate_orthogonal_gate(&sc, &[sb1.clone(), b2.clone()], Some(&smask), &cfg)
+                .expect(label);
+            assert!(
+                g.exact_orthogonality_verified && g.basis_rank == 2 && !g.redundant,
+                "{label} n={n}: {g:?}"
+            );
+            assert!(
+                (g.orthogonal_sharpe_delta - exp_sr).abs() < 1e-6,
+                "{label} n={n}: expected {exp_sr:.9}, got {:.9}",
+                g.orthogonal_sharpe_delta
+            );
+        }
+    }
+
+    // 6. Float-duplicate basis column (b2 = pi*b1) must be dropped to rank=1 without corrupting real signals.
+    let dup_b2: Vec<f64> = b1.iter().map(|v| pi * v).collect();
+    let dup_clone: Vec<f64> = b1.iter().map(|v| e * v).collect();
+    let g_dup =
+        evaluate_orthogonal_gate(&dup_clone, &[b1.clone(), dup_b2.clone()], Some(&mask), &cfg)
+            .expect("dup basis clone");
+    assert!(
+        g_dup.exact_orthogonality_verified
+            && g_dup.basis_rank == 1
+            && g_dup.redundant
+            && g_dup.orthogonal_sharpe_delta == 0.0,
+        "dup basis clone: {g_dup:?}"
+    );
+    let mut dup_real = dup_clone;
+    dup_real[0] += 1e-7;
+    let g_real = evaluate_orthogonal_gate(&dup_real, &[b1, dup_b2], Some(&mask), &cfg)
+        .expect("dup basis real");
+    let exp_4096 = (252.0 / (len as f64)).sqrt();
+    assert!(
+        g_real.exact_orthogonality_verified
+            && g_real.basis_rank == 1
+            && !g_real.redundant
+            && (g_real.orthogonal_sharpe_delta - exp_4096).abs() < 1e-6,
+        "dup basis real: {g_real:?}"
+    );
+}
