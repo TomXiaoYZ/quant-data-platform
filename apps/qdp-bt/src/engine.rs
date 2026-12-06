@@ -121,28 +121,25 @@ pub(crate) fn verify_slice_on_chain(
     let (r, c) = (&env.receipt, &env.receipt.claim);
     r.verify_offline(vk)
         .map_err(|e| BE::ReceiptGuard(e.to_string()))?;
-    if let Some(t) = now {
-        check_not_expired(c, t)?;
-    }
+    now.map_or(Ok(()), |t| check_not_expired(c, t))?;
     let sha = r.ledger_entry_sha256.as_deref().unwrap_or("");
     let mut ok = r.seq >= 1 && is_sha256_hex(sha) && c.workspace_id == ws && c.family_id == fam;
-    ok &= env.allow_holdout_ceremony == c.holdout_unlocked;
-    ok &= env.allow_holdout_ceremony || c.holdout_rows_exposed == 0;
-    ok &= !c.table_fqns.is_empty();
-    let cols = &c.projected_columns;
-    let has = |ks: &[&str]| cols.values().flatten().any(|k| ks.contains(&k.as_str()));
-    ok &= req_cols.iter().all(|ks| has(ks));
+    let ho = env.allow_holdout_ceremony;
+    let h_ok = ho == c.holdout_unlocked && (ho || c.holdout_rows_exposed == 0);
+    let cs = &c.projected_columns;
+    let has = |ks: &[&str]| cs.values().flatten().any(|k| ks.contains(&k.as_str()));
+    ok &= h_ok && !c.table_fqns.is_empty() && req_cols.iter().all(|ks| has(ks));
     let v = c
         .coverage
         .as_ref()
-        .ok_or_else(|| BE::ReceiptGuard("missing coverage".into()))?;
+        .ok_or_else(|| BE::ReceiptGuard("cov".into()))?;
     ok &= v.bars_sha256 == dig && v.rows_scanned as usize == rows;
-    ok &= (allow_del || v.delayed_availability_rows == 0)
-        && sym.map_or(!v.symbols.is_empty(), |s| {
-            v.symbols.iter().any(|x| x == s) && (allow_del || v.symbols.len() == 1)
-        });
-    ok &=
-        w[0] >= v.min_event_time_us && w[1] <= v.max_event_time_us && w[2] <= v.max_available_at_us;
+    let s_ok = sym.map_or(!v.symbols.is_empty(), |s| {
+        v.symbols.iter().any(|x| x == s) && (allow_del || v.symbols.len() == 1)
+    });
+    ok &= (allow_del || v.delayed_availability_rows == 0) && s_ok;
+    let in_w = w[0] >= v.min_event_time_us && w[1] <= v.max_event_time_us;
+    ok &= in_w && w[2] <= v.max_available_at_us;
     ok &= c
         .effective_cutoff_us
         .is_none_or(|x| v.max_available_at_us <= x && w[2] <= x);
@@ -159,11 +156,11 @@ pub async fn verify_slice_receipt(
 ) -> Result<String, BE> {
     let ch = l.verify_ledger_chain(ws, fam).await?;
     let c: &[&[&str]] = &[&["symbol"], &["bid", "bid_price"], &["ask", "ask_price"]];
-    let args = (
+    let (k, s) = (
         (env, vk, Some(now), &ch[..]),
         (ws, fam, Some(sym), c, false),
     );
-    verify_slice_on_chain(args.0, args.1, ([lo, hi, i64::MIN], rows, dig))
+    verify_slice_on_chain(k, s, ([lo, hi, i64::MIN], rows, dig))
 }
 /// Progressive tiered maintenance margin computation (Primitive 4).
 pub fn tiered_maintenance_margin(notional: f64, tiers: &[MarginTier]) -> Result<f64, BE> {
@@ -323,7 +320,7 @@ impl BacktestEngine {
     pub(crate) async fn commit_attempt_raw(
         &self,
         c: &crate::BacktestConfig,
-        rcpt: &ReceiptEnvelope,
+        (rcpt, extra): (&ReceiptEnvelope, &[&ReceiptEnvelope]),
         (tid, req_sha, r_pub): (&str, &str, &str),
         payload: Value,
         ledger: &TrialLedger,
@@ -353,8 +350,14 @@ impl BacktestEngine {
                         && e.receipt_digests.contains(&pc_sha)
                 });
                 rej(on, "receipt not on chain")?;
-                let Some(a) = find_phase(ch, "bt_attempt", tid) else {
+                let exp = || -> Result<(), BE> {
                     check_not_expired(&rcpt.receipt.claim, now)?;
+                    extra
+                        .iter()
+                        .try_for_each(|r| check_not_expired(&r.receipt.claim, now))
+                };
+                let Some(a) = find_phase(ch, "bt_attempt", tid) else {
+                    exp()?;
                     return Ok((Some(w), None));
                 };
                 if a.payload.get("request_sha256").and_then(Value::as_str) != Some(req_sha) {
@@ -363,7 +366,7 @@ impl BacktestEngine {
                 if let Some(res) = find_phase(ch, "bt_result", tid) {
                     return Ok((None, Some((a.entry_sha256.clone(), Some(res.clone())))));
                 }
-                check_not_expired(&rcpt.receipt.claim, now)?;
+                exp()?;
                 Ok((None, Some((a.entry_sha256.clone(), None))))
             })
             .await?;
@@ -449,7 +452,7 @@ impl BacktestEngine {
         let (sha, prior_res) = self
             .commit_attempt_raw(
                 c,
-                &req.receipt,
+                (&req.receipt, &[]),
                 (&tid, &req_sha, &r_pub),
                 payload,
                 ledger,
@@ -730,12 +733,7 @@ static NEXT_PRIMARY_ID: AtomicU64 = AtomicU64::new(1);
 struct CfPrimaryId(Uuid, String, String, String, String, String, u64);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct StagedMeta {
-    parent_id: u64,
-    base_done: Option<(i64, String)>,
-    base_steps: usize,
-    exp_tick: Option<(i64, String)>,
-}
+struct StagedMeta(u64, Option<(i64, String)>, usize, Option<(i64, String)>);
 
 pub fn validate_instrument_and_cash(
     spec: &crate::InstrumentSpec,
@@ -927,6 +925,11 @@ impl AccountingStepper {
             .authorized_ticks
             .as_ref()
             .map(|_| exp_tick.clone().into_iter().collect());
+        let (id, d, n) = (self.stepper_id, self.cf_bind.2.clone(), self.steps.len());
+        let sm = self
+            .active_tick
+            .is_none()
+            .then_some(StagedMeta(id, d, n, exp_tick));
         Self {
             spec: self.spec.clone(),
             col: self.col.clone(),
@@ -944,30 +947,22 @@ impl AccountingStepper {
             active_tick: None,
             cf_bind: self.cf_bind.clone(),
             stepper_id: NEXT_PRIMARY_ID.fetch_add(1, Ordering::Relaxed),
-            staged_from: self.active_tick.is_none().then(|| StagedMeta {
-                parent_id: self.stepper_id,
-                base_done: self.cf_bind.2.clone(),
-                base_steps: self.steps.len(),
-                exp_tick,
-            }),
+            staged_from: sm,
         }
     }
-    /// Validates that `staged` is a completed single-step head forked directly from `self`.
     pub fn validate_head_from(&self, staged: &Self) -> Result<(), BE> {
         rej(self.active_tick.is_none(), "receiver has unfinished bar")?;
         let Some(ref m) = staged.staged_from else {
-            return Err(BE::ReceiptGuard("staged stepper required".into()));
+            return Err(BE::ReceiptGuard("staged".into()));
         };
         let mut ok = (self.cf_bind.0, staged.cf_bind.0) == (0, 0) && self.cf_bind.1.is_some();
-        ok &= self.cf_bind.1 == staged.cf_bind.1 && m.parent_id == self.stepper_id;
-        ok &= m.base_done == self.cf_bind.2 && m.base_steps == self.steps.len();
+        ok &= self.cf_bind.1 == staged.cf_bind.1 && m.0 == self.stepper_id;
+        ok &= m.1 == self.cf_bind.2 && m.2 == self.steps.len();
         ok &= self.spec == staged.spec && staged.active_tick.is_none();
-        ok &= staged.steps.len() == 1
-            && staged.navs.len() == 1
-            && staged.returns.len() == usize::from(!self.bankrupt);
+        let l1 = staged.steps.len() == 1 && staged.navs.len() == 1;
+        ok &= l1 && staged.returns.len() == usize::from(!self.bankrupt);
         let front = self.authorized_ticks.as_ref().and_then(VecDeque::front);
-        ok &=
-            m.exp_tick.is_some() && front == m.exp_tick.as_ref() && staged.cf_bind.2 == m.exp_tick;
+        ok &= m.3.is_some() && front == m.3.as_ref() && staged.cf_bind.2 == m.3;
         ok &= staged
             .authorized_ticks
             .as_ref()

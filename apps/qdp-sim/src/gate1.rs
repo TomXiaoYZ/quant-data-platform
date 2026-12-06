@@ -154,22 +154,22 @@ pub async fn issue_remote_medium_seal(
 ) -> Result<RemoteMediumSeal, SimError> {
     let k = p.adapter_kind.trim().to_ascii_lowercase();
     let deny = ["in_memory", "in-memory", "local", "mock", "synthetic"];
-    let ok = !k.is_empty()
-        && !deny.iter().any(|w| k.contains(w))
-        && ad.is_live_sandbox_adapter()
+    let m = ad.is_live_sandbox_adapter()
         && !ad.is_in_memory_fixture()
-        && ad.execution_medium() == ExecutionMedium::RemoteExchangeSandbox
-        && ad.venue_name() == p.venue_name
-        && ad.endpoint().as_str() == p.sandbox_endpoint;
+        && ad.execution_medium() == ExecutionMedium::RemoteExchangeSandbox;
+    let id = ad.venue_name() == p.venue_name && ad.endpoint().as_str() == p.sandbox_endpoint;
+    let ok = !k.is_empty() && !deny.iter().any(|w| k.contains(w)) && m && id;
     req_remote(ad.endpoint(), ok)?;
     let ep = SandboxEndpoint::parse(&p.sandbox_endpoint, true)?;
     let (oid, vk) =
         resolve_trusted_sandbox_observer(db, p.workspace_id, &p.venue_name, &ep).await?;
     let now = Utc::now().timestamp_micros();
-    let t_ok =
+    let t =
         p.issued_at <= p.expires_at && p.issued_at.0 <= now + 300_000_000 && now <= p.expires_at.0;
-    let s_ok = p.observer_id == oid && !p.session_id.trim().is_empty() && t_ok;
-    rej_rg(s_ok, "bad session")?;
+    rej_rg(
+        p.observer_id == oid && !p.session_id.trim().is_empty() && t,
+        "bad session",
+    )?;
     p.verify(&vk)?;
     let (v, s) = (p.venue_name.clone(), p.session_id.clone());
     Ok(RemoteMediumSeal::mint(v, ep.as_str().into(), oid, s))

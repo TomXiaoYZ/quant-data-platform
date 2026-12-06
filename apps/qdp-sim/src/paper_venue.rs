@@ -1564,15 +1564,16 @@ impl PaperVenueRunner {
             }
         };
         let elapsed_days = eff_span_us as f64 / 86_400_000_000.0;
+        let a = self.adapter.as_ref();
+        let (v, ep) = (a.venue_name(), a.endpoint());
+        let sealed = a.remote_medium_seal().is_some_and(|s| s.matches(v, ep));
+        let ok_ad = a.is_live_sandbox_adapter()
+            && !a.is_in_memory_fixture()
+            && a.execution_medium() == ExecutionMedium::RemoteExchangeSandbox;
         let rem = clock_source == ClockSource::SystemWallClock
-            && self.adapter.is_live_sandbox_adapter()
-            && !self.adapter.is_in_memory_fixture()
-            && self.adapter.execution_medium() == ExecutionMedium::RemoteExchangeSandbox
-            && self.adapter.endpoint().is_remote_official_sandbox()
-            && self
-                .adapter
-                .remote_medium_seal()
-                .is_some_and(|s| s.matches(self.adapter.venue_name(), self.adapter.endpoint()));
+            && ok_ad
+            && ep.is_remote_official_sandbox()
+            && sealed;
         let execution_medium = [
             ExecutionMedium::LocalInMemory,
             ExecutionMedium::RemoteExchangeSandbox,

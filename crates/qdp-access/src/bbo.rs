@@ -145,21 +145,14 @@ pub fn attested_input_rows_sha256(xs: &[AttestedInputRow]) -> Res<String> {
     for r in xs {
         let s = match r {
             AttestedInputRow::Bar(id, t, o, p) => {
-                let ok =
-                    o.iter().all(|v| v.is_finite()) && o[4] >= 0.0 && t[0] <= t[1] && t[1] <= t[2];
-                chk(
-                    ok && p.iter().flatten().all(|v| v.is_finite())
-                        && p[0].is_none_or(|v| v >= 0.0),
-                    "bar",
-                )?;
-                let (on, pn) = (o.map(nz), p.map(|x| x.map(nz)));
-                serde_json::json!(["b", id, t, on, pn]).to_string()
+                let fin = o.iter().chain(p.iter().flatten()).all(|v| v.is_finite());
+                let ok = fin && o[4] >= 0.0 && p[0].is_none_or(|v| v >= 0.0);
+                chk(ok && t[0] <= t[1] && t[1] <= t[2], "bar")?;
+                serde_json::json!(["b", id, t, o.map(nz), p.map(|x| x.map(nz))]).to_string()
             }
             AttestedInputRow::Indicator(id, t, sh, od) => {
-                chk(
-                    t[0] <= t[1] && is_sha256_hex(sh) && is_sha256_hex(od),
-                    "ind",
-                )?;
+                let ok = t[0] <= t[1] && is_sha256_hex(sh) && is_sha256_hex(od);
+                chk(ok, "ind")?;
                 serde_json::json!(["i", id, t, sh, od]).to_string()
             }
         };
@@ -188,14 +181,14 @@ pub(crate) fn extract_attested_input_rows(
                 chk(!s.trim().is_empty(), n)?;
                 Ok(s.to_owned())
             };
-            let of = |n: &str| {
-                let i = b.schema().index_of(n).ok();
-                i.and_then(|k| (!b.column(k).is_null(r)).then(|| f_at(b, &[n], r)))
-                    .transpose()
+            let of = |n: &str| match b.schema().index_of(n).ok() {
+                Some(k) if !b.column(k).is_null(r) => f_at(b, &[n], r).map(Some),
+                _ => Ok(None),
             };
             syms.insert(sa("symbol")?);
             let (pt, iid) = (ts_at(b, &[pit], r)?, ts_at(b, &["instrument_id"], r)?);
             let av = ts_at(b, &["available_at_us", "available_at"], r)?;
+            chk(av >= pt, "available_at < pit")?;
             let (et, item) = if is_ind {
                 fm = [false, false];
                 let ao = ts_at(b, &["as_of_time_us", "as_of_time"], r)?;
@@ -211,9 +204,9 @@ pub(crate) fn extract_attested_input_rows(
                 (ct, AttestedInputRow::Bar(iid, [ot, ct, av], ohlcv, opt))
             };
             chk(rg.is_none_or(|(a, z)| et >= a && et <= z), "range")?;
-            w = [w[0].min(et), w[1].max(et), w[2].max(pt).max(av)];
-            exp += u64::from(ho.is_some_and(|c| pt > c || av > c));
-            del += u64::from(pt > et || av > et);
+            w = [w[0].min(et), w[1].max(et), w[2].max(av)];
+            exp += u64::from(ho.is_some_and(|c| av > c));
+            del += u64::from(av > et);
             ts.push(et);
             out.push(item);
         }

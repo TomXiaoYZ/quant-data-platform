@@ -64,10 +64,8 @@ pub struct StrategyBacktestRequest {
 
 pub fn closed_bar_to_attested(b: &ClosedBar) -> AttestedInputRow {
     let t = [b.open_time.0, b.close_time.0, b.available_at.0];
-    let (o, p) = (
-        [b.open, b.high, b.low, b.close, b.volume],
-        [b.turnover, b.mark_close, b.funding_rate],
-    );
+    let o = [b.open, b.high, b.low, b.close, b.volume];
+    let p = [b.turnover, b.mark_close, b.funding_rate];
     AttestedInputRow::Bar(b.instrument_id.0, t, o, p)
 }
 pub fn timed_indicator_to_attested(x: &TimedIndicatorOutput) -> AttestedInputRow {
@@ -111,12 +109,8 @@ pub async fn verify_strategy_input_receipts(
             w = [w[0].min(t), w[1].max(t), w[2].max(a)];
         }
         let d = attested_input_rows_sha256(&rows)?;
-        let a = (
-            (e, vk, now, &ch[..]),
-            (ws, fam, rs, cs, true),
-            (w, rows.len(), d.as_str()),
-        );
-        out[i] = verify_slice_on_chain(a.0, a.1, a.2)?;
+        let k = (e, vk, now, &ch[..]);
+        out[i] = verify_slice_on_chain(k, (ws, fam, rs, cs, true), (w, rows.len(), &d))?;
     }
     Ok(out)
 }
@@ -628,7 +622,7 @@ impl BacktestEngine {
             &ticks,
             None,
         )?;
-        let vk_ctx = (&self.gate_vk, Some(self.clock.now_us()), ledger);
+        let vk_ctx = (&self.gate_vk, None, ledger);
         let scope = (c.workspace_id, c.family_id.as_str());
         let in_shas =
             verify_strategy_input_receipts(&req.frames, sm.0, vk_ctx, scope, &req.input_receipts)
@@ -674,8 +668,17 @@ impl BacktestEngine {
             "bars_sha256": b_sha, "request_sha256": req_sha, "steps": ticks.len(),
             "holdout_rows_exposed": req.receipt.receipt.claim.holdout_rows_exposed,
         });
+        let ir = &req.input_receipts;
+        let irs = [&ir.primary_bars, &ir.auxiliary_bars, &ir.indicators];
+        let mut ex = Vec::new();
+        for (s, r) in in_shas.iter().zip(irs) {
+            if let Some(e) = r.as_ref().filter(|_| !s.is_empty()) {
+                ex.push(e);
+            }
+        }
+        let rc = (&req.receipt, ex.as_slice());
         let (a_sha, prior_res) = self
-            .commit_attempt_raw(c, &req.receipt, (&tid, &req_sha, &r_pub), ap, ledger, at)
+            .commit_attempt_raw(c, rc, (&tid, &req_sha, &r_pub), ap, ledger, at)
             .await?;
         if let Some(res) = prior_res
             && let Some(raw) = res.payload.get("strategy_output")

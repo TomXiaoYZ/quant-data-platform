@@ -313,10 +313,8 @@ impl AccessGateway {
         log.met = true;
         let (rows, cov, exp) = ext(&bs, &pit, self.2.holdout_cutoff_us)?;
         let pred = normalize_predicate_sha256(sql);
-        Ok((
-            self.record(req, log, pred, now, exp, Some(cov)).await?,
-            rows,
-        ))
+        let r = self.record(req, log, pred, now, exp, Some(cov)).await?;
+        Ok((r, rows))
     }
     pub async fn export_market_bbo_quotes(
         &self,

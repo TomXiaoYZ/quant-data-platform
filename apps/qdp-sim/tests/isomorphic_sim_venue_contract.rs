@@ -3217,58 +3217,46 @@ async fn apply_head_from_rejects_foreign_or_stale_primary_and_rebind_without_bas
         };
         let pri_bs: Vec<_> = rich.iter().map(|f| f.bar).collect();
         let (prb, arb) = (mk_bar(vec![&spec.symbol, &spec.symbol], &pri_bs), mk_bar(vec!["AUX-77"], &[aux_b]));
-        let isc = flds(&[
-            ("symbol", DataType::Utf8, false), ("instrument_id", DataType::Int64, false),
-            ("spec_hash", DataType::Utf8, false), ("as_of_time_us", ts_dt.clone(), false),
-            ("available_at_us", ts_dt, false), ("output_sha256", DataType::Utf8, false),
-        ]);
-        let irb = RecordBatch::try_new(isc.clone(), vec![
-            Arc::new(StringArray::from(vec![spec.symbol.as_str()])),
-            Arc::new(Int64Array::from_iter_values([inst.0])),
-            Arc::new(StringArray::from(vec!["4".repeat(64)])),
-            mk_ts(vec![r1_t.0]), mk_ts(vec![r1_t.0]),
-            Arc::new(StringArray::from(vec![ind_out.digest_hex()])),
-        ]).expect("irb");
-        for (fqn, sc, rb) in [("qdp.silver.pri_bars", b_sc.clone(), prb), ("qdp.silver.aux_bars", b_sc, arb), ("qdp.silver.inds", isc, irb)] {
-            store.register_table_owner(&TableOwner {
-                table_fqn: fqn.into(), table_owner: "qdp-worker".into(), access_class: AccessClass::Metered,
-                pit_time_col: "available_at_us".into(), license_class: LicenseClass::SyntheticPublic,
-            }).await.expect("own");
+        let isc = flds(&[("symbol", DataType::Utf8, false), ("instrument_id", DataType::Int64, false), ("spec_hash", DataType::Utf8, false), ("as_of_time_us", ts_dt.clone(), false), ("available_at_us", ts_dt.clone(), false), ("output_sha256", DataType::Utf8, false)]);
+        let irb = RecordBatch::try_new(isc.clone(), vec![Arc::new(StringArray::from(vec![spec.symbol.as_str()])), Arc::new(Int64Array::from_iter_values([inst.0])), Arc::new(StringArray::from(vec!["4".repeat(64)])), mk_ts(vec![r1_t.0]), mk_ts(vec![r1_t.0]), Arc::new(StringArray::from(vec![ind_out.digest_hex()]))]).expect("irb");
+        let p_sc = flds(&[("symbol", DataType::Utf8, false), ("instrument_id", DataType::Int64, false), ("spec_hash", DataType::Utf8, false), ("as_of_time_us", ts_dt.clone(), false), ("available_at_us", ts_dt.clone(), false), ("published_at", ts_dt, false), ("output_sha256", DataType::Utf8, false)]);
+        let prb_late = RecordBatch::try_new(p_sc.clone(), vec![Arc::new(StringArray::from(vec![spec.symbol.as_str()])), Arc::new(Int64Array::from_iter_values([inst.0])), Arc::new(StringArray::from(vec!["4".repeat(64)])), mk_ts(vec![r1_t.0]), mk_ts(vec![r1_t.0]), mk_ts(vec![r1_t.0 + 3_600_000_000]), Arc::new(StringArray::from(vec![ind_out.digest_hex()]))]).expect("prb_late");
+        for (fqn, pit_c, sc, rb) in [("qdp.silver.pri_bars", "available_at_us", b_sc.clone(), prb), ("qdp.silver.aux_bars", "available_at_us", b_sc, arb), ("qdp.silver.inds", "available_at_us", isc, irb), ("qdp.silver.pit_late", "published_at", p_sc, prb_late)] {
+            store.register_table_owner(&TableOwner { table_fqn: fqn.into(), table_owner: "qdp-worker".into(), access_class: AccessClass::Metered, pit_time_col: pit_c.into(), license_class: LicenseClass::SyntheticPublic }).await.expect("own");
             gw.register_extra_table(fqn, Arc::new(MemTable::try_new(sc, vec![vec![rb]]).expect("mt")));
         }
         let mut g_req = AccessRequestContext::new("quant-researcher", WS, FAM);
-        g_req.as_of_cutoff_us = Some(now);
+        g_req.as_of_cutoff_us = Some(now + 7_200_000_000);
         let b_sel = "SELECT symbol, instrument_id, open_time_us, close_time_us, available_at_us, open, high, low, close, volume, turnover, mark_close, funding_rate FROM";
         let (pr, _) = gw.export_attested_input_rows(&g_req, &format!("{b_sel} qdp.silver.pri_bars"), None).await.expect("pri");
         let (ar, _) = gw.export_attested_input_rows(&g_req, &format!("{b_sel} qdp.silver.aux_bars"), None).await.expect("aux");
         let (ir, _) = gw.export_attested_input_rows(&g_req, "SELECT symbol, instrument_id, spec_hash, as_of_time_us, available_at_us, output_sha256 FROM qdp.silver.inds", None).await.expect("ind");
+        assert!(gw.export_attested_input_rows(&g_req, "SELECT symbol, instrument_id, spec_hash, as_of_time_us, available_at_us, published_at, output_sha256 FROM qdp.silver.pit_late", None).await.is_err());
         let mk_e = |receipt| ReceiptEnvelope { receipt, allow_holdout_ceremony: false };
         let gw_inps = StrategyInputReceipts { primary_bars: Some(mk_e(pr)), auxiliary_bars: Some(mk_e(ar)), indicators: Some(mk_e(ir)) };
         let spy_log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let spy_s = erase_strategy(CashAuditStrat {
-            spec: StrategySpec::new("r47-spy", 1, vec![inst], vec![], BTreeMap::new()), log: spy_log.clone(), inst,
-        });
-        let mut r47_sim = PaperSimEngine::with_clock(
-            PaperSimConfig { workspace_id: WS, family_id: FAM.into(), arena_id: "r47-arena".into(), instrument_id: inst, instrument: spec.clone(), initial_cash: 100_000.0, collateral: None, lot_size: None },
-            gate_sk.verifying_key(), Arc::new(FixedClock(now)),
-        ).expect("r47 sim");
+        let spy_s = erase_strategy(CashAuditStrat { spec: StrategySpec::new("r47-spy", 1, vec![inst], vec![], BTreeMap::new()), log: spy_log.clone(), inst });
+        let mut r47_sim = PaperSimEngine::with_clock(PaperSimConfig { workspace_id: WS, family_id: FAM.into(), arena_id: "r47-arena".into(), instrument_id: inst, instrument: spec.clone(), initial_cash: 100_000.0, collateral: None, lot_size: None }, gate_sk.verifying_key(), Arc::new(FixedClock(now))).expect("r47 sim");
         r47_sim.register_candidate("c-r47", spy_s.clone()).expect("reg");
         let mut bad_vol = rich.clone();
         bad_vol[0].bar = ClosedBar::try_new_with_domain(ClosedBarInput { volume: 0.0, ..*bad_vol[0].bar }, PriceDomain::PositiveOnly).expect("bv");
         let mut bad_ind = rich.clone();
         bad_ind[1].indicators[0].output = IndicatorOutput::new().with("ema", FieldValue::F64(9999.0));
-        let (no_aux, no_ind) = (
-            StrategyInputReceipts { auxiliary_bars: None, ..gw_inps.clone() },
-            StrategyInputReceipts { indicators: None, ..gw_inps.clone() },
-        );
+        let (no_aux, no_ind) = (StrategyInputReceipts { auxiliary_bars: None, ..gw_inps.clone() }, StrategyInputReceipts { indicators: None, ..gw_inps.clone() });
         for (fs, ins) in [(&rich, &StrategyInputReceipts::default()), (&bad_vol, &gw_inps), (&rich, &no_aux), (&rich, &no_ind), (&bad_ind, &gw_inps)] {
-            let b_r = eng.run_dyn_strategy(spy_s.as_ref(), &bt_req("r47-bad", inst, spec.clone(), r47_rcpt.clone(), ins.clone(), fs.clone()), &tl, Some(TimestampUs(now))).await;
-            assert!(matches!(b_r, Err(BacktestError::ReceiptGuard(_))));
+            assert!(matches!(eng.run_dyn_strategy(spy_s.as_ref(), &bt_req("r47-bad", inst, spec.clone(), r47_rcpt.clone(), ins.clone(), fs.clone()), &tl, Some(TimestampUs(now))).await, Err(BacktestError::ReceiptGuard(_))));
             assert!(matches!(r47_sim.authorize_batch_with_inputs(fs, &[], None, ins, &r47_env, &tl, Some(TimestampUs(now))).await, Err(SimError::ReceiptGuard(_))));
         }
         assert!(spy_log.lock().expect("log").is_empty());
-        eng.run_dyn_strategy(spy_s.as_ref(), &bt_req("r47-ok", inst, spec.clone(), r47_rcpt, gw_inps.clone(), rich.clone()), &tl, Some(TimestampUs(now))).await.expect("gw-attested bt ok");
+        let ok_req = bt_req("r47-ok", inst, spec.clone(), r47_rcpt.clone(), gw_inps.clone(), rich.clone());
+        let out_ok = eng.run_dyn_strategy(spy_s.as_ref(), &ok_req, &tl, Some(TimestampUs(now))).await.expect("gw-attested bt ok");
         r47_sim.authorize_batch_with_inputs(&rich, &[], None, &gw_inps, &r47_env, &tl, Some(TimestampUs(now))).await.expect("gw-attested sim ok");
+        let eng_exp = BacktestEngine::with_clock(gate_sk.verifying_key(), Arc::new(FixedClock(now + 10 * DAY_US)));
+        let rec_ok = eng_exp.run_dyn_strategy(spy_s.as_ref(), &ok_req, &tl, Some(TimestampUs(now))).await.expect("expired input recovers completed result");
+        assert_eq!(rec_ok.report.returns_sha256, out_ok.report.returns_sha256);
+        let exp_new = bt_req("r47-exp-new", inst, spec.clone(), r47_rcpt, gw_inps, rich);
+        assert!(matches!(eng_exp.run_dyn_strategy(spy_s.as_ref(), &exp_new, &tl, Some(TimestampUs(now))).await, Err(BacktestError::ReceiptGuard(_))));
+        assert!(!tl.verify_ledger_chain(WS, FAM).await.expect("ch").iter().any(|e| e.payload.get("candidate_id").and_then(|v| v.as_str()) == Some("r47-exp-new")));
 
         // 5) Codex #48: Production RemoteMediumSeal issuance + run_live_burn_in_system_clock directly yields RemoteExchangeSandbox.
         let obs_sk = SigningKey::from_bytes(&[48u8; 32]);

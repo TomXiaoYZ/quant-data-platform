@@ -571,13 +571,11 @@ impl PaperSimEngine {
         if let Some(ref stp) = slot.stp {
             slot.cf_tracks = Some(CounterfactualTracks::fork(stp, baseline.instrument())?);
         }
-        slot.obs_st = if let Some(ref bs) = baseline_strategy {
-            Some(bs.init_state())
-        } else if slot.strat.spec().spec_hash() == baseline.strategy_spec_hash() {
-            Some(slot.strat.init_state())
-        } else {
-            None
-        };
+        let same = slot.strat.spec().spec_hash() == baseline.strategy_spec_hash();
+        let obs = baseline_strategy
+            .as_deref()
+            .or(same.then_some(slot.strat.as_ref()));
+        slot.obs_st = obs.map(|s| s.init_state());
         slot.bl_strat = baseline_strategy;
         slot.baseline = Some(baseline);
         Ok(())
@@ -671,13 +669,14 @@ impl PaperSimEngine {
         }
         let vk_c = (&self.gate_vk, Some(self.clock.now_us()), trial_ledger);
         let sc_i = (self.cfg.workspace_id, self.cfg.family_id.as_str());
-        let sym_s = self.cfg.instrument.symbol.as_str();
-        let in_shas = verify_strategy_input_receipts(frames, sym_s, vk_c, sc_i, inputs)
+        let sym = &self.cfg.instrument.symbol;
+        let map_e = |e| match e {
+            BacktestError::ReceiptGuard(m) => SimError::ReceiptGuard(m),
+            o => SimError::Backtest(o),
+        };
+        let in_shas = verify_strategy_input_receipts(frames, sym, vk_c, sc_i, inputs)
             .await
-            .map_err(|e| match e {
-                BacktestError::ReceiptGuard(m) => SimError::ReceiptGuard(m),
-                o => SimError::Backtest(o),
-            })?;
+            .map_err(map_e)?;
         let (bbo_r_sha, bbo_dig) = if let Some(b) = bbo {
             let sym = self.cfg.instrument.symbol.as_str();
             let dig = canonical_bbo_digest(sym, &b.2)?;
@@ -923,21 +922,16 @@ impl PaperSimEngine {
                     ));
                 }
                 let obs_s = s.baseline.as_ref().and_then(|bl| {
-                    if let Some(ref bs) = s.bl_strat {
-                        Some(bs.as_ref())
-                    } else if s.strat.spec().spec_hash() == bl.strategy_spec_hash() {
-                        Some(s.strat.as_ref())
-                    } else {
-                        None
-                    }
+                    let same = s.strat.spec().spec_hash() == bl.strategy_spec_hash();
+                    s.bl_strat.as_deref().or(same.then_some(s.strat.as_ref()))
                 });
                 let cp = |st_impl: &dyn DynStrategy, x: &DynStrategyState| {
                     st_impl.load_state(&st_impl.dump_state(x)?)
                 };
-                let mut obs_st = match (obs_s, &s.obs_st) {
-                    (Some(os), Some(ost)) => Some(cp(os, ost)?),
-                    _ => None,
-                };
+                let mut obs_st = obs_s
+                    .zip(s.obs_st.as_ref())
+                    .map(|(o, t)| cp(o, t))
+                    .transpose()?;
                 let (mut st, mut theo_st, mut fill_st, mut stp, mut mon) = (
                     cp(s.strat.as_ref(), &s.st)?,
                     cp(s.strat.as_ref(), &s.theo_st)?,
