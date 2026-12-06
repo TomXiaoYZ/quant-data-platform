@@ -560,6 +560,37 @@ async fn nl_session_binds_family_id_and_accumulates_lord_wealth_across_backtests
             .expect("unattested");
         assert_eq!(unattested.status(), StatusCode::BAD_REQUEST);
 
+        // (b2) Backtesting an external-data indicator (`asof(...)`) is rejected (400) rather than silently folded with NoAsOf
+        let ext_ctx = cli
+            .post(format!("{base}/ext/quant-lab/backtests/run"))
+            .json(&json!({
+                "nl_session_id": session_id,
+                "candidate_id": "cand-unpopulated-asof",
+                "table_fqn": "qdp.market.bars_m3",
+                "symbol": "BTC-PERP",
+                "strategy_preset": "indicator_signal",
+                "dsl_source": "emit { eps_sig: asof(fundamentals.eps) };"
+            }))
+            .send()
+            .await
+            .expect("ext ctx");
+        assert_eq!(ext_ctx.status(), StatusCode::BAD_REQUEST);
+
+        // (b3) Re-registering the same indicator spec under a DIFFERENT nl_session_id is rejected (403)
+        let other_session = Uuid::new_v4().to_string();
+        let dup_other = cli
+            .post(format!("{base}/ext/quant-lab/indicators/register"))
+            .json(&json!({
+                "indicator_id": "trend_regime_v1",
+                "dsl_source": VALID_DSL,
+                "nl_session_id": other_session,
+                "audit_mode": "fast"
+            }))
+            .send()
+            .await
+            .expect("dup other");
+        assert_eq!(dup_other.status(), StatusCode::FORBIDDEN);
+
         // (c) Backtest #3 using registered indicator (omitting session/family -> auto-bound to locked family)
         // on ETH-PERP (different return-series length than BTC-PERP) passes all committed series to judge cleanly
         let bt3_resp = cli

@@ -935,12 +935,33 @@ pub(crate) async fn compile_audit_and_maybe_register(
     );
     let (mut ver, mut state) = (1_i32, if persist { "registered" } else { "audited" });
     if persist {
-        if let Some((v, s)) = sql_opt!(
-            &st.store,
-            "SELECT version, lifecycle_state FROM indicator_specs WHERE spec_hash = $1",
-            &sh
-        ) as Option<(i32, String)>
-        {
+        let mut existing: Option<(i32, String, Option<Uuid>)> = None;
+        with_backend!(&st.store, |p, c| {
+            type ExRow<U> = (i32, String, Option<U>);
+            let row: Option<ExRow<c::Uid>> = sqlx::query_as(
+                "SELECT version, lifecycle_state, nl_session_id FROM indicator_specs WHERE spec_hash = $1 AND workspace_id = $2",
+            )
+            .bind(&sh)
+            .bind(c::uid(ws))
+            .fetch_optional(p)
+            .await
+            .map_err(LabError::internal)?;
+            if let Some((v, s, ex_sid)) = row {
+                let ex_u = ex_sid
+                    .map(c::from_uid)
+                    .transpose()
+                    .map_err(LabError::internal)?;
+                existing = Some((v, s, ex_u));
+            }
+        });
+        if let Some((v, s, ex_sid)) = existing {
+            if let Some(locked_sid) = ex_sid {
+                req(locked_sid == sid, || {
+                    fob(format!(
+                        "indicator spec_hash is already locked to nl_session_id `{locked_sid}` (family `nl-session-{locked_sid}`); cannot re-register under `{sid}`"
+                    ))
+                })?;
+            }
             ver = v;
             if s == "promoted" {
                 state = "promoted";
@@ -1268,10 +1289,23 @@ pub(crate) async fn evaluate_backtest_trial(
     };
     if let Some(ref ind) = comp {
         let mut unattested = Vec::new();
+        let mut external_ctx = Vec::new();
         for node in &ind.plan().nodes {
-            match node.op {
+            match &node.op {
                 IrOp::BarField(0) if !unattested.contains(&"open") => unattested.push("open"),
                 IrOp::BarField(4) if !unattested.contains(&"volume") => unattested.push("volume"),
+                IrOp::AsOf(s, f, _) => {
+                    let tag = format!("asof({s}.{f})");
+                    if !external_ctx.contains(&tag) {
+                        external_ctx.push(tag);
+                    }
+                }
+                IrOp::CsStat(_, _, u) | IrOp::CsNeutralize(_, _, _, u) => {
+                    let tag = format!("cross_section({u})");
+                    if !external_ctx.contains(&tag) {
+                        external_ctx.push(tag);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1279,6 +1313,12 @@ pub(crate) async fn evaluate_backtest_trial(
             bad(format!(
                 "indicator references unattested bar field(s): {}; ReadReceiptV2 AttestedBar only attests high, low, close, mark_close, funding_rate",
                 unattested.join(", ")
+            ))
+        })?;
+        req(external_ctx.is_empty(), || {
+            bad(format!(
+                "indicator requires external PIT/cross-sectional context ({}) not populated in single-symbol backtest",
+                external_ctx.join(", ")
             ))
         })?;
     }
@@ -1372,59 +1412,76 @@ pub(crate) async fn evaluate_backtest_trial(
             BacktestError::InvalidInput(m) | BacktestError::IdempotencyConflict(m) => bad(m),
             o => LabError::internal(o),
         })?;
-    let ch = ledger
-        .verify_ledger_chain(ws, &fam)
-        .await
-        .map_err(LabError::from_access)?;
-    let mut fam_rets: Vec<Vec<f64>> = ch
-        .iter()
-        .filter_map(|e| {
-            (e.kind == "evaluation"
-                && e.payload.get("phase").and_then(Value::as_str) == Some("bt_result"))
-            .then(|| {
-                e.payload
-                    .get("report")?
-                    .get("returns")?
-                    .as_array()?
-                    .iter()
-                    .map(Value::as_f64)
-                    .collect::<Option<Vec<f64>>>()
-            })
-            .flatten()
-        })
-        .collect();
-    if fam_rets.is_empty() {
-        fam_rets.push(rep.returns.clone());
-    }
-    let lord =
-        LordPlusPlus::new(st.config.lord_w0, st.config.lord_alpha).map_err(LabError::internal)?;
-    let mut judge = TrialJudge::new(
-        ledger,
-        st.gate_verifying_key(),
-        st.config.judge_signing_key.clone(),
-        st.config.judge_config.clone(),
-        lord,
-    );
-    let out = judge
-        .judge_candidate(CandidateEvaluationInput {
-            workspace_id: ws,
-            family_id: fam.clone(),
-            candidate_id: cand.to_owned(),
-            trial_id: Some(rep.trial_id.clone()),
-            candidate_returns: rep.returns.clone(),
-            family_returns: fam_rets,
-            incumbent_returns: b.incumbent_returns.unwrap_or_default(),
-            crisis_mask: None,
-            receipts: vec![ReceiptAttestation::from(rcpt.clone())],
-            allow_holdout_ceremony: false,
-            recorded_at: None,
-        })
-        .await
-        .map_err(|e| match e {
-            JudgeError::ReceiptRejected(m) => fob(m),
-            JudgeError::InvalidInput(m) => bad(m),
-            o => LabError::internal(o),
-        })?;
+    let inc_rets = b.incumbent_returns.unwrap_or_default();
+    let out = {
+        let mut attempt = 0_u8;
+        loop {
+            attempt += 1;
+            let ch = ledger
+                .verify_ledger_chain(ws, &fam)
+                .await
+                .map_err(LabError::from_access)?;
+            let mut fam_rets: Vec<Vec<f64>> = ch
+                .iter()
+                .filter_map(|e| {
+                    (e.kind == "evaluation"
+                        && e.payload.get("phase").and_then(Value::as_str) == Some("bt_result"))
+                    .then(|| {
+                        e.payload
+                            .get("report")?
+                            .get("returns")?
+                            .as_array()?
+                            .iter()
+                            .map(Value::as_f64)
+                            .collect::<Option<Vec<f64>>>()
+                    })
+                    .flatten()
+                })
+                .collect();
+            if fam_rets.is_empty() {
+                fam_rets.push(rep.returns.clone());
+            }
+            let lord = LordPlusPlus::new(st.config.lord_w0, st.config.lord_alpha)
+                .map_err(LabError::internal)?;
+            let mut judge = TrialJudge::new(
+                ledger.clone(),
+                st.gate_verifying_key(),
+                st.config.judge_signing_key.clone(),
+                st.config.judge_config.clone(),
+                lord,
+            );
+            match judge
+                .judge_candidate(CandidateEvaluationInput {
+                    workspace_id: ws,
+                    family_id: fam.clone(),
+                    candidate_id: cand.to_owned(),
+                    trial_id: Some(rep.trial_id.clone()),
+                    candidate_returns: rep.returns.clone(),
+                    family_returns: fam_rets,
+                    incumbent_returns: inc_rets.clone(),
+                    crisis_mask: None,
+                    receipts: vec![ReceiptAttestation::from(rcpt.clone())],
+                    allow_holdout_ceremony: false,
+                    recorded_at: None,
+                })
+                .await
+            {
+                Ok(v) => break v,
+                Err(JudgeError::InvalidInput(ref m))
+                    if attempt < 4 && m.contains("family_returns count") =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    return Err(match e {
+                        JudgeError::ReceiptRejected(m) => fob(m),
+                        JudgeError::InvalidInput(m) => bad(m),
+                        o => LabError::internal(o),
+                    });
+                }
+            }
+        }
+    };
     Ok(
         json!({ "workspace_id": ws, "family_id": fam, "nl_session_id": nl_sid, "indicator_spec_hash": b.indicator_spec_hash, "backtest": { "trial_id": rep.trial_id, "candidate_id": rep.candidate_id, "sharpe": rep.sharpe, "max_drawdown": rep.max_drawdown, "final_unit_nav": rep.final_unit_nav, "final_equity": rep.final_equity, "total_fees_paid": rep.total_fees_paid, "total_funding_pnl": rep.total_funding_pnl, "returns_len": rep.returns.len(), "returns_sha256": rep.returns_sha256, "unit_nav_series": rep.unit_nav_series, "attempt_ledger_entry_sha256": rep.attempt_ledger_entry_sha256, "result_ledger_entry_sha256": rep.result_ledger_entry_sha256 }, "verdict": out.verdict, "verdict_entry_sha256": out.verdict_entry.entry_sha256, "stats": out.stats, "lord": out.lord, "orthogonal": out.orthogonal, "proof_bundle": out.proof_bundle, "receipt": rcpt_json(&rcpt, &st.gate_verifying_key()), "trust_anchors": st.anchors() }),
     )

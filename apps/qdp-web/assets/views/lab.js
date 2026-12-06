@@ -14,13 +14,29 @@ function renderNavSpark(navs) {
   const svg = document.createElementNS(SVG_NS, "svg");
   for (const [k, v] of [["class", "nav-curve-svg"], ["viewBox", "0 0 600 150"], ["role", "img"], ["aria-label", "Unit NAV 份额净值曲线"]]) svg.setAttribute(k, v);
   if (!navs?.length) return svg;
-  const minV = Math.min(0.95, ...navs), maxV = Math.max(1.05, ...navs), span = Math.max(1e-6, maxV - minV);
+  let minV = 0.95, maxV = 1.05;
+  for (let i = 0; i < navs.length; i += 1) {
+    const v = navs[i];
+    if (Number.isFinite(v)) {
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+    }
+  }
+  const span = Math.max(1e-6, maxV - minV);
   const yOf = (v) => 136 - ((v - minV) / span) * 120;
   const ref = document.createElementNS(SVG_NS, "line");
   for (const [k, v] of [["class", "nav-curve-ref"], ["x1", "12"], ["x2", "588"], ["y1", String(yOf(1.0))], ["y2", String(yOf(1.0))]]) ref.setAttribute(k, v);
   const poly = document.createElementNS(SVG_NS, "polyline");
   poly.setAttribute("class", "nav-curve-line");
-  poly.setAttribute("points", navs.map((v, i) => `${(12 + (i / Math.max(1, navs.length - 1)) * 576).toFixed(1)},${yOf(v).toFixed(1)}`).join(" "));
+  const maxPts = 600, stride = Math.max(1, Math.ceil(navs.length / maxPts));
+  const pts = [];
+  for (let i = 0; i < navs.length; i += stride) {
+    pts.push(`${(12 + (i / Math.max(1, navs.length - 1)) * 576).toFixed(1)},${yOf(navs[i]).toFixed(1)}`);
+  }
+  if ((navs.length - 1) % stride !== 0) {
+    pts.push(`588.0,${yOf(navs[navs.length - 1]).toFixed(1)}`);
+  }
+  poly.setAttribute("points", pts.join(" "));
   svg.append(ref, poly);
   return svg;
 }
