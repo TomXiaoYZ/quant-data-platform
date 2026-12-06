@@ -224,9 +224,7 @@ pub(crate) fn extract_attested_input_rows(
                         .or(dom)
                         .unwrap_or(PriceDomain::PositiveOnly)
                 };
-                let ok_d =
-                    dom.is_none_or(|d| d == rd) && cat_doms.get(&iid).is_none_or(|&c| c == rd);
-                chk(ok_d, "price_domain")?;
+                chk(dom.is_none_or(|d| d == rd), "price_domain")?;
                 fm = [fm[0] && opt[2].is_some(), fm[1] && opt[1].is_some()];
                 (ct, AttestedInputRow::Bar(iid, [ot, ct, av], ohlcv, opt, rd))
             };

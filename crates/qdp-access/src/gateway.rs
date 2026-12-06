@@ -350,15 +350,9 @@ impl AccessGateway {
                 .and_then(|c| c.as_any().downcast_ref::<StringArray>());
             if let (Some(ia), Some(aa)) = (i64c(&ib, "instrument_id"), aa) {
                 for r in 0..ib.num_rows() {
-                    let s = aa.value(r) == "macro_rate";
-                    cds.insert(
-                        ia.value(r),
-                        if s {
-                            PriceDomain::Signed
-                        } else {
-                            PriceDomain::PositiveOnly
-                        },
-                    );
+                    if aa.value(r) == "macro_rate" {
+                        cds.insert(ia.value(r), PriceDomain::Signed);
+                    }
                 }
             }
         }

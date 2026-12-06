@@ -3419,23 +3419,9 @@ async fn multi_input_receipts_aggregate_holdout_count_as_single_trial_bind_price
         };
 
         // (1) HIGH #47: Holdout policy enforcement + deduplicated holdout_rows_exposed aggregation + PriceDomain swap rejection.
-        let fam_ho = "fam-m41d-ho";
-        let tok_ho = HoldoutUnlockToken::issue(&gate_sk, "quant-researcher", WS, vec!["qdp.silver.m41d_pri".into(), "qdp.silver.m41d_aux".into(), "qdp.silver.m41d_aux_sig".into(), "qdp.silver.m41d_ind".into()], (BASE_TS, now + DAY_US), "oos-cer").expect("tok");
-        let mut g_ho = AccessRequestContext::new("quant-researcher", WS, fam_ho);
-        (g_ho.as_of_cutoff_us, g_ho.unlock_token) = (Some(now), Some(tok_ho));
-        let (pr_ho, _) = gw.export_attested_input_rows(&g_ho, &format!("{b_sel} qdp.silver.m41d_pri"), None).await.expect("pr ho");
-        let (ar_ho, _) = gw.export_attested_input_rows(&g_ho, &format!("{b_sel} qdp.silver.m41d_aux"), None).await.expect("ar ho");
-        let (ar_sig, _) = gw.export_attested_input_rows_with_domain(&g_ho, &format!("{b_sel} qdp.silver.m41d_aux_sig"), None, PriceDomain::Signed).await.expect("ar sig");
-        let (ir_ho, _) = gw.export_attested_input_rows(&g_ho, &format!("{i_sel} qdp.silver.m41d_ind"), None).await.expect("ir ho");
-        // M4-1d R2 MEDIUM 2: omitting `price_domain` on a source table that has `price_domain` MUST fail (never sign as PositiveOnly)!
-        let b_sel_no_pd = "SELECT symbol, instrument_id, open_time_us, close_time_us, available_at_us, open, high, low, close, volume, turnover, mark_close, funding_rate FROM";
-        assert!(gw.export_attested_input_rows(&g_ho, &format!("{b_sel_no_pd} qdp.silver.m41d_aux_sig"), None).await.is_err());
-        assert!(gw.export_attested_input_rows_with_domain(&g_ho, &format!("{b_sel} qdp.silver.m41d_neg"), None, PriceDomain::PositiveOnly).await.is_err());
-        // Source table without `price_domain` column whose instrument is registered as `macro_rate` in CatalogStore MUST inherit Signed domain!
-        let rate_id = InstrumentId(99);
-        store.upsert_instrument_version(&InstrumentVersion {
-            workspace_id: WS, instrument_id: rate_id, venue: "fred".into(), asset_class: "macro_rate".into(),
-            symbol: "SOFR-3M".into(), base_asset: None, quote_asset: "USD".into(), settle_asset: "USD".into(),
+        let mk_iv = |id: InstrumentId, cls: &str, sym: &str| InstrumentVersion {
+            workspace_id: WS, instrument_id: id, venue: "fred".into(), asset_class: cls.into(),
+            symbol: sym.into(), base_asset: None, quote_asset: "USD".into(), settle_asset: "USD".into(),
             calendar_id: "US".into(), contract_size: rust_decimal::Decimal::ONE, tick_size: rust_decimal::Decimal::ONE,
             qty_step: rust_decimal::Decimal::ONE, min_order_qty: rust_decimal::Decimal::ONE,
             min_notional_usd: rust_decimal::Decimal::ONE, max_leverage: rust_decimal::Decimal::ONE,
@@ -3443,7 +3429,26 @@ async fn multi_input_receipts_aggregate_holdout_count_as_single_trial_bind_price
             fee_tiers_json: json!({}), status: "active".into(), license_class: LicenseClass::SyntheticPublic,
             listed_at: None, delisted_at: None, effective_from: TimestampUs(BASE_TS), effective_to: None,
             available_at: TimestampUs(BASE_TS), source_batch: "m41d".into(),
-        }).await.expect("upsert macro_rate");
+        };
+        // Register non-rate instrument (AUX-88 as linear_perp) in CatalogStore: explicit row price_domain='signed' MUST remain allowed!
+        store.upsert_instrument_version(&mk_iv(InstrumentId(88), "linear_perp", "AUX-88")).await.expect("upsert aux linear_perp");
+        let fam_ho = "fam-m41d-ho";
+        let tok_ho = HoldoutUnlockToken::issue(&gate_sk, "quant-researcher", WS, vec!["qdp.silver.m41d_pri".into(), "qdp.silver.m41d_aux".into(), "qdp.silver.m41d_aux_sig".into(), "qdp.silver.m41d_ind".into()], (BASE_TS, now + DAY_US), "oos-cer").expect("tok");
+        let mut g_ho = AccessRequestContext::new("quant-researcher", WS, fam_ho);
+        (g_ho.as_of_cutoff_us, g_ho.unlock_token) = (Some(now), Some(tok_ho));
+        let (pr_ho, _) = gw.export_attested_input_rows(&g_ho, &format!("{b_sel} qdp.silver.m41d_pri"), None).await.expect("pr ho");
+        let (ar_ho, _) = gw.export_attested_input_rows(&g_ho, &format!("{b_sel} qdp.silver.m41d_aux"), None).await.expect("ar ho");
+        let (ar_sig, _) = gw.export_attested_input_rows_with_domain(&g_ho, &format!("{b_sel} qdp.silver.m41d_aux_sig"), None, PriceDomain::Signed).await.expect("ar sig");
+        let (ar_sig_auto, _) = gw.export_attested_input_rows(&g_ho, &format!("{b_sel} qdp.silver.m41d_aux_sig"), None).await.expect("ar sig auto on registered non-rate");
+        assert_eq!(ar_sig_auto.claim.coverage.as_ref().expect("cov").bars_sha256, ar_sig.claim.coverage.as_ref().expect("cov").bars_sha256);
+        let (ir_ho, _) = gw.export_attested_input_rows(&g_ho, &format!("{i_sel} qdp.silver.m41d_ind"), None).await.expect("ir ho");
+        // M4-1d R2 MEDIUM 2: omitting `price_domain` on a source table that has `price_domain` MUST fail (never sign as PositiveOnly)!
+        let b_sel_no_pd = "SELECT symbol, instrument_id, open_time_us, close_time_us, available_at_us, open, high, low, close, volume, turnover, mark_close, funding_rate FROM";
+        assert!(gw.export_attested_input_rows(&g_ho, &format!("{b_sel_no_pd} qdp.silver.m41d_aux_sig"), None).await.is_err());
+        assert!(gw.export_attested_input_rows_with_domain(&g_ho, &format!("{b_sel} qdp.silver.m41d_neg"), None, PriceDomain::PositiveOnly).await.is_err());
+        // Source table without `price_domain` column whose instrument is registered as `macro_rate` in CatalogStore MUST inherit Signed domain!
+        let rate_id = InstrumentId(99);
+        store.upsert_instrument_version(&mk_iv(rate_id, "macro_rate", "SOFR-3M")).await.expect("upsert macro_rate");
         let rate_bar = ClosedBar::try_new_with_domain(ClosedBarInput { instrument_id: rate_id, turnover: None, mark_close: None, funding_rate: None, ..*rich[0].bar }, PriceDomain::Signed).expect("rate");
         let r_sc = flds(&[
             ("symbol", DataType::Utf8, false), ("instrument_id", DataType::Int64, false),
