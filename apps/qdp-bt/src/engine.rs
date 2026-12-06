@@ -711,6 +711,14 @@ static NEXT_PRIMARY_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CfPrimaryId(Uuid, String, String, String, String, String, u64);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StagedMeta {
+    parent_id: u64,
+    base_done: Option<(i64, String)>,
+    base_len: usize,
+    exp_tick: Option<(i64, String)>,
+}
+
 pub fn validate_instrument_and_cash(
     spec: &crate::InstrumentSpec,
     cash: f64,
@@ -772,6 +780,8 @@ pub struct AccountingStepper {
     authorized_ticks: Option<VecDeque<(i64, String)>>,
     active_tick: Option<(i64, String)>,
     cf_bind: (u8, Option<CfPrimaryId>, Option<(i64, String)>),
+    stepper_id: u64,
+    staged_from: Option<StagedMeta>,
 }
 
 impl AccountingStepper {
@@ -798,6 +808,8 @@ impl AccountingStepper {
             authorized_ticks: None,
             active_tick: None,
             cf_bind: (0, None, None),
+            stepper_id: NEXT_PRIMARY_ID.fetch_add(1, Ordering::Relaxed),
+            staged_from: None,
         })
     }
     pub fn from_authorized(
@@ -842,7 +854,8 @@ impl AccountingStepper {
         rej(ok && ovr.symbol == self.spec.symbol, "cf requires auth")?;
         validate_instrument_and_cash(&ovr, self.s[0].max(1.0), self.col.as_ref())?;
         let mut cf = self.clone_head_without_history();
-        (cf.spec, cf.authorized_ticks, cf.cf_bind.0) = (ovr, Some(VecDeque::new()), 1);
+        (cf.spec, cf.authorized_ticks, cf.cf_bind.0, cf.staged_from) =
+            (ovr, Some(VecDeque::new()), 1, None);
         Ok(cf)
     }
     pub fn arm_cf(&mut self, p: &Self, t: &MarketTick) -> Result<(), BE> {
@@ -888,10 +901,14 @@ impl AccountingStepper {
     }
     /// O(1) snapshot of the mutable accounting head without copying accumulated history vectors.
     pub fn clone_head_without_history(&self) -> Self {
+        let exp_tick = self
+            .authorized_ticks
+            .as_ref()
+            .and_then(|q| q.front().cloned());
         let next_auth = self
             .authorized_ticks
             .as_ref()
-            .map(|q| q.front().cloned().into_iter().collect());
+            .map(|_| exp_tick.clone().into_iter().collect());
         Self {
             spec: self.spec.clone(),
             col: self.col.clone(),
@@ -908,17 +925,33 @@ impl AccountingStepper {
             authorized_ticks: next_auth,
             active_tick: None,
             cf_bind: self.cf_bind.clone(),
+            stepper_id: NEXT_PRIMARY_ID.fetch_add(1, Ordering::Relaxed),
+            staged_from: Some(StagedMeta {
+                parent_id: self.stepper_id,
+                base_done: self.cf_bind.2.clone(),
+                base_len: self.returns.len(),
+                exp_tick,
+            }),
         }
     }
     /// O(1) transactional commit of a staged step created via [`Self::clone_head_without_history`].
-    pub fn apply_head_from(&mut self, staged: Self) {
-        if let Some(q) = &mut self.authorized_ticks
-            && staged
-                .authorized_ticks
-                .as_ref()
-                .is_some_and(VecDeque::is_empty)
-            && staged.active_tick.is_none()
-        {
+    pub fn apply_head_from(&mut self, staged: Self) -> Result<(), BE> {
+        let Some(ref m) = staged.staged_from else {
+            return Err(BE::ReceiptGuard("staged stepper required".into()));
+        };
+        let mut ok = (self.cf_bind.0, staged.cf_bind.0) == (0, 0) && self.cf_bind.1.is_some();
+        ok &= self.cf_bind.1 == staged.cf_bind.1 && m.parent_id == self.stepper_id;
+        ok &= m.base_done == self.cf_bind.2 && m.base_len == self.returns.len();
+        ok &= self.spec == staged.spec && staged.active_tick.is_none() && staged.returns.len() == 1;
+        let front = self.authorized_ticks.as_ref().and_then(VecDeque::front);
+        ok &=
+            m.exp_tick.is_some() && front == m.exp_tick.as_ref() && staged.cf_bind.2 == m.exp_tick;
+        ok &= staged
+            .authorized_ticks
+            .as_ref()
+            .is_some_and(VecDeque::is_empty);
+        rej(ok, "staged head mismatch")?;
+        if let Some(q) = &mut self.authorized_ticks {
             let _ = q.pop_front();
         }
         self.col = staged.col;
@@ -933,6 +966,7 @@ impl AccountingStepper {
         self.navs.extend(staged.navs);
         self.returns.extend(staged.returns);
         self.liqs.extend(staged.liqs);
+        Ok(())
     }
     pub fn intraday_nav_preview(&self, mark: f64) -> Result<(f64, f64), BE> {
         bad(mark.is_finite(), "non-finite intraday mark")?;

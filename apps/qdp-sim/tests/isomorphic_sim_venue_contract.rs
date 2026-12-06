@@ -2808,3 +2808,146 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
     })
     .await;
 }
+
+#[tokio::test]
+async fn apply_head_from_rejects_foreign_or_stale_primary_and_rebind_without_baseline_strategy_yields_unbound()
+ {
+    on_every_backend("m4_1c_staged_rebind", async |store| {
+        let inst = InstrumentId::from_canonical_key("sandbox:BTC-USDT-PERP");
+        let (spec, tl) = (perp_spec(), TrialLedger::new(store.clone()));
+        let gate_sk = SigningKey::from_bytes(&[17u8; 32]);
+        let frames = build_frames(inst, 4);
+        let now = frames.last().expect("last").tick.timestamp_us + 1000;
+        let ticks: Vec<MarketTick> = frames.iter().map(|f| f.tick.clone()).collect();
+        let rcpt = issue_receipt(&tl, &gate_sk, &spec.symbol, &frames, now).await;
+        let env = ReceiptEnvelope {
+            receipt: rcpt.clone(),
+            allow_holdout_ceremony: false,
+        };
+        let eng = BacktestEngine::with_clock(gate_sk.verifying_key(), Arc::new(FixedClock(now)));
+        let (cd, bd) = (
+            accounting_config_digest_sha256(&spec, 100_000.0, None).expect("cd"),
+            "b".repeat(64),
+        );
+        let step1 = |s: &mut AccountingStepper, t: &MarketTick, qty: f64| {
+            let o = s.begin_bar(t, None, 0.0).expect("begin");
+            let slv = qdp_bt::SleeveTarget {
+                sleeve_id: "s".into(),
+                target_qty: qty,
+                is_maker: false,
+            };
+            s.finish_bar(t, o, &[slv]).expect("finish")
+        };
+        let rej = |r: Result<(), BacktestError>| {
+            assert!(matches!(r, Err(BacktestError::ReceiptGuard(_))))
+        };
+        let mut stps = Vec::new();
+        for tid in ["m4-1c-trial-a", "m4-1c-trial-a", "m4-1c-trial-b"] {
+            let sm = (spec.symbol.as_str(), spec.mode);
+            let a = eng
+                .authorize_forward_attempt(
+                    WS,
+                    FAM,
+                    "c-id",
+                    tid,
+                    sm,
+                    &ticks,
+                    &env,
+                    &cd,
+                    &bd,
+                    &tl,
+                    Some(TimestampUs(now)),
+                )
+                .await
+                .expect("auth");
+            stps.push(
+                AccountingStepper::from_authorized(spec.clone(), 100_000.0, None, a).expect("stp"),
+            );
+        }
+        let (mut stp_a, stp_a_dup, stp_b) = (stps.remove(0), stps.remove(0), stps.remove(0));
+        // 1) Cross-trial, same-trial 2nd instance, counterfactual, and unstaged primary -> rejected with zero mutation.
+        let (mut st_b, mut st_a2) = (
+            stp_b.clone_head_without_history(),
+            stp_a_dup.clone_head_without_history(),
+        );
+        step1(&mut st_b, &ticks[0], 2.0);
+        step1(&mut st_a2, &ticks[0], 3.0);
+        let mut cf_a = stp_a.fork_counterfactual(spec.clone()).expect("cf");
+        rej(stp_a.apply_head_from(st_b));
+        rej(stp_a.apply_head_from(st_a2));
+        rej(stp_a.apply_head_from(cf_a.clone_head_without_history()));
+        rej(stp_a.apply_head_from(stp_b));
+        assert_eq!(stp_a.position_qty(), 0.0);
+        assert!((stp_a.total_equity() - 100_000.0).abs() < 1e-9);
+        // 2) Valid tick 0 commit succeeds; duplicate/stale tick 0 & cf receiver rejected; tick 1 still succeeds.
+        let (mut st_ok0, mut st_dup0) = (
+            stp_a.clone_head_without_history(),
+            stp_a.clone_head_without_history(),
+        );
+        step1(&mut st_ok0, &ticks[0], 1.5);
+        step1(&mut st_dup0, &ticks[0], 4.0);
+        rej(cf_a.apply_head_from(st_dup0.clone_head_without_history()));
+        stp_a.apply_head_from(st_ok0).expect("valid tick 0");
+        let snap0 = (stp_a.total_equity(), stp_a.position_qty(), stp_a.unit_nav());
+        assert_eq!(snap0.1, 1.5);
+        rej(stp_a.apply_head_from(st_dup0));
+        assert_eq!(
+            (stp_a.total_equity(), stp_a.position_qty(), stp_a.unit_nav()),
+            snap0
+        );
+        let mut st_ok1 = stp_a.clone_head_without_history();
+        step1(&mut st_ok1, &ticks[1], 1.5);
+        stp_a.apply_head_from(st_ok1).expect("valid tick 1");
+
+        // 3) MEDIUM H7: Bind cross-spec executable bl_strat (State = ()), then rebind WITHOUT bl_strat -> all Unbound.
+        let bl_s = erase_strategy(CashAuditStrat {
+            spec: StrategySpec::new("unit-bl", 1, vec![inst], vec![], BTreeMap::new()),
+            log: Arc::new(std::sync::Mutex::new(Vec::new())),
+            inst,
+        });
+        let req = bt_req("rebind-bl", inst, spec.clone(), rcpt, frames.clone());
+        let bl = eng
+            .run_dyn_strategy(bl_s.as_ref(), &req, &tl, Some(TimestampUs(now)))
+            .await
+            .expect("bt")
+            .freeze_baseline()
+            .expect("bl");
+        let dm = erase_strategy(
+            DualMaFundingStrategy::try_new(base_strategy_cfg(inst, "dm-cand", 2, 3)).expect("dm"),
+        );
+        let cfg = PaperSimConfig {
+            workspace_id: WS,
+            family_id: FAM.into(),
+            arena_id: "m4-1c-rebind".into(),
+            instrument_id: inst,
+            instrument: spec,
+            initial_cash: 100_000.0,
+            collateral: None,
+            lot_size: None,
+        };
+        let mut sim =
+            PaperSimEngine::with_clock(cfg, gate_sk.verifying_key(), Arc::new(FixedClock(now)))
+                .expect("sim");
+        sim.register_candidate("c-rebind", dm).expect("reg");
+        sim.bind_candidate_baseline_with_strategy("c-rebind", bl.clone(), Some(bl_s), &tl)
+            .await
+            .expect("bind 1");
+        sim.bind_candidate_baseline("c-rebind", bl, &tl)
+            .await
+            .expect("rebind 2");
+        sim.authorize_batch(&frames, &[], &env, &tl, Some(TimestampUs(now)))
+            .await
+            .expect("auth");
+        for f in &frames {
+            sim.on_closed_bar(f, 0.0).expect("no StateMismatch");
+        }
+        let rep = sim.query_candidate_report("c-rebind").expect("rep");
+        assert_eq!(rep.summary.bars_processed, frames.len());
+        assert!(
+            rep.drift_series
+                .iter()
+                .all(|d| matches!(d.attribution, DriftAttribution::Unbound { .. }))
+        );
+    })
+    .await;
+}

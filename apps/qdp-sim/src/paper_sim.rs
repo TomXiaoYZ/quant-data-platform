@@ -386,12 +386,6 @@ impl CounterfactualTracks {
             (self.0[i].0.clone_head_without_history(), self.0[i].1)
         }))
     }
-    fn apply_heads(&mut self, s: Self) {
-        for (dst, src) in self.0.iter_mut().zip(s.0) {
-            dst.0.apply_head_from(src.0);
-            dst.1 = src.1;
-        }
-    }
 }
 
 struct Slot {
@@ -399,7 +393,7 @@ struct Slot {
     strat: Arc<dyn DynStrategy>,
     bl_strat: Option<Arc<dyn DynStrategy>>,
     st: DynStrategyState,
-    obs_st: DynStrategyState,
+    obs_st: Option<DynStrategyState>,
     theo_st: DynStrategyState,
     fill_st: DynStrategyState,
     stp: Option<AccountingStepper>,
@@ -501,7 +495,7 @@ impl PaperSimEngine {
         self.slots.push(Slot {
             id,
             st: strat.init_state(),
-            obs_st: strat.init_state(),
+            obs_st: None,
             theo_st: strat.init_state(),
             fill_st: strat.init_state(),
             strat,
@@ -574,9 +568,13 @@ impl PaperSimEngine {
         if let Some(ref stp) = slot.stp {
             slot.cf_tracks = Some(CounterfactualTracks::fork(stp, baseline.instrument())?);
         }
-        if let Some(ref bs) = baseline_strategy {
-            slot.obs_st = bs.init_state();
-        }
+        slot.obs_st = if let Some(ref bs) = baseline_strategy {
+            Some(bs.init_state())
+        } else if slot.strat.spec().spec_hash() == baseline.strategy_spec_hash() {
+            Some(slot.strat.init_state())
+        } else {
+            None
+        };
         slot.bl_strat = baseline_strategy;
         slot.baseline = Some(baseline);
         Ok(())
@@ -896,13 +894,24 @@ impl PaperSimEngine {
                             .into(),
                     ));
                 }
-                let obs_s = s.bl_strat.as_deref().unwrap_or(s.strat.as_ref());
+                let obs_s = s.baseline.as_ref().and_then(|bl| {
+                    if let Some(ref bs) = s.bl_strat {
+                        Some(bs.as_ref())
+                    } else if s.strat.spec().spec_hash() == bl.strategy_spec_hash() {
+                        Some(s.strat.as_ref())
+                    } else {
+                        None
+                    }
+                });
                 let cp = |st_impl: &dyn DynStrategy, x: &DynStrategyState| {
                     st_impl.load_state(&st_impl.dump_state(x)?)
                 };
-                let (mut st, mut obs_st, mut theo_st, mut fill_st, mut stp, mut mon) = (
+                let mut obs_st = match (obs_s, &s.obs_st) {
+                    (Some(os), Some(ost)) => Some(cp(os, ost)?),
+                    _ => None,
+                };
+                let (mut st, mut theo_st, mut fill_st, mut stp, mut mon) = (
                     cp(s.strat.as_ref(), &s.st)?,
-                    cp(obs_s, &s.obs_st)?,
                     cp(s.strat.as_ref(), &s.theo_st)?,
                     cp(s.strat.as_ref(), &s.fill_st)?,
                     base_stp.clone_head_without_history(),
@@ -951,16 +960,9 @@ impl PaperSimEngine {
                     cs,
                     primary: &stp,
                 };
-                let obs_s = s.baseline.as_ref().and_then(|bl| {
-                    if s.strat.spec().spec_hash() == bl.strategy_spec_hash() {
-                        Some(s.strat.as_ref())
-                    } else {
-                        s.bl_strat.as_deref()
-                    }
-                });
-                let cf_in = (&s.baseline, &s.cf_tracks, obs_s);
+                let cf_in = (&s.baseline, &s.cf_tracks, obs_s, obs_st.as_mut());
                 let (staged_cf, attribution, e_val, e_trig) = match cf_in {
-                    (Some(bl), Some(tracks), Some(b_strat))
+                    (Some(bl), Some(tracks), Some(b_strat), Some(ost))
                         if bl
                             .step_timestamps()
                             .last()
@@ -977,13 +979,8 @@ impl PaperSimEngine {
                         let sc1 = (b_strat, &next_sched, pre_as_of, &due[..]);
                         let sc2 = (s.strat.as_ref(), &next_sched, pre_as_of, &due[..]);
                         let mut run_cf = || -> Result<_, SimError> {
-                            let s1 = step_strat_cf(
-                                &mut cf_t.0[0],
-                                &cfc,
-                                &mut obs_st,
-                                sc1,
-                                (None, None, bf),
-                            )?;
+                            let s1 =
+                                step_strat_cf(&mut cf_t.0[0], &cfc, ost, sc1, (None, None, bf))?;
                             let s2 = step_strat_cf(
                                 &mut cf_t.0[1],
                                 &cfc,
@@ -1083,12 +1080,9 @@ impl PaperSimEngine {
         {
             (s.st, s.obs_st, s.theo_st, s.fill_st) = st;
             if let Some(ref mut live_stp) = s.stp {
-                live_stp.apply_head_from(stp);
+                live_stp.apply_head_from(stp)?;
             }
-            match (&mut s.cf_tracks, staged_cf) {
-                (Some(tr), Some(sc)) => tr.apply_heads(sc),
-                _ => s.cf_tracks = None,
-            }
+            s.cf_tracks = staged_cf;
             (s.mon, s.stop, s.last_dt, s.intraday) = (mon, next_st, Some(exec_dt), None);
             s.navs.push(nav_pt);
             s.drifts.push(drift_pt);
