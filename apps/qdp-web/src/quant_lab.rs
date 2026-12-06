@@ -49,6 +49,7 @@ use serde_json::{Map, Value, json};
 use sqlx::types::Json as SqlJson;
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -204,6 +205,7 @@ pub struct QuantLabState {
     pub(crate) resolver: ObjectStoreResolver,
     pub(crate) gateway: AccessGateway,
     pub(crate) config: QuantLabConfig,
+    pub(crate) audit_sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl QuantLabState {
@@ -218,6 +220,7 @@ impl QuantLabState {
             resolver,
             gateway,
             config,
+            audit_sem: Arc::new(tokio::sync::Semaphore::new(4)),
         }
     }
     pub async fn ensure_quant_apps_schema(&self) -> Result<(), CatalogError> {
@@ -899,20 +902,32 @@ pub(crate) async fn compile_audit_and_maybe_register(
         Some(o) => return Err(bad(format!("invalid `audit_mode`: {o}"))),
     };
     let ind = compile_ir(id, dsl, &causal_catalog())?;
-    let aud = ThreeAxisAuditor::default()
-        .audit_compiled(&ind, mode)
-        .map_err(|e| LabError::CausalAudit(e.to_string()))?;
-    let ts: Vec<TimestampUs> = (0..MIN_EQUIVALENCE_BARS)
-        .map(|i| TimestampUs(1_704_067_200_000_000 + (i as i64) * 86_400_000_000))
-        .collect();
-    let eq = synth_bars_on(InstrumentId::from_canonical_key("QDP:EQ:CKPT"), &ts, 42);
-    let cmp = check_checkpoint_equivalence(
-        erase(ind.clone()).as_ref(),
-        &eq,
-        &NoAsOf,
-        &random_split_pairs(eq.len(), 2, 0xC4EC_0001),
-    )
-    .map_err(|e| LabError::CausalAudit(format!("checkpoint equivalence: {e}")))?;
+    let _permit = st
+        .audit_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(LabError::internal)?;
+    let ind_for_audit = ind.clone();
+    let (aud, cmp) = tokio::task::spawn_blocking(move || -> Result<_, LabError> {
+        let aud = ThreeAxisAuditor::default()
+            .audit_compiled(&ind_for_audit, mode)
+            .map_err(|e| LabError::CausalAudit(e.to_string()))?;
+        let ts: Vec<TimestampUs> = (0..MIN_EQUIVALENCE_BARS)
+            .map(|i| TimestampUs(1_704_067_200_000_000 + (i as i64) * 86_400_000_000))
+            .collect();
+        let eq = synth_bars_on(InstrumentId::from_canonical_key("QDP:EQ:CKPT"), &ts, 42);
+        let cmp = check_checkpoint_equivalence(
+            erase(ind_for_audit).as_ref(),
+            &eq,
+            &NoAsOf,
+            &random_split_pairs(eq.len(), 2, 0xC4EC_0001),
+        )
+        .map_err(|e| LabError::CausalAudit(format!("checkpoint equivalence: {e}")))?;
+        Ok((aud, cmp))
+    })
+    .await
+    .map_err(LabError::internal)??;
     let out_s: Value = json!(
         ind.plan()
             .emits
@@ -1101,7 +1116,7 @@ fn build_targets(
     preset: &str,
     ind: Option<&CompiledIrIndicator>,
     thr: f64,
-) -> Vec<Vec<SleeveTarget>> {
+) -> Result<Vec<Vec<SleeveTarget>>, LabError> {
     let mk = |id: &str, q: f64| {
         vec![SleeveTarget {
             sleeve_id: id.into(),
@@ -1121,33 +1136,34 @@ fn build_targets(
                 let prev = i
                     .checked_sub(1)
                     .map_or(b.timestamp_us - 3_600_000_000, |j| bars[j].timestamp_us);
-                let o = [
-                    b.trade_price,
-                    b.trade_high.max(b.trade_price),
-                    b.trade_low.min(b.trade_price).max(1e-6),
-                    b.trade_price,
-                    1_000.0,
-                ];
-                let sig = mk_bar(
+                let low = b.trade_low.min(b.trade_price);
+                let high = b.trade_high.max(b.trade_price);
+                let o = [b.trade_price, high, low, b.trade_price, 1_000.0];
+                let bar = mk_bar(
                     inst,
                     (prev, b.timestamp_us, b.timestamp_us),
                     o,
                     (Some(b.mark_price), Some(b.funding_rate)),
                 )
-                .and_then(|bar| {
-                    let ctx = NoAsOf.ctx_for(&bar);
-                    comp.update(&mut st, &bar, ctx.as_ref())
-                        .fields
-                        .values()
-                        .find_map(|v| match v {
-                            FieldValue::F64(x) => Some(*x),
-                            FieldValue::I64(n) => Some(*n as f64),
-                            FieldValue::Bool(f) => Some(if *f { 1.0 } else { -1.0 }),
-                            _ => None,
-                        })
-                })
-                .unwrap_or(0.0);
-                mk(
+                .ok_or_else(|| {
+                    bad(format!(
+                        "invalid attested OHLC bar at index {i} (timestamp_us={}): cannot reconstruct ClosedBar",
+                        b.timestamp_us
+                    ))
+                })?;
+                let ctx = NoAsOf.ctx_for(&bar);
+                let sig = comp
+                    .update(&mut st, &bar, ctx.as_ref())
+                    .fields
+                    .values()
+                    .find_map(|v| match v {
+                        FieldValue::F64(x) => Some(*x),
+                        FieldValue::I64(n) => Some(*n as f64),
+                        FieldValue::Bool(f) => Some(if *f { 1.0 } else { -1.0 }),
+                        _ => None,
+                    })
+                    .unwrap_or(0.0);
+                Ok(mk(
                     "causal-ir",
                     if sig > thr {
                         1.0
@@ -1156,11 +1172,12 @@ fn build_targets(
                     } else {
                         0.0
                     },
-                )
+                ))
             })
             .collect();
     }
-    bars.iter()
+    Ok(bars
+        .iter()
         .enumerate()
         .map(|(i, b)| {
             let q = match preset {
@@ -1198,7 +1215,7 @@ fn build_targets(
             };
             mk(preset, q)
         })
-        .collect()
+        .collect())
 }
 
 fn bt_instrument(sym: &str, perp: bool) -> InstrumentSpec {
@@ -1399,7 +1416,7 @@ pub(crate) async fn evaluate_backtest_trial(
             allow_holdout_ceremony: false,
         },
         ticks: bars.iter().map(MarketTick::from_attested_bar).collect(),
-        sleeve_targets: build_targets(&bars, preset, comp.as_ref(), thr),
+        sleeve_targets: build_targets(&bars, preset, comp.as_ref(), thr)?,
         protective_stops: Vec::new(),
         cash_flows: Vec::new(),
     };

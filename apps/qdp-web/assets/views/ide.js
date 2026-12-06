@@ -144,7 +144,7 @@ export async function renderIdeView(root, isCurrent = () => true, signal) {
   let loadGen = 0;
   let loadCtrl = null;
   let draftGen = 0;
-  signal?.addEventListener("abort", () => loadCtrl?.abort(), { once: true });
+  signal?.addEventListener("abort", () => { loadCtrl?.abort(); chart.destroy(); }, { once: true });
 
   async function runDraftFold(opts = {}) {
     const tbl = opts.table ?? selectedTable;

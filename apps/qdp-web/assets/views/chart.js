@@ -148,7 +148,8 @@ export function createMarketChart() {
       const pt = st.draft?.points?.[start + i];
       if (pt && !pt.holdout_masked && pt.values) for (const f of cls.overlays) if (Number.isFinite(pt.values[f])) { pMin = Math.min(pMin, pt.values[f]); pMax = Math.max(pMax, pt.values[f]); }
     }
-    if (!Number.isFinite(pMin) || pMax <= pMin) { pMin = 90; pMax = 110; }
+    if (!Number.isFinite(pMin) || !Number.isFinite(pMax)) { pMin = 90; pMax = 110; }
+    else if (pMax <= pMin) { const h = Math.max(Math.abs(pMin) * 0.005, 1e-6); pMin -= h; pMax += h; }
     const padP = (pMax - pMin) * 0.08; pMin -= padP; pMax += padP;
     const yPrice = (v) => padT + ((pMax - v) / (pMax - pMin)) * mainH;
 
@@ -192,7 +193,8 @@ export function createMarketChart() {
         const pt = st.draft?.points?.[start + i];
         if (pt && !pt.holdout_masked && pt.values) for (const f of cls.subpanes) if (Number.isFinite(pt.values[f])) { sMin = Math.min(sMin, pt.values[f]); sMax = Math.max(sMax, pt.values[f]); }
       }
-      if (!Number.isFinite(sMin) || sMax <= sMin) { sMin = -1; sMax = 1; }
+      if (!Number.isFinite(sMin) || !Number.isFinite(sMax)) { sMin = -1; sMax = 1; }
+      else if (sMax <= sMin) { const h = Math.max(Math.abs(sMin) * 0.1, 0.5); sMin -= h; sMax += h; }
       const sp = (sMax - sMin) * 0.12; sMin -= sp; sMax += sp;
       const ySub = (v) => subTop + ((sMax - v) / (sMax - sMin)) * subH;
       if (sMin < 0 && sMax > 0) {
@@ -248,8 +250,10 @@ export function createMarketChart() {
     draw();
   });
   canvas.addEventListener("pointerleave", () => { st.hoverIdx = -1; draw(); });
-  new ResizeObserver(() => draw()).observe(wrap);
-  new MutationObserver(() => { if (root.isConnected) draw(); }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  const resizeObs = new ResizeObserver(() => draw());
+  resizeObs.observe(wrap);
+  const themeObs = new MutationObserver(() => { if (root.isConnected) draw(); });
+  themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 
   return {
     root,
@@ -258,5 +262,6 @@ export function createMarketChart() {
     zoomOut() { st.zoom = Math.max(1, st.zoom / 1.35); draw(); },
     resetZoom() { st.zoom = 1; draw(); },
     redraw() { draw(); },
+    destroy() { resizeObs.disconnect(); themeObs.disconnect(); },
   };
 }

@@ -21,6 +21,7 @@ quant-suite = [
     "dep:qdp-lake",
     "dep:qdp-trial-judge",
     "dep:sha2",
+    "dep:tokio",
 ]
 
 [dependencies]
@@ -49,6 +50,7 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2 = { workspace = true, optional = true }
 sqlx.workspace = true
 thiserror.workspace = true
+tokio = { version = "1", default-features = false, features = ["rt", "sync"], optional = true }
 tracing = "0.1"
 uuid.workspace = true
 
