@@ -591,6 +591,10 @@ async fn chain_of(st: &QuantLabState, ws: Uuid, fam: &str) -> Res<Vec<LedgerEntr
 fn jstr<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
 }
+fn jstr_vec(v: &Value, k: &str) -> Vec<String> {
+    let it = v.get(k).and_then(Value::as_array).into_iter().flatten();
+    it.filter_map(|x| x.as_str().map(str::to_owned)).collect()
+}
 fn is_bt_result(e: &LedgerEntry) -> bool {
     e.kind == "evaluation" && jstr(&e.payload, "phase") == Some("bt_result")
 }
@@ -817,41 +821,28 @@ struct LoadedWindow {
 }
 
 fn col_f64(b: &RecordBatch, ns: &[&str], r: usize) -> Option<f64> {
-    for n in ns {
-        let Ok(i) = b.schema().index_of(n) else {
-            continue;
-        };
-        let a = b.column(i);
-        let arr = a.as_any().downcast_ref::<Float64Array>();
-        if !a.is_null(r)
-            && let Some(v) = arr.map(|x| x.value(r))
-            && v.is_finite()
-        {
-            return Some(v);
-        }
-    }
-    None
+    ns.iter().find_map(|n| {
+        let a = b.column(b.schema().index_of(n).ok()?);
+        let v = (!a.is_null(r))
+            .then(|| a.as_any().downcast_ref::<Float64Array>())??
+            .value(r);
+        v.is_finite().then_some(v)
+    })
 }
 fn col_ts(b: &RecordBatch, ns: &[&str], r: usize) -> Option<i64> {
-    for n in ns {
-        let Ok(i) = b.schema().index_of(n) else {
-            continue;
-        };
-        let a = b.column(i);
+    ns.iter().find_map(|n| {
+        let a = b.column(b.schema().index_of(n).ok()?);
         if a.is_null(r) {
-            continue;
+            return None;
         }
         if let Some(v) = a.as_any().downcast_ref::<Int64Array>() {
             return Some(v.value(r));
         }
-        let dt = DT::Timestamp(TimeUnit::Microsecond, None);
-        if let Ok(c) = arrow::compute::cast(a, &dt)
-            && let Some(v) = c.as_any().downcast_ref::<TimestampMicrosecondArray>()
-        {
-            return Some(v.value(r));
-        }
-    }
-    None
+        let c = arrow::compute::cast(a, &DT::Timestamp(TimeUnit::Microsecond, None)).ok()?;
+        c.as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .map(|v| v.value(r))
+    })
 }
 fn row_from_batch(b: &RecordBatch, pit: &str, r: usize) -> Option<RawBarRow> {
     let ts = col_ts(b, &["timestamp_us", "close_time_us", pit], r)?;
@@ -967,13 +958,8 @@ fn fv_json(v: &FieldValue) -> Value {
         FieldValue::Null => Value::Null,
     }
 }
-fn fk_str(k: FieldKind) -> &'static str {
-    match k {
-        FieldKind::F64 => "F64",
-        FieldKind::I64 => "I64",
-        FieldKind::Bool => "Bool",
-        FieldKind::Tag => "Tag",
-    }
+fn fk_str(k: FieldKind) -> String {
+    format!("{k:?}")
 }
 fn causal_catalog() -> CausalCatalog {
     let mut cat = CausalCatalog::new();
@@ -1062,30 +1048,23 @@ pub(crate) struct RegisterIndicatorReq {
 
 fn is_transient_db_err(e: &sqlx::Error) -> bool {
     let s = e.to_string().to_ascii_lowercase();
-    [
-        "busy",
-        "locked",
-        "unique",
-        "duplicate key",
-        "23505",
-        "40001",
-    ]
-    .iter()
-    .any(|k| s.contains(k))
+    "busy locked unique duplicate 23505 40001"
+        .split(' ')
+        .any(|k| s.contains(k))
 }
 
 async fn record_edge(
     st: &QuantLabState,
     ws: Uuid,
-    nodes: (&str, &str, &str, &str),
+    n: (&str, &str, &str, &str),
     rel: &str,
     run: Option<String>,
     meta: Value,
 ) -> Res<()> {
     let e = LineageEdge {
         workspace_id: ws,
-        src: LineageNode::new(nodes.0, nodes.1),
-        dst: LineageNode::new(nodes.2, nodes.3),
+        src: LineageNode::new(n.0, n.1),
+        dst: LineageNode::new(n.2, n.3),
         relation: rel.into(),
         run_id: run,
         metadata_json: meta,
@@ -1093,19 +1072,22 @@ async fn record_edge(
     st.store.record_lineage_edge(&e).await.int().map(|_| ())
 }
 
-fn sign_provenance(sk: &SigningKey, body: &Value) -> Res<String> {
-    let bytes = [
+fn prov_bytes(body: &Value) -> Res<Vec<u8>> {
+    Ok([
         TRIAL_PROVENANCE_DOMAIN,
         canonical_json_string(body).int()?.as_bytes(),
     ]
-    .concat();
-    Ok(hex::encode(sk.sign(&bytes).to_bytes()))
+    .concat())
+}
+
+fn sign_provenance(sk: &SigningKey, body: &Value) -> Res<String> {
+    Ok(hex::encode(sk.sign(&prov_bytes(body)?).to_bytes()))
 }
 
 fn verify_provenance(vk: &VerifyingKey, meta: &Value) -> Res<()> {
-    let sig_hex = meta.get("signature_hex").and_then(Value::as_str);
-    let sig_hex = sig_hex.ok_or_else(|| fob("missing trial provenance signature"))?;
-    let raw = hex::decode(sig_hex).map_err(|_| fob("invalid provenance sig hex"))?;
+    let hex_s =
+        jstr(meta, "signature_hex").ok_or_else(|| fob("missing trial provenance signature"))?;
+    let raw = hex::decode(hex_s).map_err(|_| fob("invalid provenance sig hex"))?;
     let arr: [u8; 64] = raw
         .try_into()
         .map_err(|_| fob("invalid provenance sig len"))?;
@@ -1113,12 +1095,7 @@ fn verify_provenance(vk: &VerifyingKey, meta: &Value) -> Res<()> {
     if let Some(o) = body.as_object_mut() {
         o.remove("signature_hex");
     }
-    let bytes = [
-        TRIAL_PROVENANCE_DOMAIN,
-        canonical_json_string(&body).int()?.as_bytes(),
-    ]
-    .concat();
-    vk.verify_strict(&bytes, &Signature::from_bytes(&arr))
+    vk.verify_strict(&prov_bytes(&body)?, &Signature::from_bytes(&arr))
         .map_err(|_| fob("trial provenance signature failed"))
 }
 
@@ -1207,6 +1184,7 @@ pub(crate) async fn compile_audit_and_maybe_register(
                     .await?;
                 let nv = mv.unwrap_or(0) + 1;
                 let iq = "INSERT INTO indicator_specs (spec_hash, workspace_id, indicator_id, version, tier, lifecycle_state, nl_session_id, nl_prompt_raw, dsl_source, ast_json, input_schema_json, output_schema_json, warmup_bars, causal_audit_json, target_table) VALUES ($1,$2,$3,$4,'L1_DSL','registered',$5,$6,$7,$8,$9,$10,$11,$12,$13)";
+                let wb = ind.plan().warmup_bars as i32;
                 tx_exec!(
                     tx,
                     iq,
@@ -1220,7 +1198,7 @@ pub(crate) async fn compile_audit_and_maybe_register(
                     SqlJson(&ast),
                     SqlJson(&in_s),
                     SqlJson(&out_s),
-                    ind.plan().warmup_bars as i32,
+                    wb,
                     SqlJson(&aj),
                     "feature.custom_indicators_long"
                 );
@@ -1487,10 +1465,9 @@ fn build_targets(
         }
     }
     let mk = |t: usize| {
-        let q = if t == 0 { 0.0 } else { desired[t - 1] };
         vec![SleeveTarget {
             sleeve_id: sleeve_id.to_owned(),
-            target_qty: q,
+            target_qty: if t == 0 { 0.0 } else { desired[t - 1] },
             is_maker: true,
         }]
     };
@@ -1502,12 +1479,14 @@ async fn resolve_active_incumbents(
     ws: Uuid,
     cand_len: usize,
     cand_tl: Option<&str>,
-) -> Res<(Vec<String>, Vec<Vec<f64>>)> {
+) -> Res<(Vec<String>, Vec<String>, Vec<Vec<f64>>)> {
     let q = "SELECT package_sha256, trial_verdict_sha256 FROM promotion_packages WHERE workspace_id = $1 AND lifecycle_stage IN ('frozen','paper_sim','paper_venue','gate2_pending','live') ORDER BY created_at ASC, package_sha256 ASC";
     let rows: Vec<(String, String)> = ws_all!(&st.store, q, ws);
-    let (mut pkg_shas, mut rets) = (Vec::new(), Vec::new());
+    let (mut all_pkgs, mut matched_pkgs, mut rets) = (Vec::new(), Vec::new(), Vec::new());
     let vq = "SELECT family_id, payload_json FROM access_trial_ledger WHERE workspace_id = $1 AND entry_sha256 = $2";
     for (psha, vsha) in rows {
+        let psha = psha.trim().to_owned();
+        all_pkgs.push(psha.clone());
         let vrow: Option<(String, SqlJson<Value>)> = ws_opt!(&st.store, vq, ws, vsha.trim());
         let Some((pfam, SqlJson(vp))) = vrow else {
             continue;
@@ -1521,11 +1500,11 @@ async fn resolve_active_incumbents(
         };
         let tl_ok = cand_tl.is_none() || jstr(&bt.payload, "timeline_sha256") == cand_tl;
         if tl_ok && let Some(r) = bt_returns(bt).filter(|r| r.len() == cand_len) {
-            pkg_shas.push(psha.trim().to_owned());
+            matched_pkgs.push(psha);
             rets.push(r);
         }
     }
-    Ok((pkg_shas, rets))
+    Ok((all_pkgs, matched_pkgs, rets))
 }
 
 fn bt_instrument(sym: &str, perp: bool) -> InstrumentSpec {
@@ -1721,13 +1700,22 @@ pub(crate) async fn evaluate_backtest_trial(
     )?;
     let ts_vec: Vec<i64> = bars.iter().map(|x| x.timestamp_us).collect();
     let tl_sha = timeline_sha256(&ts_vec);
-    let (active_pkgs, active_rets) =
+    let (all_pkgs, matched_pkgs, active_rets) =
         resolve_active_incumbents(st, ws, bars.len(), Some(&tl_sha)).await?;
-    let (inc_rets, basis_mode, incumbent_pkgs) = if !active_rets.is_empty() {
+    let (inc_rets, basis_mode, incumbent_pkgs) = if !all_pkgs.is_empty() {
+        let all_aligned = matched_pkgs.len() == all_pkgs.len();
         if let Some(ri) = b.incumbent_returns {
-            chk_conf(ri == active_rets, "cannot override active incumbents")?;
+            chk_conf(
+                all_aligned && ri == active_rets,
+                "cannot override active incumbents",
+            )?;
         }
-        (active_rets, "active_portfolio_incumbents", active_pkgs)
+        let mode = if all_aligned {
+            "active_portfolio_incumbents"
+        } else {
+            "incompatible_active_portfolio"
+        };
+        (active_rets, mode, all_pkgs)
     } else if let Some(ri) = b.incumbent_returns.filter(|v| !v.is_empty()) {
         (ri, "exploratory_supplied_incumbents", Vec::new())
     } else {
@@ -1933,9 +1921,18 @@ async fn freeze_promotion(State(st): St, h: HeaderMap, Json(b): Json<FreezePromo
         prov.get("inline_unregistered") != Some(&Value::Bool(true)),
         "inline DSL cannot freeze",
     )?;
+    let auth_inc_shas = jstr_vec(&prov, "incumbent_package_shas");
+    let auth_inc_set: BTreeSet<String> = auth_inc_shas.iter().cloned().collect();
     chk_conf(
-        auth_basis != "exploratory_supplied_incumbents",
-        "exploratory trial cannot freeze",
+        matches!(
+            auth_basis,
+            "bootstrap_empty_active_portfolio" | "active_portfolio_incumbents"
+        ),
+        &format!("basis_mode `{auth_basis}` cannot freeze"),
+    )?;
+    chk_conf(
+        (auth_basis == "bootstrap_empty_active_portfolio") == auth_inc_set.is_empty(),
+        "incumbent basis metadata inconsistent",
     )?;
     let ch = chain_of(&st, ws, &pb.family_id).await?;
     let has_v = ch
@@ -1945,15 +1942,7 @@ async fn freeze_promotion(State(st): St, h: HeaderMap, Json(b): Json<FreezePromo
         .is_some_and(|e| jstr(&e.payload, "request_sha256") == Some(auth_req));
     chk_conf(has_v && has_bt, "ledger verdict/bt_result mismatch")?;
     chk_conf(sid == auth_sid, "strategy_id mismatch trial")?;
-    let auth_ih: Vec<String> = prov
-        .get("indicator_hashes")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    let auth_ih = jstr_vec(&prov, "indicator_hashes");
     let mut seen = BTreeSet::new();
     for ih in &b.indicator_spec_hashes {
         chk_bad(is_sha256_hex(ih), "invalid indicator_spec_hash")?;
@@ -1988,24 +1977,19 @@ async fn freeze_promotion(State(st): St, h: HeaderMap, Json(b): Json<FreezePromo
         Some(p) => vtext("package_id", p, 128)?.to_owned(),
         None => format!("pkg-{sid}-{}", &vsha[..12]),
     };
-    let inc_shas = prov
-        .get("incumbent_package_shas")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
-    let orth_basis = json!({ "basis_mode": auth_basis, "incumbent_package_shas": inc_shas });
+    let orth_basis = json!({ "basis_mode": auth_basis, "incumbent_package_shas": auth_inc_shas });
     let payload = json!({ "schema": "qdp-promotion-package-v1", "workspace_id": ws, "package_id": pid, "strategy_id": sid, "family_id": pb.family_id, "candidate_id": pb.candidate_id, "candidate_trial_id": pb.candidate_trial_id, "strategy_code_sha256": csha, "config_sha256": cfgsha, "indicator_hashes": ih, "orthogonal_basis": orth_basis, "trial_verdict_sha256": vsha, "proof_bundle": pb });
     let canon = canonical_json_string(&payload).int()?;
     let psha = sha256_hex(canon.as_bytes());
     let ih_json = json!(ih);
-    let lk = format!("qdp.promo:{ws}:{pid}");
+    let lk = format!("qdp.promo:{ws}");
     let stored_stage: String = retry_write_tx!(
         &st.store,
         &lk,
         "concurrent freeze conflict",
         |tx, c| {
             let q1 = "SELECT lifecycle_stage FROM promotion_packages WHERE package_sha256 = $1";
-            let ex1: Option<(String,)> = tx_opt!(tx, q1, &psha);
-            if let Some((stage,)) = ex1 {
+            if let Some((stage,)) = tx_opt!(tx, q1, &psha) {
                 tx.commit().await?;
                 return Ok(Ok(stage));
             }
@@ -2018,6 +2002,19 @@ async fn freeze_promotion(State(st): St, h: HeaderMap, Json(b): Json<FreezePromo
                 } else {
                     Ok(Err(conf(format!("package_id `{pid}` conflict"))))
                 };
+            }
+            let aq = "SELECT package_sha256 FROM promotion_packages WHERE workspace_id = $1 AND lifecycle_stage IN ('frozen','paper_sim','paper_venue','gate2_pending','live')";
+            let arows: Vec<(String,)> = sqlx::query_as(aq)
+                .bind(c::uid(ws))
+                .fetch_all(&mut *tx)
+                .await?;
+            let cur_active: BTreeSet<String> =
+                arows.into_iter().map(|(s,)| s.trim().to_owned()).collect();
+            if !cur_active.is_subset(&auth_inc_set) {
+                tx.commit().await?;
+                return Ok(Err(conf(
+                    "active portfolio changed since verdict; re-adjudicate against current incumbents",
+                )));
             }
             let iq = "INSERT INTO promotion_packages (package_sha256, workspace_id, package_id, strategy_id, strategy_code_sha256, config_sha256, indicator_hashes_json, trial_verdict_sha256, lifecycle_stage, offline_ed25519_sig, package_payload_json) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'frozen',NULL,$9)";
             tx_exec!(

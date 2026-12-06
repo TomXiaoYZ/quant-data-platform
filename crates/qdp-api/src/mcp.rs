@@ -354,13 +354,10 @@ const CLAUSE_END: &str = "WHERE GROUP HAVING ORDER LIMIT OFFSET FETCH UNION INTE
     WINDOW QUALIFY JOIN INNER LEFT RIGHT FULL CROSS NATURAL SEMI ANTI ON USING FOR INTO SET VALUES";
 const BANNED_KWS: &str = "WITH GROUP HAVING QUALIFY WINDOW OVER DISTINCT UNION INTERSECT EXCEPT \
     ROLLUP CUBE GROUPING PIVOT UNPIVOT LATERAL WITHIN FILTER";
-const BANNED_FNS: &str = "COUNT SUM AVG MEAN MIN MAX MEDIAN STDDEV STDDEV_SAMP STDDEV_POP STD \
-    VAR VARIANCE VAR_SAMP VAR_POP CORR COVAR COVAR_SAMP COVAR_POP REGR_SLOPE REGR_INTERCEPT \
-    REGR_COUNT REGR_R2 REGR_AVGX REGR_AVGY REGR_SXX REGR_SYY REGR_SXY PERCENTILE_CONT \
-    PERCENTILE_DISC APPROX_PERCENTILE_CONT APPROX_MEDIAN APPROX_DISTINCT ARRAY_AGG STRING_AGG \
-    BIT_AND BIT_OR BIT_XOR BOOL_AND BOOL_OR EVERY FIRST_VALUE LAST_VALUE NTH_VALUE LAG LEAD \
-    ROW_NUMBER RANK DENSE_RANK PERCENT_RANK CUME_DIST NTILE PRODUCT KURTOSIS SKEWNESS \
-    ANY_VALUE ARBITRARY ARG_MIN ARG_MAX MIN_BY MAX_BY GROUPING";
+const ALLOWED_CALLS: &str = "SELECT FROM WHERE AND OR NOT IN BY BETWEEN LIKE ILIKE CASE WHEN THEN \
+    ELSE ABS ROUND FLOOR CEIL CEILING COALESCE NULLIF CAST TRY_CAST LOWER UPPER TRIM LTRIM RTRIM \
+    LENGTH CHAR_LENGTH SUBSTRING SUBSTR EXTRACT DATE_TRUNC TO_TIMESTAMP TO_TIMESTAMP_MICROS \
+    TO_TIMESTAMP_MILLIS TO_TIMESTAMP_SECONDS DECIMAL NUMERIC VARCHAR CHAR TIMESTAMP";
 
 fn has_word(list: &str, w: &str) -> bool {
     list.split_whitespace().any(|k| k.eq_ignore_ascii_case(w))
@@ -584,8 +581,11 @@ pub fn validate_preview_sql<'a>(
         if !quoted && has_word(BANNED_KWS, w) {
             return rej(&format!("clause `{}`", w.to_ascii_uppercase()));
         }
-        if toks.get(idx + 1) == Some(&SqlTok::P(b'(')) && has_word(BANNED_FNS, w) {
-            return rej(&format!("function `{}(...)`", w.to_ascii_uppercase()));
+        if toks.get(idx + 1) == Some(&SqlTok::P(b'(')) {
+            let qualified = idx > 0 && toks.get(idx - 1) == Some(&SqlTok::P(b'.'));
+            if *quoted || qualified || !has_word(ALLOWED_CALLS, w) {
+                return rej(&format!("function `{}(...)`", w.to_ascii_uppercase()));
+            }
         }
     }
     Ok(tables)

@@ -421,6 +421,8 @@ async fn draft_holdout_auth_and_sql_preview_guard_parity() {
         // Both REST and MCP block aggregates / window / GROUP BY / subquery / JOIN on metered & protected tables
         for bad_sql in [
             "SELECT AVG(close) FROM qdp.market.bars_m3",
+            "SELECT approx_percentile_cont_with_weight(close, volume, 0.5) FROM qdp.market.bars_m3",
+            "SELECT \"ABS\"(close) FROM qdp.market.bars_m3",
             "SELECT SUM(close) FROM qdp.secret.alpha_bars GROUP BY symbol",
             "SELECT LAG(close) OVER (ORDER BY available_at) FROM qdp.market.bars_m3",
             "SELECT * FROM (SELECT close FROM qdp.market.bars_m3) t",
@@ -431,6 +433,9 @@ async fn draft_holdout_auth_and_sql_preview_guard_parity() {
             let r2: Value = cli.post(format!("{base}/mcp")).bearer_auth(TOKEN).json(&json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"preview_query","arguments":{"sql":bad_sql}}})).send().await.expect("r2").json().await.expect("j");
             assert_eq!(r2["result"]["isError"], true, "MCP must block `{bad_sql}`");
         }
+        // Fail-closed allowlist still permits pure single-row scalar inspection + IN/AND/ORDER BY
+        let ok_scalar = cli.post(format!("{base}/ext/quant-lab/sql/execute")).bearer_auth(TOKEN).json(&json!({"sql":"SELECT timestamp_us, ABS(close - open) AS spread FROM qdp.market.bars_m3 WHERE symbol IN ('BTC-PERP') AND (close > 0) ORDER BY timestamp_us DESC LIMIT 5"})).send().await.expect("sc");
+        assert_eq!(ok_scalar.status(), StatusCode::OK);
         // Open table aggregate is permitted AND still clipped to HOLDOUT_US (no 777777 canary)
         let open_agg: Value = cli.post(format!("{base}/ext/quant-lab/sql/execute")).bearer_auth(TOKEN).json(&json!({"sql":"SELECT MAX(close) AS max_c FROM qdp.public.open_bars WHERE symbol='BTC-PERP'"})).send().await.expect("oa").json().await.expect("j");
         let max_c: f64 = open_agg["rows"][0]["max_c"].as_str().expect("s").parse().expect("f");
@@ -499,6 +504,10 @@ async fn active_portfolio_orthogonal_gate_session_binding_and_exact_lord_math() 
         assert_eq!(bt1["orthogonal_basis"]["basis_mode"], "bootstrap_empty_active_portfolio");
         assert_eq!(bt1["indicator_hashes"], json!([]));
         assert_eq!(bt1["verdict"], "SURVIVOR", "bt1={bt1}");
+        // Pre-freeze competing bootstrap SURVIVOR in a separate family (must be rejected at freeze after bt1 freezes!)
+        let bt_stale: Value = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&json!({"candidate_id":"cand-stale-boot","table_fqn":"qdp.market.bars_m3","symbol":"BTC-PERP","strategy_preset":"buy_and_hold"})).send().await.expect("bs").json().await.expect("j");
+        assert_eq!(bt_stale["orthogonal_basis"]["basis_mode"], "bootstrap_empty_active_portfolio");
+        assert_eq!(bt_stale["verdict"], "SURVIVOR");
 
         // HIGH 1: Preset trial MUST reject freezing with unrelated indicator [spec_hash] (409)
         let bad_frz = cli.post(format!("{base}/ext/quant-lab/promotions/freeze")).bearer_auth(TOKEN).json(&json!({"strategy_id":"cand-buy-hold","indicator_spec_hashes":[&spec_hash],"proof_bundle":bt1["proof_bundle"]})).send().await.expect("bf");
@@ -508,6 +517,8 @@ async fn active_portfolio_orthogonal_gate_session_binding_and_exact_lord_math() 
         assert_eq!(frz1["indicator_hashes"], json!([]));
         let pkg1_sha = frz1["package_sha256"].as_str().expect("p1").to_owned();
         assert_eq!(cli.post(format!("{base}/ext/quant-lab/indicators/{spec_hash}/promote")).bearer_auth(TOKEN).json(&json!({"package_sha256":&pkg1_sha})).send().await.expect("pr").status(), StatusCode::FORBIDDEN);
+        // Stale bootstrap SURVIVOR evaluated before pkg1 froze MUST be rejected at freeze (409)
+        assert_eq!(cli.post(format!("{base}/ext/quant-lab/promotions/freeze")).bearer_auth(TOKEN).json(&json!({"strategy_id":"cand-stale-boot","indicator_spec_hashes":[],"proof_bundle":bt_stale["proof_bundle"]})).send().await.expect("fs").status(), StatusCode::CONFLICT);
 
         // 3. HIGH 7 Step 2: Cloned buy_and_hold via MCP omitting incumbent_returns -> server auto-loads Package #1 -> REDUNDANT_WITH_INCUMBENT!
         let mcp_clone: Value = cli.post(format!("{base}/mcp")).bearer_auth(TOKEN).json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"backtest.evaluate_trial","arguments":{"nl_session_id":sid,"candidate_id":"cand-buy-hold-clone","table_fqn":"qdp.market.bars_m3","symbol":"BTC-PERP","strategy_preset":"buy_and_hold"}}})).send().await.expect("m").json().await.expect("j");
@@ -524,7 +535,7 @@ async fn active_portfolio_orthogonal_gate_session_binding_and_exact_lord_math() 
         assert_eq!(bt3["stats"]["trials_in_family"], 3);
         assert!(bt3["stats"]["n_eff"].as_f64().expect("neff") > 1.0, "distinct trials must raise N_eff > 1.0: {}", bt3["stats"]);
         let mut ref_lord = LordPlusPlus::new(0.025, 0.05).expect("lord");
-        for b in [&bt1, bt2, &bt3] {
+        for b in [&bt1, &bt_stale, bt2, &bt3] {
             let pv = b["lord"]["p_value"].as_f64().expect("pv");
             let dec = ref_lord.test(pv).expect("test");
             assert!((dec.alpha_t - b["lord"]["alpha_t"].as_f64().expect("at")).abs() < 1e-12);
@@ -557,6 +568,13 @@ async fn active_portfolio_orthogonal_gate_session_binding_and_exact_lord_math() 
         let bt4: Value = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&json!({"candidate_id":"cand-eth-mixed","table_fqn":"qdp.market.bars_m3","symbol":"ETH-PERP","indicator_spec_hash":&spec_hash})).send().await.expect("bt4").json().await.expect("j");
         assert_eq!(bt4["family_id"], expected_fam);
         assert_eq!(bt4["stats"]["trials_in_family"], 4);
+        assert_eq!(bt4["orthogonal_basis"]["basis_mode"], "incompatible_active_portfolio");
+        assert_eq!(bt4["orthogonal_basis"]["incumbent_package_shas"], json!([pkg1_sha]));
+        // Incompatible-timeline SURVIVOR (ETH-PERP vs frozen BTC-PERP) MUST NOT masquerade as bootstrap and MUST be rejected at freeze (409)
+        let bt_incompat: Value = cli.post(format!("{base}/ext/quant-lab/backtests/run")).bearer_auth(TOKEN).json(&json!({"candidate_id":"cand-eth-incompat","table_fqn":"qdp.market.bars_m3","symbol":"ETH-PERP","strategy_preset":"buy_and_hold"})).send().await.expect("inc").json().await.expect("j");
+        assert_eq!(bt_incompat["orthogonal_basis"]["basis_mode"], "incompatible_active_portfolio");
+        assert_eq!(bt_incompat["verdict"], "SURVIVOR");
+        assert_eq!(cli.post(format!("{base}/ext/quant-lab/promotions/freeze")).bearer_auth(TOKEN).json(&json!({"strategy_id":"cand-eth-incompat","indicator_spec_hashes":[],"proof_bundle":bt_incompat["proof_bundle"]})).send().await.expect("fi").status(), StatusCode::CONFLICT);
 
         srv.shutdown().await;
     })

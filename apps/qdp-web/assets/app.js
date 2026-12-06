@@ -113,15 +113,23 @@ const VIEWS = {
 const viewOf = (p) => (Object.hasOwn(VIEWS, p.get("view") || "") ? p.get("view") : "lakehouse");
 const state = { view: "lakehouse", params: new URLSearchParams(window.location.search), returnFocus: null, returnFocusFqn: null, drawerOpen: false, drawerSeq: 0, modalOpen: false, modalReturnFocus: null, quantEnabled: true, renderSeq: 0, viewAbort: null, drawerAbort: null };
 export const getParam = (k, fb = "") => state.params.get(k) ?? fb;
+function nextUuid() {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  if (!globalThis.crypto?.getRandomValues) throw new Error("缺少 Web Crypto 随机数支持，无法创建隔离研究会话");
+  const b = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
 export function getResearchSessionId() {
   const fromUrl = getParam("nl_session").trim();
   if (fromUrl) { window.sessionStorage?.setItem("qdp-nl-session-id", fromUrl); return fromUrl; }
   let sid = window.sessionStorage?.getItem("qdp-nl-session-id")?.trim();
-  if (!sid) { sid = globalThis.crypto?.randomUUID?.() || "00000000-0000-4000-8000-000000000001"; window.sessionStorage?.setItem("qdp-nl-session-id", sid); }
+  if (!sid) { sid = nextUuid(); window.sessionStorage?.setItem("qdp-nl-session-id", sid); }
   return sid;
 }
 export function newResearchSession() {
-  const sid = globalThis.crypto?.randomUUID?.() || "00000000-0000-4000-8000-000000000001";
+  const sid = nextUuid();
   window.sessionStorage?.setItem("qdp-nl-session-id", sid);
   updateParams({ nl_session: sid, family: null, ind_hash: null }, { push: true, reload: true });
   return sid;
