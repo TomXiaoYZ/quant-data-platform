@@ -4,9 +4,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ed25519_dalek::VerifyingKey;
 use qdp_access::{
-    PendingLedgerWrite, TrialLedger, canonical_json_string, is_sha256_hex, returns_series_sha256,
-    sha256_hex, timeline_sha256, trial_commitment_sha256,
+    AttestedInputRow, PendingLedgerWrite, TrialLedger, attested_input_rows_sha256,
+    canonical_json_string, is_sha256_hex, returns_series_sha256, sha256_hex, timeline_sha256,
+    trial_commitment_sha256,
 };
 use qdp_core::{ClosedBar, ClosedBarInput, InstrumentId, TimestampUs};
 use qdp_strategy::{
@@ -17,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::engine::{QTY_EPS, US_PER_HOUR, verify_receipt_core};
+use crate::engine::{QTY_EPS, US_PER_HOUR, verify_receipt_core, verify_slice_on_chain};
 use crate::{
     AccountingStepper, AssetMode, BacktestConfig, BacktestEngine, BacktestError as BE,
     BacktestReport, CashFlowEvent, InstrumentSpec, MarketTick, ProtectiveStop, ReceiptEnvelope,
@@ -40,14 +42,83 @@ pub struct StrategyBarFrame {
     pub degraded_signals: Vec<DegradedSignal>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StrategyInputReceipts {
+    pub primary_bars: Option<ReceiptEnvelope>,
+    pub auxiliary_bars: Option<ReceiptEnvelope>,
+    pub indicators: Option<ReceiptEnvelope>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StrategyBacktestRequest {
     pub config: BacktestConfig,
     pub instrument_id: InstrumentId,
     pub instrument: InstrumentSpec,
     pub receipt: ReceiptEnvelope,
+    #[serde(default)]
+    pub input_receipts: StrategyInputReceipts,
     pub frames: Vec<StrategyBarFrame>,
     pub cash_flows: Vec<CashFlowEvent>,
+}
+
+pub fn closed_bar_to_attested(b: &ClosedBar) -> AttestedInputRow {
+    let t = [b.open_time.0, b.close_time.0, b.available_at.0];
+    let (o, p) = (
+        [b.open, b.high, b.low, b.close, b.volume],
+        [b.turnover, b.mark_close, b.funding_rate],
+    );
+    AttestedInputRow::Bar(b.instrument_id.0, t, o, p)
+}
+pub fn timed_indicator_to_attested(x: &TimedIndicatorOutput) -> AttestedInputRow {
+    let (t, d) = ([x.as_of_time.0, x.available_at.0], x.output.digest_hex());
+    AttestedInputRow::Indicator(x.instrument_id.0, t, x.spec_hash.clone(), d)
+}
+pub async fn verify_strategy_input_receipts(
+    fs: &[StrategyBarFrame],
+    sym: &str,
+    (vk, now, ledger): (&VerifyingKey, Option<i64>, &TrialLedger),
+    (ws, fam): (Uuid, &str),
+    ins: &StrategyInputReceipts,
+) -> Result<[String; 3], BE> {
+    let ch = ledger.verify_ledger_chain(ws, fam).await?;
+    let av = &["available_at", "available_at_us"][..];
+    let bc: &[&[&str]] = &[&["symbol"], &["open"], &["close"], &["volume"], av];
+    let ic: &[&[&str]] = &[&["symbol"], &["spec_hash"], &["output_sha256"], av];
+    let (mut pri, mut aux, mut ind) = (Vec::with_capacity(fs.len()), Vec::new(), Vec::new());
+    for f in fs {
+        pri.push(closed_bar_to_attested(&f.bar));
+        aux.extend(f.auxiliary_bars.iter().map(closed_bar_to_attested));
+        ind.extend(f.indicators.iter().map(timed_indicator_to_attested));
+    }
+    let mut out = [String::new(), String::new(), String::new()];
+    let specs = [
+        (pri, ins.primary_bars.as_ref(), Some(sym), bc),
+        (aux, ins.auxiliary_bars.as_ref(), None, bc),
+        (ind, ins.indicators.as_ref(), None, ic),
+    ];
+    for (i, (rows, env, rs, cs)) in specs.into_iter().enumerate() {
+        if rows.is_empty() {
+            continue;
+        }
+        let e = env.ok_or_else(|| BE::ReceiptGuard("missing input receipt".into()))?;
+        let mut w = [i64::MAX, i64::MIN, i64::MIN];
+        for r in &rows {
+            let (t, a) = match r {
+                AttestedInputRow::Bar(_, t, _, _) => (t[1], t[2]),
+                AttestedInputRow::Indicator(_, t, _, _) => (t[0], t[1]),
+            };
+            w = [w[0].min(t), w[1].max(t), w[2].max(a)];
+        }
+        let d = attested_input_rows_sha256(&rows)?;
+        let a = (
+            (e, vk, now, &ch[..]),
+            (ws, fam, rs, cs, true),
+            (w, rows.len(), d.as_str()),
+        );
+        out[i] = verify_slice_on_chain(a.0, a.1, a.2)?;
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -557,6 +628,11 @@ impl BacktestEngine {
             &ticks,
             None,
         )?;
+        let vk_ctx = (&self.gate_vk, Some(self.clock.now_us()), ledger);
+        let scope = (c.workspace_id, c.family_id.as_str());
+        let in_shas =
+            verify_strategy_input_receipts(&req.frames, sm.0, vk_ctx, scope, &req.input_receipts)
+                .await?;
         let r_sha = req
             .receipt
             .receipt
@@ -566,6 +642,7 @@ impl BacktestEngine {
         let spec_hash = strat.spec().spec_hash().to_owned();
         let mut rv = serde_json::to_value(req)?;
         (rv["config"]["trial_id"], rv["receipt"]) = (Value::Null, json!([r_pub, b_sha]));
+        rv["input_receipts"] = json!(in_shas);
         let req_sha = sha256_hex(
             canonical_json_string(&json!({"strategy_spec_hash": spec_hash, "request": rv}))?
                 .as_bytes(),
@@ -593,6 +670,7 @@ impl BacktestEngine {
             "source": "qdp-bt-strategy", "phase": "bt_attempt", "trial_id": tid,
             "candidate_id": c.candidate_id, "strategy_spec_hash": spec_hash,
             "receipt_entry_sha256": r_sha, "receipt_public_sha256": r_pub,
+            "input_receipt_entry_sha256s": in_shas,
             "bars_sha256": b_sha, "request_sha256": req_sha, "steps": ticks.len(),
             "holdout_rows_exposed": req.receipt.receipt.claim.holdout_rows_exposed,
         });

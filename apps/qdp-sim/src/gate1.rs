@@ -15,8 +15,8 @@ use uuid::Uuid;
 
 use crate::{
     ClockSource, ExecutionMedium, ExecutionMode, PaperVenueAuditRecord, PaperVenueRunArtifact,
-    SandboxEndpoint, ShadowForwardLedger, ShadowLedgerWrite, SimError, compare_target_signals,
-    norm_finite,
+    RemoteMediumSeal, SandboxEndpoint, SandboxVenueAdapter, ShadowForwardLedger, ShadowLedgerWrite,
+    SimError, compare_target_signals, norm_finite,
 };
 
 const OBS_EP: &str = "qdp.gate1.sandbox_observer.v1";
@@ -113,6 +113,66 @@ pub async fn resolve_trusted_sandbox_observer(
         "observer mismatch",
     )?;
     Ok((cfg.observer_id, parse_vk(&cfg.verifying_key_hex)?))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteAdapterSessionProof {
+    pub workspace_id: Uuid,
+    pub venue_name: String,
+    pub sandbox_endpoint: String,
+    pub observer_id: String,
+    pub session_id: String,
+    pub adapter_kind: String,
+    pub issued_at: TimestampUs,
+    pub expires_at: TimestampUs,
+    pub signature_hex: String,
+}
+impl RemoteAdapterSessionProof {
+    fn bytes(&self) -> Result<Vec<u8>, SimError> {
+        let mut v = serde_json::to_value(self)?;
+        v.as_object_mut().map(|o| o.remove("signature_hex"));
+        let p = canonical_json_string(&v)?;
+        Ok([b"qdp.remote_adapter_session.v1:".as_slice(), p.as_bytes()].concat())
+    }
+    pub fn sign(mut self, sk: &SigningKey) -> Result<Self, SimError> {
+        self.signature_hex = hex::encode(sk.sign(&self.bytes()?).to_bytes());
+        Ok(self)
+    }
+    pub fn verify(&self, vk: &VerifyingKey) -> Result<String, SimError> {
+        let e = || SimError::ReceiptGuard("bad sig".into());
+        let raw = hex::decode(&self.signature_hex).map_err(|_| e())?;
+        let (arr, b): ([u8; 64], _) = (raw.try_into().map_err(|_| e())?, self.bytes()?);
+        vk.verify_strict(&b, &Signature::from_bytes(&arr))
+            .map_err(|_| e())?;
+        Ok(sha256_hex(&b))
+    }
+}
+pub async fn issue_remote_medium_seal(
+    db: &CatalogStore,
+    ad: &dyn SandboxVenueAdapter,
+    p: &RemoteAdapterSessionProof,
+) -> Result<RemoteMediumSeal, SimError> {
+    let k = p.adapter_kind.trim().to_ascii_lowercase();
+    let deny = ["in_memory", "in-memory", "local", "mock", "synthetic"];
+    let ok = !k.is_empty()
+        && !deny.iter().any(|w| k.contains(w))
+        && ad.is_live_sandbox_adapter()
+        && !ad.is_in_memory_fixture()
+        && ad.execution_medium() == ExecutionMedium::RemoteExchangeSandbox
+        && ad.venue_name() == p.venue_name
+        && ad.endpoint().as_str() == p.sandbox_endpoint;
+    req_remote(ad.endpoint(), ok)?;
+    let ep = SandboxEndpoint::parse(&p.sandbox_endpoint, true)?;
+    let (oid, vk) =
+        resolve_trusted_sandbox_observer(db, p.workspace_id, &p.venue_name, &ep).await?;
+    let now = Utc::now().timestamp_micros();
+    let t_ok =
+        p.issued_at <= p.expires_at && p.issued_at.0 <= now + 300_000_000 && now <= p.expires_at.0;
+    let s_ok = p.observer_id == oid && !p.session_id.trim().is_empty() && t_ok;
+    rej_rg(s_ok, "bad session")?;
+    p.verify(&vk)?;
+    let (v, s) = (p.venue_name.clone(), p.session_id.clone());
+    Ok(RemoteMediumSeal::mint(v, ep.as_str().into(), oid, s))
 }
 
 pub async fn record_sandbox_observation(

@@ -15,8 +15,9 @@ pub use model::{
 };
 pub use strategy_runner::{
     CausalFrameScheduler, FrozenBacktestBaseline, StrategyBacktestOutput, StrategyBacktestRequest,
-    StrategyBarFrame, build_frame_ctx, frame_bar_matches_tick, frame_decision_time,
-    target_portfolio_to_bt_inputs,
+    StrategyBarFrame, StrategyInputReceipts, build_frame_ctx, closed_bar_to_attested,
+    frame_bar_matches_tick, frame_decision_time, target_portfolio_to_bt_inputs,
+    timed_indicator_to_attested, verify_strategy_input_receipts,
 };
 use thiserror::Error;
 #[derive(Debug, Error)]

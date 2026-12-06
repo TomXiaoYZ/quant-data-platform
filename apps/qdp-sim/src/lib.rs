@@ -11,9 +11,10 @@ use qdp_catalog::MigrationSet;
 pub use gate1::{
     AuditRunMeta, GATE1_MIN_ACTIVE_REBALANCES, GATE1_MIN_ELAPSED_DAYS, Gate1DiagnosticConfig,
     Gate1DiagnosticEvaluator, Gate1DiagnosticReport, Gate1Evaluator, Gate1FailureReason,
-    Gate1Input, Gate1PromotionCertificate, Gate1Verdict, SignedSandboxObservation,
-    SimulatedGate1Pass, TrustedSandboxObserver, record_sandbox_observation,
-    register_trusted_sandbox_observer, resolve_trusted_sandbox_observer,
+    Gate1Input, Gate1PromotionCertificate, Gate1Verdict, RemoteAdapterSessionProof,
+    SignedSandboxObservation, SimulatedGate1Pass, TrustedSandboxObserver, issue_remote_medium_seal,
+    record_sandbox_observation, register_trusted_sandbox_observer,
+    resolve_trusted_sandbox_observer,
 };
 pub use ledger::{
     PaperVenueAuditRecord, ShadowForwardLedger, ShadowLedgerEntry, ShadowLedgerWrite,

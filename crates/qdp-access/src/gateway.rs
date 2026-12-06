@@ -284,13 +284,12 @@ impl AccessGateway {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(fqn.into(), (ver, p));
     }
-    pub async fn export_market_bbo_quotes(
+    async fn export_slice<T>(
         &self,
         req: &Req,
         sql: &str,
-        sym: &str,
-        range: Option<(i64, i64)>,
-    ) -> Res<(ReadReceiptV2, Vec<crate::AttestedBboQuote>)> {
+        ext: impl FnOnce(&[RecordBatch], &str, Option<i64>) -> Res<(T, MarketSliceCoverage, u64)>,
+    ) -> Res<(ReadReceiptV2, T)> {
         use futures::TryStreamExt as _;
         validate_sql(sql)?;
         validate_attested_bar_sql(sql)?;
@@ -312,15 +311,33 @@ impl AccessGateway {
             .flatten();
         let pit = pit.ok_or_else(|| AE::InvalidArgument("single PIT col required".into()))?;
         log.met = true;
-        let (qs, cov, exp) = crate::bbo::extract_attested_bbo_quotes(
-            &bs,
-            sym,
-            range,
-            &pit,
-            self.2.holdout_cutoff_us,
-        )?;
+        let (rows, cov, exp) = ext(&bs, &pit, self.2.holdout_cutoff_us)?;
         let pred = normalize_predicate_sha256(sql);
-        Ok((self.record(req, log, pred, now, exp, Some(cov)).await?, qs))
+        Ok((
+            self.record(req, log, pred, now, exp, Some(cov)).await?,
+            rows,
+        ))
+    }
+    pub async fn export_market_bbo_quotes(
+        &self,
+        req: &Req,
+        sql: &str,
+        sym: &str,
+        r: Option<(i64, i64)>,
+    ) -> Res<(ReadReceiptV2, Vec<crate::AttestedBboQuote>)> {
+        let f = |b: &[RecordBatch], p: &str, h| {
+            crate::bbo::extract_attested_bbo_quotes(b, sym, r, p, h)
+        };
+        self.export_slice(req, sql, f).await
+    }
+    pub async fn export_attested_input_rows(
+        &self,
+        req: &Req,
+        sql: &str,
+        r: Option<(i64, i64)>,
+    ) -> Res<(ReadReceiptV2, Vec<crate::AttestedInputRow>)> {
+        let f = |b: &[RecordBatch], p: &str, h| crate::bbo::extract_attested_input_rows(b, r, p, h);
+        self.export_slice(req, sql, f).await
     }
     pub fn authenticate_bearer(&self, tok: &str) -> Res<String> {
         no_ctrl(tok, false)?;

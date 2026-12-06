@@ -9,8 +9,8 @@
 //!    audit counterexamples).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use arrow::array::{Float64Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
@@ -19,15 +19,17 @@ use async_trait::async_trait;
 use datafusion::datasource::MemTable;
 use ed25519_dalek::SigningKey;
 use qdp_access::{
-    AccessGateway, AccessRequestContext, GatewayConfig, MarketSliceCoverage, ReadReceiptClaim,
-    ReadReceiptV2, TrialLedger, attested_bars_sha256, canonical_json_string, sha256_hex,
+    AccessGateway, AccessRequestContext, AttestedInputRow, GatewayConfig, MarketSliceCoverage,
+    ReadReceiptClaim, ReadReceiptV2, TrialLedger, attested_bars_sha256, attested_input_rows_sha256,
+    canonical_json_string, sha256_hex,
 };
 use qdp_bt::engine::{accounting_config_digest_sha256, verify_slice_receipt};
 use qdp_bt::{
     AccountingStepper, AssetMode, BacktestConfig, BacktestEngine, BacktestError, CashFlowEvent,
     Clock, FixedClock, FrozenBacktestBaseline, InstrumentSpec, MarginTier, MarketTick,
-    ReceiptEnvelope, StrategyBacktestRequest, StrategyBarFrame, build_frame_ctx,
-    strategy_runner::target_trace_sha256,
+    ReceiptEnvelope, StrategyBacktestRequest, StrategyBarFrame, StrategyInputReceipts,
+    build_frame_ctx, closed_bar_to_attested, strategy_runner::target_trace_sha256,
+    timed_indicator_to_attested,
 };
 use qdp_catalog::{AccessClass, CatalogDbConfig, CatalogStore, ObjectStoreResolver, TableOwner};
 use qdp_core::{ClosedBar, ClosedBarInput, InstrumentId, LicenseClass, PriceDomain, TimestampUs};
@@ -39,9 +41,10 @@ use qdp_sim::{
     Gate1FailureReason, GuardedBboBatch, InMemorySandboxVenue, IntradayQuote, MarkStopOrder,
     MarkStopRequest, OrderPlanDisposition, PaginatedPage, PaperSimConfig, PaperSimEngine,
     PaperVenueConfig, PaperVenueRunArtifact, PaperVenueRunner, QUANT_APPS_MIGRATIONS,
-    SandboxEndpoint, SandboxFaults, SandboxVenueAdapter, ShadowForwardLedger, ShadowLedgerWrite,
-    SignedSandboxObservation, SimError, TrustedSandboxObserver, VenueFill, VenueOrderAck,
-    VenueOrderRequest, VenueResource, VenueRules, compare_target_signals, net_and_quantize_order,
+    RemoteAdapterSessionProof, RemoteMediumSeal, SandboxEndpoint, SandboxFaults,
+    SandboxVenueAdapter, ShadowForwardLedger, ShadowLedgerWrite, SignedSandboxObservation,
+    SimError, TrustedSandboxObserver, VenueFill, VenueOrderAck, VenueOrderRequest, VenueResource,
+    VenueRules, compare_target_signals, issue_remote_medium_seal, net_and_quantize_order,
     record_sandbox_observation, register_trusted_sandbox_observer, round_down_lot_size,
     verify_shadow_chain,
 };
@@ -181,6 +184,9 @@ impl SandboxVenueAdapter for LiveSandboxHarness {
     fn is_live_sandbox_adapter(&self) -> bool {
         true
     }
+    fn is_in_memory_fixture(&self) -> bool {
+        self.0.is_in_memory_fixture()
+    }
     async fn place_order(&self, r: &VenueOrderRequest) -> Result<VenueOrderAck, SimError> {
         self.0.place_order(r).await
     }
@@ -223,6 +229,67 @@ impl SandboxVenueAdapter for LiveSandboxHarness {
         lim: usize,
     ) -> Result<PaginatedPage<serde_json::Value>, SimError> {
         self.0.list_page(r, sym, cur, lim).await
+    }
+}
+
+struct VerifiedRemoteAdapter(InMemorySandboxVenue, OnceLock<RemoteMediumSeal>);
+#[async_trait]
+impl SandboxVenueAdapter for VerifiedRemoteAdapter {
+    fn endpoint(&self) -> &SandboxEndpoint {
+        self.0.endpoint()
+    }
+    fn venue_name(&self) -> &str {
+        self.0.venue_name()
+    }
+    fn is_live_sandbox_adapter(&self) -> bool {
+        true
+    }
+    fn execution_medium(&self) -> ExecutionMedium {
+        ExecutionMedium::RemoteExchangeSandbox
+    }
+    fn remote_medium_seal(&self) -> Option<RemoteMediumSeal> {
+        self.1.get().cloned()
+    }
+    async fn place_order(&self, r: &VenueOrderRequest) -> Result<VenueOrderAck, SimError> {
+        self.0.place_order(r).await
+    }
+    async fn place_mark_stop(&self, r: &MarkStopRequest) -> Result<MarkStopOrder, SimError> {
+        self.0.place_mark_stop(r).await
+    }
+    async fn cancel_mark_stops(&self, sym: &str) -> Result<usize, SimError> {
+        self.0.cancel_mark_stops(sym).await
+    }
+    async fn evaluate_mark_stops(
+        &self,
+        s: &str,
+        mh: f64,
+        ml: f64,
+        pm: f64,
+        c: f64,
+        tp: f64,
+        ts: i64,
+    ) -> Result<Vec<VenueFill>, SimError> {
+        self.0.evaluate_mark_stops(s, mh, ml, pm, c, tp, ts).await
+    }
+    async fn evaluate_liquidation(
+        &self,
+        s: &str,
+        cm: f64,
+        rm: f64,
+        c: f64,
+        tp: f64,
+        ts: i64,
+    ) -> Result<Option<VenueFill>, SimError> {
+        self.0.evaluate_liquidation(s, cm, rm, c, tp, ts).await
+    }
+    async fn list_page(
+        &self,
+        r: VenueResource,
+        s: Option<&str>,
+        cur: Option<&str>,
+        lim: usize,
+    ) -> Result<PaginatedPage<serde_json::Value>, SimError> {
+        self.0.list_page(r, s, cur, lim).await
     }
 }
 
@@ -349,6 +416,80 @@ async fn issue_receipt(
     ReadReceiptV2::sign(claim, entry.seq, Some(entry.entry_sha256), sk).expect("sign")
 }
 
+async fn issue_inputs(
+    ledger: &TrialLedger,
+    sk: &SigningKey,
+    sym: &str,
+    frames: &[StrategyBarFrame],
+    now: i64,
+) -> StrategyInputReceipts {
+    let bc = &["symbol", "open", "close", "volume", "available_at"][..];
+    let ic = &["symbol", "spec_hash", "output_sha256", "available_at"][..];
+    let (mut pri, mut aux, mut ind) = (Vec::new(), Vec::new(), Vec::new());
+    for f in frames {
+        pri.push(closed_bar_to_attested(&f.bar));
+        aux.extend(f.auxiliary_bars.iter().map(closed_bar_to_attested));
+        ind.extend(f.indicators.iter().map(timed_indicator_to_attested));
+    }
+    let mut mk = Vec::new();
+    for (rows, cols) in [(pri, bc), (aux, bc), (ind, ic)] {
+        if rows.is_empty() {
+            mk.push(None);
+            continue;
+        }
+        let mut w = [i64::MAX, i64::MIN, i64::MIN];
+        for r in &rows {
+            let (t, a) = match r {
+                AttestedInputRow::Bar(_, t, _, _) => (t[1], t[2]),
+                AttestedInputRow::Indicator(_, t, _, _) => (t[0], t[1]),
+            };
+            w = [w[0].min(t), w[1].max(t), w[2].max(a)];
+        }
+        let mut c = issue_receipt(ledger, sk, sym, &frames[..1], now)
+            .await
+            .claim;
+        c.projected_columns = BTreeMap::from([(
+            "market.bars".into(),
+            cols.iter().map(|s| (*s).into()).collect(),
+        )]);
+        c.effective_cutoff_us = Some(w[2].max(now) + DAY_US);
+        let cov = c.coverage.as_mut().expect("cov");
+        (
+            cov.min_event_time_us,
+            cov.max_event_time_us,
+            cov.max_available_at_us,
+        ) = (w[0], w[1], w[2]);
+        (cov.rows_scanned, cov.bars_sha256) = (
+            rows.len() as u64,
+            attested_input_rows_sha256(&rows).expect("d"),
+        );
+        let val = serde_json::to_value(&c).expect("v");
+        let dg = vec![
+            sha256_hex(canonical_json_string(&val).expect("c").as_bytes()),
+            c.public_claim_sha256().expect("p"),
+        ];
+        let e = ledger
+            .append(
+                (WS, FAM, "read_receipt"),
+                val,
+                dg,
+                Some(TimestampUs(now - 10)),
+            )
+            .await
+            .expect("a");
+        let receipt = ReadReceiptV2::sign(c, e.seq, Some(e.entry_sha256), sk).expect("s");
+        mk.push(Some(ReceiptEnvelope {
+            receipt,
+            allow_holdout_ceremony: false,
+        }));
+    }
+    StrategyInputReceipts {
+        primary_bars: mk[0].clone(),
+        auxiliary_bars: mk[1].clone(),
+        indicators: mk[2].clone(),
+    }
+}
+
 fn base_strategy_cfg(
     inst: InstrumentId,
     id: &str,
@@ -374,6 +515,7 @@ fn bt_req(
     inst: InstrumentId,
     spec: InstrumentSpec,
     receipt: ReadReceiptV2,
+    input_receipts: StrategyInputReceipts,
     frames: Vec<StrategyBarFrame>,
 ) -> StrategyBacktestRequest {
     StrategyBacktestRequest {
@@ -392,6 +534,7 @@ fn bt_req(
             receipt,
             allow_holdout_ceremony: false,
         },
+        input_receipts,
         frames,
         cash_flows: Vec::new(),
     }
@@ -413,6 +556,7 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
             BacktestEngine::with_clock(gate_key.verifying_key(), Arc::new(FixedClock(now)));
 
         let receipt = issue_receipt(&trial_ledger, &gate_key, &spec.symbol, &frames, now).await;
+        let inputs = issue_inputs(&trial_ledger, &gate_key, &spec.symbol, &frames, now).await;
         let bad_receipt = ReadReceiptV2::sign(
             receipt.claim.clone(),
             receipt.seq,
@@ -428,7 +572,14 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
         let forged_err = bt_engine
             .run_strategy(
                 champion_bt.clone(),
-                &bt_req("cand-00", inst, spec.clone(), bad_receipt, frames.clone()),
+                &bt_req(
+                    "cand-00",
+                    inst,
+                    spec.clone(),
+                    bad_receipt,
+                    inputs.clone(),
+                    frames.clone(),
+                ),
                 &trial_ledger,
                 Some(TimestampUs(now)),
             )
@@ -444,6 +595,7 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
                     inst,
                     spec.clone(),
                     receipt.clone(),
+                    inputs.clone(),
                     frames.clone(),
                 ),
                 &trial_ledger,
@@ -535,9 +687,11 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
         ));
 
         let sim_commit = sim
-            .authorize_batch(
+            .authorize_batch_with_inputs(
                 &frames,
                 &[],
+                None,
+                &inputs,
                 &ReceiptEnvelope {
                     receipt: receipt.clone(),
                     allow_holdout_ceremony: false,
@@ -869,10 +1023,11 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
         let bt_engine =
             BacktestEngine::with_clock(gate_key.verifying_key(), Arc::new(FixedClock(now)));
         let rcpt = issue_receipt(&trial_ledger, &gate_key, "BTC-USDT-PERP", &frames, now).await;
+        let inps = issue_inputs(&trial_ledger, &gate_key, "BTC-USDT-PERP", &frames, now).await;
         let bt_out = bt_engine
             .run_dyn_strategy(
                 strat.as_ref(),
-                &bt_req("gate1-cand", inst, perp_spec(), rcpt, frames.clone()),
+                &bt_req("gate1-cand", inst, perp_spec(), rcpt, inps, frames.clone()),
                 &trial_ledger,
                 Some(TimestampUs(now)),
             )
@@ -1301,10 +1456,11 @@ async fn h1_h2_h7_m2_cleanroom_causal_clock_univariate_drift_and_idempotent_reco
             inst_b,
         ));
         let d_rcpt = issue_receipt(&trial_ledger, &gate_key, &spec.symbol, &delayed_frames, now).await;
+        let d_inps = issue_inputs(&trial_ledger, &gate_key, &spec.symbol, &delayed_frames, now).await;
         let d_bt = bt_engine
             .run_dyn_strategy(
                 spy.as_ref(),
-                &bt_req("spy", inst_a, spec.clone(), d_rcpt.clone(), delayed_frames.clone()),
+                &bt_req("spy", inst_a, spec.clone(), d_rcpt.clone(), d_inps.clone(), delayed_frames.clone()),
                 &trial_ledger,
                 Some(TimestampUs(now)),
             )
@@ -1337,9 +1493,11 @@ async fn h1_h2_h7_m2_cleanroom_causal_clock_univariate_drift_and_idempotent_reco
         .expect("d_sim");
         d_sim.register_candidate("spy", spy.clone()).expect("reg");
         d_sim
-            .authorize_batch(
+            .authorize_batch_with_inputs(
                 &delayed_frames,
                 &[],
+                None,
+                &d_inps,
                 &ReceiptEnvelope { receipt: d_rcpt, allow_holdout_ceremony: false },
                 &trial_ledger,
                 Some(TimestampUs(now)),
@@ -1369,10 +1527,11 @@ async fn h1_h2_h7_m2_cleanroom_causal_clock_univariate_drift_and_idempotent_reco
         let strat_cfg = base_strategy_cfg(inst_a, "h7-base", 2, 4);
         let strat_main = erase_strategy(DualMaFundingStrategy::try_new(strat_cfg.clone()).expect("ok"));
         let h7_rcpt = issue_receipt(&trial_ledger, &gate_key, &spec.symbol, &frames, now).await;
+        let h7_inps = issue_inputs(&trial_ledger, &gate_key, &spec.symbol, &frames, now).await;
         let h7_bt = bt_engine
             .run_dyn_strategy(
                 strat_main.as_ref(),
-                &bt_req("h7-cand", inst_a, spec.clone(), h7_rcpt.clone(), frames.clone()),
+                &bt_req("h7-cand", inst_a, spec.clone(), h7_rcpt.clone(), h7_inps, frames.clone()),
                 &trial_ledger,
                 Some(TimestampUs(now)),
             )
@@ -1454,10 +1613,12 @@ async fn h1_h2_h7_m2_cleanroom_causal_clock_univariate_drift_and_idempotent_reco
                         .expect("gw bbo"),
                     )
                 };
-                sim.authorize_batch_with_quotes(
+                let li = issue_inputs(&tl, &gk, "BTC-USDT-PERP", &live_frames, now).await;
+                sim.authorize_batch_with_inputs(
                     &live_frames,
                     &[],
                     bbo_batch.as_ref(),
+                    &li,
                     &ReceiptEnvelope { receipt: r, allow_holdout_ceremony: false },
                     &tl,
                     Some(TimestampUs(now)),
@@ -1590,16 +1751,17 @@ async fn h1_h2_h7_m2_cleanroom_causal_clock_univariate_drift_and_idempotent_reco
         // Fail authorize_batch on cand-b after cand-a already committed -> clear fault -> retry!
         add_fault_trigger("access_trial_ledger", "trg_m2_fail_trial").await;
         let m2_rcpt = issue_receipt(&trial_ledger, &gate_key, &spec.symbol, &frames[..2], now).await;
+        let m2_inps = issue_inputs(&trial_ledger, &gate_key, &spec.symbol, &frames[..2], now).await;
         let m2_env = ReceiptEnvelope { receipt: m2_rcpt, allow_holdout_ceremony: false };
         assert!(
             m2_sim
-                .authorize_batch(&frames[..2], &[], &m2_env, &trial_ledger, Some(TimestampUs(now)))
+                .authorize_batch_with_inputs(&frames[..2], &[], None, &m2_inps, &m2_env, &trial_ledger, Some(TimestampUs(now)))
                 .await
                 .is_err()
         );
         drop_fault_trigger("access_trial_ledger", "trg_m2_fail_trial").await;
         let m2_commit = m2_sim
-            .authorize_batch(&frames[..2], &[], &m2_env, &trial_ledger, Some(TimestampUs(now)))
+            .authorize_batch_with_inputs(&frames[..2], &[], None, &m2_inps, &m2_env, &trial_ledger, Some(TimestampUs(now)))
             .await
             .expect("authorize_batch retry succeeds idempotently");
         assert_eq!(m2_commit.candidate_attempt_sha256s.len(), 3);
@@ -1968,6 +2130,7 @@ async fn codex_r6_intermediate_accounting_missing_baseline_and_dual_ma_dedup() {
     let gate_key = SigningKey::from_bytes(&[73u8; 32]);
     let now = frames[3].tick.timestamp_us + 1000;
     let rcpt = issue_receipt(&trial_ledger, &gate_key, &spec.symbol, &frames[..3], now).await;
+    let inps = issue_inputs(&trial_ledger, &gate_key, &spec.symbol, &frames[..3], now).await;
     let bt_engine = BacktestEngine::with_clock(gate_key.verifying_key(), Arc::new(FixedClock(now)));
     let spy = SpyStrat(
         StrategySpec::new("spy-pre-mtm", 1, vec![inst], vec![], BTreeMap::new()),
@@ -1982,6 +2145,7 @@ async fn codex_r6_intermediate_accounting_missing_baseline_and_dual_ma_dedup() {
                 inst,
                 spec.clone(),
                 rcpt,
+                inps,
                 frames[..3].to_vec(),
             ),
             &trial_ledger,
@@ -2021,6 +2185,7 @@ async fn codex_r6_intermediate_accounting_missing_baseline_and_dual_ma_dedup() {
     sim_frames[2].auxiliary_bars.clear();
     sim_frames[3] = frames[2].clone();
     let sim_rcpt = issue_receipt(&trial_ledger, &gate_key, &spec.symbol, &sim_frames, now).await;
+    let sim_inps = issue_inputs(&trial_ledger, &gate_key, &spec.symbol, &sim_frames, now).await;
     let mut sim = PaperSimEngine::with_clock(
         PaperSimConfig {
             workspace_id: WS,
@@ -2043,9 +2208,11 @@ async fn codex_r6_intermediate_accounting_missing_baseline_and_dual_ma_dedup() {
     )
     .expect("ok");
     let _ = sim
-        .authorize_batch(
+        .authorize_batch_with_inputs(
             &sim_frames,
             &[],
+            None,
+            &sim_inps,
             &ReceiptEnvelope {
                 receipt: sim_rcpt,
                 allow_holdout_ceremony: false,
@@ -2311,8 +2478,9 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
                 inst,
             })
         };
+        let h2_inps = issue_inputs(&tl, &gate_sk, &spec.symbol, &h2_frames, h2_now).await;
         let bt_log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut h2_req = bt_req("h2-cand", inst, spec.clone(), h2_rcpt.clone(), h2_frames.clone());
+        let mut h2_req = bt_req("h2-cand", inst, spec.clone(), h2_rcpt.clone(), h2_inps.clone(), h2_frames.clone());
         h2_req.cash_flows = vec![cf_ev];
         h2_eng
             .run_dyn_strategy(mk_audit(bt_log.clone()).as_ref(), &h2_req, &tl, Some(TimestampUs(h2_now)))
@@ -2326,7 +2494,7 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         let sim_log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut sim = PaperSimEngine::with_clock(mk_sim_cfg("h2-arena"), gate_sk.verifying_key(), Arc::new(FixedClock(h2_now))).expect("sim");
         sim.register_candidate("h2-sim", mk_audit(sim_log.clone())).expect("reg");
-        sim.authorize_batch(&h2_frames, &[cf_ev], &ReceiptEnvelope { receipt: h2_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(h2_now))).await.expect("auth h2");
+        sim.authorize_batch_with_inputs(&h2_frames, &[cf_ev], None, &h2_inps, &ReceiptEnvelope { receipt: h2_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(h2_now))).await.expect("auth h2");
         for f in &h2_frames {
             sim.on_closed_bar(f, if f.tick.timestamp_us == cf_ev.timestamp_us { 7_000.0 } else { 0.0 }).expect("step h2");
         }
@@ -2359,8 +2527,9 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         });
         let f0_now = f0_in[0].tick.timestamp_us + 1000;
         let f0_rcpt = issue_receipt(&tl, &gate_sk, &spec.symbol, &f0_in, f0_now).await;
+        let f0_inps = issue_inputs(&tl, &gate_sk, &spec.symbol, &f0_in, f0_now).await;
         let f0_log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut f0_req = bt_req("h2-f0", inst, spec.clone(), f0_rcpt, f0_in);
+        let mut f0_req = bt_req("h2-f0", inst, spec.clone(), f0_rcpt, f0_inps, f0_in);
         f0_req.cash_flows = vec![cf_ev];
         BacktestEngine::with_clock(gate_sk.verifying_key(), Arc::new(FixedClock(f0_now)))
             .run_dyn_strategy(
@@ -2456,8 +2625,9 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
             DualMaFundingStrategy::try_new(base_strategy_cfg(inst, "m4-1b-v1", 3, 7)).expect("s"),
         );
         let g_rcpt = issue_receipt(&tl, &gate_sk, &spec.symbol, &g_frames, g_now).await;
+        let g_inps = issue_inputs(&tl, &gate_sk, &spec.symbol, &g_frames, g_now).await;
         let g_out = BacktestEngine::with_clock(gate_sk.verifying_key(), Arc::new(FixedClock(g_now)))
-            .run_dyn_strategy(g_strat.as_ref(), &bt_req("m4-1b-cand", inst, spec.clone(), g_rcpt, g_frames.clone()), &tl, Some(TimestampUs(g_now)))
+            .run_dyn_strategy(g_strat.as_ref(), &bt_req("m4-1b-cand", inst, spec.clone(), g_rcpt, g_inps, g_frames.clone()), &tl, Some(TimestampUs(g_now)))
             .await
             .expect("g bt");
         let bl = g_out.freeze_baseline().expect("bl");
@@ -2591,17 +2761,19 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         q_sim.register_candidate("c-bbo", g_strat.clone()).expect("reg");
         assert!(q_sim.bind_candidate_baseline("c-bbo", forged_fee_bl.clone(), &tl).await.is_err());
         let bar_env = ReceiptEnvelope { receipt: q_rcpt, allow_holdout_ceremony: false };
-        assert!(q_sim.authorize_batch_with_quotes(&q_frames, &[], Some(&bbo_wrong_k), &bar_env, &tl, Some(TimestampUs(q_now))).await.is_err());
-        assert!(q_sim.authorize_batch_with_quotes(&q_frames, &[], Some(&bbo_wrong_fam), &bar_env, &tl, Some(TimestampUs(q_now))).await.is_err());
-        q_sim.authorize_batch_with_quotes(&q_frames, &[], Some(&bbo_ok), &bar_env, &tl, Some(TimestampUs(q_now))).await.expect("gateway BBO passes");
+        let q_inps = issue_inputs(&tl, &gate_sk, &spec.symbol, &q_frames, q_now).await;
+        assert!(q_sim.authorize_batch_with_inputs(&q_frames, &[], Some(&bbo_wrong_k), &q_inps, &bar_env, &tl, Some(TimestampUs(q_now))).await.is_err());
+        assert!(q_sim.authorize_batch_with_inputs(&q_frames, &[], Some(&bbo_wrong_fam), &q_inps, &bar_env, &tl, Some(TimestampUs(q_now))).await.is_err());
+        q_sim.authorize_batch_with_inputs(&q_frames, &[], Some(&bbo_ok), &q_inps, &bar_env, &tl, Some(TimestampUs(q_now))).await.expect("gateway BBO passes");
         assert!(q_sim.bind_candidate_baseline("c-bbo", forged_fee_bl, &tl).await.is_err());
 
         // 6. Codex Thread 3 (revised bars keep L1=0, L4>0) & Thread 4 (exhausted baseline + cashflow never blocks solvent primary).
         let mut rev_frames = build_frames(inst, 12);
         let r_now = rev_frames.last().expect("last").tick.timestamp_us + 1000;
         let short_rcpt = issue_receipt(&tl, &gate_sk, &spec.symbol, &rev_frames[..10], r_now).await;
+        let short_inps = issue_inputs(&tl, &gate_sk, &spec.symbol, &rev_frames[..10], r_now).await;
         let short_bl = BacktestEngine::with_clock(gate_sk.verifying_key(), Arc::new(FixedClock(r_now)))
-            .run_dyn_strategy(g_strat.as_ref(), &bt_req("rev-bl", inst, spec.clone(), short_rcpt, rev_frames[..10].to_vec()), &tl, Some(TimestampUs(r_now)))
+            .run_dyn_strategy(g_strat.as_ref(), &bt_req("rev-bl", inst, spec.clone(), short_rcpt, short_inps, rev_frames[..10].to_vec()), &tl, Some(TimestampUs(r_now)))
             .await.expect("short bl").freeze_baseline().expect("freeze");
         for f in &mut rev_frames[3..9] {
             let mut inp: ClosedBarInput = *f.bar;
@@ -2615,11 +2787,12 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
             f.tick.mark_low = f.tick.mark_low.min(inp.close);
         }
         let rev_rcpt = issue_receipt(&tl, &gate_sk, &spec.symbol, &rev_frames, r_now).await;
+        let rev_inps = issue_inputs(&tl, &gate_sk, &spec.symbol, &rev_frames, r_now).await;
         let mut r_sim = PaperSimEngine::with_clock(mk_sim_cfg("rev-exh"), gate_sk.verifying_key(), Arc::new(FixedClock(r_now))).expect("rsim");
         r_sim.register_candidate("c-rev", g_strat.clone()).expect("reg");
         r_sim.bind_candidate_baseline("c-rev", short_bl.clone(), &tl).await.expect("bind");
         let post_cf = CashFlowEvent { timestamp_us: rev_frames[10].tick.timestamp_us, amount: 5_000.0 };
-        r_sim.authorize_batch(&rev_frames, &[post_cf], &ReceiptEnvelope { receipt: rev_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(r_now))).await.expect("auth rev");
+        r_sim.authorize_batch_with_inputs(&rev_frames, &[post_cf], None, &rev_inps, &ReceiptEnvelope { receipt: rev_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(r_now))).await.expect("auth rev");
         for f in &rev_frames {
             r_sim.on_closed_bar(f, if f.tick.timestamp_us == post_cf.timestamp_us { 5_000.0 } else { 0.0 }).expect("step rev");
         }
@@ -2644,7 +2817,8 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         assert!(rn_sim.bind_candidate_baseline_with_strategy("c-ren", short_bl.clone(), Some(renamed_strat.clone()), &tl).await.is_err());
         rn_sim.bind_candidate_baseline_with_strategy("c-ren", short_bl.clone(), Some(g_strat.clone()), &tl).await.expect("bind with orig");
         let ren_rcpt = issue_receipt(&tl, &gate_sk, &spec.symbol, &rev_frames[..10], r_now).await;
-        rn_sim.authorize_batch(&rev_frames[..10], &[], &ReceiptEnvelope { receipt: ren_rcpt.clone(), allow_holdout_ceremony: false }, &tl, Some(TimestampUs(r_now))).await.expect("auth rn");
+        let ren_inps = issue_inputs(&tl, &gate_sk, &spec.symbol, &rev_frames[..10], r_now).await;
+        rn_sim.authorize_batch_with_inputs(&rev_frames[..10], &[], None, &ren_inps, &ReceiptEnvelope { receipt: ren_rcpt.clone(), allow_holdout_ceremony: false }, &tl, Some(TimestampUs(r_now))).await.expect("auth rn");
         for f in &rev_frames[..10] { rn_sim.on_closed_bar(f, 0.0).expect("step rn"); }
         let rn_rep = rn_sim.query_candidate_report("c-ren").expect("rep");
         let (mut rn_l1, mut rn_l4) = (0.0_f64, 0.0_f64);
@@ -2656,7 +2830,7 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         let mut rn_unb = PaperSimEngine::with_clock(mk_sim_cfg("rev-ren-no"), gate_sk.verifying_key(), Arc::new(FixedClock(r_now))).expect("rn2");
         rn_unb.register_candidate("c-ren", renamed_strat).expect("reg");
         rn_unb.bind_candidate_baseline("c-ren", short_bl, &tl).await.expect("bind no orig");
-        rn_unb.authorize_batch(&rev_frames[..10], &[], &ReceiptEnvelope { receipt: ren_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(r_now))).await.expect("auth rn2");
+        rn_unb.authorize_batch_with_inputs(&rev_frames[..10], &[], None, &ren_inps, &ReceiptEnvelope { receipt: ren_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(r_now))).await.expect("auth rn2");
         for f in &rev_frames[..10] { rn_unb.on_closed_bar(f, 0.0).expect("step rn2"); }
         let rn_unb_rep = rn_unb.query_candidate_report("c-ren").expect("rep");
         assert!(rn_unb_rep.drift_series.iter().all(|d| matches!(d.attribution, DriftAttribution::Unbound { .. })));
@@ -2686,15 +2860,16 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         let pf_frames = build_frames(inst, 4);
         let p_now = pf_frames.last().expect("last").tick.timestamp_us + 1000;
         let pf_rcpt = issue_receipt(&tl, &gate_sk, &z_spec.symbol, &pf_frames, p_now).await;
+        let pf_inps = issue_inputs(&tl, &gate_sk, &z_spec.symbol, &pf_frames, p_now).await;
         let pf_bl = BacktestEngine::with_clock(gate_sk.verifying_key(), Arc::new(FixedClock(p_now)))
-            .run_dyn_strategy(pf_strat.as_ref(), &bt_req("pf-lot-bl", inst, z_spec.clone(), pf_rcpt.clone(), pf_frames.clone()), &tl, Some(TimestampUs(p_now)))
+            .run_dyn_strategy(pf_strat.as_ref(), &bt_req("pf-lot-bl", inst, z_spec.clone(), pf_rcpt.clone(), pf_inps.clone(), pf_frames.clone()), &tl, Some(TimestampUs(p_now)))
             .await.expect("pf bl").freeze_baseline().expect("freeze");
         let mut pf_cfg = mk_sim_cfg("pf-lot");
         (pf_cfg.instrument, pf_cfg.lot_size) = (z_spec.clone(), Some(1.0));
         let mut pf_sim = PaperSimEngine::with_clock(pf_cfg, gate_sk.verifying_key(), Arc::new(FixedClock(p_now))).expect("pfsim");
         pf_sim.register_candidate("c-lot", pf_strat).expect("reg");
         pf_sim.bind_candidate_baseline("c-lot", pf_bl, &tl).await.expect("bind");
-        pf_sim.authorize_batch(&pf_frames, &[], &ReceiptEnvelope { receipt: pf_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(p_now))).await.expect("auth");
+        pf_sim.authorize_batch_with_inputs(&pf_frames, &[], None, &pf_inps, &ReceiptEnvelope { receipt: pf_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(p_now))).await.expect("auth");
         for f in &pf_frames { pf_sim.on_closed_bar(f, 0.0).expect("step"); }
         let pf_rep = pf_sim.query_candidate_report("c-lot").expect("rep");
         let (mut pf_l1, mut pf_l2) = (0.0_f64, 0.0_f64);
@@ -2727,7 +2902,8 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         }
         let c_now = c_frames.last().expect("last").tick.timestamp_us + 1000;
         let c_rcpt = issue_receipt(&tl, &gate_sk, &z_spec.symbol, &c_frames, c_now).await;
-        let mut c_req = bt_req("carry-bl", inst, z_spec.clone(), c_rcpt.clone(), c_frames.clone());
+        let c_inps = issue_inputs(&tl, &gate_sk, &z_spec.symbol, &c_frames, c_now).await;
+        let mut c_req = bt_req("carry-bl", inst, z_spec.clone(), c_rcpt.clone(), c_inps.clone(), c_frames.clone());
         c_req.config.initial_cash = 1_000.0;
         let c_bl = BacktestEngine::with_clock(gate_sk.verifying_key(), Arc::new(FixedClock(c_now)))
             .run_dyn_strategy(eq_strat.as_ref(), &c_req, &tl, Some(TimestampUs(c_now)))
@@ -2739,7 +2915,7 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         let mut c_sim = PaperSimEngine::with_clock(c_cfg, gate_sk.verifying_key(), Arc::new(FixedClock(c_now))).expect("csim");
         c_sim.register_candidate("c-fee", eq_strat).expect("reg");
         c_sim.bind_candidate_baseline("c-fee", c_bl, &tl).await.expect("bind");
-        c_sim.authorize_batch(&c_frames, &[], &ReceiptEnvelope { receipt: c_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(c_now))).await.expect("auth");
+        c_sim.authorize_batch_with_inputs(&c_frames, &[], None, &c_inps, &ReceiptEnvelope { receipt: c_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(c_now))).await.expect("auth");
         for f in &c_frames { c_sim.on_closed_bar(f, 0.0).expect("step"); }
         let c_rep = c_sim.query_candidate_report("c-fee").expect("rep");
         let mut cs = [0.0_f64; 4];
@@ -2775,7 +2951,8 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         let os_strat = erase_strategy(OneShotStrat(StrategySpec::new("one-shot", 1, vec![inst], vec![], BTreeMap::new()), inst));
         let w_now = w_frames.last().expect("last").tick.timestamp_us + 1000;
         let w_rcpt = issue_receipt(&tl, &gate_sk, &z_spec.symbol, &w_frames, w_now).await;
-        let mut w_req = bt_req("wd-bl", inst, hi_fee, w_rcpt.clone(), w_frames.clone());
+        let w_inps = issue_inputs(&tl, &gate_sk, &z_spec.symbol, &w_frames, w_now).await;
+        let mut w_req = bt_req("wd-bl", inst, hi_fee, w_rcpt.clone(), w_inps.clone(), w_frames.clone());
         w_req.config.initial_cash = 1_000.0;
         let w_bl = BacktestEngine::with_clock(gate_sk.verifying_key(), Arc::new(FixedClock(w_now)))
             .run_dyn_strategy(os_strat.as_ref(), &w_req, &tl, Some(TimestampUs(w_now)))
@@ -2786,7 +2963,7 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         w_sim.register_candidate("c-wd", os_strat.clone()).expect("reg");
         w_sim.bind_candidate_baseline("c-wd", w_bl, &tl).await.expect("bind");
         let wd = CashFlowEvent { timestamp_us: w_frames[2].tick.timestamp_us, amount: -975.0 };
-        w_sim.authorize_batch(&w_frames, &[wd], &ReceiptEnvelope { receipt: w_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(w_now))).await.expect("auth wd");
+        w_sim.authorize_batch_with_inputs(&w_frames, &[wd], None, &w_inps, &ReceiptEnvelope { receipt: w_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(w_now))).await.expect("auth wd");
         for f in &w_frames {
             w_sim.on_closed_bar(f, if f.tick.timestamp_us == wd.timestamp_us { -975.0 } else { 0.0 }).expect("solvent primary advances");
         }
@@ -2933,7 +3110,8 @@ async fn apply_head_from_rejects_foreign_or_stale_primary_and_rebind_without_bas
             log: Arc::new(std::sync::Mutex::new(Vec::new())),
             inst,
         });
-        let req = bt_req("rebind-bl", inst, spec.clone(), rcpt, frames.clone());
+        let inps = issue_inputs(&tl, &gate_sk, &spec.symbol, &frames, now).await;
+        let req = bt_req("rebind-bl", inst, spec.clone(), rcpt, inps.clone(), frames.clone());
         let bl = eng
             .run_dyn_strategy(bl_s.as_ref(), &req, &tl, Some(TimestampUs(now)))
             .await
@@ -2948,7 +3126,7 @@ async fn apply_head_from_rejects_foreign_or_stale_primary_and_rebind_without_bas
             family_id: FAM.into(),
             arena_id: "m4-1c-rebind".into(),
             instrument_id: inst,
-            instrument: spec,
+            instrument: spec.clone(),
             initial_cash: 100_000.0,
             collateral: None,
             lot_size: None,
@@ -2961,13 +3139,15 @@ async fn apply_head_from_rejects_foreign_or_stale_primary_and_rebind_without_bas
         bk_cfg.trend_qty = 5_000_000.0;
         let bk_s = erase_strategy(DualMaFundingStrategy::try_new(bk_cfg).expect("bk"));
         sim.register_candidate("c-bk", bk_s).expect("reg bk");
+        let bl_s_for_r48 = bl_s.clone();
+        let bl_for_r48 = bl.clone();
         sim.bind_candidate_baseline_with_strategy("c-rebind", bl.clone(), Some(bl_s), &tl)
             .await
             .expect("bind 1");
         sim.bind_candidate_baseline("c-rebind", bl, &tl)
             .await
             .expect("rebind 2");
-        sim.authorize_batch(&frames, &[], &env, &tl, Some(TimestampUs(now)))
+        sim.authorize_batch_with_inputs(&frames, &[], None, &inps, &env, &tl, Some(TimestampUs(now)))
             .await
             .expect("auth");
         for f in &frames {
@@ -2982,6 +3162,154 @@ async fn apply_head_from_rejects_foreign_or_stale_primary_and_rebind_without_bas
                 .iter()
                 .all(|d| matches!(d.attribution, DriftAttribution::Unbound { .. }))
         );
+
+        // 4) Codex #47: Real AccessGateway::export_attested_input_rows attests primary volume,
+        // auxiliary_bars, and indicators; missing or tampered inputs rejected BEFORE strategy callback.
+        let mut rich = frames[..2].to_vec();
+        let r1_t = rich[1].bar.close_time;
+        let aux_b = ClosedBar::try_new_with_domain(
+            ClosedBarInput { instrument_id: InstrumentId(77), ..*rich[1].bar },
+            PriceDomain::PositiveOnly,
+        )
+        .expect("aux");
+        let ind_out = IndicatorOutput::new().with("ema", FieldValue::F64(1010.0));
+        rich[1].auxiliary_bars.push(aux_b);
+        rich[1].indicators.push(TimedIndicatorOutput {
+            instrument_id: inst, spec_hash: "4".repeat(64),
+            as_of_time: r1_t, available_at: r1_t, output: ind_out.clone(),
+        });
+        let r47_rcpt = issue_receipt(&tl, &gate_sk, &spec.symbol, &rich, now).await;
+        let r47_env = ReceiptEnvelope { receipt: r47_rcpt.clone(), allow_holdout_ceremony: false };
+        let tmp_gw = TempDir::new().expect("tmp");
+        let qe = QueryEngine::try_new(
+            QueryEngineConfig::with_spill_dir(tmp_gw.path().join("spill")),
+            ObjectStoreResolver::new(),
+        ).expect("qe");
+        let mut gw_cfg = GatewayConfig::new("qdp", gate_sk.clone(), [29u8; 32]);
+        gw_cfg.holdout_cutoff_us = Some(now + DAY_US);
+        let gw = AccessGateway::new(store.clone(), qe, gw_cfg).with_clock(Arc::new(FixedClock(now)));
+        let ts_dt = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let mk_ts = |xs: Vec<i64>| Arc::new(TimestampMicrosecondArray::from_iter_values(xs).with_timezone("UTC"));
+        let flds = |xs: &[(&str, DataType, bool)]| {
+            Arc::new(ArrowSchema::new(xs.iter().map(|(n, d, b)| Field::new(*n, d.clone(), *b)).collect::<Vec<_>>()))
+        };
+        let b_sc = flds(&[
+            ("symbol", DataType::Utf8, false), ("instrument_id", DataType::Int64, false),
+            ("open_time_us", ts_dt.clone(), false), ("close_time_us", ts_dt.clone(), false),
+            ("available_at_us", ts_dt.clone(), false), ("open", DataType::Float64, false),
+            ("high", DataType::Float64, false), ("low", DataType::Float64, false),
+            ("close", DataType::Float64, false), ("volume", DataType::Float64, false),
+            ("turnover", DataType::Float64, true), ("mark_close", DataType::Float64, true),
+            ("funding_rate", DataType::Float64, true),
+        ]);
+        let mk_bar = |syms: Vec<&str>, bs: &[ClosedBar]| {
+            let fa = |g: fn(&ClosedBar) -> f64| Arc::new(Float64Array::from_iter_values(bs.iter().map(g)));
+            let oa = |g: fn(&ClosedBar) -> Option<f64>| Arc::new(Float64Array::from_iter(bs.iter().map(g)));
+            RecordBatch::try_new(b_sc.clone(), vec![
+                Arc::new(StringArray::from(syms)),
+                Arc::new(Int64Array::from_iter_values(bs.iter().map(|b| b.instrument_id.0))),
+                mk_ts(bs.iter().map(|b| b.open_time.0).collect()),
+                mk_ts(bs.iter().map(|b| b.close_time.0).collect()),
+                mk_ts(bs.iter().map(|b| b.available_at.0).collect()),
+                fa(|b| b.open), fa(|b| b.high), fa(|b| b.low), fa(|b| b.close), fa(|b| b.volume),
+                oa(|b| b.turnover), oa(|b| b.mark_close), oa(|b| b.funding_rate),
+            ]).expect("rb")
+        };
+        let pri_bs: Vec<_> = rich.iter().map(|f| f.bar).collect();
+        let (prb, arb) = (mk_bar(vec![&spec.symbol, &spec.symbol], &pri_bs), mk_bar(vec!["AUX-77"], &[aux_b]));
+        let isc = flds(&[
+            ("symbol", DataType::Utf8, false), ("instrument_id", DataType::Int64, false),
+            ("spec_hash", DataType::Utf8, false), ("as_of_time_us", ts_dt.clone(), false),
+            ("available_at_us", ts_dt, false), ("output_sha256", DataType::Utf8, false),
+        ]);
+        let irb = RecordBatch::try_new(isc.clone(), vec![
+            Arc::new(StringArray::from(vec![spec.symbol.as_str()])),
+            Arc::new(Int64Array::from_iter_values([inst.0])),
+            Arc::new(StringArray::from(vec!["4".repeat(64)])),
+            mk_ts(vec![r1_t.0]), mk_ts(vec![r1_t.0]),
+            Arc::new(StringArray::from(vec![ind_out.digest_hex()])),
+        ]).expect("irb");
+        for (fqn, sc, rb) in [("qdp.silver.pri_bars", b_sc.clone(), prb), ("qdp.silver.aux_bars", b_sc, arb), ("qdp.silver.inds", isc, irb)] {
+            store.register_table_owner(&TableOwner {
+                table_fqn: fqn.into(), table_owner: "qdp-worker".into(), access_class: AccessClass::Metered,
+                pit_time_col: "available_at_us".into(), license_class: LicenseClass::SyntheticPublic,
+            }).await.expect("own");
+            gw.register_extra_table(fqn, Arc::new(MemTable::try_new(sc, vec![vec![rb]]).expect("mt")));
+        }
+        let mut g_req = AccessRequestContext::new("quant-researcher", WS, FAM);
+        g_req.as_of_cutoff_us = Some(now);
+        let b_sel = "SELECT symbol, instrument_id, open_time_us, close_time_us, available_at_us, open, high, low, close, volume, turnover, mark_close, funding_rate FROM";
+        let (pr, _) = gw.export_attested_input_rows(&g_req, &format!("{b_sel} qdp.silver.pri_bars"), None).await.expect("pri");
+        let (ar, _) = gw.export_attested_input_rows(&g_req, &format!("{b_sel} qdp.silver.aux_bars"), None).await.expect("aux");
+        let (ir, _) = gw.export_attested_input_rows(&g_req, "SELECT symbol, instrument_id, spec_hash, as_of_time_us, available_at_us, output_sha256 FROM qdp.silver.inds", None).await.expect("ind");
+        let mk_e = |receipt| ReceiptEnvelope { receipt, allow_holdout_ceremony: false };
+        let gw_inps = StrategyInputReceipts { primary_bars: Some(mk_e(pr)), auxiliary_bars: Some(mk_e(ar)), indicators: Some(mk_e(ir)) };
+        let spy_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let spy_s = erase_strategy(CashAuditStrat {
+            spec: StrategySpec::new("r47-spy", 1, vec![inst], vec![], BTreeMap::new()), log: spy_log.clone(), inst,
+        });
+        let mut r47_sim = PaperSimEngine::with_clock(
+            PaperSimConfig { workspace_id: WS, family_id: FAM.into(), arena_id: "r47-arena".into(), instrument_id: inst, instrument: spec.clone(), initial_cash: 100_000.0, collateral: None, lot_size: None },
+            gate_sk.verifying_key(), Arc::new(FixedClock(now)),
+        ).expect("r47 sim");
+        r47_sim.register_candidate("c-r47", spy_s.clone()).expect("reg");
+        let mut bad_vol = rich.clone();
+        bad_vol[0].bar = ClosedBar::try_new_with_domain(ClosedBarInput { volume: 0.0, ..*bad_vol[0].bar }, PriceDomain::PositiveOnly).expect("bv");
+        let mut bad_ind = rich.clone();
+        bad_ind[1].indicators[0].output = IndicatorOutput::new().with("ema", FieldValue::F64(9999.0));
+        let (no_aux, no_ind) = (
+            StrategyInputReceipts { auxiliary_bars: None, ..gw_inps.clone() },
+            StrategyInputReceipts { indicators: None, ..gw_inps.clone() },
+        );
+        for (fs, ins) in [(&rich, &StrategyInputReceipts::default()), (&bad_vol, &gw_inps), (&rich, &no_aux), (&rich, &no_ind), (&bad_ind, &gw_inps)] {
+            let b_r = eng.run_dyn_strategy(spy_s.as_ref(), &bt_req("r47-bad", inst, spec.clone(), r47_rcpt.clone(), ins.clone(), fs.clone()), &tl, Some(TimestampUs(now))).await;
+            assert!(matches!(b_r, Err(BacktestError::ReceiptGuard(_))));
+            assert!(matches!(r47_sim.authorize_batch_with_inputs(fs, &[], None, ins, &r47_env, &tl, Some(TimestampUs(now))).await, Err(SimError::ReceiptGuard(_))));
+        }
+        assert!(spy_log.lock().expect("log").is_empty());
+        eng.run_dyn_strategy(spy_s.as_ref(), &bt_req("r47-ok", inst, spec.clone(), r47_rcpt, gw_inps.clone(), rich.clone()), &tl, Some(TimestampUs(now))).await.expect("gw-attested bt ok");
+        r47_sim.authorize_batch_with_inputs(&rich, &[], None, &gw_inps, &r47_env, &tl, Some(TimestampUs(now))).await.expect("gw-attested sim ok");
+
+        // 5) Codex #48: Production RemoteMediumSeal issuance + run_live_burn_in_system_clock directly yields RemoteExchangeSandbox.
+        let obs_sk = SigningKey::from_bytes(&[48u8; 32]);
+        let rem_ep = SandboxEndpoint::parse("https://testnet.binancefuture.com", true).expect("ep");
+        register_trusted_sandbox_observer(store, &TrustedSandboxObserver {
+            workspace_id: WS, venue_name: "rem-sbx-48".into(), sandbox_endpoint: rem_ep.as_str().into(),
+            observer_id: "obs-r48".into(), verifying_key_hex: hex::encode(obs_sk.verifying_key().to_bytes()),
+        }).await.expect("reg obs 48");
+        let sys_now = chrono::Utc::now().timestamp_micros();
+        let proof = RemoteAdapterSessionProof {
+            workspace_id: WS, venue_name: "rem-sbx-48".into(), sandbox_endpoint: rem_ep.as_str().into(),
+            observer_id: "obs-r48".into(), session_id: "sess-48-1".into(), adapter_kind: "binance_testnet_rest_v1".into(),
+            issued_at: TimestampUs(sys_now - 10_000_000), expires_at: TimestampUs(sys_now + 3_600_000_000), signature_hex: String::new(),
+        }.sign(&obs_sk).expect("sign proof");
+        let in_mem_48 = InMemorySandboxVenue::new("rem-sbx-48", rem_ep.clone(), venue_rules(), SandboxFaults::default());
+        assert!(matches!(issue_remote_medium_seal(store, &in_mem_48, &proof).await, Err(SimError::LiveEndpointRejected(_))));
+        assert!(matches!(issue_remote_medium_seal(store, &LiveSandboxHarness(in_mem_48), &proof).await, Err(SimError::LiveEndpointRejected(_))));
+        let rem_ad = Arc::new(VerifiedRemoteAdapter(
+            InMemorySandboxVenue::new("rem-sbx-48", rem_ep, venue_rules(), SandboxFaults::default()), OnceLock::new(),
+        ));
+        let mut bad_kind_p = proof.clone();
+        bad_kind_p.adapter_kind = "in_memory_stub".into();
+        let bad_kind_p = bad_kind_p.sign(&obs_sk).expect("s");
+        assert!(matches!(issue_remote_medium_seal(store, rem_ad.as_ref(), &bad_kind_p).await, Err(SimError::LiveEndpointRejected(_))));
+        let bad_sig_p = proof.clone().sign(&SigningKey::from_bytes(&[99u8; 32])).expect("s");
+        assert!(matches!(issue_remote_medium_seal(store, rem_ad.as_ref(), &bad_sig_p).await, Err(SimError::ReceiptGuard(_))));
+        let seal = issue_remote_medium_seal(store, rem_ad.as_ref(), &proof).await.expect("mint seal");
+        rem_ad.1.set(seal).expect("attach seal");
+        let rem_runner = PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), rem_ad).expect("runner");
+        let syn_art = rem_runner.run_burn_in(bl_s_for_r48.as_ref(), &frames, &bl_for_r48, &StepObservationClock::from_frames(&frames)).await.expect("syn");
+        assert_eq!((syn_art.execution_medium(), syn_art.clock_source()), (ExecutionMedium::LocalInMemory, ClockSource::Synthetic));
+        let (ev_48, sh_48) = (Gate1Evaluator::strict(), ShadowForwardLedger::new(store.clone()));
+        assert!(matches!(ev_48.evaluate_and_persist_promotion(store, &sh_48, &bl_for_r48, &syn_art, "r48-syn").await, Err(SimError::LiveEndpointRejected(_))));
+        let real_art = rem_runner.run_live_burn_in_system_clock(bl_s_for_r48.as_ref(), &frames, &bl_for_r48).await.expect("real live");
+        assert_eq!((real_art.execution_medium(), real_art.clock_source()), (ExecutionMedium::RemoteExchangeSandbox, ClockSource::SystemWallClock));
+        let real_obs = sign_obs(&obs_sk, "obs-r48", "r48-real-runner", &bl_for_r48, &real_art);
+        record_sandbox_observation(store, &real_obs).await.expect("rec real obs");
+        let real_v = ev_48.evaluate_and_persist_promotion(store, &sh_48, &bl_for_r48, &real_art, "r48-real-runner").await.expect("real runner evaluated");
+        assert!(!real_v.passed && real_v.failure_reasons.iter().any(|r| matches!(r, Gate1FailureReason::InsufficientDuration { .. })));
+        assert!(!real_v.failure_reasons.contains(&Gate1FailureReason::ReplayOnlyNotLiveBurnIn));
+        assert!(!real_v.failure_reasons.iter().any(|r| matches!(r, Gate1FailureReason::NonZeroL1SignalDrift { .. })));
     })
     .await;
 }

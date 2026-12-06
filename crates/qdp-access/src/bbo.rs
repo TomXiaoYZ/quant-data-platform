@@ -2,11 +2,12 @@
 
 use crate::AccessError as AE;
 use crate::crypto::{MarketSliceCoverage, canonical_json_string, sha256_hex, timeline_sha256};
+use crate::ledger::is_sha256_hex;
 use arrow::array::TimestampMicrosecondArray as TsArr;
 use arrow::array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType as DT, TimeUnit as TU};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Res<T> = Result<T, AE>;
 fn chk(ok: bool, m: &str) -> Res<()> {
@@ -131,4 +132,105 @@ pub(crate) fn extract_attested_bbo_quotes(
         timeline_sha256: Some(timeline_sha256(&ts)),
     };
     Ok((qs, cov, exp))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AttestedInputRow {
+    Bar(i64, [i64; 3], [f64; 5], [Option<f64>; 3]),
+    Indicator(i64, [i64; 2], String, String),
+}
+pub fn attested_input_rows_sha256(xs: &[AttestedInputRow]) -> Res<String> {
+    chk(!xs.is_empty(), "empty inputs")?;
+    let mut rows = Vec::with_capacity(xs.len());
+    for r in xs {
+        let s = match r {
+            AttestedInputRow::Bar(id, t, o, p) => {
+                let ok =
+                    o.iter().all(|v| v.is_finite()) && o[4] >= 0.0 && t[0] <= t[1] && t[1] <= t[2];
+                chk(
+                    ok && p.iter().flatten().all(|v| v.is_finite())
+                        && p[0].is_none_or(|v| v >= 0.0),
+                    "bar",
+                )?;
+                let (on, pn) = (o.map(nz), p.map(|x| x.map(nz)));
+                serde_json::json!(["b", id, t, on, pn]).to_string()
+            }
+            AttestedInputRow::Indicator(id, t, sh, od) => {
+                chk(
+                    t[0] <= t[1] && is_sha256_hex(sh) && is_sha256_hex(od),
+                    "ind",
+                )?;
+                serde_json::json!(["i", id, t, sh, od]).to_string()
+            }
+        };
+        rows.push(s);
+    }
+    rows.sort();
+    let v = serde_json::json!({"domain": "qdp.attested_inputs.v1", "rows": rows});
+    Ok(sha256_hex(canonical_json_string(&v)?.as_bytes()))
+}
+pub(crate) fn extract_attested_input_rows(
+    bs: &[RecordBatch],
+    rg: Option<(i64, i64)>,
+    pit: &str,
+    ho: Option<i64>,
+) -> Res<(Vec<AttestedInputRow>, MarketSliceCoverage, u64)> {
+    chk(rg.is_none_or(|(a, z)| a <= z), "range")?;
+    let (mut out, mut syms, mut ts) = (Vec::new(), BTreeSet::new(), Vec::new());
+    let (mut exp, mut del, mut w, mut fm) = (0, 0, [i64::MAX, i64::MIN, i64::MIN], [true, true]);
+    for b in bs {
+        let is_ind = b.schema().index_of("spec_hash").is_ok();
+        for r in 0..b.num_rows() {
+            let sa = |n: &str| -> Res<String> {
+                let c = arrow::compute::cast(col(b, &[n], r)?, &DT::Utf8)?;
+                let a = c.as_any().downcast_ref::<StringArray>();
+                let s = a.ok_or_else(|| AE::InvalidArgument(n.into()))?.value(r);
+                chk(!s.trim().is_empty(), n)?;
+                Ok(s.to_owned())
+            };
+            let of = |n: &str| {
+                let i = b.schema().index_of(n).ok();
+                i.and_then(|k| (!b.column(k).is_null(r)).then(|| f_at(b, &[n], r)))
+                    .transpose()
+            };
+            syms.insert(sa("symbol")?);
+            let (pt, iid) = (ts_at(b, &[pit], r)?, ts_at(b, &["instrument_id"], r)?);
+            let av = ts_at(b, &["available_at_us", "available_at"], r)?;
+            let (et, item) = if is_ind {
+                fm = [false, false];
+                let ao = ts_at(b, &["as_of_time_us", "as_of_time"], r)?;
+                let (sh, od) = (sa("spec_hash")?, sa("output_sha256")?);
+                (ao, AttestedInputRow::Indicator(iid, [ao, av], sh, od))
+            } else {
+                let ot = ts_at(b, &["open_time_us", "open_time"], r)?;
+                let ct = ts_at(b, &["close_time_us", "close_time"], r)?;
+                let f = |n| f_at(b, &[n], r);
+                let ohlcv = [f("open")?, f("high")?, f("low")?, f("close")?, f("volume")?];
+                let opt = [of("turnover")?, of("mark_close")?, of("funding_rate")?];
+                fm = [fm[0] && opt[2].is_some(), fm[1] && opt[1].is_some()];
+                (ct, AttestedInputRow::Bar(iid, [ot, ct, av], ohlcv, opt))
+            };
+            chk(rg.is_none_or(|(a, z)| et >= a && et <= z), "range")?;
+            w = [w[0].min(et), w[1].max(et), w[2].max(pt).max(av)];
+            exp += u64::from(ho.is_some_and(|c| pt > c || av > c));
+            del += u64::from(pt > et || av > et);
+            ts.push(et);
+            out.push(item);
+        }
+    }
+    let dig = attested_input_rows_sha256(&out)?;
+    ts.sort();
+    let cov = MarketSliceCoverage {
+        symbols: syms.into_iter().collect(),
+        min_event_time_us: w[0],
+        max_event_time_us: w[1],
+        max_available_at_us: w[2],
+        delayed_availability_rows: del,
+        funding_attested: fm[0],
+        mark_attested: fm[1],
+        rows_scanned: ts.len() as u64,
+        bars_sha256: dig,
+        timeline_sha256: Some(timeline_sha256(&ts)),
+    };
+    Ok((out, cov, exp))
 }

@@ -331,9 +331,16 @@ pub enum ClockSource {
     SystemWallClock,
 }
 
-/// Sealed capability token constructible only inside `paper_venue` for verified remote adapters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RemoteMediumSeal(());
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteMediumSeal(String, String, String, String);
+impl RemoteMediumSeal {
+    pub(crate) fn mint(v: String, ep: String, obs: String, sid: String) -> Self {
+        Self(v, ep, obs, sid)
+    }
+    pub(crate) fn matches(&self, v: &str, ep: &SandboxEndpoint) -> bool {
+        self.0 == v && self.1 == ep.as_str()
+    }
+}
 
 #[async_trait]
 pub trait SandboxVenueAdapter: Send + Sync {
@@ -341,6 +348,9 @@ pub trait SandboxVenueAdapter: Send + Sync {
     fn venue_name(&self) -> &str;
     /// Returns `true` only for non-replay live sandbox venue adapters eligible for Gate 1 burn-in.
     fn is_live_sandbox_adapter(&self) -> bool {
+        false
+    }
+    fn is_in_memory_fixture(&self) -> bool {
         false
     }
     fn execution_medium(&self) -> ExecutionMedium {
@@ -501,6 +511,9 @@ impl SandboxVenueAdapter for InMemorySandboxVenue {
     }
     fn venue_name(&self) -> &str {
         &self.venue_name
+    }
+    fn is_in_memory_fixture(&self) -> bool {
+        true
     }
     async fn place_order(&self, r: &VenueOrderRequest) -> Result<VenueOrderAck, SimError> {
         let mut st = self.lock()?;
@@ -1551,9 +1564,15 @@ impl PaperVenueRunner {
             }
         };
         let elapsed_days = eff_span_us as f64 / 86_400_000_000.0;
-        let rem = self.adapter.remote_medium_seal().is_some()
+        let rem = clock_source == ClockSource::SystemWallClock
+            && self.adapter.is_live_sandbox_adapter()
+            && !self.adapter.is_in_memory_fixture()
             && self.adapter.execution_medium() == ExecutionMedium::RemoteExchangeSandbox
-            && self.adapter.endpoint().is_remote_official_sandbox();
+            && self.adapter.endpoint().is_remote_official_sandbox()
+            && self
+                .adapter
+                .remote_medium_seal()
+                .is_some_and(|s| s.matches(self.adapter.venue_name(), self.adapter.endpoint()));
         let execution_medium = [
             ExecutionMedium::LocalInMemory,
             ExecutionMedium::RemoteExchangeSandbox,

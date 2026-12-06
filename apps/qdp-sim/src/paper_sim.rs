@@ -15,9 +15,9 @@ use qdp_bt::engine::{accounting_config_digest_sha256, verify_slice_receipt};
 use qdp_bt::{
     AccountingStepper, AssetMode, BacktestEngine, BacktestError, CashFlowEvent,
     CausalFrameScheduler, Clock, FrozenBacktestBaseline, InstrumentSpec, MarketTick,
-    ProtectiveStop, ReceiptEnvelope, SleeveTarget, StepSnapshot, StrategyBarFrame, SystemClock,
-    YieldCollateral, frame_bar_matches_tick, target_portfolio_to_bt_inputs,
-    validate_instrument_and_cash,
+    ProtectiveStop, ReceiptEnvelope, SleeveTarget, StepSnapshot, StrategyBarFrame,
+    StrategyInputReceipts, SystemClock, YieldCollateral, frame_bar_matches_tick,
+    target_portfolio_to_bt_inputs, validate_instrument_and_cash, verify_strategy_input_receipts,
 };
 use qdp_core::{InstrumentId, TimestampUs};
 use qdp_strategy::{DynStrategy, DynStrategyState, TargetPortfolio};
@@ -602,6 +602,21 @@ impl PaperSimEngine {
         trial_ledger: &TrialLedger,
         at: Option<TimestampUs>,
     ) -> Result<SimAttemptCommitment, SimError> {
+        let z = StrategyInputReceipts::default();
+        self.authorize_batch_with_inputs(frames, cash_flows, bbo, &z, receipt, trial_ledger, at)
+            .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn authorize_batch_with_inputs(
+        &mut self,
+        frames: &[StrategyBarFrame],
+        cash_flows: &[CashFlowEvent],
+        bbo: Option<&GuardedBboBatch>,
+        inputs: &StrategyInputReceipts,
+        receipt: &ReceiptEnvelope,
+        trial_ledger: &TrialLedger,
+        at: Option<TimestampUs>,
+    ) -> Result<SimAttemptCommitment, SimError> {
         if self.slots.is_empty() || frames.is_empty() {
             return Err(SimError::InvalidInput(
                 "authorize_batch requires >= 1 candidate and frame".into(),
@@ -654,6 +669,15 @@ impl PaperSimEngine {
                 return Err(SimError::InvalidInput("invalid/dup BBO".into()));
             }
         }
+        let vk_c = (&self.gate_vk, Some(self.clock.now_us()), trial_ledger);
+        let sc_i = (self.cfg.workspace_id, self.cfg.family_id.as_str());
+        let sym_s = self.cfg.instrument.symbol.as_str();
+        let in_shas = verify_strategy_input_receipts(frames, sym_s, vk_c, sc_i, inputs)
+            .await
+            .map_err(|e| match e {
+                BacktestError::ReceiptGuard(m) => SimError::ReceiptGuard(m),
+                o => SimError::Backtest(o),
+            })?;
         let (bbo_r_sha, bbo_dig) = if let Some(b) = bbo {
             let sym = self.cfg.instrument.symbol.as_str();
             let dig = canonical_bbo_digest(sym, &b.2)?;
@@ -711,7 +735,8 @@ impl PaperSimEngine {
                 cash_flows_sha256,
                 quotes_sha256,
                 bbo_r_sha,
-                bbo_dig
+                bbo_dig,
+                in_shas
             ]))?
             .as_bytes(),
         );
