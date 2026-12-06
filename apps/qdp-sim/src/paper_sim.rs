@@ -778,7 +778,7 @@ impl PaperSimEngine {
                 let pre_as_of = TimestampUs(prev_tick_ts.unwrap_or(f.bar.open_time.as_micros()));
                 let pre_pf = stp.portfolio_snapshot(inst, pre_as_of, f.tick.mark_price)?;
                 let open = stp.begin_bar(&f.tick, s.stop, cf)?;
-                let (mut new_tgts, mut new_digs, mut any_deg) = (
+                let (mut new_tgts, mut new_digs, mut last_deg) = (
                     Vec::with_capacity(due.len()),
                     Vec::with_capacity(due.len()),
                     false,
@@ -793,7 +793,7 @@ impl PaperSimEngine {
                         stp.portfolio_snapshot(inst, dt, f.tick.mark_price)?
                     };
                     let ctx = next_sched.build_ctx(dt, pf)?;
-                    any_deg = any_deg || ctx.is_degraded(inst);
+                    last_deg = ctx.is_degraded(inst);
                     let tgt = s.strat.on_bar(&mut st, &ctx)?;
                     new_digs.push(tgt.canonical_sha256()?);
                     new_tgts.push(tgt);
@@ -833,14 +833,14 @@ impl PaperSimEngine {
                             (idx.checked_sub(1).map(|i| bl.step_timestamps()[i]) == prev_tick_ts)
                                 .then(|| bl.returns()[idx])
                         });
-                        let bt_t = (bl_idx.is_some() && !due.is_empty() && !any_deg)
+                        let bt_t = (bl_idx.is_some() && !due.is_empty() && !last_deg)
                             .then(|| bl.target_at_decision_time(exec_dt))
                             .flatten();
                         let s1 = step_cf(
                             &mut cf_t.0[0],
                             &cfc,
                             bt_t,
-                            bl_idx.is_some() && !due.is_empty() && any_deg,
+                            bl_idx.is_some() && !due.is_empty() && last_deg,
                             (None, None, bf),
                         )?;
                         let s2 =
