@@ -19,6 +19,7 @@ use uuid::Uuid;
 type Res<T> = Result<T, AE>;
 type OStr = Option<String>;
 const R_DOM: &[u8] = b"qdp.read_receipt.v2:";
+const PUB_R_DOM: &[u8] = b"qdp.read_receipt.v2.public:";
 const U_DOM: &[u8] = b"qdp.holdout_unlock.v1:";
 pub fn format_ts_us(ts: TimestampUs) -> Res<String> {
     let dt = ts
@@ -285,13 +286,9 @@ pub struct ReadReceiptClaim {
 impl ReadReceiptClaim {
     pub fn scope_sha256(&self) -> Res<String> {
         let s = serde_json::json!({
-            "principal": self.principal,
-            "table_fqns": self.table_fqns,
-            "snapshot_ids": self.snapshot_ids,
-            "files_digest": self.files_digest,
-            "projected_columns": self.projected_columns,
-            "normalized_predicate_sha256": self.normalized_predicate_sha256,
-            "coverage": self.coverage,
+            "principal": self.principal, "table_fqns": self.table_fqns, "snapshot_ids": self.snapshot_ids,
+            "files_digest": self.files_digest, "projected_columns": self.projected_columns,
+            "normalized_predicate_sha256": self.normalized_predicate_sha256, "coverage": self.coverage,
         });
         Ok(sha256_hex(canonical_json_string(&s)?.as_bytes()))
     }
@@ -324,7 +321,7 @@ pub struct PublicReadReceipt {
 }
 impl PublicReadReceipt {
     pub fn verify_offline(&self, vk: &VerifyingKey) -> Res<()> {
-        verify_ed25519(R_DOM, self, &self.signature_hex, vk)
+        verify_ed25519(PUB_R_DOM, self, &self.signature_hex, vk)
     }
     pub fn public_claim_sha256(&self) -> Res<String> {
         let mut v = serde_json::to_value(self)?;
@@ -372,11 +369,29 @@ impl ReadReceiptV2 {
             signature_hex: String::new(),
         };
         let pub_r = r.to_public_receipt()?;
-        r.signature_hex = hex::encode(key.sign(&dom_bytes(R_DOM, &pub_r)?).to_bytes());
+        r.signature_hex = hex::encode(key.sign(&dom_bytes(PUB_R_DOM, &pub_r)?).to_bytes());
         Ok(r)
     }
     pub fn verify_offline(&self, vk: &VerifyingKey) -> Res<()> {
-        self.to_public_receipt()?.verify_offline(vk)
+        if self.to_public_receipt()?.verify_offline(vk).is_ok() {
+            return Ok(());
+        }
+        let c = &self.claim;
+        if (c.issued_at_us, c.expires_at_us, c.holdout_rows_exposed) != (0, 0, 0)
+            || c.coverage.is_some()
+        {
+            return Err(AE::InvalidReceipt("sig".into()));
+        }
+        let mut v = serde_json::to_value(self)?;
+        if let Some(o) = v.as_object_mut() {
+            for k in ["signature_hex", "issued_at_us", "expires_at_us"]
+                .into_iter()
+                .chain(["holdout_rows_exposed", "coverage"])
+            {
+                o.remove(k);
+            }
+        }
+        verify_ed25519(R_DOM, &v, &self.signature_hex, vk)
     }
     pub fn to_canonical_json(&self) -> Res<String> {
         to_canon(self)

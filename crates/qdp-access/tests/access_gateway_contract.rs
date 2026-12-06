@@ -764,6 +764,31 @@ print("PY_LEDGER_OK")
             gw.ledger().append((WS, res_fam, "read_receipt"), serde_json::json!({"x": 1}), vec![], None).await,
             Err(qdp_access::AccessError::InvalidArgument(_))
         ));
+        // export_attested_bars MUST meter into access_trial_ledger even when source table is AccessClass::Open.
+        seed_table(store, &c, "silver.open_bars", Some((AccessClass::Open, LicenseClass::SyntheticPublic)), bar_schema(), &b).await;
+        let mut r_open = AccessRequestContext::new("alice", WS, "fam-open-export");
+        r_open.now_us = Some(NOW_US);
+        let (open_rcpt, open_bars) = gw.export_attested_bars(&r_open, "SELECT id, symbol, available_at, close FROM silver.open_bars ORDER BY id").await.expect("open export");
+        assert_eq!(open_bars.len(), 1);
+        assert!(open_rcpt.seq >= 1 && open_rcpt.ledger_entry_sha256.is_some(), "attested export on Open table must be metered");
+        assert_eq!(gw.ledger().verify_ledger_chain(WS, "fam-open-export").await.expect("open chain").len(), 1);
+        // Legacy parent-revision ReadReceiptV2 (11 claim fields signed under `qdp.read_receipt.v2:`) must still verify offline.
+        use ed25519_dalek::Signer as _;
+        let leg_sk = SigningKey::from_bytes(&[19u8; 32]);
+        let mut leg_obj = serde_json::json!({
+            "principal": "alice", "workspace_id": WS, "family_id": "fam-legacy-rcpt",
+            "table_fqns": ["qdp.silver.t"], "snapshot_ids": {"qdp.silver.t": 1},
+            "files_digest": "b".repeat(64), "projected_columns": {"qdp.silver.t": ["id"]},
+            "normalized_predicate_sha256": "c".repeat(64), "effective_cutoff_us": null,
+            "holdout_unlocked": false, "policy_version": "v1", "seq": 1, "ledger_entry_sha256": "d".repeat(64)
+        });
+        let leg_msg = [b"qdp.read_receipt.v2:".as_slice(), qdp_access::canonical_json_string(&leg_obj).expect("c").as_bytes()].concat();
+        leg_obj["signature_hex"] = serde_json::Value::String(hex::encode(leg_sk.sign(&leg_msg).to_bytes()));
+        let leg_rcpt = qdp_access::ReadReceiptV2::from_json_bytes(&serde_json::to_vec(&leg_obj).expect("ser")).expect("parse legacy rcpt");
+        leg_rcpt.verify_offline(&leg_sk.verifying_key()).expect("legacy ReadReceiptV2 must verify");
+        let mut bad_leg_rcpt = leg_rcpt.clone();
+        bad_leg_rcpt.claim.policy_version = "v2".into();
+        assert!(bad_leg_rcpt.verify_offline(&leg_sk.verifying_key()).is_err(), "tampered legacy receipt must fail");
 
         // Ledger-first fail-closed: ledger failure blocks receipt & ticket issuance.
         let bd = TempDir::new().expect("bd");

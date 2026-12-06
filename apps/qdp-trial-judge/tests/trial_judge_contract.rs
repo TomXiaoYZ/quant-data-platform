@@ -612,12 +612,37 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         ));
         let co_out = restarted.judge_candidate(CandidateEvaluationInput {
             workspace_id: WS, family_id: fam_const.into(), candidate_id: "cand-real-valid".into(),
-            trial_id: None, candidate_returns: surv_rep.returns.clone(), family_returns: vec![const_nz, surv_rep.returns],
+            trial_id: None, candidate_returns: surv_rep.returns.clone(), family_returns: vec![const_nz, surv_rep.returns.clone()],
             incumbent_returns: vec![], crisis_mask: None, receipts: vec![att_co],
             allow_holdout_ceremony: false, recorded_at: Some(TimestampUs::from_micros(NOW_US + 15)),
         }).await.expect("valid candidate with constant nonzero sibling must adjudicate");
         assert_eq!(co_out.stats.trials_in_family, 2);
         assert!((co_out.stats.n_eff - 2.0).abs() < 1e-9);
+
+        // Two distinct families in the same workspace may independently adjudicate the same candidate_id,
+        // while re-adjudicating that candidate_id in the SAME family remains blocked.
+        let (fam_dup_a, fam_dup_b) = ("fam-shared-cid-a", "fam-shared-cid-b");
+        for (f, ts_off) in [(fam_dup_a, 16), (fam_dup_b, 17)] {
+            let mut rf = AccessRequestContext::new("secret-principal-alice", WS, f);
+            rf.now_us = Some(NOW_US);
+            let (rcpt_f, _) = gw.export_attested_bars(&rf, "SELECT id, symbol, available_at, close FROM market.bars_m3 ORDER BY id").await.expect("r_dup");
+            let att_f = ReceiptAttestation::from(rcpt_f);
+            restarted.record_external_evaluation((WS, f, "cand-shared-id"), &surv_rep.returns, &att_f, false, Some(TimestampUs::from_micros(NOW_US + ts_off))).await.expect("ext dup");
+            let out_f = restarted.judge_candidate(CandidateEvaluationInput {
+                workspace_id: WS, family_id: f.into(), candidate_id: "cand-shared-id".into(),
+                trial_id: None, candidate_returns: surv_rep.returns.clone(), family_returns: vec![surv_rep.returns.clone()],
+                incumbent_returns: vec![], crisis_mask: None, receipts: vec![att_f.clone()],
+                allow_holdout_ceremony: false, recorded_at: Some(TimestampUs::from_micros(NOW_US + ts_off + 10)),
+            }).await.expect("distinct families must independently adjudicate same candidate_id");
+            verify_proof_bundle(&out_f.proof_bundle, &gate_key.verifying_key(), &judge_key.verifying_key()).expect("bundle ok");
+            // Same family re-adjudication must fail.
+            assert!(restarted.judge_candidate(CandidateEvaluationInput {
+                workspace_id: WS, family_id: f.into(), candidate_id: "cand-shared-id".into(),
+                trial_id: None, candidate_returns: surv_rep.returns.clone(), family_returns: vec![surv_rep.returns.clone()],
+                incumbent_returns: vec![], crisis_mask: None, receipts: vec![att_f],
+                allow_holdout_ceremony: false, recorded_at: None,
+            }).await.is_err());
+        }
     })
     .await;
 }

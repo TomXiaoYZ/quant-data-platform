@@ -375,8 +375,12 @@ fn adjudicate_tx(
     let cid = inp.candidate_id.as_str();
     let dup = fch
         .iter()
-        .chain(cch)
-        .any(|e| e.kind == "verdict" && e.candidate_id.as_deref() == Some(cid));
+        .any(|e| e.kind == "verdict" && e.candidate_id.as_deref() == Some(cid))
+        || cch.iter().any(|e| {
+            e.kind == "verdict"
+                && e.candidate_id.as_deref() == Some(cid)
+                && req_str(&e.payload, "family_id").ok() == Some(inp.family_id.as_str())
+        });
     bad(!dup, "candidate already adjudicated")?;
     for pr in prs {
         let sha = pr
@@ -493,46 +497,37 @@ fn parse_family_trials(ch: &[LedgerEntry]) -> Result<(Vec<CommittedTrial>, usize
     for e in ch {
         if e.kind == "read_receipt" {
             reads.insert(e.entry_sha256.clone());
-            continue;
-        }
-        if e.kind != "evaluation" {
-            continue;
-        }
-        let (phase, tid, cid, r_sha) = (
-            req_str(&e.payload, "phase")?,
-            req_str(&e.payload, "trial_id")?.to_owned(),
-            req_str(&e.payload, "candidate_id")?.to_owned(),
-            req_str(&e.payload, "receipt_entry_sha256")?.to_owned(),
-        );
-        rej(
-            reads.contains(&r_sha),
-            "evaluation references unknown read_receipt",
-        )?;
-        ref_r.insert(r_sha.clone());
-        match phase {
-            "bt_attempt" => {
-                bt_att.insert(tid, (cid, r_sha));
-            }
-            "bt_result" | "external_eval" => {
-                if phase == "bt_result" {
-                    let (ac, ar) = bt_att
-                        .get(&tid)
-                        .ok_or_else(|| JE::InvalidInput("bt_result lacks bt_attempt".into()))?;
-                    bad(
-                        ac == &cid && ar == &r_sha,
-                        "bt_result mismatches bt_attempt",
-                    )?;
-                    done_bt.insert(tid.clone());
+        } else if e.kind == "evaluation" {
+            let (phase, tid, cid, r_sha) = (
+                req_str(&e.payload, "phase")?,
+                req_str(&e.payload, "trial_id")?.to_owned(),
+                req_str(&e.payload, "candidate_id")?.to_owned(),
+                req_str(&e.payload, "receipt_entry_sha256")?.to_owned(),
+            );
+            rej(reads.contains(&r_sha), "unknown read_receipt")?;
+            ref_r.insert(r_sha.clone());
+            match phase {
+                "bt_attempt" => {
+                    bt_att.insert(tid, (cid, r_sha));
                 }
-                done.push(CommittedTrial(
-                    tid,
-                    cid,
-                    r_sha,
-                    req_usize(&e.payload, "returns_len")?,
-                    req_str(&e.payload, "returns_sha256")?.to_owned(),
-                ));
+                "bt_result" | "external_eval" => {
+                    if phase == "bt_result" {
+                        let (ac, ar) = bt_att
+                            .get(&tid)
+                            .ok_or_else(|| JE::InvalidInput("bt_result lacks bt_attempt".into()))?;
+                        bad(ac == &cid && ar == &r_sha, "bt_result mismatch")?;
+                        done_bt.insert(tid.clone());
+                    }
+                    done.push(CommittedTrial(
+                        tid,
+                        cid,
+                        r_sha,
+                        req_usize(&e.payload, "returns_len")?,
+                        req_str(&e.payload, "returns_sha256")?.to_owned(),
+                    ));
+                }
+                _ => return Err(JE::InvalidInput("unsupported evaluation phase".into())),
             }
-            _ => return Err(JE::InvalidInput("unsupported evaluation phase".into())),
         }
     }
     let ab = bt_att.keys().filter(|id| !done_bt.contains(*id)).count();

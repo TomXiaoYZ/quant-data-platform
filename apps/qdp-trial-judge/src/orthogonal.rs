@@ -135,10 +135,8 @@ pub fn evaluate_orthogonal_gate(
     } else {
         1.0
     };
-    let (mut basis, mut norms): (Vec<Vec<BigRational>>, Vec<BigRational>) = (
-        Vec::with_capacity(incs.len()),
-        Vec::with_capacity(incs.len()),
-    );
+    let (mut basis, mut norms): (Vec<Vec<BigRational>>, Vec<BigRational>) =
+        (Vec::new(), Vec::new());
     for inc in incs {
         let mut v: Vec<BigRational> = inc
             .iter()

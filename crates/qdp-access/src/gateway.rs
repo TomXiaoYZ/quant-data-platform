@@ -607,7 +607,8 @@ impl AccessGateway {
         let batches: Vec<RecordBatch> = self
             .timed(async { st.try_collect().await.map_err(AE::from_df) })
             .await?;
-        let log = audit.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut log = audit.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        log.met = true;
         let (bars, cov, exposed) = extract_attested_bars(&batches, self.2.holdout_cutoff_us)?;
         let receipt = self
             .record(
@@ -1343,16 +1344,9 @@ fn extract_attested_bars(
     let (mut min_ev, mut max_ev, mut max_av) = (i64::MAX, i64::MIN, i64::MIN);
     for b in batches {
         let sc = b.schema();
-        let ev_c = if sc.index_of("timestamp_us").is_ok() {
-            "timestamp_us"
-        } else {
-            "available_at"
-        };
-        let av_c = if sc.index_of("available_at").is_ok() {
-            "available_at"
-        } else {
-            ev_c
-        };
+        let has = |k| sc.index_of(k).is_ok();
+        let ev_c = ["available_at", "timestamp_us"][usize::from(has("timestamp_us"))];
+        let av_c = [ev_c, "available_at"][usize::from(has("available_at"))];
         for r in 0..b.num_rows() {
             let (sym, ev, av) = (
                 col_str(b, "symbol", r)?,
