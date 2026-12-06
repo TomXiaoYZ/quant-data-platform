@@ -50,7 +50,9 @@ fn map_err(e: LabError) -> McpToolError {
         LabError::CausalAudit(m)
         | LabError::Forbidden(m)
         | LabError::NotFound(m)
-        | LabError::Unauthorized(m) => McpToolError::ToolError(m),
+        | LabError::Unauthorized(m)
+        | LabError::Conflict(m)
+        | LabError::InsufficientCoverage { message: m, .. } => McpToolError::ToolError(m),
         LabError::Internal => McpToolError::Internal,
     }
 }
@@ -76,21 +78,29 @@ impl McpToolExtension for QuantMcpExtension {
                     Ok(v) => v,
                     Err(e) => return Some(Err(bad(e))),
                 };
-                if a.register
-                    && a.nl_session_id
+                if a.register {
+                    if principal.is_none() {
+                        return Some(Err(McpToolError::ToolError(
+                            "Authentication required".into(),
+                        )));
+                    }
+                    if a.nl_session_id
                         .as_deref()
                         .map(str::trim)
                         .unwrap_or("")
                         .is_empty()
-                {
-                    return Some(Err(McpToolError::InvalidParams(
-                        "`nl_session_id` UUID required when `register` is true".into(),
-                    )));
+                    {
+                        return Some(Err(McpToolError::InvalidParams(
+                            "`nl_session_id` UUID required when `register` is true".into(),
+                        )));
+                    }
                 }
                 let req = RegisterIndicatorReq {
                     indicator_id: a.indicator_id.unwrap_or_else(|| "mcp_indicator".into()),
                     dsl_source: a.dsl_source,
-                    nl_session_id: a.nl_session_id.unwrap_or_else(|| Uuid::nil().to_string()),
+                    nl_session_id: a
+                        .nl_session_id
+                        .unwrap_or_else(|| Uuid::new_v4().to_string()),
                     nl_prompt_raw: a.nl_prompt_raw,
                     family_id: a.family_id,
                     workspace_id: a.workspace_id,
@@ -103,15 +113,17 @@ impl McpToolExtension for QuantMcpExtension {
                 )
             }
             "backtest.evaluate_trial" => {
+                let Some(who) = principal else {
+                    return Some(Err(McpToolError::ToolError(
+                        "Authentication required".into(),
+                    )));
+                };
                 let req: BacktestRunReq = match serde_json::from_value(arguments) {
                     Ok(v) => v,
                     Err(e) => return Some(Err(bad(e))),
                 };
-                let who = principal
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| self.state.config.default_principal.clone());
                 Some(
-                    evaluate_backtest_trial(&self.state, &who, principal.is_some(), req)
+                    evaluate_backtest_trial(&self.state, who, true, req)
                         .await
                         .map_err(map_err),
                 )

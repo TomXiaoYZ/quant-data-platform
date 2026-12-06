@@ -168,6 +168,7 @@ button, input, select, textarea { font-family: var(--font-sans); touch-action: m
 .badge-neutral { background-color: var(--surface-subtle); color: var(--text-muted); border-color: var(--border); }
 
 .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.sql-table-wrap { max-height: 360px; overflow: auto; }
 .data-table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
 .data-table th { text-align: left; padding: var(--sp-3) var(--sp-4); background-color: var(--surface-subtle); border-bottom: 1px solid var(--border); color: var(--text-muted); font-size: var(--text-xs); font-weight: 600; white-space: nowrap; }
 .data-table td { padding: var(--sp-3) var(--sp-4); border-bottom: 1px solid var(--border); vertical-align: middle; color: var(--text); }
@@ -292,6 +293,7 @@ button, input, select, textarea { font-family: var(--font-sans); touch-action: m
 .chart-readout { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); padding: var(--sp-2) var(--sp-4); border-bottom: 1px solid var(--border); background-color: var(--surface-subtle); font-size: var(--text-xs); font-variant-numeric: tabular-nums; min-height: 36px; }
 .chart-canvas-wrap { position: relative; width: 100%; height: 420px; background-color: var(--surface); overflow: hidden; border-radius: 0 0 var(--radius-md) var(--radius-md); }
 .chart-canvas { display: block; width: 100%; height: 100%; cursor: crosshair; touch-action: pan-y; }
+.chart-canvas:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .chart-legend { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); padding: var(--sp-2) var(--sp-4); border-top: 1px solid var(--border); font-size: var(--text-xs); color: var(--text-muted); }
 .swatch-dot { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: middle; margin-right: 4px; }
 .swatch-up { background-color: var(--chart-up); }

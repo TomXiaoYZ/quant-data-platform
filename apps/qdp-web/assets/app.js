@@ -69,43 +69,25 @@ export function fmtDurationMs(ms) {
   return `${(n / 3600000).toFixed(1)}${NBSP}h`;
 }
 
-export async function apiJson(url, { signal } = {}) {
-  const resp = await fetch(url, { headers: { Accept: "application/json" }, signal });
+function authHeaders(extra = {}) {
+  const tok = window.sessionStorage?.getItem("qdp-bearer-token")?.trim();
+  return tok ? { ...extra, Authorization: `Bearer ${tok}` } : extra;
+}
+
+async function apiFetch(url, opts = {}) {
+  const resp = await fetch(url, opts);
   const text = await resp.text();
   let data = null;
-  if (text) {
-    try { data = JSON.parse(text); } catch {
-      if (resp.ok) throw new Error("响应格式无效（非 JSON）");
-    }
-  } else if (resp.ok) {
-    throw new Error("响应格式无效（空响应体）");
-  }
+  if (text) { try { data = JSON.parse(text); } catch { if (resp.ok) throw new Error("响应格式无效（非 JSON）"); } }
+  else if (resp.ok && !opts.method) throw new Error("响应格式无效（空响应体）");
   if (!resp.ok) { const err = new Error(data?.error?.message || `HTTP ${resp.status}`); err.status = resp.status; err.data = data; throw err; }
   return data;
 }
-
-export async function apiPost(url, payload, { signal } = {}) {
-  const resp = await fetch(url, {
-    method: "POST",
-    headers: { Accept: "application/json", "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-    signal,
-  });
-  const text = await resp.text();
-  let data = null;
-  if (text) {
-    try { data = JSON.parse(text); } catch {
-      if (resp.ok) throw new Error("响应格式无效（非 JSON）");
-    }
-  }
-  if (!resp.ok) {
-    const err = new Error(data?.error?.message || `HTTP ${resp.status}`);
-    err.status = resp.status;
-    err.data = data;
-    throw err;
-  }
-  return data;
-}
+export const apiJson = (url, { signal } = {}) => apiFetch(url, { headers: authHeaders({ Accept: "application/json" }), signal });
+export const apiPost = (url, payload, { signal } = {}) => apiFetch(url, {
+  method: "POST", headers: authHeaders({ Accept: "application/json", "Content-Type": "application/json" }),
+  body: JSON.stringify(payload), signal,
+});
 
 export const stateBox = (title, copy, actionLabel, onAction) => el(
   "div", { class: "state-box" }, el("p", { class: "state-title", text: title }), el("p", { class: "state-copy", text: copy }),
@@ -131,6 +113,19 @@ const VIEWS = {
 const viewOf = (p) => (Object.hasOwn(VIEWS, p.get("view") || "") ? p.get("view") : "lakehouse");
 const state = { view: "lakehouse", params: new URLSearchParams(window.location.search), returnFocus: null, returnFocusFqn: null, drawerOpen: false, drawerSeq: 0, modalOpen: false, modalReturnFocus: null, quantEnabled: true, renderSeq: 0, viewAbort: null, drawerAbort: null };
 export const getParam = (k, fb = "") => state.params.get(k) ?? fb;
+export function getResearchSessionId() {
+  const fromUrl = getParam("nl_session").trim();
+  if (fromUrl) { window.sessionStorage?.setItem("qdp-nl-session-id", fromUrl); return fromUrl; }
+  let sid = window.sessionStorage?.getItem("qdp-nl-session-id")?.trim();
+  if (!sid) { sid = globalThis.crypto?.randomUUID?.() || "00000000-0000-4000-8000-000000000001"; window.sessionStorage?.setItem("qdp-nl-session-id", sid); }
+  return sid;
+}
+export function newResearchSession() {
+  const sid = globalThis.crypto?.randomUUID?.() || "00000000-0000-4000-8000-000000000001";
+  window.sessionStorage?.setItem("qdp-nl-session-id", sid);
+  updateParams({ nl_session: sid, family: null, ind_hash: null }, { push: true, reload: true });
+  return sid;
+}
 export const isQuantEnabled = () => state.quantEnabled;
 export const isDrawerCurrent = (seq) => state.drawerOpen && state.drawerSeq === seq;
 export const resetDrawerSignal = () => { state.drawerAbort?.abort(); state.drawerAbort = new AbortController(); return state.drawerAbort.signal; };

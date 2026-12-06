@@ -30,6 +30,7 @@ pub use extension::{
     BUILTIN_MCP_TOOLS, ExtensionHealth, McpToolError, McpToolExtension, McpToolSpec,
     RESERVED_PREFIXES, RouteExtension, prefixes_overlap, validate_prefix,
 };
+pub use mcp::{PreviewSqlError, collect_preview_rows, validate_preview_sql};
 
 pub const MAX_PAGE_LIMIT: usize = 1_000;
 pub const DEFAULT_PAGE_LIMIT: usize = 100;
@@ -134,6 +135,7 @@ pub struct PlatformApiConfig {
     pub warehouse: String,
     pub flight_sql_endpoint: String,
     pub default_workspace_id: Uuid,
+    pub research_holdout_cutoff_us: Option<i64>,
 }
 
 impl PlatformApiConfig {
@@ -143,8 +145,18 @@ impl PlatformApiConfig {
             warehouse: wh.into(),
             flight_sql_endpoint: ep.into(),
             default_workspace_id: Uuid::nil(),
+            research_holdout_cutoff_us: None,
         }
     }
+    pub fn with_research_holdout_cutoff_us(mut self, cutoff_us: i64) -> Self {
+        self.research_holdout_cutoff_us = Some(cutoff_us);
+        self
+    }
+}
+
+/// Computes the effective research holdout cutoff as `min(server_cutoff, request_cutoff)`.
+pub fn merge_holdout_cutoff(server_cutoff: Option<i64>, req_cutoff: Option<i64>) -> Option<i64> {
+    server_cutoff.map_or(req_cutoff, |h| Some(req_cutoff.map_or(h, |x| h.min(x))))
 }
 
 #[derive(Clone)]

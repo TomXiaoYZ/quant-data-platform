@@ -161,10 +161,16 @@ pub fn build_quant_web_app(
     store: CatalogStore,
     resolver: ObjectStoreResolver,
     gateway: AccessGateway,
-    api_config: PlatformApiConfig,
+    mut api_config: PlatformApiConfig,
     web_config: WebOpsConfig,
-    quant_config: QuantLabConfig,
+    mut quant_config: QuantLabConfig,
 ) -> Result<Router, ApiError> {
+    let eff_cut = qdp_api::merge_holdout_cutoff(
+        api_config.research_holdout_cutoff_us,
+        quant_config.holdout_cutoff_us,
+    );
+    api_config.research_holdout_cutoff_us = eff_cut;
+    quant_config.holdout_cutoff_us = eff_cut;
     let ops_ext = Arc::new(WebOpsExtension::new(
         store.clone(),
         resolver.clone(),
