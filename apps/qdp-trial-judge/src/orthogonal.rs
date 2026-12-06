@@ -105,9 +105,11 @@ pub fn evaluate_orthogonal_gate(
         ));
     }
     if incs.is_empty() {
-        let sr = sample_sharpe_moments(cand)
-            .map(|(s, _, _)| s * cfg.periods_per_year.sqrt())
-            .unwrap_or(0.0);
+        let sr = if cand.iter().all(|&v| v == 0.0) {
+            0.0
+        } else {
+            sample_sharpe_moments(cand)?.0 * cfg.periods_per_year.sqrt()
+        };
         return Ok(OrthogonalGateResult {
             incumbent_count: 0,
             basis_rank: 0,
@@ -182,9 +184,7 @@ pub fn evaluate_orthogonal_gate(
     let ortho_sr = if pe.is_zero() {
         0.0
     } else {
-        sample_sharpe_moments(&pf)
-            .map(|(s, _, _)| s * cfg.periods_per_year.sqrt())
-            .unwrap_or(0.0)
+        sample_sharpe_moments(&pf)?.0 * cfg.periods_per_year.sqrt()
     };
     let c_idx = crisis_indices(incs, crisis_mask, cfg.crisis_quantile)?;
     let cc: Vec<f64> = c_idx.iter().map(|&i| cand[i]).collect();

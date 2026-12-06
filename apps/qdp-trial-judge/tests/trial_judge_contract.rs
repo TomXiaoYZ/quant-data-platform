@@ -900,5 +900,29 @@ async fn forward_watchdog_conservation_and_qdp_verify_cli_detects_single_bit_tam
         assert!(!res.status.success(), "qdp-verify must reject `{name}`");
     }
 
+    // Positive constant orthogonal residual (inc + 0.001) has undefined zero-variance Sharpe and must
+    // fail closed with InvalidInput instead of being misclassified as REDUNDANT_WITH_INCUMBENT,
+    // while an identically collinear clone (2 * inc, zero residual) remains REDUNDANT_WITH_INCUMBENT.
+    let zero_mean_inc = vec![-0.02, -0.01, 0.01, 0.02];
+    let pos_const_alpha: Vec<f64> = zero_mean_inc.iter().map(|v| v + 0.001).collect();
+    assert!(matches!(
+        evaluate_orthogonal_gate(
+            &pos_const_alpha,
+            std::slice::from_ref(&zero_mean_inc),
+            None,
+            &OrthogonalGateConfig::default()
+        ),
+        Err(JudgeError::InvalidInput(_))
+    ));
+    let exact_clone: Vec<f64> = zero_mean_inc.iter().map(|v| v * 2.0).collect();
+    let clone_res = evaluate_orthogonal_gate(
+        &exact_clone,
+        &[zero_mean_inc],
+        None,
+        &OrthogonalGateConfig::default(),
+    )
+    .expect("exact clone");
+    assert!(clone_res.redundant && clone_res.orthogonal_sharpe_delta == 0.0);
+
     store.close().await;
 }
