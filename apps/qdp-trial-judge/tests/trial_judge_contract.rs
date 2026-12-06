@@ -562,6 +562,35 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
         assert!((bk_out.stats.n_eff - 2.0).abs() < 1e-9);
         verify_proof_bundle(&bk_out.proof_bundle, &gate_key.verifying_key(), &judge_key.verifying_key()).expect("bundle verifies");
 
+        // Native 2-bar (short non-bankrupt) sibling on the same family as a 120-bar candidate must also
+        // be counted conservatively without bricking the 120-bar candidate (while the 2-bar candidate itself fails).
+        let fam_short = "fam-short-bt-sibling";
+        let mut rs = AccessRequestContext::new("secret-principal-alice", WS, fam_short);
+        rs.now_us = Some(NOW_US);
+        let (rcpt_s2, bars_s2) = gw.export_attested_bars(&rs, "SELECT id, symbol, available_at, close FROM market.bars_m3 WHERE id <= 2 ORDER BY id").await.expect("r_s2");
+        let (rcpt_s120, bars_s120) = gw.export_attested_bars(&rs, "SELECT id, symbol, available_at, close FROM market.bars_m3 ORDER BY id").await.expect("r_s120");
+        let rep_s2 = bt.run_and_record(&bt_request(fam_short, "cand-short-2bar", rcpt_s2.clone(), &bars_s2), &ledger, None).await.expect("2bar");
+        let rep_s120 = bt.run_and_record(&bt_request(fam_short, "cand-full-120bar", rcpt_s120.clone(), &bars_s120), &ledger, None).await.expect("120bar");
+        assert!(matches!(
+            restarted.judge_candidate(CandidateEvaluationInput {
+                workspace_id: WS, family_id: fam_short.into(), candidate_id: "cand-short-2bar".into(),
+                trial_id: Some(rep_s2.trial_id.clone()), candidate_returns: rep_s2.returns.clone(),
+                family_returns: vec![rep_s2.returns.clone(), rep_s120.returns.clone()],
+                incumbent_returns: vec![], crisis_mask: None, receipts: vec![ReceiptAttestation::from(rcpt_s2)],
+                allow_holdout_ceremony: false, recorded_at: None,
+            }).await,
+            Err(JudgeError::InvalidInput(_))
+        ));
+        let s120_out = restarted.judge_candidate(CandidateEvaluationInput {
+            workspace_id: WS, family_id: fam_short.into(), candidate_id: "cand-full-120bar".into(),
+            trial_id: Some(rep_s120.trial_id.clone()), candidate_returns: rep_s120.returns.clone(),
+            family_returns: vec![rep_s2.returns, rep_s120.returns],
+            incumbent_returns: vec![], crisis_mask: None, receipts: vec![ReceiptAttestation::from(rcpt_s120)],
+            allow_holdout_ceremony: false, recorded_at: None,
+        }).await.expect("120-bar candidate with 2-bar native sibling must adjudicate");
+        assert_eq!(s120_out.stats.trials_in_family, 2);
+        assert!((s120_out.stats.n_eff - 2.0).abs() < 1e-9);
+
         // Constant nonzero committed sibling must not brick valid candidates in the same family,
         // while adjudicating the constant candidate itself still fails with InvalidInput.
         let fam_const = "fam-const-sibling";

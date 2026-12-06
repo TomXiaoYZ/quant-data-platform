@@ -134,7 +134,7 @@ fn verdict_payload_val(
         "orthogonal_redundant": red, "allow_holdout_ceremony": cer,
     })
 }
-struct CommittedTrial(String, String, String, usize, String, bool);
+struct CommittedTrial(String, String, String, usize, String);
 type Core = (
     String,
     DsrMetrics,
@@ -399,12 +399,11 @@ fn adjudicate_tx(
         .iter()
         .any(|r| r.ledger_entry_sha256.as_deref() == Some(m.2.as_str()));
     rej(own, "candidate must supply its own committed read_receipt")?;
-    let (fam_aligned, bk_pen) =
-        partition_family_pool(&inp.family_returns, &done, (clen, csha, m.5))?;
+    let (fam_aligned, other_pen) = partition_family_pool(&inp.family_returns, &done, clen, csha)?;
     let stats = compute_psr_dsr_with_penalty(
         &inp.candidate_returns,
         &fam_aligned,
-        uncom + bk_pen,
+        uncom + other_pen,
         cfg.dsr_threshold,
     )?;
     let mut lord = reconstruct_lord(cch, w0, alpha)?;
@@ -525,18 +524,12 @@ fn parse_family_trials(ch: &[LedgerEntry]) -> Result<(Vec<CommittedTrial>, usize
                     )?;
                     done_bt.insert(tid.clone());
                 }
-                let bk = phase == "bt_result"
-                    && e.payload
-                        .get("bankrupt")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
                 done.push(CommittedTrial(
                     tid,
                     cid,
                     r_sha,
                     req_usize(&e.payload, "returns_len")?,
                     req_str(&e.payload, "returns_sha256")?.to_owned(),
-                    bk,
                 ));
             }
             _ => return Err(JE::InvalidInput("unsupported evaluation phase".into())),
@@ -565,7 +558,8 @@ fn match_candidate_trial<'a>(
 fn partition_family_pool(
     fam: &[Vec<f64>],
     done: &[CommittedTrial],
-    (clen, csha, cbk): (usize, &str, bool),
+    clen: usize,
+    csha: &str,
 ) -> Result<(Vec<Vec<f64>>, usize), JE> {
     bad(
         fam.len() == done.len(),
@@ -582,7 +576,7 @@ fn partition_family_pool(
         sup.contains_key(&(clen, csha.to_owned())),
         "candidate missing from family_returns",
     )?;
-    let (mut aligned, mut bk_pen) = (Vec::with_capacity(done.len()), 0usize);
+    let (mut aligned, mut other_pen) = (Vec::with_capacity(done.len()), 0usize);
     for t in done {
         let s = sup
             .get_mut(&(t.3, t.4.clone()))
@@ -590,13 +584,11 @@ fn partition_family_pool(
             .ok_or_else(|| JE::InvalidInput("family_returns multiset mismatch".into()))?;
         if t.3 == clen {
             aligned.push(s.to_vec());
-        } else if t.5 || cbk {
-            bk_pen += 1;
         } else {
-            return Err(JE::InvalidInput("series length mismatch".into()));
+            other_pen += 1;
         }
     }
-    Ok((aligned, bk_pen))
+    Ok((aligned, other_pen))
 }
 fn decide_verdict(dsr: bool, lord: bool, red: bool) -> TrialVerdict {
     if red {
