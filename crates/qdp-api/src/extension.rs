@@ -1,8 +1,10 @@
-//! Object-safe [`RouteExtension`] plugin interface (zero `crates/* -> apps/*` dependency).
+//! Object-safe [`RouteExtension`] and [`McpToolExtension`] plugin interfaces
+//! (zero `crates/* -> apps/*` dependency).
 
 use async_trait::async_trait;
 use axum::Router;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{collections::HashSet, sync::Arc};
 
 use crate::ApiError;
@@ -10,6 +12,77 @@ use crate::ApiError;
 pub const RESERVED_PREFIXES: [&str; 6] = [
     "/iceberg", "/api/v1", "/mcp", "/healthz", "/readyz", "/metrics",
 ];
+
+pub const BUILTIN_MCP_TOOLS: [&str; 5] = [
+    "list_tables",
+    "describe_table",
+    "trace_lineage",
+    "check_stream_health",
+    "preview_query",
+];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpToolSpec {
+    pub name: String,
+    pub description: String,
+    #[serde(rename = "inputSchema")]
+    pub input_schema: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum McpToolError {
+    #[error("{0}")]
+    InvalidParams(String),
+    #[error("{0}")]
+    ToolError(String),
+    #[error("internal tool error")]
+    Internal,
+}
+
+#[async_trait]
+pub trait McpToolExtension: Send + Sync {
+    fn name(&self) -> &str;
+    fn tools(&self) -> Vec<McpToolSpec>;
+    async fn call_tool(
+        &self,
+        tool_name: &str,
+        principal: Option<&str>,
+        arguments: Value,
+    ) -> Option<Result<Value, McpToolError>>;
+}
+
+pub(crate) fn validate_mcp_extensions(exts: &[Arc<dyn McpToolExtension>]) -> Result<(), ApiError> {
+    let mut ext_names = HashSet::new();
+    let mut tool_names: HashSet<String> =
+        BUILTIN_MCP_TOOLS.iter().map(|s| (*s).to_owned()).collect();
+    for ext in exts {
+        let name = ext.name().trim();
+        if name.is_empty() || name.chars().any(char::is_control) {
+            return Err(ApiError::InvalidExtension(
+                "invalid mcp extension name".into(),
+            ));
+        }
+        if !ext_names.insert(name.to_owned()) {
+            return Err(ApiError::ExtensionConflict(format!(
+                "duplicate mcp extension `{name}`"
+            )));
+        }
+        for spec in ext.tools() {
+            let tn = spec.name.trim();
+            if tn.is_empty() || tn.chars().any(char::is_control) {
+                return Err(ApiError::InvalidExtension(format!(
+                    "invalid mcp tool name in `{name}`"
+                )));
+            }
+            if !tool_names.insert(tn.to_owned()) {
+                return Err(ApiError::ExtensionConflict(format!(
+                    "duplicate mcp tool `{tn}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionHealth {
