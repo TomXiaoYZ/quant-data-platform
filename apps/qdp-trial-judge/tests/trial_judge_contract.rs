@@ -417,6 +417,19 @@ async fn shared_sql_ledger_judges_flight_and_bt_trials_and_flags_collinear_clone
             .await
             .expect("2-bar export");
         assert_eq!(bars_2.len(), 2);
+        // Delayed per-bar availability (`available_at > timestamp_us`) must be attested and rejected by qdp-bt!
+        let (rcpt_del, bars_del) = gw
+            .export_attested_bars(
+                &req2,
+                "SELECT id, symbol, available_at - INTERVAL '8 hour' AS timestamp_us, available_at, close FROM market.bars_m3 WHERE id <= 3 ORDER BY id",
+            )
+            .await
+            .expect("delayed export");
+        assert_eq!(rcpt_del.claim.coverage.as_ref().expect("cov").delayed_availability_rows, 3);
+        assert!(matches!(
+            bt.run(&bt_request("fam-tamper-c1", "cand-delayed", rcpt_del, &bars_del), &ledger, None).await,
+            Err(qdp_bt::BacktestError::ReceiptGuard(_))
+        ));
         let rep_2 = bt.run(&bt_request("fam-tamper-c1", "cand-2bar", rcpt_2.clone(), &bars_2), &ledger, None).await.expect("2-bar run");
         assert_eq!(rep_2.returns.len(), 2);
         assert!(matches!(

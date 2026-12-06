@@ -78,18 +78,18 @@ pub fn verify_receipt_guard(
     let (Some(first), Some(last)) = (ticks.first(), ticks.last()) else {
         return Err(BE::InvalidInput("empty ticks".into()));
     };
-    let in_w = first.timestamp_us >= cov.min_event_time_us
+    let in_w = cov.delayed_availability_rows == 0
+        && cov.max_available_at_us <= cov.max_event_time_us
+        && first.timestamp_us >= cov.min_event_time_us
         && last.timestamp_us <= cov.max_event_time_us
-        && last.timestamp_us <= cov.max_available_at_us
         && c.effective_cutoff_us
             .is_none_or(|cut| last.timestamp_us <= cut && cov.max_available_at_us <= cut);
-    rej(in_w, "tick window exceeds receipt coverage or cutoff")?;
+    rej(in_w, "tick window exceeds coverage/availability/cutoff")?;
     let bars: Vec<_> = ticks.iter().map(|t| t.to_attested_bar(sym)).collect();
     let bars_sha = attested_bars_sha256(&bars);
     rej(bars_sha == cov.bars_sha256, "bars_sha256 mismatch")?;
     Ok((
-        env.receipt
-            .to_public_receipt()
+        r.to_public_receipt()
             .map_err(re)?
             .canonical_sha256()
             .map_err(re)?,

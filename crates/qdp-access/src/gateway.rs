@@ -1340,7 +1340,7 @@ fn extract_attested_bars(
     batches: &[RecordBatch],
     holdout_cutoff_us: Option<i64>,
 ) -> Res<(Vec<AttestedBar>, MarketSliceCoverage, u64)> {
-    let (mut bars, mut syms, mut exp) = (Vec::new(), BTreeSet::new(), 0u64);
+    let (mut bars, mut syms, mut exp, mut delayed) = (Vec::new(), BTreeSet::new(), 0u64, 0u64);
     let (mut min_ev, mut max_ev, mut max_av) = (i64::MAX, i64::MIN, i64::MIN);
     for b in batches {
         let sc = b.schema();
@@ -1360,6 +1360,7 @@ fn extract_attested_bars(
             syms.insert(sym.clone());
             (min_ev, max_ev, max_av) = (min_ev.min(ev), max_ev.max(ev), max_av.max(av));
             exp += u64::from(holdout_cutoff_us.is_some_and(|c| av > c));
+            delayed += u64::from(av > ev);
             bars.push(AttestedBar {
                 symbol: sym,
                 timestamp_us: ev,
@@ -1381,6 +1382,7 @@ fn extract_attested_bars(
         min_event_time_us: min_ev,
         max_event_time_us: max_ev,
         max_available_at_us: max_av,
+        delayed_availability_rows: delayed,
         rows_scanned: bars.len() as u64,
         bars_sha256: attested_bars_sha256(&bars),
     };

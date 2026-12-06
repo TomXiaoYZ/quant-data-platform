@@ -258,6 +258,8 @@ pub struct MarketSliceCoverage {
     pub min_event_time_us: i64,
     pub max_event_time_us: i64,
     pub max_available_at_us: i64,
+    #[serde(default)]
+    pub delayed_availability_rows: u64,
     pub rows_scanned: u64,
     pub bars_sha256: String,
 }

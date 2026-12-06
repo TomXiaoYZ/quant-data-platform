@@ -81,6 +81,7 @@ async fn issue_receipt(
         min_event_time_us: ticks.first().map_or(BASE_TS, |t| t.timestamp_us),
         max_event_time_us: ticks.last().map_or(BASE_TS, |t| t.timestamp_us),
         max_available_at_us: ticks.last().map_or(BASE_TS, |t| t.timestamp_us),
+        delayed_availability_rows: 0,
         rows_scanned: ticks.len() as u64,
         bars_sha256: attested_bars_sha256(&bars),
     });
