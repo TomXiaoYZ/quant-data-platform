@@ -778,7 +778,11 @@ impl<'a> Comp<'a> {
         }
         Dc::AsOf.req(!tbl.fields.is_empty(), sp, "empty asof fields")?;
         let kind = *tbl.fields.get(&fld).ok_or_else(|| err("field"))?;
-        Dc::AsOf.req(matches!(kind, F64 | Tag), sp, "unsupported asof kind")?;
+        Dc::AsOf.req(
+            matches!(kind, F64 | Bool | Tag),
+            sp,
+            "unsupported asof kind",
+        )?;
         let (key, col) = ((src.clone(), fld.clone()), tbl.pit_time_col.clone());
         self.plan.asof_refs.insert(key.clone());
         self.plan.asof_bindings.insert(key, (col, kind));

@@ -10,7 +10,8 @@ use qdp_catalog::{AccessClass, TableOwner};
 use qdp_causal_ir::{
     AsOfDataset, AsOfRunView, AsOfTableMeta, AsOfTarget, AuditAxis, AuditMode, CausalCatalog,
     CompileLimits, CrossSectionPanel, CrossSectionTarget, DiagnosticCode, FundamentalFact,
-    PitUniverseMeta, TemporalTarget, ThreeAxisAuditor, compile, compile_with_limits, synth_bars_on,
+    PanelOut, PitUniverseMeta, TemporalTarget, ThreeAxisAuditor, compile, compile_with_limits,
+    synth_bars_on,
 };
 use qdp_core::{
     ClosedBar, ClosedBarInput, InMemoryAsOfCtx, InstrumentId, LicenseClass, PriceDomain,
@@ -1356,14 +1357,13 @@ fn review_regressions_fold_depth_asof_i64_and_signed_domain() {
         assert_rejected(&src, &cat, "E_LIMIT_EXCEEDED", label);
     }
 
-    // 3. AsOf tables reject FieldKind::I64 and FieldKind::Bool (unsupported by AsOfCtx).
-    let mut bad_cat = CausalCatalog::new();
-    for kind in [FieldKind::I64, FieldKind::Bool] {
-        let err = bad_cat
-            .register_asof_table(AsOfTableMeta::new("flags", "available_at").with_field("k", kind))
-            .expect_err("unsupported AsOf field kind must be rejected");
-        assert_eq!(err.code_str(), "E_T_ASOF");
-    }
+    // 3. AsOf tables reject FieldKind::I64 (Bool, F64 and Tag are supported).
+    let err = CausalCatalog::new()
+        .register_asof_table(
+            AsOfTableMeta::new("flags", "available_at").with_field("k", FieldKind::I64),
+        )
+        .expect_err("unsupported AsOf field kind must be rejected");
+    assert_eq!(err.code_str(), "E_T_ASOF");
 
     // 4. Exact 64-bit integer comparisons do not lose precision via f64 coercion.
     let i64_src = r#"
@@ -1640,4 +1640,269 @@ fn review_regressions_fold_depth_asof_i64_and_signed_domain() {
     let mut rev_panel = panel.clone();
     rev_panel.timestamps.reverse();
     assert_eq!(lag_cs.evaluate_cross_section(&rev_panel), full_lag);
+}
+
+const B_US: i64 = 1_704_067_200 * 1_000_000;
+const D_US: i64 = 86_400_000_000;
+
+fn day_ts(d: i64) -> TimestampUs {
+    TimestampUs(B_US + d * D_US)
+}
+
+#[test]
+fn overlapping_bars_and_expired_pit_exclusions_preserve_bitemporal_causality() {
+    let cat = demo_catalog();
+    let src = r#"emit { l1: lag(close, 1), s3: rolling_sum(close, 3), r: cs_rank(lag(close, 1), "us_eq_pit") };"#;
+    let ind = compile("overlap", src, &cat).expect("compile overlap");
+    // HIGH 1: (open, close, available_at, px) = (0,30,30,900) then (10,20,20,100) on one symbol.
+    let t = |s: i64| TimestampUs(B_US + s * 1_000_000);
+    let mut p = CrossSectionPanel::new("us_eq_pit", vec![t(0), t(10)]);
+    for (k, key) in ["OVL:A", "OVL:B"].iter().enumerate() {
+        let id = InstrumentId::from_canonical_key(key);
+        p.set_pit_member(id, t(0), true);
+        let bs = [
+            mk_bar(id, t(0), t(30), t(30), 900.0 + k as f64, 1.0),
+            mk_bar(id, t(10), t(20), t(20), 100.0 + k as f64, 1.0),
+        ];
+        let mut st = ind.init_state();
+        let _ = ind.update(&mut st, &bs[0], NoAsOf.ctx_for(&bs[0]).as_ref());
+        let o2 = ind.update(&mut st, &bs[1], NoAsOf.ctx_for(&bs[1]).as_ref());
+        assert_eq!(
+            o2.get("l1"),
+            Some(&FieldValue::Null),
+            "close@30 leaked into t=20"
+        );
+        bs.into_iter().for_each(|b| p.insert_bar(b));
+    }
+    for row in ind.evaluate_cross_section(&p).values() {
+        assert_eq!(row[&t(10)].get("l1"), Some(&FieldValue::Null));
+        assert_eq!(row[&t(10)].get("r"), Some(&FieldValue::Null));
+    }
+    // 1,200 bars with overlapping (close beyond next open) and late (disclosed +3d) samples.
+    let id = InstrumentId::from_canonical_key("OVL:SERIES");
+    let bars: Vec<ClosedBar> = (0..1_200i64)
+        .map(|i| {
+            let c = day_ts(i).0 + if i % 11 == 3 { 5 * D_US / 2 } else { D_US };
+            let av = c + if i % 7 == 2 { 3 * D_US } else { 0 };
+            let px = 100.0 + (i % 17) as f64;
+            mk_bar(id, day_ts(i), TimestampUs(c), TimestampUs(av), px, 1.0)
+        })
+        .collect();
+    let splits = random_split_pairs(bars.len(), 24, 0x0B1A_2026);
+    assert_checkpoint_equivalence(erase(ind.clone()).as_ref(), &bars, &NoAsOf, &splits);
+    let mut st = ind.init_state();
+    for (i, b) in bars.iter().enumerate() {
+        let o = ind.update(&mut st, b, NoAsOf.ctx_for(b).as_ref());
+        let vis: Vec<f64> = bars[..i]
+            .iter()
+            .filter(|q| q.close_time <= b.close_time && q.available_at <= b.available_at)
+            .map(|q| q.close)
+            .collect();
+        let s3 = (vis.len() >= 2).then(|| vis[vis.len() - 2..].iter().sum::<f64>() + b.close);
+        assert_eq!(
+            o.get("l1"),
+            Some(&FieldValue::from_opt_f64(vis.last().copied()))
+        );
+        assert_eq!(o.get("s3"), Some(&FieldValue::from_opt_f64(s3)), "bar {i}");
+    }
+    // HIGH 2: [0, None)=true plus an expiring exclusion [10, 20)=false announced at 9.
+    let ts: Vec<_> = (0..30).map(day_ts).collect();
+    let mut pp = CrossSectionPanel::new("us_eq_pit", ts.clone());
+    let x = InstrumentId::from_canonical_key("PIT:X");
+    for (k, key) in ["PIT:X", "PIT:Y", "PIT:Z"].iter().enumerate() {
+        let id = InstrumentId::from_canonical_key(key);
+        pp.set_pit_member(id, ts[0], true);
+        pp.insert_asof_str(id, "meta", "sector", ts[0], "tech");
+        synth_bars_on(id, &ts, 7 + k as u64)
+            .into_iter()
+            .for_each(|b| pp.insert_bar(b));
+    }
+    pp.set_pit_interval(x, day_ts(10), Some(day_ts(20)), day_ts(9), false);
+    let got = [5, 12, 20, 25].map(|d| pp.is_member_at_bitemporal(x, day_ts(d), day_ts(35)));
+    assert_eq!(got, [true, false, true, true]);
+    let src = r#"
+        let r = cs_rank(close, "us_eq_pit");
+        emit { r: r, n: cs_neutralize(close, asof(meta.sector), "us_eq_pit"), m: rolling_mean(r, 2) };
+    "#;
+    let out = compile("pit_restore", src, &cat).expect("pit_restore");
+    let ox = &out.evaluate_cross_section(&pp)[&x];
+    for (d, live) in [(5, true), (12, false), (19, false), (20, true), (25, true)] {
+        for f in ["r", "n"] {
+            assert_eq!(!ox[&day_ts(d)].get(f).expect(f).is_null(), live, "{f}@{d}");
+        }
+    }
+    assert_eq!(ox[&day_ts(20)].get("m"), Some(&FieldValue::Null));
+    assert!(!ox[&day_ts(21)].get("m").expect("m").is_null());
+}
+
+struct OffUniverseConst;
+impl CrossSectionTarget for OffUniverseConst {
+    fn name(&self) -> &str {
+        "off_universe_const"
+    }
+    fn evaluate_panel(&self, p: &CrossSectionPanel) -> PanelOut {
+        let z = InstrumentId::from_canonical_key("OFF:Z");
+        let row = BTreeMap::from([(
+            p.timestamps[0],
+            IndicatorOutput::new().with_f64("x", Some(1.0)),
+        )]);
+        BTreeMap::from([(z, row)])
+    }
+}
+/// Cross-sectional future contamination: subtracts the panel mean of each symbol's *next* close.
+struct CsFutureMeanL2;
+impl CrossSectionTarget for CsFutureMeanL2 {
+    fn name(&self) -> &str {
+        "cs_future_mean"
+    }
+    fn evaluate_panel(&self, p: &CrossSectionPanel) -> PanelOut {
+        let nxt = |ts: TimestampUs| {
+            let v: Vec<f64> = p
+                .bars
+                .values()
+                .filter_map(|s| s.range(ts..).nth(1))
+                .map(|(_, b)| b.close)
+                .collect();
+            v.iter().sum::<f64>() / v.len().max(1) as f64
+        };
+        let mut out = PanelOut::new();
+        for (&id, s) in &p.bars {
+            for (&ts, b) in s {
+                let o = IndicatorOutput::new().with_f64("cs", Some(b.close - nxt(ts)));
+                out.entry(id).or_default().insert(ts, o);
+            }
+        }
+        out
+    }
+}
+struct Truncated7;
+impl AsOfTarget for Truncated7 {
+    fn name(&self) -> &str {
+        "truncated_7"
+    }
+    fn evaluate_asof(&self, v: &AsOfRunView) -> Vec<IndicatorOutput> {
+        let it = v.bars.iter().take(7);
+        it.map(|b| IndicatorOutput::new().with_f64("c", Some(b.close)))
+            .collect()
+    }
+}
+/// Legal signal: reacts to a disclosed fact only while it is fresh (< 30d after `period_end`).
+struct ExpiringFresh;
+impl AsOfTarget for ExpiringFresh {
+    fn name(&self) -> &str {
+        "expiring_fresh"
+    }
+    fn evaluate_asof(&self, v: &AsOfRunView) -> Vec<IndicatorOutput> {
+        let sig = |b: &ClosedBar| {
+            let fresh = v.facts.iter().filter(|f| {
+                f.available_at <= b.available_at && b.available_at.0 - f.period_end.0 < 30 * D_US
+            });
+            fresh
+                .max_by_key(|f| f.available_at)
+                .and_then(|f| f.value.as_f64())
+        };
+        let it = v.bars.iter().map(|b| (b, sig(b).unwrap_or(0.0)));
+        it.map(|(b, s)| IndicatorOutput::new().with_f64("sig", Some(b.close * 0.0 + s)))
+            .collect()
+    }
+}
+
+#[test]
+fn auditor_rejects_unaligned_or_off_universe_outputs_and_allows_expiring_causal_signals() {
+    let auditor = ThreeAxisAuditor::default();
+    let ts: Vec<_> = (0..50).map(day_ts).collect();
+    // Axis 2: only `A` is active; a constant row for never-member `Z` is not coverage.
+    let a = InstrumentId::from_canonical_key("OFF:A");
+    let mut panel = CrossSectionPanel::new("us_eq_pit", ts[..40].to_vec());
+    panel.set_pit_member(a, ts[0], true);
+    synth_bars_on(a, &ts[..40], 5)
+        .into_iter()
+        .for_each(|b| panel.insert_bar(b));
+    let e = auditor
+        .audit_survivorship(&OffUniverseConst, &panel)
+        .expect_err("off-universe");
+    assert_eq!(e.code, "E_AUDIT_SURVIVORSHIP_LEAK");
+    // Axis 1: cross-sectional future contamination is recomputed per arm and caught.
+    for key in ["OFF:B", "OFF:C"] {
+        let id = InstrumentId::from_canonical_key(key);
+        panel.set_pit_member(id, ts[0], true);
+        synth_bars_on(id, &ts[..40], 9)
+            .into_iter()
+            .for_each(|b| panel.insert_bar(b));
+    }
+    let e1 = auditor
+        .audit_temporal_panel(&CsFutureMeanL2, &panel, AuditMode::Fast)
+        .expect_err("cs future contamination");
+    assert_eq!(
+        (e1.axis, e1.code),
+        (AuditAxis::Temporal, "E_AUDIT_TEMPORAL_LEAK")
+    );
+    // Axis 3: 7/50 truncated arms fail; an expiring causal signal passes.
+    let ds = |pe: i64| AsOfDataset {
+        bars: synth_bars_on(InstrumentId::from_canonical_key("L2:A3"), &ts, 3),
+        prior_facts: Vec::new(),
+        probe_facts: vec![FundamentalFact {
+            source: "fundamentals".into(),
+            field: "eps".into(),
+            period_end: day_ts(pe),
+            available_at: day_ts(pe + 5),
+            value: FieldValue::f64_or_null(4.0),
+        }],
+        delayed_available_at: day_ts(pe + 45),
+    };
+    let e3 = auditor
+        .audit_asof(&Truncated7, &ds(0))
+        .expect_err("truncated");
+    assert_eq!(e3.code, "E_AUDIT_ASOF_LEAK");
+    assert!(
+        auditor
+            .audit_asof(&ExpiringFresh, &ds(2))
+            .expect("expiring")
+            >= 35
+    );
+    // Compiled 5m input keeps true 5d / 45d natural-day disclosure offsets from period_end.
+    let mut cat = demo_catalog();
+    let flags = AsOfTableMeta::new("flags", "available_at").with_field("halted", FieldKind::Bool);
+    cat.register_asof_table(flags).expect("Bool AsOf registers");
+    let src =
+        r#"emit { x: resample_closed(close, "5m", "CRYPTO_24X7") + asof(fundamentals.eps) };"#;
+    let r5 = auditor
+        .audit_compiled(
+            &compile("rs5m_asof", src, &cat).expect("rs5m"),
+            AuditMode::Fast,
+        )
+        .expect("5m AsOf passes");
+    let [pe, early, late] = r5.asof_disclosure_us;
+    assert_eq!((early.0 - pe.0, late.0 - pe.0), (5 * D_US, 45 * D_US));
+    assert!(r5.asof_window_bars_checked >= 35 && r5.elapsed_ms < 150.0);
+    // Bool + F64 + Tag AsOf all compile, read at runtime, and pass the compiled audit.
+    let src = r#"
+        let h = asof(flags.halted);
+        emit { h: h, g: cs_neutralize(if_else(h, close, close / asof(fundamentals.eps)), asof(meta.sector), "us_eq_pit") };
+    "#;
+    let ind = compile("bool_asof", src, &cat).expect("Bool AsOf compiles");
+    let rb = auditor
+        .audit_compiled(&ind, AuditMode::Fast)
+        .expect("Bool AsOf audit");
+    assert!(rb.asof_window_bars_checked >= 35 && rb.elapsed_ms < 150.0);
+    panel.insert_asof_val(a, "flags", "halted", ts[0], FieldValue::Bool(true));
+    let ob = ind.evaluate_cross_section(&panel);
+    assert_eq!(ob[&a][&ts[3]].get("h"), Some(&FieldValue::Bool(true)));
+}
+
+#[test]
+fn fast_mode_stays_under_150ms_for_252_bar_rolling_window() {
+    let cat = demo_catalog();
+    let ind = compile("rm252", "emit { m: rolling_mean(close, 252) };", &cat).expect("rm252");
+    let auditor = ThreeAxisAuditor::default();
+    for _ in 0..3 {
+        let r = auditor
+            .audit_compiled(&ind, AuditMode::Fast)
+            .expect("rm252 Fast audit");
+        assert!(
+            r.elapsed_ms < 150.0,
+            "rolling_mean(close, 252) Fast took {:.1} ms",
+            r.elapsed_ms
+        );
+    }
 }

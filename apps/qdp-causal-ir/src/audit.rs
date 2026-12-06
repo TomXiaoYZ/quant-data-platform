@@ -10,7 +10,9 @@ use qdp_indicators::{CtxProvider, FieldKind, FieldValue as V, Indicator, Indicat
 use crate::catalog::{ResampleCalendar, ResampleFreq};
 use crate::compiler::{CompiledPlan, IrOp};
 use crate::error::{AuditAxis as Ax, AuditFailure};
-use crate::runtime::{CompiledIrIndicator, CrossSectionPanel, PanelOut, cal_impl, sorted_ts};
+use crate::runtime::{
+    CompiledIrIndicator, CrossSectionPanel, PanelOut, cal_impl, sorted_ts, str_of,
+};
 
 const DAY_US: i64 = 86_400 * 1_000_000;
 
@@ -27,6 +29,8 @@ pub struct AuditReport {
     pub temporal_cutpoints_checked: usize,
     pub survivorship_instruments_checked: usize,
     pub asof_window_bars_checked: usize,
+    /// Axis 3 synthetic `[period_end, early, delayed]` disclosure times (natural-day offsets).
+    pub asof_disclosure_us: [TimestampUs; 3],
 }
 pub trait TemporalTarget: Send + Sync {
     fn name(&self) -> &str;
@@ -82,10 +86,7 @@ impl AsOfCtx for FactView<'_> {
         fact_at(self.0, s, f, self.1).and_then(V::as_f64)
     }
     fn get_asof_str(&self, s: &str, f: &str) -> Option<&str> {
-        match fact_at(self.0, s, f, self.1) {
-            Some(V::Tag(v)) => Some(v),
-            _ => None,
-        }
+        str_of(fact_at(self.0, s, f, self.1))
     }
     fn is_in_pit_universe(&self, _: &str, _: InstrumentId) -> bool {
         false
@@ -172,8 +173,9 @@ fn has_obs(o: &Out) -> bool {
     o.fields.values().any(|v| !v.is_null())
 }
 type Row<'a> = [Option<&'a Out>; 3];
+/// Axis 3 rows: a leak is any divergence from control before the arm's own disclosure.
 #[derive(Default)]
-struct AsOfAcc(usize, usize, bool, bool);
+struct AsOfAcc(usize);
 impl AsOfAcc {
     fn step(
         &mut self,
@@ -185,25 +187,18 @@ impl AsOfAcc {
     ) -> Res<bool> {
         let fi = |m| (Ax::AsOf, id, bi, m);
         if av < w.0 {
-            cmp_one(fi("leaked < t_0+5d"), bi, p, n)?;
-            cmp_one(fi("delayed leaked < t_0+5d"), bi, p, l)?;
-        } else if av < w.1 {
-            cmp_one(fi("leaked in window"), bi, p, l)?;
-            self.0 += usize::from(p.is_some_and(has_obs) || n.is_some_and(has_obs));
-            self.2 |= p.map(Out::canonical_bytes) != n.map(Out::canonical_bytes);
-            return Ok(true);
-        } else {
-            self.1 += 1;
-            self.3 |= p.map(Out::canonical_bytes) != l.map(Out::canonical_bytes);
+            cmp_one(fi("leaked before early disclosure"), bi, p, n)?;
         }
-        Ok(false)
+        if av < w.1 {
+            cmp_one(fi("leaked before delayed disclosure"), bi, p, l)?;
+        }
+        let in_win = w.0 <= av && av < w.1;
+        self.0 += usize::from(in_win && (p.is_some_and(has_obs) || n.is_some_and(has_obs)));
+        Ok(in_win)
     }
     fn finish(&self, ind: &str, n: usize) -> Res<usize> {
         if n == 0 || self.0 == 0 {
             return Err(fail(Ax::AsOf, ind, 0, 0, "uncovered: zero obs"));
-        }
-        if self.2 && (self.1 == 0 || !self.3) {
-            return Err(fail(Ax::AsOf, ind, 0, 0, "delayed inactive"));
         }
         Ok(n)
     }
@@ -230,7 +225,7 @@ impl ThreeAxisAuditor {
         let (mut rng, mut obs) = (Rng(self.seed ^ 0xA115_0001), 0usize);
         for &tk in &cuts {
             let p1 = t.evaluate_series(&bars[..=tk], ctx);
-            let p2 = t.evaluate_series(&perturb_bars(bars, tk, &mut rng), ctx);
+            let p2 = t.evaluate_series(&perturb_bars(bars, tk + 1, &mut rng), ctx);
             if p1.len() != tk + 1 || p2.len() != bars.len() {
                 return Err(fail(Ax::Temporal, t.name(), tk, 0, "uncovered: len"));
             }
@@ -259,36 +254,66 @@ impl ThreeAxisAuditor {
         let (base, mid) = (t.evaluate_panel(p), ts_all.len() / 2);
         let (t_mid, mut rng) = (ts_all[mid], Rng(self.seed ^ 0xA115_0002));
         let po = t.evaluate_panel(&perturb_panel(p, &ts_all, mid, &mut rng));
-        let it = p.bars.keys().chain(base.keys()).chain(po.keys());
-        let insts: BTreeSet<_> = it.copied().collect();
         let mut chk_ts: BTreeSet<_> = ts_all[..=mid].iter().copied().collect();
         for m in base.values().chain(po.values()) {
             chk_ts.extend(m.keys().copied().filter(|&ts| ts <= t_mid));
         }
+        let chk: Vec<_> = chk_ts.into_iter().collect();
+        let act = |i: InstrumentId, ts: TimestampUs| {
+            let b = p.bars.get(&i).and_then(|s| s.get(&ts));
+            b.is_some_and(|b| p.is_member_at_bitemporal(i, ts, b.available_at))
+        };
         let fi = (Ax::Survivorship, t.name(), mid, "future delist/IPO leaked");
-        let (mut active, mut obs) = (BTreeSet::new(), 0usize);
-        for &inst in &insts {
-            for (bi, &ts) in chk_ts.iter().enumerate() {
-                if let Some(b) = p.bars.get(&inst).and_then(|s| s.get(&ts))
-                    && p.is_member_at_bitemporal(inst, ts, b.available_at)
-                {
-                    active.insert(inst);
-                }
-                let e = base.get(&inst).and_then(|m| m.get(&ts));
-                let a = po.get(&inst).and_then(|m| m.get(&ts));
-                if e.is_some() != a.is_some() {
-                    return Err(fail(Ax::Survivorship, t.name(), mid, bi, "row presence"));
-                }
-                if let (Some(ev), Some(av)) = (e, a) {
-                    cmp_one(fi, bi, Some(ev), Some(av))?;
-                    obs += usize::from(has_obs(ev));
-                }
+        let obs = cmp_panel(fi, [&base, &po], &chk, &act)?;
+        let active = (p.bars.keys()).filter(|&&i| chk.iter().any(|&ts| act(i, ts)));
+        match active.count() {
+            n if n > 0 && obs > 0 => Ok(n),
+            _ => Err(fail(Ax::Survivorship, t.name(), mid, 0, "uncovered")),
+        }
+    }
+    /// Axis 1 for cross-section targets: each cut re-evaluates the truncated prefix panel and
+    /// the future-noised full panel from scratch (no shared context), comparing every row `<= t_cut`.
+    pub fn audit_temporal_panel(
+        &self,
+        t: &dyn CrossSectionTarget,
+        p: &Panel,
+        mode: AuditMode,
+    ) -> Res<usize> {
+        self.temporal_panel(t, p, mode).map(|r| r.0)
+    }
+    fn temporal_panel(
+        &self,
+        t: &dyn CrossSectionTarget,
+        p: &Panel,
+        mode: AuditMode,
+    ) -> Res<(usize, PanelOut)> {
+        let ts = sorted_ts(&p.timestamps);
+        if ts.len() < 4 || p.bars.is_empty() {
+            return Err(fail(Ax::Temporal, t.name(), 0, 0, "uncovered"));
+        }
+        let k = if mode == AuditMode::Fast { 4 } else { 20 };
+        let (base, cuts) = (t.evaluate_panel(p), select_cuts(ts.len(), k, self.seed));
+        let (mut rng, mut obs) = (Rng(self.seed ^ 0xA115_0001), 0usize);
+        for &ci in &cuts {
+            let (tc, mut pre, mut fut) = (ts[ci], p.clone(), p.clone());
+            pre.timestamps.retain(|&x| x <= tc);
+            pre.bars
+                .values_mut()
+                .for_each(|s| s.retain(|&x, _| x <= tc));
+            for s in fut.bars.values_mut() {
+                let bars: Vec<_> = s.values().copied().collect();
+                let nb = perturb_bars(&bars, s.range(..=tc).count(), &mut rng);
+                s.values_mut().zip(nb).for_each(|(d, b)| *d = b);
+            }
+            for (msg, q) in [("prefix diverged", &pre), ("future noise leaked", &fut)] {
+                let fi = (Ax::Temporal, t.name(), ci, msg);
+                obs += cmp_panel(fi, [&base, &t.evaluate_panel(q)], &ts[..=ci], &|_, _| true)?;
             }
         }
-        if active.is_empty() || obs == 0 {
-            return Err(fail(Ax::Survivorship, t.name(), mid, 0, "uncovered"));
+        if obs == 0 {
+            return Err(fail(Ax::Temporal, t.name(), 0, 0, "uncovered: zero obs"));
         }
-        Ok(active.len())
+        Ok((cuts.len(), base))
     }
     pub fn audit_asof(&self, t: &dyn AsOfTarget, ds: &AsOfDataset) -> Res<usize> {
         let early = ds.probe_facts.iter().map(|f| f.available_at).min();
@@ -314,6 +339,9 @@ impl ThreeAxisAuditor {
             run(Some(None)),
             run(Some(Some(ds.delayed_available_at))),
         ];
+        if arms.iter().any(|a| a.len() != ds.bars.len()) {
+            return Err(fail(Ax::AsOf, t.name(), 0, 0, "uncovered: len"));
+        }
         let (mut acc, mut n, win) = (AsOfAcc::default(), 0, (early, ds.delayed_available_at));
         for (i, b) in ds.bars.iter().enumerate() {
             let row = arms.each_ref().map(|o| o.get(i));
@@ -323,7 +351,9 @@ impl ThreeAxisAuditor {
     }
     pub fn audit_compiled(&self, ind: &CompiledIrIndicator, mode: AuditMode) -> Res<AuditReport> {
         let (t0, plan, fast) = (Instant::now(), ind.plan(), mode == AuditMode::Fast);
-        let (b_nb, ni, b_ns, b_t0d) = [(240, 20, 72, 25), (80, 8, 36, 20)][usize::from(fast)];
+        let solo = plan.universes.is_empty();
+        let (ni, b_ns, b_t0d) =
+            [(20, 72, 25), (8 - 6 * usize::from(solo), 36, 20)][usize::from(fast)];
         let mo = usize::from(
             plan.nodes
                 .iter()
@@ -331,10 +361,10 @@ impl ThreeAxisAuditor {
         );
         let ns = b_ns.max((plan.warmup_bars + 4) * 2).max(mo * 56);
         let t0d = b_t0d.max(plan.warmup_bars + 2).max(mo * 26);
-        let delay = t0d + 5 + 40.max(plan.warmup_bars + 6);
-        let a3_end = delay + (plan.warmup_bars + 4).max(11).max(mo * 35);
-        let nb = b_nb.max(ns).max(a3_end);
-        let wins = synth_windows(plan, nb);
+        let wins = synth_windows(plan, ns.max(t0d + 1), t0d, 47 * DAY_US);
+        let pe = wins[t0d].1;
+        let disc = [0, 5, 45].map(|d| TimestampUs(pe.0 + d * DAY_US));
+        let a3_end = wins.partition_point(|w| w.1.0 <= pe.0 + 47 * DAY_US);
         let it = plan.asof_bindings.iter();
         let mut refs: Vec<_> = it
             .map(|((s, f), (_, k))| (s.clone(), f.clone(), *k))
@@ -344,19 +374,12 @@ impl ThreeAxisAuditor {
         }
         let u = plan.universes.first().map_or("audit_pit", String::as_str);
         let s_cnt = self.audit_survivorship(ind, &self.build_panel(u, &wins[..ns], ni, &refs))?;
-        let win = (wins[t0d + 5].1, wins[delay].1);
-        let n3 = [4 + 6 * usize::from(!fast), 1][usize::from(plan.universes.is_empty())];
+        let (win, n3) = (
+            (disc[1], disc[2]),
+            [4 + 6 * usize::from(!fast), 1][usize::from(solo)],
+        );
         let bp = self.build_panel(u, &wins[..a3_end], n3, &refs);
-        let (o_p, ctxp) = ind.eval_panel_with_ctx(&bp);
-        let t_bars: Vec<_> = bp
-            .bars
-            .values()
-            .next()
-            .expect("b")
-            .values()
-            .copied()
-            .collect();
-        let t_cnt = self.audit_temporal(ind, &t_bars, &ctxp, mode)?;
+        let (t_cnt, o_p) = self.temporal_panel(ind, &bp, mode)?;
         let mut a_cnt = usize::MAX;
         for (ti, r) in refs.iter().enumerate() {
             a_cnt = a_cnt.min(self.audit_asof_panel(ind, (&bp, &o_p), (r, ti), win)?);
@@ -368,6 +391,7 @@ impl ThreeAxisAuditor {
             temporal_cutpoints_checked: t_cnt,
             survivorship_instruments_checked: s_cnt,
             asof_window_bars_checked: a_cnt,
+            asof_disclosure_us: disc,
         })
     }
     fn build_panel(&self, u: &str, wins: &[Win], ni: usize, refs: &[Ref]) -> Panel {
@@ -408,6 +432,9 @@ impl ThreeAxisAuditor {
                     continue;
                 };
                 let row = arms.map(|o| o.get(&id).and_then(|m| m.get(&ts)));
+                if row.iter().any(Option::is_none) {
+                    return Err(fail(Ax::AsOf, ind.spec().name(), bi, bi, "row presence"));
+                }
                 if acc.step(ind.spec().name(), bi, bar.available_at, win, row)? {
                     win_ts.insert(ts);
                 }
@@ -428,6 +455,27 @@ fn typed_val(k: FieldKind, r: usize, i: usize, n: usize, pr: bool) -> V {
         FieldKind::Bool => V::Bool(pr ^ (i % 2 == 1)),
         FieldKind::I64 => V::I64(if pr { 20 + i as i64 } else { 1 + i as i64 }),
     }
+}
+/// Compares two panel outputs on `ts` (row presence + values); counts non-Null base rows on `act` keys.
+fn cmp_panel(
+    fi: Fi<'_>,
+    o: [&PanelOut; 2],
+    ts: &[TimestampUs],
+    act: &dyn Fn(InstrumentId, TimestampUs) -> bool,
+) -> Res<usize> {
+    let ids: BTreeSet<_> = o[0].keys().chain(o[1].keys()).copied().collect();
+    let mut obs = 0;
+    for id in ids {
+        for (bi, &x) in ts.iter().enumerate() {
+            let [e, a] = o.map(|m| m.get(&id).and_then(|r| r.get(&x)));
+            if e.is_some() != a.is_some() {
+                return Err(fail(fi.0, fi.1, fi.2, bi, "row presence"));
+            }
+            cmp_one(fi, bi, e, a)?;
+            obs += usize::from(e.is_some_and(has_obs) && act(id, x));
+        }
+    }
+    Ok(obs)
 }
 fn cmp_one(fi: Fi<'_>, bar: usize, exp: Option<&Out>, act: Option<&Out>) -> Res<()> {
     let empty = Out::new();
@@ -458,10 +506,11 @@ fn select_cuts(n: usize, k: usize, seed: u64) -> Vec<usize> {
         })
         .collect()
 }
-fn perturb_bars(bars: &[ClosedBar], cut: usize, rng: &mut Rng) -> Vec<ClosedBar> {
-    let (mut out, mut idx): (_, Vec<usize>) = (bars.to_vec(), (cut + 1..bars.len()).collect());
+/// Shuffles and rescales every bar from index `from` on (earlier bars stay byte-identical).
+fn perturb_bars(bars: &[ClosedBar], from: usize, rng: &mut Rng) -> Vec<ClosedBar> {
+    let (mut out, mut idx): (_, Vec<usize>) = (bars.to_vec(), (from..bars.len()).collect());
     rng.shuffle(&mut idx);
-    for (dst, &si) in out[cut + 1..].iter_mut().zip(&idx) {
+    for (dst, &si) in out[from..].iter_mut().zip(&idx) {
         let (b, s, mut inp, dom) = (bars[si], 0.5 + rng.unit(), **dst, dst.price_domain());
         let pos = dom == PriceDomain::PositiveOnly;
         let shift = if pos { 0.0 } else { 0.25 + rng.unit() * 2.0 };
@@ -518,7 +567,8 @@ fn perturb_panel(p0: &Panel, ts: &[TimestampUs], mid: usize, rng: &mut Rng) -> P
     }
     p
 }
-fn synth_windows(plan: &CompiledPlan, n: usize) -> Vec<Win> {
+/// `dense` contiguous windows, then one window per session day until `span` past `wins[t0d]`.
+fn synth_windows(plan: &CompiledPlan, dense: usize, t0d: usize, span: i64) -> Vec<Win> {
     let (mut cal, mut step) = (ResampleCalendar::Crypto24x7, 0i64);
     for node in &plan.nodes {
         if let IrOp::ResampleClosed(_, f, c, _, _) = node.op {
@@ -534,11 +584,13 @@ fn synth_windows(plan: &CompiledPlan, n: usize) -> Vec<Win> {
     let (c, mut d, mut out) = (
         cal_impl(cal),
         NaiveDate::from_ymd_opt(2024, 1, 1).expect("d"),
-        Vec::with_capacity(n),
+        Vec::new(),
     );
-    while out.len() < n {
+    let done = |o: &[Win]| o.len() >= dense && o[o.len() - 1].1.0 > o[t0d].1.0 + span;
+    while !done(&out) {
         if let Some((mut cur, sc, _)) = c.session_bounds(d) {
-            while cur < sc && out.len() < n {
+            let first = out.len();
+            while cur < sc && (out.len() < dense || out.len() == first) {
                 let end = TimestampUs(if step == 0 {
                     sc.0
                 } else {

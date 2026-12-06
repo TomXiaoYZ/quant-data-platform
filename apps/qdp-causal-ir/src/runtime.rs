@@ -51,6 +51,8 @@ pub struct PendingBar {
 pub struct CompiledIrState {
     pub slots: Vec<NodeState>,
     pub pending: VecDeque<PendingBar>,
+    /// `slots` + every pending bar folded; valid only while all pending bars stay visible.
+    pub hot: Option<Vec<NodeState>>,
 }
 #[derive(Debug, Clone)]
 pub struct CompiledIrIndicator {
@@ -116,6 +118,10 @@ impl CompiledIrIndicator {
             IrOp::AsOf(s, f, k) => match (src, k) {
                 (EvalSrc::Live(c), FieldKind::Tag) => c.get_asof_str(s, f).map_or(V::Null, V::tag),
                 (EvalSrc::Live(c), FieldKind::F64) => V::from_opt_f64(c.get_asof_f64(s, f)),
+                (EvalSrc::Live(c), FieldKind::Bool) => match c.get_asof_str(s, f) {
+                    Some(b @ ("true" | "false")) => V::Bool(b == "true"),
+                    _ => V::Null,
+                },
                 (EvalSrc::Saved(ext), _) => saved_ext(ext, i),
                 _ => V::Null,
             },
@@ -141,6 +147,25 @@ impl CompiledIrIndicator {
                 self.fold_saved(&mut st.slots, &p);
             }
         }
+    }
+    /// Live fold base for a row at `(ev, kw)`: the incremental `hot` state only when every
+    /// unsettled bar is visible (`close <= ev && available_at <= kw`), else an exact replay.
+    fn work_for(
+        &self,
+        st: &mut CompiledIrState,
+        ev: TimestampUs,
+        kw: TimestampUs,
+    ) -> (Vec<NodeState>, bool) {
+        let all = (st.pending.iter()).all(|p| p.bar.close_time <= ev && p.bar.available_at <= kw);
+        let hot = if all { st.hot.take() } else { None };
+        (hot.unwrap_or_else(|| self.replay_visible(st, ev, kw)), all)
+    }
+    fn ext_of(&self, r: &[V]) -> Vec<(usize, V)> {
+        let keep = |j: &usize| is_ext_op(&self.plan.nodes[*j].op) && !r[*j].is_null();
+        (0..r.len())
+            .filter(keep)
+            .map(|j| (j, r[j].clone()))
+            .collect()
     }
     fn replay_visible(
         &self,
@@ -210,9 +235,9 @@ impl CompiledIrIndicator {
                     let s = st.get_mut(&id).expect("st");
                     if b.available_at > cut {
                         work.push(Vec::new());
-                    } else if single && s.pending.is_empty() && b.available_at <= b.close_time {
-                        fast[i] = true;
-                        work.push(std::mem::take(&mut s.slots));
+                    } else if single {
+                        let (w, all) = self.work_for(s, b.close_time, cut);
+                        (fast[i], _) = (all, work.push(w));
                     } else {
                         work.push(self.replay_visible(s, b.close_time, cut));
                     }
@@ -234,19 +259,18 @@ impl CompiledIrIndicator {
                     }
                 }
                 for (i, &(id, bar)) in act.iter().enumerate() {
-                    if fast[i] {
-                        st.get_mut(&id).expect("st").slots = std::mem::take(&mut work[i]);
-                    } else if kw_ov.is_some() || bar.available_at == cut {
-                        let ext = (0..n)
-                            .filter(|&j| is_ext_op(&self.plan.nodes[j].op) && !regs[i][j].is_null())
-                            .map(|j| (j, regs[i][j].clone()))
-                            .collect();
-                        pend.push((id, PendingBar { bar: *bar, ext }));
+                    if kw_ov.is_some() || bar.available_at == cut {
+                        let (ext, hot) = (
+                            self.ext_of(&regs[i]),
+                            fast[i].then(|| std::mem::take(&mut work[i])),
+                        );
+                        pend.push((id, PendingBar { bar: *bar, ext }, hot));
                     }
                 }
             }
-            for (id, pb) in pend {
-                st.get_mut(&id).expect("st").pending.push_back(pb);
+            for (id, pb, hot) in pend {
+                let s = st.get_mut(&id).expect("st");
+                (s.hot, _) = (hot, s.pending.push_back(pb));
             }
         }
         cs
@@ -268,10 +292,6 @@ impl CompiledIrIndicator {
             .into_iter()
             .filter_map(|(id, mut r)| Some((id, r.remove(&ev)?)))
             .collect()
-    }
-    pub(crate) fn eval_panel_with_ctx(&self, p: &CrossSectionPanel) -> (PanelOut, PanelCsCtx) {
-        let (out, cs) = self.eval_panel(p, None, None);
-        (out, PanelCsCtx(p.clone(), cs, None))
     }
     fn eval_panel(&self, p: &CrossSectionPanel, kw: OptTs, max_ev: OptTs) -> (PanelOut, CsMap) {
         let cs = self.compute_panel_cs(p, BTreeMap::new(), kw, max_ev);
@@ -309,27 +329,24 @@ impl Indicator for CompiledIrIndicator {
         CompiledIrState {
             slots,
             pending: VecDeque::new(),
+            hot: None,
         }
     }
     fn update(&self, st: &mut Self::State, bar: &ClosedBar, ctx: &dyn AsOfCtx) -> IndicatorOutput {
         self.settle_up_to(st, bar.open_time);
-        let mut r = vec![V::Null; self.plan.nodes.len()];
-        if st.pending.is_empty() && bar.available_at <= bar.close_time {
-            for i in 0..r.len() {
-                r[i] = self.eval(i, &mut st.slots, bar, EvalSrc::Live(ctx), &r);
-            }
-        } else {
-            let kw = bar.available_at.max(ctx.cutoff_time());
-            let (mut work, mut ext) = (self.replay_visible(st, bar.close_time, kw), Vec::new());
-            for i in 0..r.len() {
-                let v = self.eval(i, &mut work, bar, EvalSrc::Live(ctx), &r);
-                if !v.is_null() && is_ext_op(&self.plan.nodes[i].op) {
-                    ext.push((i, v.clone()));
-                }
-                r[i] = v;
-            }
-            st.pending.push_back(PendingBar { bar: *bar, ext });
+        let kw = bar.available_at.max(ctx.cutoff_time());
+        let ((mut work, all), mut r) = (
+            self.work_for(st, bar.close_time, kw),
+            vec![V::Null; self.plan.nodes.len()],
+        );
+        for i in 0..r.len() {
+            r[i] = self.eval(i, &mut work, bar, EvalSrc::Live(ctx), &r);
         }
+        let ext = self.ext_of(&r);
+        (st.hot, _) = (
+            all.then_some(work),
+            st.pending.push_back(PendingBar { bar: *bar, ext }),
+        );
         let em = &self.plan.emits;
         let fields = em
             .iter()
@@ -716,13 +733,22 @@ impl CrossSectionPanel {
         let Some(recs) = self.pit_membership.get(&id) else {
             return false;
         };
-        let mut best: Option<&PitMemberRecord> = None;
-        for r in recs.iter().take_while(|r| r.available_at <= kw) {
-            if r.effective_from <= ev && best.is_none_or(|b| r.effective_from >= b.effective_from) {
-                best = Some(r);
-            }
-        }
-        best.is_some_and(|r| r.is_member && r.effective_to.is_none_or(|e| ev < e))
+        // Known versions only; per `effective_from` the latest (available_at, seq) revision wins,
+        // then the covering version `[from, to) ∋ ev` with the greatest `effective_from` decides.
+        let known = &recs[..recs.partition_point(|r| r.available_at <= kw)];
+        let latest = |i: usize, r: &PitMemberRecord| {
+            !known[i + 1..]
+                .iter()
+                .any(|x| x.effective_from == r.effective_from)
+        };
+        let covers =
+            |r: &PitMemberRecord| r.effective_from <= ev && r.effective_to.is_none_or(|e| ev < e);
+        let it = known
+            .iter()
+            .enumerate()
+            .filter(|&(i, r)| covers(r) && latest(i, r));
+        it.max_by_key(|(_, r)| r.effective_from)
+            .is_some_and(|(_, r)| r.is_member)
     }
     pub fn is_member_at(&self, inst: InstrumentId, ts: TimestampUs) -> bool {
         self.is_member_at_bitemporal(inst, ts, ts)
@@ -761,12 +787,17 @@ impl AsOfCtx for PanelCtx<'_> {
         self.asof(s, f).and_then(V::as_f64)
     }
     fn get_asof_str(&self, s: &str, f: &str) -> Option<&str> {
-        match self.asof(s, f) {
-            Some(V::Tag(v)) => Some(v),
-            _ => None,
-        }
+        str_of(self.asof(s, f))
     }
     fn is_in_pit_universe(&self, u: &str, inst: InstrumentId) -> bool {
         u == self.0.universe_id && self.0.is_member_at_bitemporal(inst, self.2.1, self.2.2)
+    }
+}
+/// Text view of a Tag/Bool AsOf value (`AsOfCtx` exposes Bool facts as `"true"` / `"false"`).
+pub(crate) fn str_of(v: Option<&V>) -> Option<&str> {
+    match v {
+        Some(V::Tag(t)) => Some(t),
+        Some(V::Bool(b)) => Some(if *b { "true" } else { "false" }),
+        _ => None,
     }
 }

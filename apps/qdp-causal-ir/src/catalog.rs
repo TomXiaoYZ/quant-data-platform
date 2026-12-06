@@ -126,8 +126,8 @@ impl CausalCatalog {
         let ok = m
             .fields
             .values()
-            .all(|k| matches!(k, FieldKind::F64 | FieldKind::Tag));
-        Dc::AsOf.req(ok, Span::default(), "asof kind must be F64 or Tag")?;
+            .all(|k| matches!(k, FieldKind::F64 | FieldKind::Bool | FieldKind::Tag));
+        Dc::AsOf.req(ok, Span::default(), "asof kind must be F64, Bool or Tag")?;
         self.asof_tables.insert(m.table_fqn.clone(), m);
         Ok(())
     }
