@@ -391,10 +391,20 @@ impl ThreeAxisAuditor {
         acc.finish(t.name(), n)
     }
     pub fn audit_compiled(&self, ind: &CompiledIrIndicator, mode: AuditMode) -> Res<AuditReport> {
-        let (t0, plan, fast) = (Instant::now(), ind.plan(), mode == AuditMode::Fast);
+        self.audit_planned(ind, ind.plan(), mode)
+    }
+    /// Runs the synthetic three-axis audit for `ind` sized by `plan` (Fast cross-section panels
+    /// hold 6 names so percentile ranks hit every quartile/tercile interior).
+    pub fn audit_planned(
+        &self,
+        ind: &dyn CrossSectionTarget,
+        plan: &CompiledPlan,
+        mode: AuditMode,
+    ) -> Res<AuditReport> {
+        let (t0, fast) = (Instant::now(), mode == AuditMode::Fast);
         let solo = plan.universes.is_empty();
         let (ni, b_ns, b_t0d) =
-            [(20, 72, 25), (4 - 2 * usize::from(solo), 24, 16)][usize::from(fast)];
+            [(20, 72, 25), (6 - 4 * usize::from(solo), 24, 16)][usize::from(fast)];
         let mo = usize::from(
             plan.nodes
                 .iter()
@@ -417,7 +427,7 @@ impl ThreeAxisAuditor {
         let s_cnt = self.audit_survivorship(ind, &self.build_panel(u, &wins[..ns], ni, &refs))?;
         let (win, n3) = (
             (disc[1], disc[2]),
-            [3 + 7 * usize::from(!fast), 1][usize::from(solo)],
+            [[10, 6][usize::from(fast)], 1][usize::from(solo)],
         );
         let bp = self.build_panel(u, &wins[..a3_end], n3, &refs);
         let (t_cnt, o_p) = self.temporal_panel(ind, &bp, mode)?;
@@ -426,7 +436,7 @@ impl ThreeAxisAuditor {
             a_cnt = a_cnt.min(self.audit_asof_panel(ind, (&bp, &o_p), (r, ti), win)?);
         }
         Ok(AuditReport {
-            indicator: ind.spec().name().to_owned(),
+            indicator: ind.name().to_owned(),
             mode,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1_000.0,
             temporal_cutpoints_checked: t_cnt,
@@ -451,7 +461,7 @@ impl ThreeAxisAuditor {
     }
     fn audit_asof_panel(
         &self,
-        ind: &CompiledIrIndicator,
+        ind: &dyn CrossSectionTarget,
         (bp, o_p): (&Panel, &PanelOut),
         ((s, f, k), ti): (&Ref, usize),
         win: Win,
@@ -462,7 +472,7 @@ impl ThreeAxisAuditor {
             for (i, &id) in ids.iter().enumerate() {
                 p.insert_asof_val(id, s, f, t, typed_val(*k, ti, i, ids.len(), true));
             }
-            ind.evaluate_cross_section(&p)
+            ind.evaluate_panel(&p)
         };
         let (o_e, o_d) = (arm(win.0), arm(win.1));
         let arms = [o_p, &o_e, &o_d];
@@ -474,14 +484,14 @@ impl ThreeAxisAuditor {
                 };
                 let row = arms.map(|o| o.get(&id).and_then(|m| m.get(&ts)));
                 if row.iter().any(Option::is_none) {
-                    return Err(fail(Ax::AsOf, ind.spec().name(), bi, bi, "row presence"));
+                    return Err(fail(Ax::AsOf, ind.name(), bi, bi, "row presence"));
                 }
-                if acc.step(ind.spec().name(), bi, bar.available_at, win, row)? {
+                if acc.step(ind.name(), bi, bar.available_at, win, row)? {
                     win_ts.insert(ts);
                 }
             }
         }
-        acc.finish(ind.spec().name(), win_ts.len())
+        acc.finish(ind.name(), win_ts.len())
     }
 }
 fn typed_val(k: FieldKind, r: usize, i: usize, n: usize, pr: bool) -> V {

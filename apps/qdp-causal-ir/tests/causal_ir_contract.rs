@@ -10,9 +10,9 @@ use qdp_catalog::{AccessClass, TableOwner};
 use qdp_causal_ir::audit::KeyedOut;
 use qdp_causal_ir::{
     AsOfDataset, AsOfRunView, AsOfTableMeta, AsOfTarget, AuditAxis, AuditMode, CausalCatalog,
-    CompileLimits, CrossSectionPanel, CrossSectionTarget, DiagnosticCode, FundamentalFact,
-    PanelOut, PitUniverseMeta, TemporalTarget, ThreeAxisAuditor, compile, compile_with_limits,
-    synth_bars_on,
+    CompileLimits, CompiledIrIndicator, CrossSectionPanel, CrossSectionTarget, DiagnosticCode,
+    FundamentalFact, PanelOut, PitUniverseMeta, TemporalTarget, ThreeAxisAuditor, compile,
+    compile_with_limits, synth_bars_on,
 };
 use qdp_core::{
     ClosedBar, ClosedBarInput, InMemoryAsOfCtx, InstrumentId, LicenseClass, PriceDomain,
@@ -2240,6 +2240,76 @@ fn axis1_prefix_preserves_past_scheduled_timestamps_under_late_disclosure() {
                 .audit_temporal_panel(&by_day, &panel, mode)
                 .expect("natural-day prev-day passes"),
             want
+        );
+    }
+}
+
+/// Poison: inside the second-quartile branch it peeks the last-written fundamentals record
+/// (period-end order, ignoring disclosure time); other quartiles emit 0.
+struct Q2PeekLastEps(CompiledIrIndicator);
+impl CrossSectionTarget for Q2PeekLastEps {
+    fn name(&self) -> &str {
+        "q2_peek_last_eps"
+    }
+    fn evaluate_panel(&self, p: &CrossSectionPanel) -> PanelOut {
+        let mut out = self.0.evaluate_cross_section(p);
+        for (&id, rows) in &mut out {
+            let last = p.asof.get(&(id, "fundamentals".into(), "eps".into()));
+            let peek = last
+                .and_then(|l| l.last())
+                .map_or(FieldValue::Null, |r| r.1.clone());
+            for o in rows.values_mut() {
+                let hit = matches!(o.get("r"), Some(FieldValue::F64(r)) if (0.25..0.5).contains(r));
+                let q = if hit {
+                    peek.clone()
+                } else {
+                    FieldValue::F64(0.0)
+                };
+                *o = IndicatorOutput::new().with("q", q);
+            }
+        }
+        out
+    }
+}
+
+#[test]
+fn fast_mode_covers_interior_quartile_asof_branches_under_budget() {
+    let (cat, auditor) = (demo_catalog(), ThreeAxisAuditor::default());
+    let q2 = |other: &str| {
+        format!(
+            r#"let r = cs_rank(close, "us_eq_pit");
+            emit {{ q: if_else(r >= 0.25 && r < 0.5, asof(fundamentals.eps), {other}) }};"#
+        )
+    };
+    let legal = [("q2_null", q2("0 / 0")), ("q2_zero", q2("0"))];
+    for (nm, src) in &legal {
+        let ind = compile(nm, src, &cat).expect(nm);
+        for mode in [AuditMode::Fast, AuditMode::Full] {
+            let rep = auditor.audit_compiled(&ind, mode).unwrap_or_else(|e| {
+                panic!("{nm} {mode:?}: second-quartile AsOf branch must be covered: {e}")
+            });
+            assert!(rep.asof_window_bars_checked > 0, "{nm} {mode:?}");
+            if mode == AuditMode::Fast {
+                assert!(rep.elapsed_ms < 150.0, "{nm} Fast {:.2} ms", rep.elapsed_ms);
+            }
+        }
+    }
+    let rank = compile(
+        "q2_rank",
+        r#"let r = cs_rank(close, "us_eq_pit"); emit { r: r };"#,
+        &cat,
+    )
+    .expect("compile q2_rank");
+    let plan_src = compile("q2_plan", &legal[1].1, &cat).expect("compile q2_plan");
+    let poison = Q2PeekLastEps(rank);
+    for mode in [AuditMode::Fast, AuditMode::Full] {
+        let err = auditor
+            .audit_planned(&poison, plan_src.plan(), mode)
+            .expect_err("second-quartile period_end peek must be caught");
+        assert_eq!(
+            (err.axis, err.code),
+            (AuditAxis::AsOf, "E_AUDIT_ASOF_LEAK"),
+            "{mode:?}: {err}"
         );
     }
 }
