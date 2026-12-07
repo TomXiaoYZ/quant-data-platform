@@ -23,6 +23,7 @@ qdp-api = { path = "../../crates/qdp-api", version = "0.1.0" }
 qdp-bt = { path = "../qdp-bt", version = "0.1.0" }
 qdp-catalog.workspace = true
 qdp-core.workspace = true
+qdp-indicators = { path = "../qdp-indicators", version = "0.1.0" }
 qdp-ingest = { path = "../../crates/qdp-ingest", version = "0.1.0" }
 qdp-scheduler = { path = "../../crates/qdp-scheduler", version = "0.1.0" }
 qdp-sim = { path = "../qdp-sim", version = "0.1.0" }

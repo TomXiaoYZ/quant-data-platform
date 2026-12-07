@@ -14,7 +14,7 @@ use arrow::datatypes::{DataType as DT, Field, Schema as ArrowSchema, TimeUnit};
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
 use object_store::ObjectStoreExt;
-use qdp_access::{AccessGateway, GatewayConfig};
+use qdp_access::{AccessGateway, FlightServerHandle, GatewayConfig, spawn_flight_server};
 use qdp_api::{
     PlatformApiBuilder, PlatformApiConfig, PlatformServerHandle, RouteExtension, RuntimeHealth,
     spawn_platform_server,
@@ -198,11 +198,13 @@ pub struct DemoLakehouse {
     pub benchmark: PlantedSignalBenchmark,
     pub stream_cursor: SyntheticStreamCursor,
     pub ticks_emitted: Arc<AtomicU64>,
+    next_wal_seq: i64,
     _temp_dir: Option<TempDir>,
 }
 
 impl DemoLakehouse {
-    /// Initializes SQLite catalog, 5-layer Iceberg v2 tables, lineage graph, and AccessGateway.
+    /// Initializes (or reopens an already-initialized persistent) SQLite catalog,
+    /// 5-layer Iceberg v2 tables, lineage graph, and AccessGateway.
     pub async fn bootstrap(cfg: DemoConfig) -> Result<Self, RuntimeError> {
         let t0 = Instant::now();
         let (data_dir, temp_dir) = prepare_data_dir(&cfg)?;
@@ -228,9 +230,22 @@ impl DemoLakehouse {
         let dataset = generate_synthetic_market(&syn_cfg);
         let holdout_cutoff_us = compute_holdout_cutoff(&dataset);
 
-        // Seed 5-layer Iceberg v2 tables (`raw`, `bronze`, `silver`, `gold`, `feature`).
-        seed_five_layer_tables(&store, &committer, &resolver, &warehouse_uri, &dataset).await?;
-        seed_lineage_graph(&store).await?;
+        // Reopen existing persistent catalog cleanly when already initialized; otherwise seed.
+        let mut ticks_init: u64 = 1;
+        let mut next_wal_seq: i64 = 2;
+        if let Ok((_, raw_meta)) = committer.load_table(TABLE_RAW_PERP_TICKS).await {
+            let hw =
+                qdp_catalog::wal_high_watermark(raw_meta.current_snapshot().map(|s| s.as_ref()));
+            let pending = store
+                .wal_segments_after(TABLE_RAW_PERP_TICKS, hw, Some(1024))
+                .await?;
+            let max_seq = pending.iter().map(|s| s.seq).max().unwrap_or(hw).max(1);
+            ticks_init = max_seq as u64;
+            next_wal_seq = max_seq + 1;
+        } else {
+            seed_five_layer_tables(&store, &committer, &resolver, &warehouse_uri, &dataset).await?;
+            seed_lineage_graph(&store).await?;
+        }
 
         let (signing_key, ticket_mac_key) = deterministic_demo_keys(cfg.seed);
         let engine = QueryEngine::try_new(
@@ -262,7 +277,10 @@ impl DemoLakehouse {
 
         // Drop large historical vectors now that Parquet files are persisted to keep idle RSS low.
         let benchmark = dataset.benchmark;
-        let stream_cursor = dataset.stream_cursor;
+        let mut stream_cursor = dataset.stream_cursor;
+        for _ in 1..ticks_init {
+            let _ = stream_cursor.next_perp_tick();
+        }
 
         Ok(Self {
             config: cfg,
@@ -276,7 +294,8 @@ impl DemoLakehouse {
             summary,
             benchmark,
             stream_cursor,
-            ticks_emitted: Arc::new(AtomicU64::new(1)),
+            ticks_emitted: Arc::new(AtomicU64::new(ticks_init)),
+            next_wal_seq,
             _temp_dir: temp_dir,
         })
     }
@@ -291,6 +310,7 @@ impl DemoLakehouse {
         let interval = self.config.stream_interval;
         let max_ticks = self.config.max_stream_ticks;
         let mut cursor = self.stream_cursor.clone();
+        let mut wal_seq = self.next_wal_seq;
 
         tokio::spawn(async move {
             let committer =
@@ -300,7 +320,6 @@ impl DemoLakehouse {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip immediate first tick since bootstrap already committed tick #1.
             ticker.tick().await;
-            let mut wal_seq: i64 = 2;
 
             loop {
                 tokio::select! {
@@ -343,6 +362,7 @@ impl DemoLakehouse {
 pub struct DemoRuntime {
     pub lakehouse: DemoLakehouse,
     pub server: PlatformServerHandle,
+    pub flight: FlightServerHandle,
     stream_task: JoinHandle<()>,
     cancel: CancellationToken,
 }
@@ -354,10 +374,15 @@ impl DemoRuntime {
         cancel: CancellationToken,
     ) -> Result<Self, RuntimeError> {
         let mut lakehouse = DemoLakehouse::bootstrap(cfg).await?;
+        let flight = spawn_flight_server(
+            lakehouse.gateway.clone(),
+            SocketAddr::new(lakehouse.config.bind.ip(), 0),
+        )
+        .await?;
         let mut api_cfg = PlatformApiConfig::new(
             DEMO_CATALOG_NAME,
             &lakehouse.warehouse_uri,
-            format!("grpc://{}", lakehouse.config.bind),
+            flight.flight_uri(),
         );
         api_cfg.default_workspace_id = DEMO_WORKSPACE_ID;
         api_cfg.research_holdout_cutoff_us = Some(lakehouse.summary.holdout_cutoff_us);
@@ -373,11 +398,20 @@ impl DemoRuntime {
             builder = builder.with_extension(ext);
         }
         let router = builder.build()?;
-        let server = spawn_platform_server(router, lakehouse.config.bind, cancel.clone()).await?;
+        let server =
+            match spawn_platform_server(router, lakehouse.config.bind, cancel.clone()).await {
+                Ok(srv) => srv,
+                Err(err) => {
+                    flight.shutdown().await;
+                    lakehouse.store.close().await;
+                    return Err(err.into());
+                }
+            };
         let stream_task = lakehouse.spawn_stream_task(cancel.clone());
         Ok(Self {
             lakehouse,
             server,
+            flight,
             stream_task,
             cancel,
         })
@@ -391,9 +425,15 @@ impl DemoRuntime {
         self.server.addr
     }
 
-    pub async fn shutdown(self) {
+    pub fn flight_addr(&self) -> SocketAddr {
+        self.flight.addr
+    }
+
+    pub async fn shutdown(mut self) {
         self.cancel.cancel();
+        self.flight.trigger_shutdown();
         self.server.shutdown().await;
+        self.flight.shutdown().await;
         let _ = self.stream_task.await;
         self.lakehouse.store.close().await;
     }

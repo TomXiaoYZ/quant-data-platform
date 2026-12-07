@@ -27,7 +27,8 @@ pub use synthetic::{
     CorporateActionEvent, CorporateActionKind, DEFAULT_HISTORY_DAYS, DEFAULT_SYNTHETIC_SEED,
     MarketRegime, PERP_BAR_US, PLANTED_DECOY_COUNT, PlantedSignalBenchmark, PlantedSignalSeries,
     SyntheticAssetKind, SyntheticBar, SyntheticConfig, SyntheticInstrument, SyntheticMarketDataset,
-    SyntheticStreamCursor, default_synthetic_universe, generate_synthetic_market,
+    SyntheticStreamCursor, causal_carry_trend_position, default_synthetic_universe,
+    generate_synthetic_market,
 };
 pub use types::{
     AtomicClock, HealthTransition, IngestBatch, IngestClock, IngestError, IngestSink, IntervalCode,

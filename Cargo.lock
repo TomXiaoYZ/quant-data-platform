@@ -3826,6 +3826,7 @@ dependencies = [
  "qdp-bt",
  "qdp-catalog",
  "qdp-core",
+ "qdp-indicators",
  "qdp-ingest",
  "qdp-scheduler",
  "qdp-sim",

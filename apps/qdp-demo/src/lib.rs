@@ -12,14 +12,17 @@
 
 use async_trait::async_trait;
 use axum::extract::State;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use ed25519_dalek::SigningKey;
 use qdp::demo::{
-    DEMO_CATALOG_NAME, DEMO_PRINCIPAL, DEMO_WORKSPACE_ID, DemoConfig, DemoLakehouse,
-    DemoLakehouseSummary, TABLE_SILVER_PERP_BARS, current_rss_bytes, wait_shutdown_signal,
+    DEMO_BEARER_TOKEN, DEMO_CATALOG_NAME, DEMO_PRINCIPAL, DEMO_WORKSPACE_ID, DemoConfig,
+    DemoLakehouse, DemoLakehouseSummary, TABLE_SILVER_PERP_BARS, current_rss_bytes,
+    wait_shutdown_signal,
 };
-use qdp_access::{AccessRequestContext, AttestedInputRow};
+use qdp_access::{AccessRequestContext, AttestedInputRow, FlightServerHandle, spawn_flight_server};
 use qdp_api::{
     ExtensionHealth, PlatformApiBuilder, PlatformApiConfig, PlatformServerHandle, RouteExtension,
     spawn_platform_server,
@@ -28,8 +31,9 @@ use qdp_bt::{
     AssetMode, InstrumentSpec, MarginTier, MarketTick, ReceiptEnvelope, StrategyBarFrame,
     StrategyInputReceipts,
 };
-use qdp_core::{ClosedBar, ClosedBarInput, InstrumentId, TimestampUs};
-use qdp_ingest::DEFAULT_SYNTHETIC_SEED;
+use qdp_core::{ClosedBar, ClosedBarInput, InMemoryAsOfCtx, InstrumentId, TimestampUs};
+use qdp_indicators::{Ema, Indicator, IndicatorError};
+use qdp_ingest::{DEFAULT_SYNTHETIC_SEED, PERP_BAR_US, causal_carry_trend_position};
 use qdp_sim::{CandidateSummary, PaperSimConfig, PaperSimEngine};
 use qdp_strategy::{DualMaFundingConfig, DualMaFundingStrategy, erase_strategy};
 use qdp_trial_judge::{
@@ -38,7 +42,7 @@ use qdp_trial_judge::{
 };
 use qdp_web::{
     QUANT_APPS_MIGRATIONS, QuantLabConfig, QuantLabExtension, QuantLabState, QuantMcpExtension,
-    WebOpsConfig, WebOpsExtension, attach_web_shell,
+    WebOpsConfig, WebOpsExtension, read_embedded_utf8, web_shell_router,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -79,6 +83,8 @@ pub enum FullDemoError {
     Judge(#[from] qdp_trial_judge::JudgeError),
     #[error("scheduler: {0}")]
     Scheduler(#[from] qdp_scheduler::SchedulerError),
+    #[error("indicator: {0}")]
+    Indicator(#[from] IndicatorError),
 }
 
 /// Configuration for the full-suite `qdp-demo` binary.
@@ -244,6 +250,7 @@ impl RouteExtension for DemoStatusExtension {
     fn router(&self) -> Router {
         Router::new()
             .route("/summary", get(handle_demo_summary))
+            .route("/auth.js", get(handle_demo_auth_js))
             .with_state(self.clone())
     }
     async fn health_check(&self) -> ExtensionHealth {
@@ -263,11 +270,55 @@ async fn handle_demo_summary(State(st): State<DemoStatusExtension>) -> Json<Full
     Json(out)
 }
 
-/// Running full-suite `qdp-demo` server + lakehouse + real-time stream + Paper-Sim + TrialJudge.
+async fn handle_demo_auth_js() -> Response {
+    let body = format!(
+        "if(!sessionStorage.getItem('qdp-bearer-token')){{sessionStorage.setItem('qdp-bearer-token','{DEMO_BEARER_TOKEN}');}}\n"
+    );
+    let mut resp = (StatusCode::OK, body).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/javascript; charset=utf-8"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn handle_demo_index() -> Response {
+    const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
+        connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+    let Some(html) = read_embedded_utf8("index.html") else {
+        return (StatusCode::NOT_FOUND, "index.html missing").into_response();
+    };
+    let injected = html.replacen(
+        r#"<script type="module" src="/assets/app.js"></script>"#,
+        r#"<script src="/ext/demo/auth.js"></script><script type="module" src="/assets/app.js"></script>"#,
+        1,
+    );
+    let mut resp = (StatusCode::OK, injected).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CSP),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp
+}
+
+/// Running full-suite `qdp-demo` server + Flight SQL + lakehouse + stream + Paper-Sim + TrialJudge.
 pub struct FullDemoRuntime {
     pub lakehouse: DemoLakehouse,
     pub summary: FullDemoSummary,
     pub server: PlatformServerHandle,
+    pub flight: FlightServerHandle,
     benchmark_rx: watch::Receiver<Option<PlantedBenchmarkReport>>,
     benchmark_task: Option<JoinHandle<Result<PlantedBenchmarkReport, FullDemoError>>>,
     stream_task: JoinHandle<()>,
@@ -275,8 +326,9 @@ pub struct FullDemoRuntime {
 }
 
 impl FullDemoRuntime {
-    /// Bootstraps the full suite: lakehouse + quant migrations + Paper-Sim + embedded 5-workspace
-    /// `qdp-web` + background synthetic real-time stream + async `LORD++`/`DSR` benchmark task.
+    /// Bootstraps the full suite: lakehouse + quant migrations + Paper-Sim + Flight SQL
+    /// + embedded 5-workspace `qdp-web` (with demo browser auth bootstrap) + background stream
+    /// + async `LORD++`/`DSR` benchmark task.
     pub async fn start(
         cfg: FullDemoConfig,
         cancel: CancellationToken,
@@ -321,10 +373,13 @@ impl FullDemoRuntime {
             rss_mb,
         };
 
+        let flight =
+            spawn_flight_server(lakehouse.gateway.clone(), SocketAddr::new(cfg.bind.ip(), 0))
+                .await?;
         let mut api_cfg = PlatformApiConfig::new(
             DEMO_CATALOG_NAME,
             &lakehouse.warehouse_uri,
-            format!("grpc://{}", cfg.bind),
+            flight.flight_uri(),
         );
         api_cfg.default_workspace_id = DEMO_WORKSPACE_ID;
         api_cfg.research_holdout_cutoff_us = Some(lakehouse.summary.holdout_cutoff_us);
@@ -359,8 +414,19 @@ impl FullDemoRuntime {
         .with_extension(status_ext)
         .with_mcp_extension(mcp_ext)
         .build()?;
-        let router = attach_web_shell(api_router);
-        let server = spawn_platform_server(router, cfg.bind, cancel.clone()).await?;
+        let shell_assets = web_shell_router();
+        let router = Router::new()
+            .route("/", get(handle_demo_index))
+            .route("/index.html", get(handle_demo_index))
+            .fallback_service(api_router.merge(shell_assets));
+        let server = match spawn_platform_server(router, cfg.bind, cancel.clone()).await {
+            Ok(srv) => srv,
+            Err(err) => {
+                flight.shutdown().await;
+                lakehouse.store.close().await;
+                return Err(err.into());
+            }
+        };
         let stream_task = lakehouse.spawn_stream_task(cancel.clone());
 
         // Launch the 101-trial LORD++ / DSR Planted Signal Benchmark asynchronously so HTTP
@@ -386,6 +452,7 @@ impl FullDemoRuntime {
             lakehouse,
             summary,
             server,
+            flight,
             benchmark_rx: bench_rx,
             benchmark_task: Some(benchmark_task),
             stream_task,
@@ -416,13 +483,19 @@ impl FullDemoRuntime {
         self.server.addr
     }
 
+    pub fn flight_addr(&self) -> SocketAddr {
+        self.flight.addr
+    }
+
     pub async fn shutdown(mut self) {
         self.cancel.cancel();
+        self.flight.trigger_shutdown();
         if let Some(h) = self.benchmark_task.take() {
             h.abort();
             let _ = h.await;
         }
         self.server.shutdown().await;
+        self.flight.shutdown().await;
         let _ = self.stream_task.await;
         self.lakehouse.store.close().await;
     }
@@ -627,14 +700,17 @@ async fn run_planted_signal_benchmark_parts(
         }
     }
 
-    // Evaluate the 1 planted true causal carry/trend signal last (step 101, full N_eff penalty).
+    // Evaluate the 1 planted true causal carry/trend signal last (step 101, full N_eff penalty),
+    // folding the attested bars strictly through `qdp_indicators::Ema` (`Indicator::update`)
+    // and settling the full 8h funding rate per bar.
     let true_sig = &benchmark.true_signal;
+    let folded_true_rets = fold_planted_true_signal_via_indicators(&bars[..obs_len])?;
     let true_outcome = evaluate_one_signal(
         &mut judge,
         &mut family_pool,
         &att,
         &true_sig.signal_id,
-        &true_sig.returns[..obs_len],
+        &folded_true_rets,
     )
     .await?;
 
@@ -661,6 +737,63 @@ async fn run_planted_signal_benchmark_parts(
         final_lord_wealth: true_outcome.lord.wealth_after,
         elapsed_ms: t0.elapsed().as_millis() as u64,
     })
+}
+
+/// Computes the planted carry/trend return series strictly through `qdp_indicators::Ema`
+/// (`Indicator::update` single fold truth) over attested bars, settling the full 8h funding rate.
+fn fold_planted_true_signal_via_indicators(
+    bars: &[qdp_access::AttestedBar],
+) -> Result<Vec<f64>, FullDemoError> {
+    let fast = Ema::new(8)?;
+    let slow = Ema::new(21)?;
+    let mut fast_state = fast.init_state();
+    let mut slow_state = slow.init_state();
+    let ctx = InMemoryAsOfCtx::default();
+    let inst = InstrumentId(1);
+
+    let mut out = Vec::with_capacity(bars.len());
+    let mut prev_close: Option<f64> = None;
+    let mut prev_funding = 0.0001_f64;
+    let mut lagged_fast: Option<f64> = None;
+    let mut lagged_slow: Option<f64> = None;
+
+    for bar in bars {
+        let lagged_trend = match (lagged_fast, lagged_slow) {
+            (Some(f), Some(s)) if f >= s => 1.0,
+            (Some(_), Some(_)) => -1.0,
+            _ => 0.0,
+        };
+        let pos = causal_carry_trend_position(lagged_trend, prev_funding);
+        let realized_ret = prev_close.map_or(0.0, |p| (bar.trade_price - p) / p);
+        let net_ret = pos * realized_ret - pos * bar.funding_rate;
+        out.push((net_ret * 1_000_000.0).round() / 1_000_000.0);
+
+        let closed = ClosedBar::try_new(ClosedBarInput {
+            instrument_id: inst,
+            open_time: TimestampUs::from_micros(bar.timestamp_us - PERP_BAR_US),
+            close_time: TimestampUs::from_micros(bar.timestamp_us),
+            available_at: TimestampUs::from_micros(bar.timestamp_us),
+            open: bar.trade_price,
+            high: bar.trade_high,
+            low: bar.trade_low,
+            close: bar.trade_price,
+            volume: 1_000.0,
+            turnover: None,
+            mark_close: Some(bar.mark_price),
+            funding_rate: Some(bar.funding_rate),
+        })?;
+        lagged_fast = fast
+            .update(&mut fast_state, &closed, &ctx)
+            .get("ema")
+            .and_then(|v| v.as_f64());
+        lagged_slow = slow
+            .update(&mut slow_state, &closed, &ctx)
+            .get("ema")
+            .and_then(|v| v.as_f64());
+        prev_close = Some(bar.trade_price);
+        prev_funding = bar.funding_rate;
+    }
+    Ok(out)
 }
 
 async fn evaluate_one_signal(

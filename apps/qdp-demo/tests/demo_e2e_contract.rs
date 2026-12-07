@@ -89,11 +89,36 @@ async fn zero_docker_demo_starts_under_3s_and_filters_planted_signals() {
     );
 
     let lake_tmp_dir = lake_rt.lakehouse.data_dir.clone();
+    assert!(
+        lake_rt.flight_addr().port() > 0,
+        "Flight SQL server must be bound"
+    );
     lake_rt.shutdown().await;
     assert!(
         !lake_tmp_dir.exists(),
         "default temp --data-dir must be cleaned up on shutdown"
     );
+
+    // 2b. Persistent `--data-dir` reopen without `--reset` must reuse existing tables cleanly.
+    let persist_dir = tempfile::TempDir::new().expect("persist temp dir");
+    let persist_cfg = DemoConfig {
+        data_dir: Some(persist_dir.path().to_path_buf()),
+        bind: ([127, 0, 0, 1], 0).into(),
+        seed: 42,
+        once: false,
+        reset: false,
+        stream_interval: Duration::from_secs(60),
+        max_stream_ticks: 10,
+    };
+    let rt1 = DemoRuntime::start(persist_cfg.clone(), Vec::new(), CancellationToken::new())
+        .await
+        .expect("initial persistent start");
+    rt1.shutdown().await;
+    let rt2 = DemoRuntime::start(persist_cfg, Vec::new(), CancellationToken::new())
+        .await
+        .expect("reopen persistent data-dir without --reset");
+    assert_eq!(rt2.lakehouse.summary.tables.len(), 5);
+    rt2.shutdown().await;
 
     // 3. Full-suite `qdp-demo`: lakehouse + 5 embedded Web workspaces + Paper-Sim + LORD++/DSR benchmark.
     let full_cfg = FullDemoConfig {
@@ -131,7 +156,11 @@ async fn zero_docker_demo_starts_under_3s_and_filters_planted_signals() {
         "qdp-demo idle RSS {full_rss_mb:.1} MB exceeds 150 MB"
     );
 
-    // Verify embedded Web shell & Lakehouse Operations table listing over HTTP.
+    // Verify embedded Web shell, browser demo-auth bootstrap, Flight SQL bind, and Lakehouse Operations.
+    assert!(
+        full_rt.flight_addr().port() > 0,
+        "qdp-demo Flight SQL server must be bound"
+    );
     let index_resp = client.get(format!("{base}/")).send().await.expect("index");
     assert_eq!(index_resp.status(), StatusCode::OK);
     let html = index_resp.text().await.expect("html");
@@ -140,6 +169,18 @@ async fn zero_docker_demo_starts_under_3s_and_filters_planted_signals() {
             || html.contains("<!DOCTYPE html")
             || html.contains("<html")
     );
+    assert!(
+        html.contains("/ext/demo/auth.js"),
+        "index.html must include /ext/demo/auth.js bootstrap script"
+    );
+    let auth_js_resp = client
+        .get(format!("{base}/ext/demo/auth.js"))
+        .send()
+        .await
+        .expect("auth.js");
+    assert_eq!(auth_js_resp.status(), StatusCode::OK);
+    let auth_js = auth_js_resp.text().await.expect("auth.js text");
+    assert!(auth_js.contains("qdp-bearer-token") && auth_js.contains(DEMO_BEARER_TOKEN));
 
     let tables_resp = client
         .get(format!("{base}/ext/web-ops/lakehouse/tables"))

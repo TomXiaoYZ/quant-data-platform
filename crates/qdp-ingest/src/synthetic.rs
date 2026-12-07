@@ -201,9 +201,50 @@ pub struct SyntheticStreamCursor {
     perp_specs: Vec<SyntheticInstrument>,
     perp_prices: Vec<f64>,
     perp_fundings: Vec<f64>,
-    perp_fast_ema: Vec<f64>,
-    perp_slow_ema: Vec<f64>,
+    perp_fast_ema: Vec<SmaSeededEma>,
+    perp_slow_ema: Vec<SmaSeededEma>,
     tick_seq: u64,
+}
+
+/// SMA-seeded EMA matching `qdp_indicators::Ema` (warmup over first `period` closes,
+/// then `alpha = 2 / (period + 1)`) without introducing a `crates -> apps` dependency.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct SmaSeededEma {
+    period: usize,
+    count: usize,
+    sum: f64,
+    value: Option<f64>,
+}
+
+impl SmaSeededEma {
+    fn new(period: usize) -> Self {
+        Self {
+            period,
+            count: 0,
+            sum: 0.0,
+            value: None,
+        }
+    }
+
+    fn step(&mut self, price: f64) -> Option<f64> {
+        self.count += 1;
+        if let Some(prev) = self.value {
+            let alpha = 2.0 / ((self.period + 1) as f64);
+            let next = alpha * price + (1.0 - alpha) * prev;
+            self.value = Some(next);
+            self.value
+        } else {
+            self.sum += price;
+            if self.count == self.period {
+                self.value = Some(self.sum / (self.period as f64));
+            }
+            self.value
+        }
+    }
+
+    fn current(&self) -> Option<f64> {
+        self.value
+    }
 }
 
 impl SyntheticStreamCursor {
@@ -226,10 +267,13 @@ impl SyntheticStreamCursor {
             let spec = &self.perp_specs[i];
             let prev_close = self.perp_prices[i];
             let prev_funding = self.perp_fundings[i];
-            let lagged_trend = if self.perp_fast_ema[i] >= self.perp_slow_ema[i] {
-                1.0
-            } else {
-                -1.0
+            let lagged_trend = match (
+                self.perp_fast_ema[i].current(),
+                self.perp_slow_ema[i].current(),
+            ) {
+                (Some(f), Some(s)) if f >= s => 1.0,
+                (Some(_), Some(_)) => -1.0,
+                _ => 0.0,
             };
             let causal_edge = planted_causal_edge(lagged_trend, prev_funding);
 
@@ -258,8 +302,8 @@ impl SyntheticStreamCursor {
             self.next_bar_id += 1;
             self.perp_prices[i] = bar.close;
             self.perp_fundings[i] = bar.funding_rate;
-            self.perp_fast_ema[i] = update_ema(self.perp_fast_ema[i], bar.close, 8.0);
-            self.perp_slow_ema[i] = update_ema(self.perp_slow_ema[i], bar.close, 21.0);
+            self.perp_fast_ema[i].step(bar.close);
+            self.perp_slow_ema[i].step(bar.close);
             out.push(bar);
         }
         out
@@ -472,8 +516,12 @@ pub fn generate_synthetic_market(cfg: &SyntheticConfig) -> SyntheticMarketDatase
 
     let mut perp_prices: Vec<f64> = perp_specs.iter().map(|s| s.initial_price).collect();
     let mut perp_fundings: Vec<f64> = vec![0.0001; perp_specs.len()];
-    let mut perp_fast_ema = perp_prices.clone();
-    let mut perp_slow_ema = perp_prices.clone();
+    let mut perp_fast_ema: Vec<SmaSeededEma> = (0..perp_specs.len())
+        .map(|_| SmaSeededEma::new(8))
+        .collect();
+    let mut perp_slow_ema: Vec<SmaSeededEma> = (0..perp_specs.len())
+        .map(|_| SmaSeededEma::new(21))
+        .collect();
 
     let mut eq_raw_prices: Vec<f64> = eq_specs.iter().map(|s| s.initial_price).collect();
     let mut eq_adj_prices: Vec<f64> = eq_specs.iter().map(|s| s.initial_price).collect();
@@ -514,10 +562,10 @@ pub fn generate_synthetic_market(cfg: &SyntheticConfig) -> SyntheticMarketDatase
             let spec = &perp_specs[i];
             let prev_close = perp_prices[i];
             let prev_funding = perp_fundings[i];
-            let lagged_trend = if perp_fast_ema[i] >= perp_slow_ema[i] {
-                1.0
-            } else {
-                -1.0
+            let lagged_trend = match (perp_fast_ema[i].current(), perp_slow_ema[i].current()) {
+                (Some(f), Some(s)) if f >= s => 1.0,
+                (Some(_), Some(_)) => -1.0,
+                _ => 0.0,
             };
             let causal_edge = planted_causal_edge(lagged_trend, prev_funding);
 
@@ -547,19 +595,19 @@ pub fn generate_synthetic_market(cfg: &SyntheticConfig) -> SyntheticMarketDatase
 
             if i == 0 {
                 // Strictly causal 1-bar-lagged composite carry/trend signal on SYN-BTC-PERP:
-                // position decided from (prev_fast_ema, prev_slow_ema, prev_funding) BEFORE bar.close.
+                // position decided from (prev_fast_ema, prev_slow_ema, prev_funding) BEFORE bar.close,
+                // settling the full 8h funding rate per bar.
                 let pos = causal_carry_trend_position(lagged_trend, prev_funding);
                 let realized_ret = (bar.close - prev_close) / prev_close;
-                // Carry component: short pays/receives funding; long pays funding.
-                let net_ret = pos * realized_ret - pos * bar.funding_rate * 0.25;
+                let net_ret = pos * realized_ret - pos * bar.funding_rate;
                 bench_timestamps.push(bar.timestamp_us);
                 true_signal_returns.push(round6(net_ret));
             }
 
             perp_prices[i] = bar.close;
             perp_fundings[i] = bar.funding_rate;
-            perp_fast_ema[i] = update_ema(perp_fast_ema[i], bar.close, 8.0);
-            perp_slow_ema[i] = update_ema(perp_slow_ema[i], bar.close, 21.0);
+            perp_fast_ema[i].step(bar.close);
+            perp_slow_ema[i].step(bar.close);
             perp_bars.push(bar);
         }
     }
@@ -877,9 +925,11 @@ fn regime_params(regime: MarketRegime) -> (f64, f64, f64, f64, f64, f64) {
     }
 }
 
-/// Strictly causal 1-bar-lagged carry/trend position in `{-1.0, 0.0, +1.0}`.
-fn causal_carry_trend_position(lagged_trend: f64, prev_funding: f64) -> f64 {
-    if lagged_trend > 0.0 && prev_funding > -0.0001 {
+/// Strictly causal 1-bar-lagged carry/trend position in `{-1.0, -0.5, 0.0, 0.5, +1.0}`.
+pub fn causal_carry_trend_position(lagged_trend: f64, prev_funding: f64) -> f64 {
+    if lagged_trend == 0.0 {
+        0.0
+    } else if lagged_trend > 0.0 && prev_funding > -0.0001 {
         1.0
     } else if lagged_trend < 0.0 && prev_funding < 0.0002 {
         -1.0
@@ -893,12 +943,7 @@ fn causal_carry_trend_position(lagged_trend: f64, prev_funding: f64) -> f64 {
 /// while rejecting 100 zero-mean random-walk decoys.
 fn planted_causal_edge(lagged_trend: f64, prev_funding: f64) -> f64 {
     let pos = causal_carry_trend_position(lagged_trend, prev_funding);
-    pos * 0.0098
-}
-
-fn update_ema(prev: f64, price: f64, span: f64) -> f64 {
-    let alpha = 2.0 / (span + 1.0);
-    alpha * price + (1.0 - alpha) * prev
+    pos * 0.0102
 }
 
 fn round4(v: f64) -> f64 {
