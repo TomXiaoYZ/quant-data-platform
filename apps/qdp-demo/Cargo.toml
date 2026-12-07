@@ -1,0 +1,43 @@
+[package]
+name = "qdp-demo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "qdp-demo"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+chrono.workspace = true
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std"] }
+qdp = { path = "../../crates/qdp", version = "0.1.0" }
+qdp-access = { path = "../../crates/qdp-access", version = "0.1.0" }
+qdp-api = { path = "../../crates/qdp-api", version = "0.1.0" }
+qdp-bt = { path = "../qdp-bt", version = "0.1.0" }
+qdp-catalog.workspace = true
+qdp-core.workspace = true
+qdp-indicators = { path = "../qdp-indicators", version = "0.1.0" }
+qdp-ingest = { path = "../../crates/qdp-ingest", version = "0.1.0" }
+qdp-scheduler = { path = "../../crates/qdp-scheduler", version = "0.1.0" }
+qdp-sim = { path = "../qdp-sim", version = "0.1.0" }
+qdp-strategy = { path = "../qdp-strategy", version = "0.1.0" }
+qdp-trial-judge = { path = "../qdp-trial-judge", version = "0.1.0" }
+qdp-web = { path = "../qdp-web", version = "0.1.0", features = ["quant-suite"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = "0.7"
+uuid.workspace = true
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tempfile = "3"

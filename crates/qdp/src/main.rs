@@ -1,4 +1,4 @@
-//! Single-binary entry point for `qdp --roles ...` and `qdp bench ...`.
+//! Single-binary entry point for `qdp --roles ...`, `qdp bench ...`, and `qdp demo ...`.
 
 use qdp::{CliAction, NodeConfig, QdpRuntime};
 use std::process::ExitCode;
@@ -9,6 +9,9 @@ async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("bench") {
         return qdp::bench::cli_main(&args[2..]).await;
+    }
+    if args.get(1).map(String::as_str) == Some("demo") {
+        return qdp::demo::cli_main(&args[2..]).await;
     }
     let cfg = match NodeConfig::from_args_and_env(std::env::args(), |k| std::env::var(k).ok()) {
         Ok(CliAction::PrintAndExit(text)) => {
