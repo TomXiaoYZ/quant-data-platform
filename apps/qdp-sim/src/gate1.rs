@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use sqlx::{Row, types::Json};
 use uuid::Uuid;
 
+use crate::paper_venue::paper_venue_batch_digest;
 use crate::{
     ClockSource, ExecutionMedium, ExecutionMode, PaperVenueAuditRecord, PaperVenueRunArtifact,
     RemoteMediumSeal, SandboxEndpoint, SandboxVenueAdapter, ShadowForwardLedger, ShadowLedgerWrite,
@@ -387,12 +388,33 @@ impl Gate1Evaluator {
         let ch = tl
             .verify_ledger_chain(baseline.workspace_id(), baseline.family_id())
             .await?;
-        let att_ok = ch.iter().any(|e| {
-            e.kind == "evaluation"
-                && e.entry_sha256 == artifact.attempt_ledger_entry_sha256()
-                && e.payload.get("phase").and_then(|v| v.as_str()) == Some("bt_attempt")
-        });
-        rej_rg(att_ok, "missing paper-venue bt_attempt on ledger")?;
+        let exp_batch = paper_venue_batch_digest(
+            artifact.execution_mode(),
+            artifact.venue_name(),
+            artifact.sandbox_endpoint(),
+            baseline.strategy_spec_hash(),
+            Some(baseline.baseline_sha256()),
+            artifact.attempt_run_input_sha256(),
+        )?;
+        let id_ok = artifact.workspace_id() == baseline.workspace_id()
+            && artifact.family_id() == baseline.family_id()
+            && artifact.candidate_id() == baseline.candidate_id()
+            && !artifact.trial_id().trim().is_empty();
+        let att_ok = id_ok
+            && ch.iter().any(|e| {
+                let g = |k| e.payload.get(k).and_then(Value::as_str);
+                e.kind == "evaluation"
+                    && e.entry_sha256 == artifact.attempt_ledger_entry_sha256()
+                    && g("source") == Some("qdp-bt-forward")
+                    && g("phase") == Some("bt_attempt")
+                    && g("candidate_id") == Some(baseline.candidate_id())
+                    && g("trial_id") == Some(artifact.trial_id())
+                    && g("symbol") == Some(baseline.instrument().symbol.as_str())
+                    && g("batch_digest") == Some(exp_batch.as_str())
+                    && e.payload.get("steps").and_then(Value::as_u64)
+                        == Some(artifact.gate1_input().observation_count as u64)
+            });
+        rej_rg(att_ok, "paper-venue bt_attempt identity/batch mismatch")?;
         let mut fails = Vec::new();
         if artifact.execution_mode() != ExecutionMode::LiveSandboxBurnIn
             || !artifact.adapter_is_live_sandbox()

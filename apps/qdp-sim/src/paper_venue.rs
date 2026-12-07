@@ -764,8 +764,13 @@ struct ArtifactBody {
     contract_size: f64,
     venue_name: String,
     sandbox_endpoint: String,
+    workspace_id: Uuid,
+    family_id: String,
+    candidate_id: String,
+    trial_id: String,
     baseline_sha256: Option<String>,
     attempt_ledger_entry_sha256: String,
+    attempt_run_input_sha256: String,
     started_at: TimestampUs,
     ended_at: TimestampUs,
     targets: Vec<TargetPortfolio>,
@@ -797,6 +802,26 @@ fn f64_bits_hex(xs: &[f64], label: &str) -> Result<Vec<String>, SimError> {
         .collect()
 }
 
+pub(crate) fn paper_venue_batch_digest(
+    mode: ExecutionMode,
+    venue_name: &str,
+    sandbox_endpoint: &str,
+    strategy_spec_hash: &str,
+    baseline_sha256: Option<&str>,
+    run_input_sha256: &str,
+) -> Result<String, SimError> {
+    let v = json!([
+        "qdp.paper_venue_batch.v1",
+        mode,
+        venue_name,
+        sandbox_endpoint,
+        strategy_spec_hash,
+        baseline_sha256,
+        run_input_sha256,
+    ]);
+    Ok(sha256_hex(canonical_json_string(&v)?.as_bytes()))
+}
+
 fn artifact_hash(b: &ArtifactBody) -> Result<String, SimError> {
     let m_bits = f64_bits_hex(&b.decision_marks, "decision_mark")?;
     let e_bits = f64_bits_hex(&b.decision_equities, "decision_equity")?;
@@ -806,8 +831,11 @@ fn artifact_hash(b: &ArtifactBody) -> Result<String, SimError> {
         "execution_medium": b.execution_medium, "clock_source": b.clock_source,
         "strategy_spec_hash": b.strategy_spec_hash, "instrument_id": b.instrument_id,
         "contract_size": b.contract_size, "venue_name": b.venue_name,
-        "sandbox_endpoint": b.sandbox_endpoint, "baseline_sha256": b.baseline_sha256,
+        "sandbox_endpoint": b.sandbox_endpoint, "workspace_id": b.workspace_id,
+        "family_id": b.family_id, "candidate_id": b.candidate_id, "trial_id": b.trial_id,
+        "baseline_sha256": b.baseline_sha256,
         "attempt_ledger_entry_sha256": b.attempt_ledger_entry_sha256,
+        "attempt_run_input_sha256": b.attempt_run_input_sha256,
         "started_at": b.started_at.as_micros(), "ended_at": b.ended_at.as_micros(),
         "target_digests": b.target_digests, "decision_marks_bits": m_bits,
         "decision_equities_bits": e_bits, "stop_readback_failures": b.stop_readback_failures,
@@ -836,6 +864,10 @@ impl TryFrom<RawPaperVenueRunArtifact> for PaperVenueRunArtifact {
             }
         }
         if !is_sha256_hex(&b.attempt_ledger_entry_sha256)
+            || !is_sha256_hex(&b.attempt_run_input_sha256)
+            || b.family_id.trim().is_empty()
+            || b.candidate_id.trim().is_empty()
+            || b.trial_id.trim().is_empty()
             || raw.artifact_sha256 != artifact_hash(&b)?
         {
             return Err(SimError::InvalidInput("artifact_sha256 mismatch".into()));
@@ -861,8 +893,13 @@ impl PaperVenueRunArtifact {
         contract_size: f64 => self.b.contract_size,
         venue_name: &str => &self.b.venue_name,
         sandbox_endpoint: &str => &self.b.sandbox_endpoint,
+        workspace_id: Uuid => self.b.workspace_id,
+        family_id: &str => &self.b.family_id,
+        candidate_id: &str => &self.b.candidate_id,
+        trial_id: &str => &self.b.trial_id,
         baseline_sha256: Option<&str> => self.b.baseline_sha256.as_deref(),
         attempt_ledger_entry_sha256: &str => &self.b.attempt_ledger_entry_sha256,
+        attempt_run_input_sha256: &str => &self.b.attempt_run_input_sha256,
         started_at: TimestampUs => self.b.started_at,
         ended_at: TimestampUs => self.b.ended_at,
         targets: &[TargetPortfolio] => &self.b.targets,
@@ -1056,10 +1093,16 @@ impl PaperVenueRunner {
         &self,
         strat: &dyn DynStrategy,
         frames: &[StrategyBarFrame],
+        baseline_sha256: Option<&str>,
         mode: ExecutionMode,
+        clock_source: ClockSource,
         m: &PaperVenueMetering<'_>,
-    ) -> Result<String, SimError> {
+    ) -> Result<(String, String, String), SimError> {
         let csha = |v: &Value| Ok::<_, SimError>(sha256_hex(canonical_json_string(v)?.as_bytes()));
+        let (clk, at): (Arc<dyn Clock>, Option<TimestampUs>) = match clock_source {
+            ClockSource::SystemWallClock => (Arc::new(qdp_bt::SystemClock), None),
+            ClockSource::Synthetic => (m.clock.clone(), m.at),
+        };
         let (r, ho) = (&self.config.rules, m.receipt.allow_holdout_ceremony);
         let (ws, fam, sym) = (m.workspace_id, m.family_id, r.symbol.as_str());
         let ticks: Vec<_> = frames.iter().map(|f| f.tick.clone()).collect();
@@ -1072,7 +1115,7 @@ impl PaperVenueRunner {
             BacktestError::IdempotencyConflict(s) => SimError::IdempotencyConflict(s),
             o => SimError::Backtest(o),
         };
-        let vk_c = (m.gate_vk, Some(m.clock.now_us()), m.ledger);
+        let vk_c = (m.gate_vk, Some(clk.now_us()), m.ledger);
         let ins = m.input_receipts;
         let in_shas = verify_strategy_input_receipts(frames, sym, vk_c, (ws, fam, ho), ins)
             .await
@@ -1104,7 +1147,8 @@ impl PaperVenueRunner {
             self.adapter.endpoint().as_str(),
             strat.spec().spec_hash(),
         );
-        let b_dig = csha(&json!([mode, vn, ep, sh, cfg_sha, r_sha, f_sha, canon]))?;
+        let run_in_sha = csha(&json!([cfg_sha, r_sha, f_sha, canon]))?;
+        let b_dig = paper_venue_batch_digest(mode, vn, ep, sh, baseline_sha256, &run_in_sha)?;
         let spec = InstrumentSpec {
             symbol: r.symbol.clone(),
             mode: r.mode,
@@ -1125,7 +1169,7 @@ impl PaperVenueRunner {
                 csha(&json!([ws, fam, m.candidate_id, sh, r_sha, b_dig]))?
             ),
         };
-        let eng = BacktestEngine::with_clock(*m.gate_vk, m.clock.clone());
+        let eng = BacktestEngine::with_clock(*m.gate_vk, clk);
         let auth = eng
             .authorize_forward_attempt_with_inputs(
                 (ws, fam, m.candidate_id, &tid),
@@ -1133,11 +1177,15 @@ impl PaperVenueRunner {
                 (m.receipt, &ex),
                 (&cfg_dig, &b_dig),
                 m.ledger,
-                m.at,
+                at,
             )
             .await
             .map_err(map_e)?;
-        Ok(auth.attempt_ledger_entry_sha256().to_owned())
+        Ok((
+            auth.attempt_ledger_entry_sha256().to_owned(),
+            tid,
+            run_in_sha,
+        ))
     }
 
     async fn verify_stops(
@@ -1420,8 +1468,10 @@ impl PaperVenueRunner {
         if let Some(bl) = baseline {
             if bl.strategy_spec_hash() != strat.spec().spec_hash()
                 || bl.instrument_id() != self.config.instrument_id
+                || bl.instrument().symbol != self.config.rules.symbol
                 || bl.workspace_id() != metering.workspace_id
                 || bl.family_id() != metering.family_id
+                || bl.candidate_id() != metering.candidate_id
             {
                 return Err(SimError::InvalidInput(
                     "FrozenBacktestBaseline mismatch".into(),
@@ -1461,8 +1511,9 @@ impl PaperVenueRunner {
             }
             prev = Some(f.tick.timestamp_us);
         }
-        let attempt_ledger_entry_sha256 = self
-            .meter_before_execute(strat, frames, mode, metering)
+        let bl_sha = baseline.map(FrozenBacktestBaseline::baseline_sha256);
+        let (attempt_ledger_entry_sha256, trial_id, attempt_run_input_sha256) = self
+            .meter_before_execute(strat, frames, bl_sha, mode, clock_source, metering)
             .await?;
         let (mut st, mut pm, mut sched, mut last_f, mut bankrupt) = (
             strat.init_state(),
@@ -1713,8 +1764,13 @@ impl PaperVenueRunner {
             contract_size: r.contract_size,
             venue_name: self.adapter.venue_name().to_owned(),
             sandbox_endpoint: self.adapter.endpoint().as_str().to_owned(),
+            workspace_id: metering.workspace_id,
+            family_id: metering.family_id.to_owned(),
+            candidate_id: metering.candidate_id.to_owned(),
+            trial_id,
             baseline_sha256: baseline.map(|b| b.baseline_sha256().to_owned()),
             attempt_ledger_entry_sha256,
+            attempt_run_input_sha256,
             started_at,
             ended_at,
             targets,

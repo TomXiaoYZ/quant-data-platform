@@ -959,8 +959,13 @@ impl AccountingStepper {
         let ok = self.cf_bind.0 == 0 && self.cf_bind.1.is_some() && self.authorized_ticks.is_some();
         rej(ok && ovr.symbol == self.spec.symbol, "cf requires auth")?;
         let mut cf = self.clone_head_without_history()?;
-        if ovr_col != cf.col {
-            rej(self.steps.is_empty(), "cf collateral override after step")?;
+        let norm_bits = |x: f64| if x == 0.0 { 0.0 } else { x }.to_bits();
+        let cash_chg = ovr_cash.is_some_and(|c| norm_bits(c) != norm_bits(cf.s[0]));
+        if ovr_col != cf.col || cash_chg {
+            rej(
+                self.steps.is_empty() && self.cf_bind.2.is_none(),
+                "cf funding override after step",
+            )?;
             let eq = cf.s[0] + self.col_b();
             cf.col = ovr_col;
             cf.s[0] = ovr_cash.unwrap_or_else(|| eq - cf.col_b());
