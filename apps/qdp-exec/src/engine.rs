@@ -544,7 +544,29 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     OrderStatus::Cancelled => IntentStatus::Cancelled,
                     OrderStatus::Rejected => IntentStatus::Rejected,
                     OrderStatus::Accepted => {
-                        live_on_venue.push(intent.client_order_id);
+                        live_on_venue.push(intent.client_order_id.clone());
+                        // Protect confirmed asynchronous partial opening fills while keeping the
+                        // resting maker order and pending WAL intent intact.
+                        if !intent.reduce_only
+                            && ack.filled_qty > QTY_EPS
+                            && let Some(sl_hint) = intent.stop_loss
+                        {
+                            let snap = self.venue.fetch_account_snapshot().await?;
+                            if let Some(pos) = snap.positions.get(&intent.symbol)
+                                && pos.quantity.abs() > QTY_EPS
+                            {
+                                self.place_and_verify_stop_loss(
+                                    &intent.rebalance_id,
+                                    &intent.symbol,
+                                    pos.quantity,
+                                    sl_hint,
+                                    false,
+                                    now_secs,
+                                )
+                                .await?;
+                                protected_symbols.push(intent.symbol.clone());
+                            }
+                        }
                         continue;
                     }
                 };
