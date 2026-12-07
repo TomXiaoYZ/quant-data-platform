@@ -348,17 +348,29 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             let nonce = envelope.payload.nonce;
             let action = envelope.payload.action;
             let reason = envelope.payload.reason.clone();
-            let initial_state = match action {
-                KillAction::HaltNew => ExecRuntimeState::HaltedNew {
-                    nonce,
-                    reason: reason.clone(),
-                },
-                KillAction::Flatten => ExecRuntimeState::Flattening {
-                    nonce,
-                    reason: reason.clone(),
-                },
-            };
-            self.set_and_persist_runtime_state(initial_state)?;
+            let already_liquidating = matches!(
+                self.runtime_state,
+                ExecRuntimeState::Flattening { .. }
+                    | ExecRuntimeState::Flattened { .. }
+                    | ExecRuntimeState::HardKilled { .. }
+            );
+            match action {
+                KillAction::HaltNew if already_liquidating => {
+                    // Never downgrade an active/completed liquidation to plain HaltedNew.
+                }
+                KillAction::HaltNew => {
+                    self.set_and_persist_runtime_state(ExecRuntimeState::HaltedNew {
+                        nonce,
+                        reason: reason.clone(),
+                    })?;
+                }
+                KillAction::Flatten => {
+                    self.set_and_persist_runtime_state(ExecRuntimeState::Flattening {
+                        nonce,
+                        reason: reason.clone(),
+                    })?;
+                }
+            }
             self.nonce_store.advance(nonce)?;
             let _ = self.mailbox.delete(&key).await;
 
@@ -897,14 +909,26 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         let status = ack.status;
                         let filled = ack.filled_qty;
                         executed_orders.push(ack);
+                        let filled_signed = if side == OrderSide::Buy {
+                            filled
+                        } else {
+                            -filled
+                        };
                         if filled > QTY_EPS {
-                            final_qty += if side == OrderSide::Buy {
-                                filled
-                            } else {
-                                -filled
-                            };
-                            if let Some(entry) = live_positions.get_mut(&symbol) {
-                                entry.0 = final_qty;
+                            final_qty += filled_signed;
+                        }
+                        if let Some(entry) = live_positions.get_mut(&symbol) {
+                            if !reduce_only {
+                                // Reserve full submitted opening quantity in live_positions so
+                                // subsequent symbols in this cycle cannot overcommit leverage.
+                                let reserved_step = if side == OrderSide::Buy {
+                                    quantity
+                                } else {
+                                    -quantity
+                                };
+                                entry.0 += reserved_step;
+                            } else if filled > QTY_EPS {
+                                entry.0 += filled_signed;
                             }
                         }
                         if status != OrderStatus::Filled {
@@ -1074,7 +1098,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         return Ok(None);
                     }
                 }
-                IntentStatus::Rejected | IntentStatus::Cancelled => {}
+                IntentStatus::Rejected | IntentStatus::Cancelled => {
+                    self.wal.rearm_pending(&client_order_id, leg.now_secs)?;
+                }
             }
         } else {
             self.wal.record_pending(OrderIntentRecord {

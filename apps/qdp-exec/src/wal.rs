@@ -179,7 +179,21 @@ impl IntentWal {
         Ok(record)
     }
 
-    /// Durably transitions an existing intent to a terminal status (`Filled`, `Rejected`, `Cancelled`).
+    /// Durably re-arms a previously `Rejected`/`Cancelled` intent back to `Pending` before retry.
+    pub fn rearm_pending(
+        &mut self,
+        client_order_id: &str,
+        updated_at_secs: i64,
+    ) -> Result<OrderIntentRecord, ExecError> {
+        self.mark_terminal(
+            client_order_id,
+            IntentStatus::Pending,
+            None,
+            updated_at_secs,
+        )
+    }
+
+    /// Durably transitions an existing intent to a new status with `fsync`.
     pub fn mark_terminal(
         &mut self,
         client_order_id: &str,
