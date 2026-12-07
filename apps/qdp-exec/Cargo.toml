@@ -4,5 +4,29 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+
+[features]
+default = ["live-build"]
+live-build = []
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+chrono.workspace = true
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+hex = "0.4"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+qdp-core.workspace = true
+qdp-strategy = { path = "../qdp-strategy", version = "0.1.0" }
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+
 [lints]
 workspace = true
