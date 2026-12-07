@@ -423,9 +423,9 @@ fn assert_zero_inbound_listening_sockets() {
     for (label, args) in [
         (
             "TCP LISTEN",
-            vec!["-nP", "-a", "-p", &pid, "-iTCP", "-sTCP:LISTEN"],
+            vec!["-w", "-nP", "-a", "-p", &pid, "-iTCP", "-sTCP:LISTEN"],
         ),
-        ("UDP", vec!["-nP", "-a", "-p", &pid, "-iUDP"]),
+        ("UDP", vec!["-w", "-nP", "-a", "-p", &pid, "-iUDP"]),
     ] {
         let out = Command::new("lsof")
             .args(&args)

@@ -214,6 +214,11 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         let persisted_state = load_runtime_state(&state_path)?;
         let pending_flattens =
             load_pending_flattens(&config.state_dir.join("pending_flattens.json"))?;
+        let pending_acks = load_pending_acks(&config.state_dir.join("pending_acks.json"))?;
+        let pending_halt_ack = pending_acks
+            .iter()
+            .rev()
+            .find(|a| a.action == KillAction::HaltNew);
         let runtime_state = match (nav_breaker.state(), persisted_state) {
             (CircuitBreakerState::HardKill { drawdown, .. }, _) => ExecRuntimeState::HardKilled {
                 drawdown: *drawdown,
@@ -235,9 +240,13 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     | ExecRuntimeState::Unprotected { .. }),
                 ),
             ) => st,
+            (_, _) if let Some(ack) = pending_halt_ack => ExecRuntimeState::HaltedNew {
+                nonce: ack.nonce,
+                reason: "recovered pending HALT_NEW acknowledgement".into(),
+            },
             _ => ExecRuntimeState::Standby,
         };
-        Ok(Self {
+        let mut engine = Self {
             config,
             venue,
             mailbox,
@@ -246,7 +255,18 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             nav_breaker,
             alerts,
             runtime_state,
-        })
+        };
+        // Ensure a recovered pending HALT_NEW is durably reflected in runtime_state & nonce_store
+        // before any queued ACKED_BY_EXEC can be published.
+        if let Some(ack) = pending_halt_ack {
+            if matches!(engine.runtime_state, ExecRuntimeState::HaltedNew { .. }) {
+                save_runtime_state(&state_path, &engine.runtime_state)?;
+            }
+            if ack.nonce > engine.nonce_store.last_executed_nonce() {
+                engine.nonce_store.advance(ack.nonce)?;
+            }
+        }
+        Ok(engine)
     }
 
     pub fn runtime_state(&self) -> &ExecRuntimeState {
@@ -313,7 +333,11 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 let _ = self.check_local_hard_kill_only(now_secs).await;
             }
             ExecRuntimeState::HardKilled { .. } => {
-                let _ = self.retry_emergency_flatten(now_secs).await;
+                if self.retry_emergency_flatten(now_secs).await.is_ok()
+                    && let Ok(acks) = self.complete_pending_flattens(now_secs).await
+                {
+                    report.executed_kill_orders.extend(acks);
+                }
             }
             ExecRuntimeState::Flattening { .. } => {
                 if let Ok(acks) = self.complete_pending_flattens(now_secs).await {
@@ -596,13 +620,10 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             )
                             .await?;
                             protected_symbols.push(intent.symbol.clone());
-                        } else if !self
-                            .wal
-                            .has_filled_close_since(&intent.symbol, intent.updated_at_secs)
-                        {
+                        } else if !self.wal.has_subsequent_full_close(&intent.client_order_id) {
                             // Fill confirmed on venue but position not yet visible in account
-                            // snapshot (and no lawful close recorded): retain Pending protection
-                            // obligation until position appears and stop is verified.
+                            // snapshot (and no subsequent full close recorded): retain Pending
+                            // protection obligation until position appears and stop is verified.
                             live_on_venue.push(intent.client_order_id);
                             continue;
                         }
@@ -1645,6 +1666,21 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 ))));
             }
             flattened.push(symbol);
+        }
+        // Reconcile any unsettled opening WAL intents after cancelling & flattening so a
+        // visibility-lagged remote opening fill cannot be silently dropped as "flat".
+        let _ = self.reconcile_pending_wal_detailed(now_secs).await?;
+        let unsettled_openings: Vec<String> = self
+            .wal
+            .pending_intents()
+            .into_iter()
+            .filter(|i| !i.reduce_only)
+            .map(|i| i.client_order_id)
+            .collect();
+        if !unsettled_openings.is_empty() {
+            return Err(ExecError::Venue(VenueError::Transport(format!(
+                "flatten deferred; unsettled opening WAL intents remain: {unsettled_openings:?}"
+            ))));
         }
         let post = self.venue.fetch_account_snapshot().await?;
         let residual: Vec<String> = post

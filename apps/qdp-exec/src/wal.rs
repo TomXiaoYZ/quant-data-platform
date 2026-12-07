@@ -118,6 +118,8 @@ pub(crate) fn atomic_write_json<T: Serialize>(
 pub struct IntentWal {
     path: PathBuf,
     records: BTreeMap<String, OrderIntentRecord>,
+    order_seq: BTreeMap<String, u64>,
+    next_seq: u64,
 }
 
 impl IntentWal {
@@ -128,6 +130,8 @@ impl IntentWal {
             fs::create_dir_all(parent)?;
         }
         let mut records = BTreeMap::new();
+        let mut order_seq = BTreeMap::new();
+        let mut next_seq = 1u64;
         if path.exists() {
             let mut raw = Vec::new();
             File::open(&path)?.read_to_end(&mut raw)?;
@@ -157,6 +161,8 @@ impl IntentWal {
                     .and_then(|s| serde_json::from_str::<OrderIntentRecord>(s).ok())
                 {
                     Some(rec) => {
+                        order_seq.insert(rec.client_order_id.clone(), next_seq);
+                        next_seq += 1;
                         records.insert(rec.client_order_id.clone(), rec);
                         offset = next_offset;
                         valid_end = offset;
@@ -185,7 +191,12 @@ impl IntentWal {
             file.sync_all()?;
             sync_parent_dir(&path)?;
         }
-        Ok(Self { path, records })
+        Ok(Self {
+            path,
+            records,
+            order_seq,
+            next_seq,
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -196,15 +207,29 @@ impl IntentWal {
         self.records.get(client_order_id)
     }
 
-    /// Returns true if a terminal `Filled` `reduce_only` intent for `symbol` was recorded at or
-    /// after `since_secs` (confirming a prior opening was lawfully closed).
-    pub fn has_filled_close_since(&self, symbol: &str, since_secs: i64) -> bool {
-        self.records.values().any(|r| {
-            r.symbol == symbol
-                && r.reduce_only
-                && r.status == IntentStatus::Filled
-                && r.updated_at_secs >= since_secs
-        })
+    /// Returns true only when subsequent (strictly higher WAL append sequence) opposite-side
+    /// `reduce_only` `Filled` intents for the same symbol sum to at least `intent.quantity`,
+    /// proving that this specific opening's exposure was causally extinguished.
+    pub fn has_subsequent_full_close(&self, opening_client_order_id: &str) -> bool {
+        let (Some(opening), Some(&open_seq)) = (
+            self.records.get(opening_client_order_id),
+            self.order_seq.get(opening_client_order_id),
+        ) else {
+            return false;
+        };
+        let closed_qty: f64 = self
+            .records
+            .iter()
+            .filter(|(cid, rec)| {
+                rec.symbol == opening.symbol
+                    && rec.reduce_only
+                    && rec.side != opening.side
+                    && rec.status == IntentStatus::Filled
+                    && self.order_seq.get(*cid).is_some_and(|&s| s > open_seq)
+            })
+            .map(|(_, rec)| rec.quantity)
+            .sum();
+        closed_qty + 1e-9 >= opening.quantity
     }
 
     /// Returns all intents still in `Pending` state (e.g. after timeout or process crash).
@@ -227,6 +252,9 @@ impl IntentWal {
             return Ok(existing.clone());
         }
         self.append_and_fsync(&record)?;
+        self.order_seq
+            .insert(record.client_order_id.clone(), self.next_seq);
+        self.next_seq += 1;
         self.records
             .insert(record.client_order_id.clone(), record.clone());
         Ok(record)
@@ -265,6 +293,9 @@ impl IntentWal {
         }
         rec.updated_at_secs = updated_at_secs;
         self.append_and_fsync(&rec)?;
+        self.order_seq
+            .insert(client_order_id.to_string(), self.next_seq);
+        self.next_seq += 1;
         self.records
             .insert(client_order_id.to_string(), rec.clone());
         Ok(rec)

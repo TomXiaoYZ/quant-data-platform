@@ -238,6 +238,11 @@ pub fn verify_gate2_dual_lock(
     package_id: &str,
     now_secs: i64,
 ) -> Result<DualLockFile, ExecError> {
+    if !LIVE_BUILD_COMPILED {
+        return Err(ExecError::Gate2Locked(
+            "binary compiled without `live-build` Cargo feature".into(),
+        ));
+    }
     if !cfg.live_build_enabled {
         return Err(ExecError::Gate2Locked(
             "LIVE_BUILD flag is not enabled".into(),
