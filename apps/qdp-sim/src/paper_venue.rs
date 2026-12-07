@@ -1099,8 +1099,12 @@ impl PaperVenueRunner {
             csha(&json!(fshas))?,
             csha(&serde_json::to_value(&self.config)?)?,
         );
-        let (vn, ep) = (self.adapter.venue_name(), self.adapter.endpoint().as_str());
-        let b_dig = csha(&json!([mode, vn, ep, cfg_sha, r_sha, f_sha, canon]))?;
+        let (vn, ep, sh) = (
+            self.adapter.venue_name(),
+            self.adapter.endpoint().as_str(),
+            strat.spec().spec_hash(),
+        );
+        let b_dig = csha(&json!([mode, vn, ep, sh, cfg_sha, r_sha, f_sha, canon]))?;
         let spec = InstrumentSpec {
             symbol: r.symbol.clone(),
             mode: r.mode,
@@ -1118,14 +1122,7 @@ impl PaperVenueRunner {
             Some(t) => t.to_owned(),
             None => format!(
                 "pven:{}",
-                csha(&json!([
-                    ws,
-                    fam,
-                    m.candidate_id,
-                    strat.spec().spec_hash(),
-                    r_sha,
-                    b_dig
-                ]))?
+                csha(&json!([ws, fam, m.candidate_id, sh, r_sha, b_dig]))?
             ),
         };
         let eng = BacktestEngine::with_clock(*m.gate_vk, m.clock.clone());

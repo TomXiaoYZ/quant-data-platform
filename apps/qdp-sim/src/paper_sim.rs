@@ -375,21 +375,24 @@ struct CounterfactualTracks([(AccountingStepper, Option<ProtectiveStop>); 3]);
 
 impl CounterfactualTracks {
     fn fork(stp: &AccountingStepper, bl: &FrozenBacktestBaseline) -> Result<Self, SimError> {
-        let (spec, col) = (bl.instrument(), bl.collateral().cloned());
+        let (spec, fund) = (
+            bl.instrument(),
+            (bl.initial_cash(), bl.collateral().cloned()),
+        );
         let mut fill_spec = spec.clone();
         fill_spec.half_spread_bps = stp.spec().half_spread_bps;
         fill_spec.slippage_bps = stp.spec().slippage_bps;
         Ok(Self([
             (
-                stp.fork_counterfactual_with_collateral(spec.clone(), col.clone())?,
+                stp.fork_counterfactual_with_collateral(spec.clone(), fund.clone())?,
                 None,
             ),
             (
-                stp.fork_counterfactual_with_collateral(spec.clone(), col.clone())?,
+                stp.fork_counterfactual_with_collateral(spec.clone(), fund.clone())?,
                 None,
             ),
             (
-                stp.fork_counterfactual_with_collateral(fill_spec, col)?,
+                stp.fork_counterfactual_with_collateral(fill_spec, fund)?,
                 None,
             ),
         ]))

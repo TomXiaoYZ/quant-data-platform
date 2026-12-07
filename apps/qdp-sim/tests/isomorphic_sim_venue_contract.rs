@@ -3865,6 +3865,11 @@ async fn backtest_slot_reordered_same_receipt_set_reuses_trial_and_int32_macro_r
         let art_ba = PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), mk_v()).expect("r").run_replay(spy.as_ref(), &rich, None, &PaperVenueMetering { trial_id: Some("pv-t1"), input_receipts: &ins_ba, ..m0.clone() }).await.expect("ba");
         assert_eq!(art_ba.attempt_ledger_entry_sha256(), art_ab.attempt_ledger_entry_sha256());
         assert!(matches!(PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), mk_v()).expect("r").run_replay(spy.as_ref(), &rich, None, &PaperVenueMetering { trial_id: Some("pv-t1"), input_receipts: &ins_ac, ..m0.clone() }).await, Err(SimError::IdempotencyConflict(_))));
+        // Codex #55 (P1): explicit trial_id with a different StrategySpec MUST conflict BEFORE invoking the second strategy!
+        let alt_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spy_alt = erase_strategy(SpyOrd(StrategySpec::new("pv53-alt", 1, vec![inst], vec![], BTreeMap::new()), inst, alt_calls.clone()));
+        assert!(matches!(PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), mk_v()).expect("r").run_replay(spy_alt.as_ref(), &rich, None, &PaperVenueMetering { trial_id: Some("pv-t1"), input_receipts: &ins_ab, ..m0.clone() }).await, Err(SimError::IdempotencyConflict(_))));
+        assert_eq!(alt_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         // Isolated family verifies TrialJudge counts multi-receipt Paper-Venue run as 1 trial (never 3).
         let fam53 = "fam-m41e-pv53";
         let mut g53 = AccessRequestContext::new("quant-researcher", WS, fam53);
@@ -3912,14 +3917,27 @@ async fn backtest_slot_reordered_same_receipt_set_reuses_trial_and_int32_macro_r
         let mut bad_v = serde_json::to_value(&c_bl).expect("ser");
         bad_v["body"]["collateral"]["annual_yield_rate"] = json!(0.365);
         assert!(serde_json::from_value::<FrozenBacktestBaseline>(bad_v).is_err());
-        let mut sim = PaperSimEngine::with_clock(PaperSimConfig { workspace_id: WS, family_id: FAM.into(), arena_id: "carry-54".into(), instrument_id: inst, instrument: spec, initial_cash: 1_000.0, collateral: Some(live_col), lot_size: None }, vk, Arc::new(FixedClock(c_now))).expect("sim54");
+        let mut sim = PaperSimEngine::with_clock(PaperSimConfig { workspace_id: WS, family_id: FAM.into(), arena_id: "carry-54".into(), instrument_id: inst, instrument: spec.clone(), initial_cash: 1_000.0, collateral: Some(live_col), lot_size: None }, vk, Arc::new(FixedClock(c_now))).expect("sim54");
         sim.register_candidate("carry-54", flat_s).expect("reg");
         sim.bind_candidate_baseline("carry-54", c_bl, &tl).await.expect("bind");
-        sim.authorize_batch_with_inputs(&c_fs, &[], None, &c_ins, &ReceiptEnvelope { receipt: c_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(c_now))).await.expect("auth54");
+        sim.authorize_batch_with_inputs(&c_fs, &[], None, &c_ins, &ReceiptEnvelope { receipt: c_rcpt.clone(), allow_holdout_ceremony: false }, &tl, Some(TimestampUs(c_now))).await.expect("auth54");
         for f in &c_fs { sim.on_closed_bar(f, 0.0).expect("step54"); }
         let DriftAttribution::Bound { attr, .. } = &sim.query_candidate_report("carry-54").expect("rep54").drift_series[2].attribution else { panic!("expected Bound") };
         assert!(attr.l1_signal_logic.abs() < 1e-12 && attr.l2_execution_slippage.abs() < 1e-12 && attr.l4_data_revision.abs() < 1e-12);
         assert!((attr.l3_funding_and_carry - 0.0005).abs() < 1e-12, "expected L3=0.0005, got {attr:?}");
+        // Codex #56 (P2): negative-cash collateral-funded live account (-100 cash + 1100 collateral) bound to cash-only baseline (1000 cash, None collateral) MUST start and attribute carry cleanly to L3!
+        let mut c0_req = bt_req("carry-56", inst, spec.clone(), c_rcpt.clone(), c_ins.clone(), c_fs.clone());
+        (c0_req.config.initial_cash, c0_req.config.collateral) = (1_000.0, None);
+        let flat_s2 = erase_strategy(FlatS(StrategySpec::new("flat-54", 1, vec![inst], vec![], BTreeMap::new())));
+        let c0_bl = BacktestEngine::with_clock(vk, Arc::new(FixedClock(c_now))).run_dyn_strategy(flat_s2.as_ref(), &c0_req, &tl, Some(TimestampUs(c_now))).await.expect("bt56").freeze_baseline().expect("bl56");
+        let neg_col = YieldCollateral { asset: "TBILL".into(), balance: 1_100.0, annual_yield_rate: 0.365, haircut: 0.05 };
+        let mut sim56 = PaperSimEngine::with_clock(PaperSimConfig { workspace_id: WS, family_id: FAM.into(), arena_id: "carry-56".into(), instrument_id: inst, instrument: spec, initial_cash: -100.0, collateral: Some(neg_col), lot_size: None }, vk, Arc::new(FixedClock(c_now))).expect("sim56");
+        sim56.register_candidate("carry-56", flat_s2).expect("reg56");
+        sim56.bind_candidate_baseline("carry-56", c0_bl, &tl).await.expect("bind56");
+        sim56.authorize_batch_with_inputs(&c_fs, &[], None, &c_ins, &ReceiptEnvelope { receipt: c_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(c_now))).await.expect("auth56");
+        for f in &c_fs { sim56.on_closed_bar(f, 0.0).expect("step56"); }
+        let DriftAttribution::Bound { attr: a56, .. } = &sim56.query_candidate_report("carry-56").expect("rep56").drift_series[2].attribution else { panic!("expected Bound 56") };
+        assert!(a56.l1_signal_logic.abs() < 1e-12 && a56.l2_execution_slippage.abs() < 1e-12 && a56.l4_data_revision.abs() < 1e-12 && (a56.l3_funding_and_carry - 0.0011).abs() < 1e-12);
     })
     .await;
 }
