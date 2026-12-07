@@ -1264,7 +1264,11 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         let stop_side = side_for_delta(-signed_position_qty);
         let qty = signed_position_qty.abs();
         let sl_req = StopLossOrderRequest {
-            client_order_id: format!("sl-{rebalance_id}-{symbol}"),
+            client_order_id: format!(
+                "sl-{rebalance_id}-{symbol}-{}-{}",
+                (qty * 1_000_000.0).round() as u64,
+                (hint.trigger_mark_price * 1_000_000.0).round() as u64
+            ),
             symbol: symbol.to_string(),
             side: stop_side,
             quantity: qty,
