@@ -162,6 +162,7 @@ struct LegSpec<'a> {
     side: OrderSide,
     lots: u64,
     quantity: f64,
+    pre_order_qty: Option<f64>,
     order_type: OrderType,
     reduce_only: bool,
     stop_loss: Option<StopLossHint>,
@@ -256,15 +257,29 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             alerts,
             runtime_state,
         };
-        // Ensure a recovered pending HALT_NEW is durably reflected in runtime_state & nonce_store
-        // before any queued ACKED_BY_EXEC can be published.
-        if let Some(ack) = pending_halt_ack {
-            if matches!(engine.runtime_state, ExecRuntimeState::HaltedNew { .. }) {
-                save_runtime_state(&state_path, &engine.runtime_state)?;
-            }
-            if ack.nonce > engine.nonce_store.last_executed_nonce() {
-                engine.nonce_store.advance(ack.nonce)?;
-            }
+        // Align durable anti-replay nonce watermark across ALL persisted pending_flattens,
+        // pending_acks, and emergency runtime states BEFORE any liquidation, ACK publication, or
+        // queue cleanup can run.
+        let max_accepted_nonce = pending_flattens
+            .iter()
+            .map(|op| op.nonce)
+            .chain(pending_acks.iter().map(|a| a.nonce))
+            .chain(match &engine.runtime_state {
+                ExecRuntimeState::HaltedNew { nonce, .. }
+                | ExecRuntimeState::Flattening { nonce, .. }
+                | ExecRuntimeState::Flattened { nonce, .. } => Some(*nonce),
+                _ => None,
+            })
+            .max();
+        if let Some(max_nonce) = max_accepted_nonce
+            && max_nonce > engine.nonce_store.last_executed_nonce()
+        {
+            engine.nonce_store.advance(max_nonce)?;
+        }
+        if pending_halt_ack.is_some()
+            && matches!(engine.runtime_state, ExecRuntimeState::HaltedNew { .. })
+        {
+            save_runtime_state(&state_path, &engine.runtime_state)?;
         }
         Ok(engine)
     }
@@ -608,13 +623,30 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         && let Some(sl_hint) = intent.stop_loss
                     {
                         let snap = self.venue.fetch_account_snapshot().await?;
-                        if let Some(pos) = snap.positions.get(&intent.symbol)
-                            && pos.quantity.abs() > QTY_EPS
+                        let filled_signed = match intent.side {
+                            OrderSide::Buy => ack.filled_qty,
+                            OrderSide::Sell => -ack.filled_qty,
+                        };
+                        let expected_min_abs = match intent.pre_order_qty {
+                            Some(pre)
+                                if pre.abs() > QTY_EPS
+                                    && pre.signum() == filled_signed.signum() =>
+                            {
+                                (pre + filled_signed).abs()
+                            }
+                            _ => ack.filled_qty,
+                        };
+                        let visible_qty = snap
+                            .positions
+                            .get(&intent.symbol)
+                            .map_or(0.0, |p| p.quantity);
+                        if visible_qty.abs() + 1e-9 >= expected_min_abs
+                            && visible_qty.abs() > QTY_EPS
                         {
                             self.place_and_verify_stop_loss(
                                 &intent.rebalance_id,
                                 &intent.symbol,
-                                pos.quantity,
+                                visible_qty,
                                 sl_hint,
                                 false,
                                 now_secs,
@@ -625,9 +657,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             .wal
                             .has_subsequent_full_close(&intent.client_order_id, ack.filled_qty)
                         {
-                            // Fill confirmed on venue but position not yet visible in account
-                            // snapshot (and no subsequent full close recorded): retain Pending
-                            // protection obligation until position appears and stop is verified.
+                            // Fill confirmed on venue but full post-fill position is not yet
+                            // visible in account snapshot (e.g. stale pre-add qty returned):
+                            // retain Pending protection obligation until full exposure is covered.
                             live_on_venue.push(intent.client_order_id);
                             continue;
                         }
@@ -720,7 +752,8 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             .update_equity(snapshot.total_equity, now_secs)?;
         if matches!(nav_update.state, CircuitBreakerState::Half { .. }) {
             let baseline = self.account_gross_notional(&snapshot, Some(mark_prices));
-            self.nav_breaker.record_half_baseline_notional(baseline);
+            let base_pos = account_abs_positions(&snapshot);
+            self.nav_breaker.record_half_baseline(baseline, base_pos);
         }
         self.nav_breaker
             .persist(&self.config.state_dir.join("nav_state.json"))?;
@@ -898,6 +931,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         }
 
         let mut executed_orders = Vec::new();
+        let mut real_reduced_notional = 0.0_f64;
         let mut sub_lot_skipped = Vec::new();
         let mut spread_skipped = Vec::new();
         let mut verified_stop_symbols = Vec::new();
@@ -1031,6 +1065,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             side,
                             lots,
                             quantity,
+                            pre_order_qty: Some(final_qty),
                             order_type,
                             reduce_only,
                             stop_loss: target.stop_loss,
@@ -1041,6 +1076,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     {
                         let status = ack.status;
                         let filled = ack.filled_qty;
+                        let fill_px = ack.avg_fill_price;
                         let cid = ack.client_order_id.clone();
                         let vid = ack.venue_order_id.clone();
                         executed_orders.push(ack);
@@ -1056,8 +1092,14 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         } else {
                             -filled
                         };
+                        let prev_abs = final_qty.abs();
                         if filled > QTY_EPS {
                             final_qty += filled_signed;
+                            let reduced_abs = (prev_abs - final_qty.abs()).max(0.0);
+                            if reduced_abs > QTY_EPS {
+                                real_reduced_notional +=
+                                    reduced_abs * fill_px * target.mapping.contract_size;
+                            }
                         }
                         if let Some(entry) = live_positions.get_mut(&symbol) {
                             if !reduce_only {
@@ -1126,9 +1168,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             }
         }
 
-        // If operating in HALF mode, verify against ALL actual account positions (including
-        // symbols omitted from `portfolio` or empty portfolios) that real gross exposure has
-        // actually been reduced to <= 50% of the HALF-entry baseline before enabling 2x shadow NAV.
+        // If operating in HALF mode, verify against ALL actual account positions using the SAME
+        // current mark-price basis for both baseline and post-rebalance positions, and require
+        // genuine exposure-reducing fills (pure additions or price drops never confirm HALF).
         if matches!(self.nav_breaker.state(), CircuitBreakerState::Half { .. })
             && self.wal.pending_intents().is_empty()
             && spread_skipped.is_empty()
@@ -1136,23 +1178,14 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         {
             let post_snap = self.venue.fetch_account_snapshot().await?;
             let post_gross = self.account_gross_notional(&post_snap, Some(mark_prices));
-            let baseline = self.nav_breaker.half_baseline_notional().unwrap_or(0.0);
-            let filled_reduction_notional: f64 = executed_orders
-                .iter()
-                .filter(|ack| ack.status == OrderStatus::Filled && ack.filled_qty > QTY_EPS)
-                .map(|ack| {
-                    let cs = self
-                        .config
-                        .instrument_mappings
-                        .values()
-                        .find(|m| m.venue_symbol == ack.symbol)
-                        .map_or(1.0, |m| m.contract_size);
-                    ack.filled_qty * ack.avg_fill_price * cs
-                })
-                .sum();
-            let confirmed_halved = if baseline > 1e-6 {
-                post_gross <= baseline * 0.5 + 1e-6
-                    && (filled_reduction_notional > 1e-6 || post_gross <= 1e-6)
+            let baseline_at_current_px = self
+                .nav_breaker
+                .half_baseline_positions()
+                .map(|bp| self.positions_gross_notional(bp, &post_snap, Some(mark_prices)))
+                .unwrap_or(0.0);
+            let confirmed_halved = if baseline_at_current_px > 1e-6 {
+                post_gross <= baseline_at_current_px * 0.5 + 1e-6
+                    && (real_reduced_notional > 1e-6 || post_gross <= 1e-6)
             } else {
                 !executed_orders.is_empty() && post_gross > 1e-6
             };
@@ -1305,6 +1338,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 leg_kind: leg.leg_kind,
                 side: leg.side,
                 quantity: leg.quantity,
+                pre_order_qty: leg.pre_order_qty,
                 reduce_only: leg.reduce_only,
                 stop_loss: leg.stop_loss,
                 status: IntentStatus::Pending,
@@ -1492,7 +1526,8 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             .update_equity(snap.total_equity, now_secs)?;
         if matches!(nav_update.state, CircuitBreakerState::Half { .. }) {
             let baseline = self.account_gross_notional(&snap, None);
-            self.nav_breaker.record_half_baseline_notional(baseline);
+            let base_pos = account_abs_positions(&snap);
+            self.nav_breaker.record_half_baseline(baseline, base_pos);
         }
         self.nav_breaker
             .persist(&self.config.state_dir.join("nav_state.json"))?;
@@ -1561,9 +1596,19 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         snap: &AccountSnapshot,
         mark_prices: Option<&BTreeMap<String, f64>>,
     ) -> f64 {
-        snap.positions
+        let abs_pos = account_abs_positions(snap);
+        self.positions_gross_notional(&abs_pos, snap, mark_prices)
+    }
+
+    fn positions_gross_notional(
+        &self,
+        abs_positions: &BTreeMap<String, f64>,
+        snap: &AccountSnapshot,
+        mark_prices: Option<&BTreeMap<String, f64>>,
+    ) -> f64 {
+        abs_positions
             .iter()
-            .map(|(sym, pos)| {
+            .map(|(sym, &abs_qty)| {
                 let cs = self
                     .config
                     .instrument_mappings
@@ -1572,8 +1617,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     .map_or(1.0, |m| m.contract_size);
                 let mp = mark_prices
                     .and_then(|m| m.get(sym).copied())
-                    .unwrap_or(pos.mark_price);
-                pos.quantity.abs() * mp * cs
+                    .or_else(|| snap.positions.get(sym).map(|p| p.mark_price))
+                    .unwrap_or(0.0);
+                abs_qty * mp * cs
             })
             .sum()
     }
@@ -1607,6 +1653,11 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             return Ok(Vec::new());
         }
         let latest = ops[ops.len() - 1].clone();
+        if let Some(max_nonce) = ops.iter().map(|o| o.nonce).max()
+            && max_nonce > self.nonce_store.last_executed_nonce()
+        {
+            self.nonce_store.advance(max_nonce)?;
+        }
         let (syms, cancelled) = self
             .flatten_all_positions(
                 &format!("kill-order-{}-{now_secs}", latest.nonce),
@@ -1708,6 +1759,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     side,
                     lots,
                     quantity: pos.quantity.abs(),
+                    pre_order_qty: Some(pos.quantity),
                     order_type: OrderType::Market,
                     reduce_only: true,
                     stop_loss: None,
@@ -1753,6 +1805,14 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         }
         Ok((flattened, cancelled))
     }
+}
+
+fn account_abs_positions(snap: &AccountSnapshot) -> BTreeMap<String, f64> {
+    snap.positions
+        .iter()
+        .filter(|(_, p)| p.quantity.abs() > QTY_EPS)
+        .map(|(s, p)| (s.clone(), p.quantity.abs()))
+        .collect()
 }
 
 fn load_runtime_state(path: &Path) -> Result<Option<ExecRuntimeState>, ExecError> {

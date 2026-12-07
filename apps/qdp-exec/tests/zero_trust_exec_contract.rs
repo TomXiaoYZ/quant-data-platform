@@ -43,6 +43,7 @@ struct FaultConfig {
     tamper_stop_readback_price_factor: Option<f64>,
     override_stop_readback_symbol: Option<String>,
     hide_positions_in_snapshot: bool,
+    stale_position_qty: Option<(String, f64)>,
     fail_venue_unavailable: bool,
 }
 
@@ -128,15 +129,21 @@ impl VenueAdapter for SimulatedVenueAdapter {
         if st.faults.fail_venue_unavailable {
             return Err(VenueError::Transport("simulated venue outage".into()));
         }
+        let mut positions = if st.faults.hide_positions_in_snapshot {
+            BTreeMap::new()
+        } else {
+            st.positions.clone()
+        };
+        if let Some((sym, stale_qty)) = &st.faults.stale_position_qty
+            && let Some(pos) = positions.get_mut(sym)
+        {
+            pos.quantity = *stale_qty;
+        }
         Ok(AccountSnapshot {
             total_equity: st.total_equity,
             available_margin: st.available_margin,
             yield_bearing_balance: st.yield_bearing_balance,
-            positions: if st.faults.hide_positions_in_snapshot {
-                BTreeMap::new()
-            } else {
-                st.positions.clone()
-            },
+            positions,
         })
     }
 
@@ -426,6 +433,37 @@ fn build_config(
     }
 }
 
+fn classify_lsof_output(
+    label: &str,
+    code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> Result<(), String> {
+    let Some(exit_code) = code else {
+        return Err(format!("lsof ({label}) terminated by signal"));
+    };
+    if !stderr.trim().is_empty() {
+        return Err(format!(
+            "lsof ({label}) emitted unexpected stderr: {stderr}"
+        ));
+    }
+    let lines: Vec<&str> = stdout
+        .lines()
+        .skip(1)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if !lines.is_empty() {
+        return Err(format!("qdp-exec opened {label} sockets: {lines:?}"));
+    }
+    match exit_code {
+        0 => Ok(()),
+        1 if stdout.trim().is_empty() => Ok(()),
+        other => Err(format!(
+            "lsof ({label}) exited abnormally with code {other}"
+        )),
+    }
+}
+
 fn assert_zero_inbound_listening_sockets() {
     let pid = std::process::id().to_string();
     for (label, args) in [
@@ -439,21 +477,10 @@ fn assert_zero_inbound_listening_sockets() {
             .args(&args)
             .output()
             .expect("lsof must execute for fail-closed zero-inbound socket observation");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.trim().is_empty(),
-            "lsof ({label}) emitted unexpected stderr: {stderr}"
-        );
         let stdout = String::from_utf8_lossy(&out.stdout);
-        let lines: Vec<&str> = stdout
-            .lines()
-            .skip(1)
-            .filter(|l| !l.trim().is_empty())
-            .collect();
-        assert!(
-            lines.is_empty(),
-            "qdp-exec must open 0 {label} sockets, found: {lines:?}"
-        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        classify_lsof_output(label, out.status.code(), &stdout, &stderr)
+            .expect("zero-inbound socket probe must pass");
     }
 }
 
@@ -2183,5 +2210,198 @@ async fn round2_review_verdict_regressions() {
                 .await
                 .is_ok()
         );
+    }
+}
+
+#[tokio::test]
+async fn m4_2b_half_add_protection_lag_flatten_nonce_and_lsof_status_regressions() {
+    let root_key = EdSigningKey::from_bytes(&[71u8; 32]);
+    let p256_key = P256SigningKey::from_slice(&[72u8; 32]).expect("p256");
+    let ed_hw_key = EdSigningKey::from_bytes(&[73u8; 32]);
+    let btc = InstrumentId::from_canonical_key("BTCUSDT-PERP");
+    let empty_meta = BTreeMap::new();
+    let mk_target = |ts: i64, qty: f64, stop: f64| {
+        let mut p = TargetPortfolio::new(TimestampUs::from_micros(ts * 1_000_000));
+        p.set_sleeve_qty(btc, "s", qty, ExecutionPreference::Taker)
+            .expect("q");
+        p.set_stop_loss(btc, StopLossHint::new(stop, true, true).expect("sl"))
+            .expect("sl");
+        p
+    };
+    let mk_eng = |tmp: &TempDir, pkg: &str| {
+        let lock = tmp.path().join("gate2.lock.json");
+        write_dual_lock(&lock, pkg, BASE_NOW - 60, BASE_NOW + 3600, &root_key);
+        let (mb, venue) = (
+            InMemoryMailboxStore::new(),
+            SimulatedVenueAdapter::new(pkg, 100_000.0),
+        );
+        venue.set_mark_price("BTCUSDT-PERP", 50_000.0).expect("px");
+        let cfg = build_config(
+            &tmp.path().join("state"),
+            &lock,
+            true,
+            &root_key,
+            &p256_key,
+            &ed_hw_key,
+        );
+        let eng = ExecutionEngine::new(
+            cfg,
+            venue.clone(),
+            mb.clone(),
+            100_000.0,
+            BypassAlertDispatcher::new(Arc::new(NoopAlertSink)),
+        )
+        .expect("eng");
+        (eng, venue, mb)
+    };
+
+    // 1. MEDIUM 4: Exact lsof exit-code & signal classification regressions.
+    assert!(classify_lsof_output("TCP", Some(0), "", "").is_ok());
+    assert!(classify_lsof_output("TCP", Some(1), "", "").is_ok());
+    assert!(classify_lsof_output("TCP", Some(2), "", "").is_err());
+    assert!(classify_lsof_output("TCP", None, "", "").is_err());
+    assert!(classify_lsof_output("UDP", Some(1), "", "permission denied").is_err());
+    assert!(classify_lsof_output("TCP", Some(0), "CMD PID\nqdp 1 *:8080 (LISTEN)\n", "").is_err());
+
+    // 2. HIGH 1: Price drop (50k -> 20k) + buying +0.1 (1.0 -> 1.1) in HALF keeps exposure_halved == false.
+    {
+        let tmp = TempDir::new().expect("h1");
+        let (mut eng, venue, mb) = mk_eng(&tmp, "pkg-2b-h1");
+        activate_signed_package(&mut eng, &mb, "pkg-2b-h1", &root_key, BASE_NOW).await;
+        let mut marks = BTreeMap::from([("BTCUSDT-PERP".to_string(), 50_000.0)]);
+        let _ = eng
+            .execute_rebalance(
+                "h1-init",
+                &mk_target(BASE_NOW, 1.0, 45_000.0),
+                BASE_NOW,
+                BASE_NOW + 5,
+                &marks,
+                &empty_meta,
+            )
+            .await
+            .expect("open 1");
+        venue.set_equity(74_000.0, 74_000.0).expect("dd -26%");
+        venue.set_mark_price("BTCUSDT-PERP", 20_000.0).expect("px");
+        marks.insert("BTCUSDT-PERP".to_string(), 20_000.0);
+        let _ = eng
+            .execute_rebalance(
+                "h1-add",
+                &mk_target(BASE_NOW + 10, 2.2, 18_000.0),
+                BASE_NOW,
+                BASE_NOW + 10,
+                &marks,
+                &empty_meta,
+            )
+            .await
+            .expect("add 0.1");
+        let qty = venue
+            .fetch_account_snapshot()
+            .await
+            .expect("snap")
+            .positions["BTCUSDT-PERP"]
+            .quantity;
+        assert!((qty - 1.1).abs() < 1e-9);
+        assert!(matches!(
+            eng.nav_breaker().state(),
+            CircuitBreakerState::Half {
+                exposure_halved: false,
+                ..
+            }
+        ));
+    }
+
+    // 3. HIGH 3: Add-position visibility lag (1.0 + 0.4 filled, stale 1.0 snapshot) keeps intent Pending until 1.4 is visible.
+    {
+        let tmp = TempDir::new().expect("h3");
+        let (mut eng, venue, mb) = mk_eng(&tmp, "pkg-2b-h3");
+        activate_signed_package(&mut eng, &mb, "pkg-2b-h3", &root_key, BASE_NOW).await;
+        let marks = BTreeMap::from([("BTCUSDT-PERP".to_string(), 50_000.0)]);
+        let _ = eng
+            .execute_rebalance(
+                "h3-open1",
+                &mk_target(BASE_NOW, 1.0, 47_000.0),
+                BASE_NOW,
+                BASE_NOW + 5,
+                &marks,
+                &empty_meta,
+            )
+            .await
+            .expect("open 1.0");
+        venue
+            .set_faults(FaultConfig {
+                timeout_after_fill_remaining: 1,
+                stale_position_qty: Some(("BTCUSDT-PERP".to_string(), 1.0)),
+                ..Default::default()
+            })
+            .expect("fault");
+        let _ = eng
+            .execute_rebalance(
+                "h3-add04",
+                &mk_target(BASE_NOW + 10, 1.4, 47_500.0),
+                BASE_NOW,
+                BASE_NOW + 10,
+                &marks,
+                &empty_meta,
+            )
+            .await
+            .expect_err("timeout");
+        let _ = eng.reconcile_pending_wal(BASE_NOW + 15).await.expect("lag");
+        assert_eq!(eng.wal().pending_intents().len(), 1);
+        venue.set_faults(FaultConfig::default()).expect("clear");
+        let rec = eng.reconcile_pending_wal(BASE_NOW + 20).await.expect("ok");
+        assert_eq!(rec.len(), 1);
+        assert!(eng.wal().pending_intents().is_empty());
+        let stops = venue
+            .fetch_open_stop_losses("BTCUSDT-PERP")
+            .await
+            .expect("sl");
+        assert!(stops.iter().any(|s| (s.quantity - 1.4).abs() < 1e-9));
+    }
+
+    // 4. HIGH 4: Crash between pending_flattens (nonce=7) and nonce_store (0) aligns nonce=7 BEFORE liquidation/ACK.
+    {
+        let tmp = TempDir::new().expect("h4");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).expect("mkdir");
+        fs::write(
+            state_dir.join("pending_flattens.json"),
+            r#"[{"nonce":7,"reason":"crash-gap-flatten"}]"#,
+        )
+        .expect("seed");
+        let (mut eng, _venue, mb) = mk_eng(&tmp, "pkg-2b-h4");
+        assert_eq!(eng.nonce_store().last_executed_nonce(), 7);
+        let poll = eng.poll_mailbox_once(BASE_NOW + 30).await.expect("flatten");
+        assert_eq!(poll.executed_kill_orders.len(), 1);
+        assert!(matches!(
+            eng.runtime_state(),
+            ExecRuntimeState::Flattened { nonce: 7, .. }
+        ));
+        assert!(mb.get_bytes("telemetry/acks/kill-ack-7.json").await.is_ok());
+
+        let replay = sign_kill_order_p256(
+            KillOrderPayload {
+                nonce: 7,
+                issued_at_secs: BASE_NOW,
+                expires_at_secs: BASE_NOW + 300,
+                action: KillAction::HaltNew,
+                reason: "replay-7".into(),
+            },
+            "yubikey-p256-1",
+            RP_ID,
+            ORIGIN,
+            WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV,
+            7,
+            &p256_key,
+        )
+        .expect("sign");
+        mb.put_bytes(
+            "inbox/kill_orders/replay-7.json",
+            serde_json::to_vec(&replay).expect("json"),
+        )
+        .await
+        .expect("put");
+        let rep = eng.poll_mailbox_once(BASE_NOW + 40).await.expect("replay");
+        assert!(rep.executed_kill_orders.is_empty());
+        assert_eq!(rep.rejected_kill_orders.len(), 1);
     }
 }

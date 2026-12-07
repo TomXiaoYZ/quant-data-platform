@@ -1,6 +1,7 @@
 //! Cash-flow-immune Unit NAV tracker and local tiered circuit breaker (`-25% HALF` with shadow
 //! NAV recovery tracking, `-35% HARD_KILL` local flatten & halt).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -43,6 +44,8 @@ pub enum CircuitBreakerState {
         exposure_halved: bool,
         #[serde(default)]
         baseline_gross_notional: Option<f64>,
+        #[serde(default)]
+        baseline_positions: Option<BTreeMap<String, f64>>,
     },
     HardKill {
         triggered_at_secs: i64,
@@ -112,28 +115,34 @@ impl UnitNavCircuitBreaker {
         }
     }
 
-    /// Records the account-wide gross notional exposure observed when entering `Half` mode (only
-    /// set once per `Half` episode so subsequent polls cannot lower the baseline before reduction).
-    pub fn record_half_baseline_notional(&mut self, gross_notional: f64) {
+    /// Records the account-wide per-symbol absolute quantities observed when entering `Half` mode
+    /// (set once per `Half` episode) so subsequent reduction checks value baseline and current
+    /// positions at the exact same current mark price.
+    pub fn record_half_baseline(
+        &mut self,
+        gross_notional: f64,
+        positions_abs_qty: BTreeMap<String, f64>,
+    ) {
         if let CircuitBreakerState::Half {
             baseline_gross_notional,
+            baseline_positions,
             ..
         } = &mut self.state
-            && baseline_gross_notional.is_none()
-            && gross_notional.is_finite()
-            && gross_notional >= 0.0
+            && baseline_positions.is_none()
         {
-            *baseline_gross_notional = Some(gross_notional);
+            if gross_notional.is_finite() && gross_notional >= 0.0 {
+                *baseline_gross_notional = Some(gross_notional);
+            }
+            *baseline_positions = Some(positions_abs_qty);
         }
     }
 
-    /// Returns the baseline gross notional recorded upon entering `Half` mode, if any.
-    pub fn half_baseline_notional(&self) -> Option<f64> {
-        match self.state {
+    /// Returns the per-symbol absolute quantities recorded upon entering `Half` mode.
+    pub fn half_baseline_positions(&self) -> Option<&BTreeMap<String, f64>> {
+        match &self.state {
             CircuitBreakerState::Half {
-                baseline_gross_notional,
-                ..
-            } => baseline_gross_notional,
+                baseline_positions, ..
+            } => baseline_positions.as_ref(),
             _ => None,
         }
     }
@@ -272,6 +281,7 @@ impl UnitNavCircuitBreaker {
                         shadow_peak_nav: self.peak_unit_nav,
                         exposure_halved: false,
                         baseline_gross_notional: None,
+                        baseline_positions: None,
                     };
                     transitioned_to_half = true;
                 }

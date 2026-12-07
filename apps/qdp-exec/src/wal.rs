@@ -49,6 +49,8 @@ pub struct OrderIntentRecord {
     pub leg_kind: OrderLegKind,
     pub side: OrderSide,
     pub quantity: f64,
+    #[serde(default)]
+    pub pre_order_qty: Option<f64>,
     pub reduce_only: bool,
     #[serde(default)]
     pub stop_loss: Option<StopLossHint>,
