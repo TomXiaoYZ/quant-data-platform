@@ -253,6 +253,14 @@ impl VenueAdapter for SimulatedVenueAdapter {
         Ok(list)
     }
 
+    async fn cancel_stop_loss(&self, symbol: &str, venue_order_id: &str) -> Result<(), VenueError> {
+        let mut st = self.lock_state()?;
+        if let Some(list) = st.stop_losses.get_mut(symbol) {
+            list.retain(|sl| sl.venue_order_id != venue_order_id);
+        }
+        Ok(())
+    }
+
     async fn cancel_all_open_orders(&self, symbol: Option<&str>) -> Result<usize, VenueError> {
         let mut st = self.lock_state()?;
         if st.faults.fail_venue_unavailable {
@@ -470,9 +478,7 @@ async fn zero_trust_mailbox_wal_and_unit_nav_guards_end_to_end() {
         .set_mark_price("ETHUSDT-PERP", 2_500.0)
         .expect("set eth mark");
 
-    // -------------------------------------------------------------------------
     // Part 1: Offline Ed25519 PromotionPackage + LIVE_BUILD & Gate 2 dual lock
-    // -------------------------------------------------------------------------
     let valid_payload = sample_promotion_payload("pkg-001", BASE_NOW);
     let valid_pkg = sign_promotion_package(valid_payload.clone(), &root_key).expect("sign promo");
 
@@ -590,10 +596,7 @@ async fn zero_trust_mailbox_wal_and_unit_nav_guards_end_to_end() {
         .await
         .expect("del");
 
-    // -------------------------------------------------------------------------
-    // Part 2: Guards 1, 2, 3, 4 (multi-sleeve netting, window lock, sub-lot,
-    //         fsync WAL zero-duplicate on timeout + process restart recovery)
-    // -------------------------------------------------------------------------
+    // Part 2: Guards 1, 2, 3, 4 (multi-sleeve netting, window lock, sub-lot, fsync WAL)
     let mut mark_prices = BTreeMap::new();
     mark_prices.insert("BTCUSDT-PERP".to_string(), 50_000.0);
     mark_prices.insert("ETHUSDT-PERP".to_string(), 2_500.0);
@@ -738,10 +741,7 @@ async fn zero_trust_mailbox_wal_and_unit_nav_guards_end_to_end() {
     assert!(alert_stats.dropped_timeout >= 1);
     assert!(slow_attempts.load(Ordering::SeqCst) >= 1);
 
-    // -------------------------------------------------------------------------
-    // Part 3: Guard 5 — Two-step flip (close long before opening short) +
-    //         MarkPrice stop-loss readback missing => UNPROTECTED freezes opens
-    // -------------------------------------------------------------------------
+    // Part 3: Guard 5 — Two-step flip + MarkPrice stop-loss readback => UNPROTECTED
     let mut flip_portfolio =
         TargetPortfolio::new(TimestampUs::from_micros((BASE_NOW + 60) * 1_000_000));
     flip_portfolio
@@ -846,10 +846,7 @@ async fn zero_trust_mailbox_wal_and_unit_nav_guards_end_to_end() {
         IdleMarginAction::BlockedRestricted { .. }
     ));
 
-    // -------------------------------------------------------------------------
-    // Part 4: Guard 6 — Cash-flow-immune Unit NAV (-25% HALF + shadow recovery,
-    //         -35% HARD_KILL local flatten & halt)
-    // -------------------------------------------------------------------------
+    // Part 4: Guard 6 — Cash-flow-immune Unit NAV (-25% HALF / -35% HARD_KILL)
     let nav_tmp = TempDir::new().expect("nav tempdir");
     let nav_lock = nav_tmp.path().join("gate2.lock.json");
     write_dual_lock(
@@ -1023,10 +1020,7 @@ async fn zero_trust_mailbox_wal_and_unit_nav_guards_end_to_end() {
         "HARD_KILL must flatten all venue positions locally"
     );
 
-    // -------------------------------------------------------------------------
-    // Part 5: WebAuthn KillOrder 5-step verification — ALL adversarial cases +
-    //         HALT_NEW / FLATTEN positive cases with ACKED_BY_EXEC + restart replay defense
-    // -------------------------------------------------------------------------
+    // Part 5: WebAuthn KillOrder 5-step verification (adversarial + HALT_NEW/FLATTEN)
     let kill_tmp = TempDir::new().expect("kill tempdir");
     let kill_state = kill_tmp.path().join("state");
     let kill_lock = kill_tmp.path().join("gate2.lock.json");
@@ -1372,9 +1366,7 @@ async fn zero_trust_mailbox_wal_and_unit_nav_guards_end_to_end() {
         ExecRuntimeState::Flattened { nonce: 2, .. }
     ));
 
-    // -------------------------------------------------------------------------
-    // Part 6: Zero inbound listening TCP sockets runtime verification
-    // -------------------------------------------------------------------------
+    // Part 6: Zero inbound listening TCP/UDP sockets runtime verification
     assert_zero_inbound_listening_sockets();
 }
 

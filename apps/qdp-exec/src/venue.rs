@@ -169,6 +169,16 @@ pub trait VenueAdapter: Send + Sync {
         symbol: &str,
     ) -> Result<Vec<StopLossOrderAck>, VenueError>;
 
+    /// Selectively cancels a single superseded protective stop-loss order by `venue_order_id`
+    /// without disturbing the newly verified stop or resting maker orders.
+    async fn cancel_stop_loss(
+        &self,
+        _symbol: &str,
+        _venue_order_id: &str,
+    ) -> Result<(), VenueError> {
+        Ok(())
+    }
+
     async fn cancel_all_open_orders(&self, symbol: Option<&str>) -> Result<usize, VenueError>;
 
     async fn convert_idle_margin(

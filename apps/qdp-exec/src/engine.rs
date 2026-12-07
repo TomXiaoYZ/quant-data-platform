@@ -1381,10 +1381,18 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         };
 
         // Reuse an already-verified adequate MarkPrice stop instead of cancelling & recreating
-        // the same client_order_id on idempotent retries.
+        // the same client_order_id on idempotent retries, while retiring any superseded stops.
         if let Ok(existing_stops) = self.venue.fetch_open_stop_losses(symbol).await
-            && existing_stops.iter().any(&stop_matches)
+            && let Some(active) = existing_stops.iter().find(|sl| stop_matches(sl))
         {
+            for old in &existing_stops {
+                if old.venue_order_id != active.venue_order_id {
+                    let _ = self
+                        .venue
+                        .cancel_stop_loss(symbol, &old.venue_order_id)
+                        .await;
+                }
+            }
             return Ok(());
         }
 
@@ -1402,8 +1410,8 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             reduce_only: true,
         };
 
-        // Place and readback-verify the new versioned MarkPrice stop WITHOUT cancelling existing
-        // stops beforehand, eliminating any crash window where the position would be unprotected.
+        // Place and readback-verify the new versioned MarkPrice stop BEFORE selectively retiring
+        // obsolete stops, eliminating any crash window where the position would be unprotected.
         let _ = cancel_existing_orders;
         if let Err(e) = self.venue.place_stop_loss(&sl_req).await {
             return Err(self.mark_unprotected(symbol, format!("place stop: {e}"), now_secs));
@@ -1415,9 +1423,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             Ok(stops) => stops,
         };
 
-        let verified = open_stops.iter().any(stop_matches);
-
-        if !verified {
+        let Some(verified) = open_stops.iter().find(|sl| stop_matches(sl)) else {
             let reason = format!(
                 "MarkPrice stop-loss readback missing or mismatched (expected trigger={}, qty={}, found {} stops)",
                 hint.trigger_mark_price,
@@ -1425,6 +1431,14 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 open_stops.len()
             );
             return Err(self.mark_unprotected(symbol, reason, now_secs));
+        };
+        for old in &open_stops {
+            if old.venue_order_id != verified.venue_order_id {
+                let _ = self
+                    .venue
+                    .cancel_stop_loss(symbol, &old.venue_order_id)
+                    .await;
+            }
         }
         Ok(())
     }
