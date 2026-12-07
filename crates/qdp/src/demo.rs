@@ -20,7 +20,7 @@ use qdp_api::{
     spawn_platform_server,
 };
 use qdp_catalog::iceberg::spec::{
-    NestedField, PrimitiveType, Schema as IceSchema, SortOrder, Type,
+    ManifestStatus, NestedField, PrimitiveType, Schema as IceSchema, SortOrder, Type,
 };
 use qdp_catalog::{
     AccessClass, CatalogDbConfig, CatalogStore, LineageEdge, LineageNode, ObjectStoreResolver,
@@ -33,8 +33,10 @@ use qdp_ingest::{
     SyntheticStreamCursor, generate_synthetic_market,
 };
 use qdp_lake::{
-    CommitOp, LakeCommitter, LakeError, ParquetWriteOptions, SqlLakeCommitter, StreamWalCompactor,
-    WriterRole, arrow_schema, create_stream_table, write_data_file,
+    CommitOp, ExpireSnapshotsOptions, LakeCommitter, LakeError, LakeMaintainer,
+    ParquetWriteOptions, RemoveOrphanFilesOptions, RewriteManifestsOptions, SqlLakeCommitter,
+    StreamWalCompactor, WriterRole, arrow_schema, create_stream_table, manifest_entries,
+    manifest_files, write_data_file,
 };
 use qdp_query::{QueryEngine, QueryEngineConfig};
 use serde::{Deserialize, Serialize};
@@ -372,9 +374,10 @@ impl DemoLakehouse {
                         .await;
                         if res.is_ok() {
                             ticks_emitted.fetch_add(1, Ordering::Relaxed);
-                            let _ = prune_stream_wal_window(
+                            let _ = prune_stream_window(
                                 &store,
                                 &resolver,
+                                &wh,
                                 max_ticks.max(1) as usize,
                             )
                             .await;
@@ -595,11 +598,16 @@ fn prepare_data_dir(cfg: &DemoConfig) -> Result<(PathBuf, Option<TempDir>), Runt
     }
 }
 
-async fn prune_stream_wal_window(
+/// Enforces a bounded sliding window over both WAL segments and the `raw.synthetic_perp_ticks`
+/// Iceberg v2 table: drops oldest live Parquet files beyond `max_window`, compacts manifests,
+/// expires superseded snapshots/metadata log entries, and removes unreferenced orphan files.
+async fn prune_stream_window(
     store: &CatalogStore,
     resolver: &ObjectStoreResolver,
+    warehouse_uri: &str,
     max_window: usize,
 ) -> Result<usize, RuntimeError> {
+    // 1. Prune compacted WAL objects and SQLite index rows beyond `max_window`.
     let cands = store
         .wal_gc_candidates(TABLE_RAW_PERP_TICKS, i64::MAX)
         .await?;
@@ -615,6 +623,92 @@ async fn prune_stream_wal_window(
             .await?;
         dropped += 1;
     }
+
+    // 2. Slide live Parquet data files in `raw.synthetic_perp_ticks` to `<= max_window`.
+    let committer =
+        SqlLakeCommitter::from_pool(store.pool().clone(), DEMO_CATALOG_NAME, warehouse_uri);
+    let (_, meta) = committer
+        .load_table(TABLE_RAW_PERP_TICKS)
+        .await
+        .map_err(lake_err)?;
+    if let Some(snap) = meta.current_snapshot() {
+        let manifests = manifest_files(committer.file_io(), snap)
+            .await
+            .map_err(lake_err)?;
+        let mut live_files: Vec<(i64, String)> = Vec::new();
+        for m in &manifests {
+            let entries = manifest_entries(committer.file_io(), m)
+                .await
+                .map_err(lake_err)?;
+            for e in entries {
+                if e.status() != ManifestStatus::Deleted {
+                    let seq = e.sequence_number().unwrap_or(m.sequence_number);
+                    live_files.push((seq, e.data_file().file_path().to_owned()));
+                }
+            }
+        }
+        live_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        if live_files.len() > max_window {
+            let excess = live_files.len() - max_window;
+            let files_to_delete: Vec<String> = live_files
+                .into_iter()
+                .take(excess)
+                .map(|(_, p)| p)
+                .collect();
+            committer
+                .commit(
+                    WriterRole::Ingest,
+                    TABLE_RAW_PERP_TICKS,
+                    CommitOp::ReplaceFiles {
+                        branch: "main".into(),
+                        files_to_delete,
+                        files_to_add: Vec::new(),
+                    },
+                )
+                .await
+                .map_err(lake_err)?;
+        }
+    }
+
+    // 3. Compact manifests, expire superseded snapshots/metadata, and physically GC orphan files.
+    let maint = LakeMaintainer::new(committer);
+    let _ = maint
+        .rewrite_manifests(
+            WriterRole::Ingest,
+            TABLE_RAW_PERP_TICKS,
+            &RewriteManifestsOptions {
+                min_manifests_to_rewrite: 2,
+                ..Default::default()
+            },
+        )
+        .await;
+    maint
+        .expire_snapshots(
+            WriterRole::Ingest,
+            TABLE_RAW_PERP_TICKS,
+            &ExpireSnapshotsOptions {
+                max_snapshot_age_ms: 0,
+                min_snapshots_to_keep: 1,
+                previous_versions_max: Some(1),
+                now_ms: Some(i64::MAX),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(lake_err)?;
+    maint
+        .remove_orphan_files(
+            WriterRole::Ingest,
+            TABLE_RAW_PERP_TICKS,
+            &RemoveOrphanFilesOptions {
+                older_than: Duration::ZERO,
+                dry_run: false,
+                allow_short_retention: true,
+                now: Some(Utc::now() + chrono::Duration::seconds(60)),
+            },
+        )
+        .await
+        .map_err(lake_err)?;
     Ok(dropped)
 }
 

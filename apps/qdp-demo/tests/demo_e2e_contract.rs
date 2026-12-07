@@ -328,15 +328,6 @@ fn pid_rss_bytes(pid: u32) -> Option<u64> {
 #[tokio::test]
 async fn subprocess_cold_start_under_3s_and_rss_under_150mb() {
     let _guard = E2E_GUARD.lock().await;
-    // Warm OS Mach-O / dynamic-linker cache once (zero data dir created) before timing cold start.
-    let help = Command::new(env!("CARGO_BIN_EXE_qdp-demo"))
-        .arg("--help")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("qdp-demo --help");
-    assert!(help.success());
-
     let tmp = tempfile::TempDir::new().expect("tmp");
     let port = free_local_port();
     let bind = format!("127.0.0.1:{port}");
@@ -505,6 +496,22 @@ async fn tampered_cache_cannot_forge_authoritative_ledger_verdicts() {
     );
 }
 
+fn count_files_recursive(dir: &std::path::Path, ext_filter: Option<&str>) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for entry in rd.filter_map(Result::ok) {
+        let p = entry.path();
+        if p.is_dir() {
+            total += count_files_recursive(&p, ext_filter);
+        } else if ext_filter.is_none_or(|ext| p.extension().and_then(|e| e.to_str()) == Some(ext)) {
+            total += 1;
+        }
+    }
+    total
+}
+
 #[tokio::test]
 async fn live_stream_rotates_sliding_window_without_stalling() {
     let _guard = E2E_GUARD.lock().await;
@@ -514,32 +521,95 @@ async fn live_stream_rotates_sliding_window_without_stalling() {
         seed: 42,
         once: false,
         reset: false,
-        stream_interval: Duration::from_millis(75),
+        stream_interval: Duration::from_millis(90),
         max_stream_ticks: 4,
     };
     let rt = DemoRuntime::start(cfg, Vec::new(), CancellationToken::new())
         .await
         .expect("start");
-    let deadline = Instant::now() + Duration::from_secs(4);
-    while rt.lakehouse.ticks_emitted() < 7 && Instant::now() < deadline {
+    let wh_dir = rt.lakehouse.data_dir.join("warehouse");
+    let raw_dir = wh_dir.join("raw/synthetic_perp_ticks");
+    let wal_dir = wh_dir.join("wal/raw_synthetic_perp_ticks");
+
+    let deadline1 = Instant::now() + Duration::from_secs(6);
+    while rt.lakehouse.ticks_emitted() < 8 && Instant::now() < deadline1 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        rt.lakehouse.ticks_emitted() >= 8,
+        "stream must advance to >= 8 ticks (got {})",
+        rt.lakehouse.ticks_emitted()
+    );
+    let files_at_8 = count_files_recursive(&wh_dir, None);
+
+    let deadline2 = Instant::now() + Duration::from_secs(6);
+    while rt.lakehouse.ticks_emitted() < 12 && Instant::now() < deadline2 {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let ticks = rt.lakehouse.ticks_emitted();
     assert!(
-        ticks >= 7,
-        "stream must keep emitting past window limit 4 (got {ticks})"
+        ticks >= 12,
+        "stream must keep emitting past 3x window limit (got {ticks})"
     );
-    let wal_dir = rt
-        .lakehouse
-        .data_dir
-        .join("warehouse/wal/raw_synthetic_perp_ticks");
-    let wal_files = std::fs::read_dir(&wal_dir)
-        .expect("read wal dir")
-        .filter_map(Result::ok)
-        .count();
+    // Allow any in-flight tick compaction + GC to settle before counting files.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let wal_files = count_files_recursive(&wal_dir, None);
+    let raw_parquet = count_files_recursive(&raw_dir, Some("parquet"));
+    let files_at_12 = count_files_recursive(&wh_dir, None);
+    eprintln!(
+        "[M4-3b Window] ticks={ticks} wal_files={wal_files} raw_parquet={raw_parquet} \
+         warehouse_files@8={files_at_8} warehouse_files@12={files_at_12}"
+    );
     assert!(
-        wal_files <= 4,
-        "retained WAL files must be bounded by sliding window 4 (got {wal_files})"
+        wal_files <= 5,
+        "retained WAL files must be bounded by sliding window 4 (+1 in-flight, got {wal_files})"
+    );
+    assert!(
+        raw_parquet <= 5,
+        "raw Parquet files must be bounded by sliding window 4 (+1 in-flight, got {raw_parquet})"
+    );
+    assert!(
+        files_at_12 <= files_at_8 + 6,
+        "warehouse total file count must stay bounded across windows (at 8: {files_at_8}, at 12: {files_at_12})"
+    );
+
+    // Verify latest raw stream window via live Iceberg REST Catalog metadata:
+    // single active snapshot, bounded total-data-files, and live readable rows.
+    let client = Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("client");
+    let tbl_resp = client
+        .get(format!(
+            "{}/iceberg/v1/qdp/namespaces/raw/tables/synthetic_perp_ticks",
+            rt.base_url()
+        ))
+        .send()
+        .await
+        .expect("load raw table via Iceberg REST");
+    assert_eq!(tbl_resp.status(), StatusCode::OK);
+    let tbl_json: Value = tbl_resp.json().await.expect("iceberg table json");
+    let snaps = tbl_json["metadata"]["snapshots"]
+        .as_array()
+        .expect("snapshots array");
+    assert!(
+        snaps.len() <= 2,
+        "expired snapshots must be pruned (got {})",
+        snaps.len()
+    );
+    let cur_snap = snaps.last().expect("current snapshot");
+    let total_records: usize = cur_snap["summary"]["total-records"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let total_data_files: usize = cur_snap["summary"]["total-data-files"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    assert!(
+        (6..=30).contains(&total_records) && (1..=5).contains(&total_data_files),
+        "raw.synthetic_perp_ticks must keep bounded live window (records={total_records}, files={total_data_files})"
     );
     rt.shutdown().await;
 }
