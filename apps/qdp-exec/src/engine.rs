@@ -363,22 +363,23 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             ExecRuntimeState::Flattened { .. } => {}
         }
 
-        // 1. Risk-reducing KillOrders take strict priority.
+        // 1. Risk-reducing KillOrders take strict priority, processed in ascending signed nonce order.
         let kill_keys = self
             .mailbox
             .list_prefix(&self.config.mailbox_prefixes.kill_order_prefix)
             .await?;
+        let mut queued_kills: Vec<(String, KillOrderEnvelope)> = Vec::new();
         for key in kill_keys {
             let bytes = self.mailbox.get_bytes(&key).await?;
-            let envelope: KillOrderEnvelope = match serde_json::from_slice(&bytes) {
-                Ok(env) => env,
-                Err(err) => {
-                    report
-                        .rejected_kill_orders
-                        .push((key, format!("invalid kill order JSON/action: {err}")));
-                    continue;
-                }
-            };
+            match serde_json::from_slice::<KillOrderEnvelope>(&bytes) {
+                Ok(env) => queued_kills.push((key, env)),
+                Err(err) => report
+                    .rejected_kill_orders
+                    .push((key, format!("invalid kill order JSON/action: {err}"))),
+            }
+        }
+        queued_kills.sort_by_key(|(k, env)| (env.payload.nonce, k.clone()));
+        for (key, envelope) in queued_kills {
             if let Err(err) = verify_kill_order(
                 &envelope,
                 self.nonce_store.last_executed_nonce(),
@@ -664,20 +665,22 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             continue;
                         }
                     }
-                    self.wal.mark_terminal(
+                    self.wal.mark_terminal_with_filled(
                         &intent.client_order_id,
                         next_status,
                         Some(ack.venue_order_id.clone()),
+                        (ack.filled_qty > QTY_EPS).then_some(ack.filled_qty),
                         now_secs,
                     )?;
                     if next_status == IntentStatus::Filled {
                         recovered.push(ack);
                     }
                 } else {
-                    self.wal.mark_terminal(
+                    self.wal.mark_terminal_with_filled(
                         &intent.client_order_id,
                         next_status,
                         Some(ack.venue_order_id.clone()),
+                        (ack.filled_qty > QTY_EPS).then_some(ack.filled_qty),
                         now_secs,
                     )?;
                 }
@@ -809,17 +812,15 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             });
         }
 
-        // Now enforce the pending-intent gate for ordinary execution: block if any resting order is
-        // still live/Accepted on the venue (including partial fills on the same rebalance_id) OR if
-        // another rebalance_id still has unsettled pending intents.
-        let foreign_pending: Vec<String> = self
+        // Block ordinary execution whenever ANY resting/uncertain pending intent remains
+        // unsettled after reconciliation (including same-rebalance uncertain orders).
+        let unsettled_pending: Vec<String> = self
             .wal
             .pending_intents()
             .into_iter()
-            .filter(|i| i.rebalance_id != rebalance_id)
             .map(|i| i.client_order_id)
             .collect();
-        if !live_on_venue_ids.is_empty() || !foreign_pending.is_empty() {
+        if !live_on_venue_ids.is_empty() || !unsettled_pending.is_empty() {
             // Protect any already-filled partial positions without cancelling resting maker orders.
             let partial_stops: Vec<(String, f64, StopLossHint)> = portfolio
                 .targets
@@ -841,7 +842,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             }
             return Err(ExecError::TradingHalted {
                 reason: format!(
-                    "outstanding pending intents must settle before rebalance `{rebalance_id}`: live={live_on_venue_ids:?}, foreign={foreign_pending:?}"
+                    "outstanding pending intents must settle before rebalance `{rebalance_id}`: live={live_on_venue_ids:?}, pending={unsettled_pending:?}"
                 ),
             });
         }
@@ -1338,6 +1339,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 leg_kind: leg.leg_kind,
                 side: leg.side,
                 quantity: leg.quantity,
+                filled_qty: None,
                 pre_order_qty: leg.pre_order_qty,
                 reduce_only: leg.reduce_only,
                 stop_loss: leg.stop_loss,
@@ -1368,10 +1370,11 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     && (status == IntentStatus::Filled
                         || (status == IntentStatus::Cancelled && ack.filled_qty > QTY_EPS));
                 if status.is_terminal() && !defer_until_stop_verified {
-                    self.wal.mark_terminal(
+                    self.wal.mark_terminal_with_filled(
                         &client_order_id,
                         status,
                         Some(ack.venue_order_id.clone()),
+                        (ack.filled_qty > QTY_EPS).then_some(ack.filled_qty),
                         leg.now_secs,
                     )?;
                 }

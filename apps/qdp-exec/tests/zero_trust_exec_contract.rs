@@ -2363,37 +2363,58 @@ async fn m4_2b_half_add_protection_lag_flatten_nonce_and_lsof_status_regressions
         use qdp_exec::wal::{IntentStatus, IntentWal, OrderIntentRecord, OrderLegKind};
         let wal_path = tmp.path().join("compact_evidence.wal");
         let mut wal = IntentWal::open(&wal_path).expect("wal");
-        let mk_rec = |cid: &str, close: bool, sl| OrderIntentRecord {
-            client_order_id: cid.into(),
-            rebalance_id: "r".into(),
-            symbol: "BTCUSDT-PERP".into(),
-            leg_kind: if close {
-                OrderLegKind::HardKillFlatten
-            } else {
-                OrderLegKind::Direct
-            },
-            side: if close {
-                OrderSide::Sell
-            } else {
-                OrderSide::Buy
-            },
-            quantity: 1.0,
-            reduce_only: close,
-            pre_order_qty: Some(0.0),
-            stop_loss: sl,
-            status: if close {
-                IntentStatus::Filled
-            } else {
-                IntentStatus::Pending
-            },
-            venue_order_id: None,
-            updated_at_secs: BASE_NOW,
+        let mk_rec = |cid: &str, ro: bool, st: IntentStatus, qty: f64, fq: Option<f64>, sl| {
+            OrderIntentRecord {
+                client_order_id: cid.into(),
+                rebalance_id: "r".into(),
+                symbol: "BTCUSDT-PERP".into(),
+                leg_kind: if ro {
+                    OrderLegKind::HardKillFlatten
+                } else {
+                    OrderLegKind::Direct
+                },
+                side: if ro { OrderSide::Sell } else { OrderSide::Buy },
+                quantity: qty,
+                filled_qty: fq,
+                reduce_only: ro,
+                pre_order_qty: Some(0.0),
+                stop_loss: sl,
+                status: st,
+                venue_order_id: None,
+                updated_at_secs: BASE_NOW,
+            }
         };
         let sl = Some(StopLossHint::new(45_000.0, true, true).expect("sl"));
-        let _ = wal.record_pending(mk_rec("z-open", false, sl)).expect("o");
         let _ = wal
-            .record_pending(mk_rec("a-close", true, None))
-            .expect("c");
+            .record_pending(mk_rec(
+                "z-open",
+                false,
+                IntentStatus::Pending,
+                1.0,
+                None,
+                sl,
+            ))
+            .expect("o");
+        let _ = wal
+            .record_pending(mk_rec(
+                "a-c1",
+                true,
+                IntentStatus::Cancelled,
+                1.0,
+                Some(0.4),
+                None,
+            ))
+            .expect("c1");
+        let _ = wal
+            .record_pending(mk_rec(
+                "a-c2",
+                true,
+                IntentStatus::Filled,
+                0.6,
+                Some(0.6),
+                None,
+            ))
+            .expect("c2");
         assert_eq!(wal.compact().expect("compact"), 0);
         assert!(
             IntentWal::open(&wal_path)
@@ -2422,21 +2443,54 @@ async fn m4_2b_half_add_protection_lag_flatten_nonce_and_lsof_status_regressions
         ));
         assert!(mb.get_bytes("telemetry/acks/kill-ack-7.json").await.is_ok());
 
-        let p = KillOrderPayload {
-            nonce: 7,
-            issued_at_secs: BASE_NOW,
-            expires_at_secs: BASE_NOW + 300,
-            action: KillAction::HaltNew,
-            reason: "replay-7".into(),
-        };
         let fl = WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV;
-        let rep_ord = sign_kill_order_p256(p, "yubikey-p256-1", RP_ID, ORIGIN, fl, 7, &p256_key)
-            .expect("sign");
-        let raw = serde_json::to_vec(&rep_ord).expect("json");
-        mb.put_bytes("inbox/kill_orders/r7.json", raw)
-            .await
-            .expect("put");
-        let rep = eng.poll_mailbox_once(BASE_NOW + 40).await.expect("replay");
-        assert!(rep.executed_kill_orders.is_empty() && rep.rejected_kill_orders.len() == 1);
+        let put_kill = |nonce: u64, action: KillAction| {
+            let p = KillOrderPayload {
+                nonce,
+                issued_at_secs: BASE_NOW,
+                expires_at_secs: BASE_NOW + 300,
+                action,
+                reason: format!("k-{nonce}"),
+            };
+            serde_json::to_vec(
+                &sign_kill_order_p256(
+                    p,
+                    "yubikey-p256-1",
+                    RP_ID,
+                    ORIGIN,
+                    fl,
+                    nonce as u32,
+                    &p256_key,
+                )
+                .expect("sign"),
+            )
+            .expect("json")
+        };
+        mb.put_bytes(
+            "inbox/kill_orders/kill-10.json",
+            put_kill(10, KillAction::HaltNew),
+        )
+        .await
+        .expect("put10");
+        mb.put_bytes(
+            "inbox/kill_orders/kill-9.json",
+            put_kill(9, KillAction::Flatten),
+        )
+        .await
+        .expect("put9");
+        mb.put_bytes(
+            "inbox/kill_orders/kill-7.json",
+            put_kill(7, KillAction::HaltNew),
+        )
+        .await
+        .expect("put7");
+        let rep = eng.poll_mailbox_once(BASE_NOW + 40).await.expect("poll");
+        assert_eq!(rep.executed_kill_orders.len(), 2);
+        assert_eq!(rep.rejected_kill_orders.len(), 1);
+        assert_eq!(eng.nonce_store().last_executed_nonce(), 10);
+        assert!(matches!(
+            eng.runtime_state(),
+            ExecRuntimeState::Flattened { nonce: 9, .. }
+        ));
     }
 }

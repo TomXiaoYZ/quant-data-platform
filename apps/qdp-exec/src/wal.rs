@@ -50,6 +50,8 @@ pub struct OrderIntentRecord {
     pub side: OrderSide,
     pub quantity: f64,
     #[serde(default)]
+    pub filled_qty: Option<f64>,
+    #[serde(default)]
     pub pre_order_qty: Option<f64>,
     pub reduce_only: bool,
     #[serde(default)]
@@ -235,10 +237,17 @@ impl IntentWal {
                 rec.symbol == opening.symbol
                     && rec.reduce_only
                     && rec.side != opening.side
-                    && rec.status == IntentStatus::Filled
+                    && matches!(rec.status, IntentStatus::Filled | IntentStatus::Cancelled)
                     && self.order_seq.get(*cid).is_some_and(|&s| s > open_seq)
             })
-            .map(|(_, rec)| rec.quantity)
+            .map(|(_, rec)| {
+                rec.filled_qty
+                    .unwrap_or(if rec.status == IntentStatus::Filled {
+                        rec.quantity
+                    } else {
+                        0.0
+                    })
+            })
             .sum();
         closed_qty + 1e-9 >= target_qty
     }
@@ -293,6 +302,24 @@ impl IntentWal {
         venue_order_id: Option<String>,
         updated_at_secs: i64,
     ) -> Result<OrderIntentRecord, ExecError> {
+        self.mark_terminal_with_filled(
+            client_order_id,
+            status,
+            venue_order_id,
+            None,
+            updated_at_secs,
+        )
+    }
+
+    /// Durably transitions an existing intent to a new status and optional executed quantity.
+    pub fn mark_terminal_with_filled(
+        &mut self,
+        client_order_id: &str,
+        status: IntentStatus,
+        venue_order_id: Option<String>,
+        filled_qty: Option<f64>,
+        updated_at_secs: i64,
+    ) -> Result<OrderIntentRecord, ExecError> {
         let mut rec = self
             .records
             .get(client_order_id)
@@ -301,6 +328,9 @@ impl IntentWal {
         rec.status = status;
         if venue_order_id.is_some() {
             rec.venue_order_id = venue_order_id;
+        }
+        if filled_qty.is_some() {
+            rec.filled_qty = filled_qty;
         }
         rec.updated_at_secs = updated_at_secs;
         self.append_and_fsync(&rec)?;
@@ -329,7 +359,9 @@ impl IntentWal {
             .filter_map(|(cid, r)| {
                 let s = self.order_seq.get(cid).copied().unwrap_or(0);
                 let keep_close = r.reduce_only
-                    && r.status == IntentStatus::Filled
+                    && (r.status == IntentStatus::Filled
+                        || (r.status == IntentStatus::Cancelled
+                            && r.filled_qty.unwrap_or(0.0) > 1e-9))
                     && pending_min.get(r.symbol.as_str()).is_some_and(|&m| s > m);
                 (!r.status.is_terminal() || keep_close).then(|| (s, cid.clone(), r.clone()))
             })
