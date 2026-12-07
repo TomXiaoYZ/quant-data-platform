@@ -1442,7 +1442,11 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         let mut queue = load_pending_stop_cancels(&path)?;
         let before = queue.len();
         queue.retain(|(s, vid)| !(s == symbol && vid == active_venue_order_id));
-        let mut changed = queue.len() != before;
+        if queue.len() != before {
+            // Persist active-stop removal BEFORE issuing any superseded-stop cancellations.
+            atomic_write_json(&path, &queue, "stopcancels.tmp")?;
+        }
+        let mut changed = false;
         for old in open_stops {
             if old.venue_order_id == active_venue_order_id {
                 continue;
