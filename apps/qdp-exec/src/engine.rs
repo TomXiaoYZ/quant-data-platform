@@ -1471,14 +1471,16 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 }
             }
         } else {
-            if let Some(other) = self.wal.pending_intents().into_iter().find(|i| {
-                i.rebalance_id == leg.rebalance_id
-                    && i.symbol == leg.symbol
-                    && i.client_order_id != client_order_id
-            }) {
+            if !leg.reduce_only
+                && let Some(other) = self
+                    .wal
+                    .pending_intents()
+                    .into_iter()
+                    .find(|i| i.client_order_id != client_order_id)
+            {
                 return Err(ExecError::TradingHalted {
                     reason: format!(
-                        "cannot derive new client_order_id `{client_order_id}` while `{}` is pending",
+                        "cannot open new client_order_id `{client_order_id}` while `{}` is pending",
                         other.client_order_id
                     ),
                 });
