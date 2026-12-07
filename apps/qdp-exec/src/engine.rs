@@ -1402,11 +1402,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             reduce_only: true,
         };
 
-        if cancel_existing_orders
-            && let Err(e) = self.venue.cancel_all_open_orders(Some(symbol)).await
-        {
-            return Err(self.mark_unprotected(symbol, format!("cancel stops: {e}"), now_secs));
-        }
+        // Place and readback-verify the new versioned MarkPrice stop WITHOUT cancelling existing
+        // stops beforehand, eliminating any crash window where the position would be unprotected.
+        let _ = cancel_existing_orders;
         if let Err(e) = self.venue.place_stop_loss(&sl_req).await {
             return Err(self.mark_unprotected(symbol, format!("place stop: {e}"), now_secs));
         }
