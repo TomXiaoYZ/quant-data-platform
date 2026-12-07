@@ -1,13 +1,13 @@
 //! Cash-flow-immune Unit NAV tracker and local tiered circuit breaker (`-25% HALF` with shadow
 //! NAV recovery tracking, `-35% HARD_KILL` local flatten & halt).
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::ExecError;
+use crate::wal::atomic_write_json;
 
 /// Configuration for the local Unit NAV circuit breaker.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -41,6 +41,8 @@ pub enum CircuitBreakerState {
         shadow_peak_nav: f64,
         #[serde(default)]
         exposure_halved: bool,
+        #[serde(default)]
+        baseline_gross_notional: Option<f64>,
     },
     HardKill {
         triggered_at_secs: i64,
@@ -110,6 +112,32 @@ impl UnitNavCircuitBreaker {
         }
     }
 
+    /// Records the account-wide gross notional exposure observed when entering `Half` mode (only
+    /// set once per `Half` episode so subsequent polls cannot lower the baseline before reduction).
+    pub fn record_half_baseline_notional(&mut self, gross_notional: f64) {
+        if let CircuitBreakerState::Half {
+            baseline_gross_notional,
+            ..
+        } = &mut self.state
+            && baseline_gross_notional.is_none()
+            && gross_notional.is_finite()
+            && gross_notional >= 0.0
+        {
+            *baseline_gross_notional = Some(gross_notional);
+        }
+    }
+
+    /// Returns the baseline gross notional recorded upon entering `Half` mode, if any.
+    pub fn half_baseline_notional(&self) -> Option<f64> {
+        match self.state {
+            CircuitBreakerState::Half {
+                baseline_gross_notional,
+                ..
+            } => baseline_gross_notional,
+            _ => None,
+        }
+    }
+
     /// Marks that the live portfolio has actually completed the 0.5x exposure reduction in `Half`
     /// mode, enabling 2x shadow-NAV return scaling for recovery tracking.
     pub fn confirm_half_exposure_applied(&mut self) {
@@ -143,21 +171,7 @@ impl UnitNavCircuitBreaker {
     }
 
     pub fn persist(&self, path: &Path) -> Result<(), ExecError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("nav.tmp");
-        {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&tmp)?;
-            f.write_all(&serde_json::to_vec(self)?)?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp, path)?;
-        Ok(())
+        atomic_write_json(path, self, "nav.tmp")
     }
 
     pub fn unit_nav(&self) -> f64 {
@@ -257,6 +271,7 @@ impl UnitNavCircuitBreaker {
                         shadow_nav: self.unit_nav,
                         shadow_peak_nav: self.peak_unit_nav,
                         exposure_halved: false,
+                        baseline_gross_notional: None,
                     };
                     transitioned_to_half = true;
                 }

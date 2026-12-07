@@ -11,21 +11,26 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey as EdSigningKey;
 use p256::ecdsa::SigningKey as P256SigningKey;
-use qdp_access::sha256_hex;
 use qdp_core::{InstrumentId, TimestampUs};
 use qdp_exec::{
     AccountSnapshot, AlertEvent, BypassAlertDispatcher, BypassAlertSink, CircuitBreakerState,
-    DualLockFile, ExecConfig, ExecError, ExecRuntimeState, ExecutionEngine, FsMailboxStore,
-    Gate2DualLockConfig, HardwareCredentialPublicKey, IdleMarginAction, IdleMarginConversion,
-    IdleMarginDirection, IdleMarginPolicy, IdleMarginReceipt, InMemoryMailboxStore,
-    InstrumentMapping, KillAction, KillOrderAck, KillOrderPayload, MailboxPrefixes, MailboxStore,
-    NoopAlertSink, OrderAck, OrderRequest, OrderSide, OrderStatus, PromotionPayload,
-    StopLossOrderAck, StopLossOrderRequest, UnitNavConfig, VenueAdapter, VenueError, VenuePosition,
-    WEBAUTHN_FLAG_UP, WEBAUTHN_FLAG_UV, WebAuthnVerifierConfig, sign_kill_order_ed25519,
-    sign_kill_order_p256, sign_promotion_package,
+    DualLockFile, DualLockPayload, ExecConfig, ExecError, ExecRuntimeState, ExecutionEngine,
+    FsMailboxStore, Gate2DualLockConfig, HardwareCredentialPublicKey, IdleMarginAction,
+    IdleMarginConversion, IdleMarginDirection, IdleMarginPolicy, IdleMarginReceipt,
+    InMemoryMailboxStore, InstrumentMapping, IntentWal, KillAction, KillOrderAck, KillOrderPayload,
+    LIVE_BUILD_COMPILED, MailboxPrefixes, MailboxStore, NoopAlertSink, OrderAck, OrderRequest,
+    OrderSide, OrderStatus, PromotionPayload, StopLossOrderAck, StopLossOrderRequest,
+    UnitNavConfig, VenueAdapter, VenueError, VenuePosition, WEBAUTHN_FLAG_UP, WEBAUTHN_FLAG_UV,
+    WebAuthnVerifierConfig, sign_dual_lock_file, sign_kill_order_ed25519, sign_kill_order_p256,
+    sign_promotion_package,
 };
 use qdp_strategy::{ExecutionPreference, StopLossHint, TargetPortfolio};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
 
 const BASE_NOW: i64 = 1_765_000_000;
 const RP_ID: &str = "exec.qdp.local";
@@ -36,6 +41,9 @@ struct FaultConfig {
     timeout_after_fill_remaining: usize,
     drop_stop_readback: bool,
     tamper_stop_readback_price_factor: Option<f64>,
+    override_stop_readback_symbol: Option<String>,
+    hide_positions_in_snapshot: bool,
+    fail_venue_unavailable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -117,16 +125,26 @@ impl VenueAdapter for SimulatedVenueAdapter {
 
     async fn fetch_account_snapshot(&self) -> Result<AccountSnapshot, VenueError> {
         let st = self.lock_state()?;
+        if st.faults.fail_venue_unavailable {
+            return Err(VenueError::Transport("simulated venue outage".into()));
+        }
         Ok(AccountSnapshot {
             total_equity: st.total_equity,
             available_margin: st.available_margin,
             yield_bearing_balance: st.yield_bearing_balance,
-            positions: st.positions.clone(),
+            positions: if st.faults.hide_positions_in_snapshot {
+                BTreeMap::new()
+            } else {
+                st.positions.clone()
+            },
         })
     }
 
     async fn submit_order(&self, req: &OrderRequest) -> Result<OrderAck, VenueError> {
         let mut st = self.lock_state()?;
+        if st.faults.fail_venue_unavailable {
+            return Err(VenueError::Transport("simulated venue outage".into()));
+        }
         let price = st
             .mark_prices
             .get(&req.symbol)
@@ -227,11 +245,19 @@ impl VenueAdapter for SimulatedVenueAdapter {
                 sl.trigger_price *= factor;
             }
         }
+        if let Some(wrong_sym) = &st.faults.override_stop_readback_symbol {
+            for sl in &mut list {
+                sl.symbol = wrong_sym.clone();
+            }
+        }
         Ok(list)
     }
 
     async fn cancel_all_open_orders(&self, symbol: Option<&str>) -> Result<usize, VenueError> {
         let mut st = self.lock_state()?;
+        if st.faults.fail_venue_unavailable {
+            return Err(VenueError::Transport("simulated venue outage".into()));
+        }
         Ok(match symbol {
             Some(sym) => st.stop_losses.remove(sym).map_or(0, |v| v.len()),
             None => {
@@ -298,13 +324,23 @@ fn sample_promotion_payload(package_id: &str, now: i64) -> PromotionPayload {
     }
 }
 
-fn write_dual_lock(path: &Path, package_id: &str, start: i64, end: i64) {
-    let lock = DualLockFile {
-        package_id: package_id.to_string(),
-        approved_by: "ops-signer-1".to_string(),
-        window_start_secs: start,
-        window_end_secs: end,
-    };
+fn write_dual_lock(
+    path: &Path,
+    package_id: &str,
+    start: i64,
+    end: i64,
+    approver_key: &EdSigningKey,
+) {
+    let lock = sign_dual_lock_file(
+        DualLockPayload {
+            package_id: package_id.to_string(),
+            approved_by: "ops-signer-1".to_string(),
+            window_start_secs: start,
+            window_end_secs: end,
+        },
+        approver_key,
+    )
+    .expect("sign dual lock");
     let bytes = serde_json::to_vec(&lock).expect("serialize dual lock");
     fs::write(path, bytes).expect("write dual lock file");
 }
@@ -368,6 +404,7 @@ fn build_config(
         gate2_lock: Gate2DualLockConfig {
             live_build_enabled,
             lock_file_path: lock_file.to_path_buf(),
+            approver_verifying_key: root_key.verifying_key(),
         },
         webauthn: WebAuthnVerifierConfig {
             rp_id: RP_ID.to_string(),
@@ -383,19 +420,31 @@ fn build_config(
 
 fn assert_zero_inbound_listening_sockets() {
     let pid = std::process::id().to_string();
-    let output = Command::new("lsof")
-        .args(["-nP", "-a", "-p", &pid, "-iTCP", "-sTCP:LISTEN"])
-        .output();
-    if let Ok(out) = output {
+    for (label, args) in [
+        (
+            "TCP LISTEN",
+            vec!["-nP", "-a", "-p", &pid, "-iTCP", "-sTCP:LISTEN"],
+        ),
+        ("UDP", vec!["-nP", "-a", "-p", &pid, "-iUDP"]),
+    ] {
+        let out = Command::new("lsof")
+            .args(&args)
+            .output()
+            .expect("lsof must execute for fail-closed zero-inbound socket observation");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.trim().is_empty(),
+            "lsof ({label}) emitted unexpected stderr: {stderr}"
+        );
         let stdout = String::from_utf8_lossy(&out.stdout);
-        let listening_lines: Vec<&str> = stdout
+        let lines: Vec<&str> = stdout
             .lines()
             .skip(1)
             .filter(|l| !l.trim().is_empty())
             .collect();
         assert!(
-            listening_lines.is_empty(),
-            "qdp-exec must open 0 inbound listening TCP sockets, found: {listening_lines:?}"
+            lines.is_empty(),
+            "qdp-exec must open 0 {label} sockets, found: {lines:?}"
         );
     }
 }
@@ -456,7 +505,13 @@ async fn zero_trust_mailbox_wal_and_unit_nav_guards_end_to_end() {
         )
         .await
         .expect("put valid");
-    write_dual_lock(&lock_file, "pkg-001", BASE_NOW - 60, BASE_NOW + 600);
+    write_dual_lock(
+        &lock_file,
+        "pkg-001",
+        BASE_NOW - 60,
+        BASE_NOW + 600,
+        &root_key,
+    );
 
     let cfg_no_live = build_config(
         &state_dir, &lock_file, false, &root_key, &p256_key, &ed_hw_key,
@@ -475,7 +530,13 @@ async fn zero_trust_mailbox_wal_and_unit_nav_guards_end_to_end() {
     assert_eq!(*eng_no_live.runtime_state(), ExecRuntimeState::Standby);
 
     // 1d. LIVE_BUILD=true but expired dual-lock window rejected.
-    write_dual_lock(&lock_file, "pkg-001", BASE_NOW - 600, BASE_NOW - 1);
+    write_dual_lock(
+        &lock_file,
+        "pkg-001",
+        BASE_NOW - 600,
+        BASE_NOW - 1,
+        &root_key,
+    );
     let cfg_live = build_config(
         &state_dir, &lock_file, true, &root_key, &p256_key, &ed_hw_key,
     );
@@ -505,7 +566,13 @@ async fn zero_trust_mailbox_wal_and_unit_nav_guards_end_to_end() {
     assert!(rep_missing_lock.activated_packages.is_empty());
 
     // 1f. Valid signature + LIVE_BUILD=true + valid maintenance window activates!
-    write_dual_lock(&lock_file, "pkg-001", BASE_NOW - 60, BASE_NOW + 600);
+    write_dual_lock(
+        &lock_file,
+        "pkg-001",
+        BASE_NOW - 60,
+        BASE_NOW + 600,
+        &root_key,
+    );
     let rep_ok = engine.poll_mailbox_once(BASE_NOW).await.expect("poll");
     assert_eq!(rep_ok.activated_packages, vec!["pkg-001".to_string()]);
     assert!(matches!(
@@ -588,8 +655,7 @@ async fn zero_trust_mailbox_wal_and_unit_nav_guards_end_to_end() {
     venue
         .set_faults(FaultConfig {
             timeout_after_fill_remaining: 1,
-            drop_stop_readback: false,
-            tamper_stop_readback_price_factor: None,
+            ..Default::default()
         })
         .expect("set timeout fault");
 
@@ -721,9 +787,8 @@ async fn zero_trust_mailbox_wal_and_unit_nav_guards_end_to_end() {
     // Now inject missing stop-loss readback => immediate UNPROTECTED & freeze all new opens!
     venue
         .set_faults(FaultConfig {
-            timeout_after_fill_remaining: 0,
             drop_stop_readback: true,
-            tamper_stop_readback_price_factor: None,
+            ..Default::default()
         })
         .expect("drop readback fault");
     let mut add_portfolio =
@@ -787,7 +852,13 @@ async fn zero_trust_mailbox_wal_and_unit_nav_guards_end_to_end() {
     // -------------------------------------------------------------------------
     let nav_tmp = TempDir::new().expect("nav tempdir");
     let nav_lock = nav_tmp.path().join("gate2.lock.json");
-    write_dual_lock(&nav_lock, "pkg-nav", BASE_NOW - 60, BASE_NOW + 3600);
+    write_dual_lock(
+        &nav_lock,
+        "pkg-nav",
+        BASE_NOW - 60,
+        BASE_NOW + 3600,
+        &root_key,
+    );
     let nav_mailbox = FsMailboxStore::new(nav_tmp.path().join("mailbox")).expect("fs mailbox");
     let nav_venue = SimulatedVenueAdapter::new("sim-nav", 100_000.0);
     nav_venue
@@ -959,7 +1030,13 @@ async fn zero_trust_mailbox_wal_and_unit_nav_guards_end_to_end() {
     let kill_tmp = TempDir::new().expect("kill tempdir");
     let kill_state = kill_tmp.path().join("state");
     let kill_lock = kill_tmp.path().join("gate2.lock.json");
-    write_dual_lock(&kill_lock, "pkg-kill", BASE_NOW - 60, BASE_NOW + 3600);
+    write_dual_lock(
+        &kill_lock,
+        "pkg-kill",
+        BASE_NOW - 60,
+        BASE_NOW + 3600,
+        &root_key,
+    );
     let kill_mailbox = InMemoryMailboxStore::new();
     let kill_venue = SimulatedVenueAdapter::new("sim-kill", 100_000.0);
     kill_venue
@@ -1301,16 +1378,39 @@ async fn zero_trust_mailbox_wal_and_unit_nav_guards_end_to_end() {
     assert_zero_inbound_listening_sockets();
 }
 
+async fn activate_signed_package(
+    eng: &mut ExecutionEngine<SimulatedVenueAdapter, InMemoryMailboxStore>,
+    mailbox: &InMemoryMailboxStore,
+    pkg_id: &str,
+    root_key: &EdSigningKey,
+    now: i64,
+) {
+    let pkg =
+        sign_promotion_package(sample_promotion_payload(pkg_id, now), root_key).expect("sign");
+    let key = format!("inbox/promotions/{pkg_id}.json");
+    mailbox
+        .put_bytes(&key, serde_json::to_vec(&pkg).expect("json"))
+        .await
+        .expect("put");
+    let r = eng.poll_mailbox_once(now).await.expect("activate");
+    assert_eq!(r.activated_packages, vec![pkg_id.to_string()]);
+}
+
 #[tokio::test]
 async fn stop_price_tamper_challenge_tamper_and_idle_margin_redeem() {
     let tmp = TempDir::new().expect("tempdir");
     let state_dir = tmp.path().join("state");
     let lock_file = tmp.path().join("gate2.lock.json");
-    write_dual_lock(&lock_file, "pkg-extra", BASE_NOW - 60, BASE_NOW + 3600);
-
     let root_key = EdSigningKey::from_bytes(&[41u8; 32]);
     let p256_key = P256SigningKey::from_slice(&[42u8; 32]).expect("p256");
     let ed_hw_key = EdSigningKey::from_bytes(&[43u8; 32]);
+    write_dual_lock(
+        &lock_file,
+        "pkg-extra",
+        BASE_NOW - 60,
+        BASE_NOW + 3600,
+        &root_key,
+    );
 
     let mailbox = InMemoryMailboxStore::new();
     let venue = SimulatedVenueAdapter::new("sim-extra", 100_000.0);
@@ -1421,9 +1521,8 @@ async fn stop_price_tamper_challenge_tamper_and_idle_margin_redeem() {
 
     venue
         .set_faults(FaultConfig {
-            timeout_after_fill_remaining: 0,
-            drop_stop_readback: false,
             tamper_stop_readback_price_factor: Some(0.95), // 500 bps off > 10 bps tolerance
+            ..Default::default()
         })
         .expect("tamper stop price");
     let err_price = engine
@@ -1449,11 +1548,16 @@ async fn codex_review_hardening_regression() {
     let tmp = TempDir::new().expect("tempdir");
     let state_dir = tmp.path().join("state");
     let lock_file = tmp.path().join("gate2.lock.json");
-    write_dual_lock(&lock_file, "pkg-hard", BASE_NOW - 60, BASE_NOW + 3600);
-
     let root_key = EdSigningKey::from_bytes(&[51u8; 32]);
     let p256_key = P256SigningKey::from_slice(&[52u8; 32]).expect("p256");
     let ed_hw_key = EdSigningKey::from_bytes(&[53u8; 32]);
+    write_dual_lock(
+        &lock_file,
+        "pkg-hard",
+        BASE_NOW - 60,
+        BASE_NOW + 3600,
+        &root_key,
+    );
 
     let mailbox = InMemoryMailboxStore::new();
     let venue = SimulatedVenueAdapter::new("sim-hard", 100_000.0);
@@ -1636,4 +1740,456 @@ async fn codex_review_hardening_regression() {
         after_restart.runtime_state(),
         ExecRuntimeState::HaltedNew { nonce: 1, .. }
     ));
+}
+
+#[tokio::test]
+async fn round2_review_verdict_regressions() {
+    let root_key = EdSigningKey::from_bytes(&[61u8; 32]);
+    let p256_key = P256SigningKey::from_slice(&[62u8; 32]).expect("p256");
+    let ed_hw_key = EdSigningKey::from_bytes(&[63u8; 32]);
+    let mut mark_prices = BTreeMap::new();
+    mark_prices.insert("BTCUSDT-PERP".to_string(), 50_000.0);
+    mark_prices.insert("ETHUSDT-PERP".to_string(), 2_500.0);
+
+    // -------------------------------------------------------------------------
+    // HIGH 5: Complete newline-terminated corrupt WAL record must fail-closed & preserve file
+    // -------------------------------------------------------------------------
+    {
+        let wal_tmp = TempDir::new().expect("wal tmp");
+        let wal_path = wal_tmp.path().join("intent.wal");
+        let corrupt = b"{\"broken_json\": true\n";
+        fs::write(&wal_path, corrupt).expect("write corrupt wal");
+        let err = IntentWal::open(&wal_path).expect_err("newline-terminated corrupt WAL must fail");
+        assert!(matches!(err, ExecError::Wal(_)));
+        assert_eq!(
+            fs::read(&wal_path).expect("read preserved wal"),
+            corrupt,
+            "corrupt committed WAL must be preserved untouched as forensic evidence"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // HIGH 1: HALF must verify actual account-wide exposure reduction (empty target stays false)
+    // -------------------------------------------------------------------------
+    {
+        let tmp = TempDir::new().expect("h1 tmp");
+        let lock = tmp.path().join("gate2.lock.json");
+        write_dual_lock(&lock, "pkg-h1", BASE_NOW - 60, BASE_NOW + 3600, &root_key);
+        let mailbox = InMemoryMailboxStore::new();
+        let venue = SimulatedVenueAdapter::new("sim-h1", 100_000.0);
+        venue
+            .set_mark_price("BTCUSDT-PERP", 50_000.0)
+            .expect("mark");
+        let cfg = build_config(
+            &tmp.path().join("state"),
+            &lock,
+            true,
+            &root_key,
+            &p256_key,
+            &ed_hw_key,
+        );
+        let mut eng = ExecutionEngine::new(
+            cfg,
+            venue.clone(),
+            mailbox.clone(),
+            100_000.0,
+            BypassAlertDispatcher::new(Arc::new(NoopAlertSink)),
+        )
+        .expect("eng");
+        activate_signed_package(&mut eng, &mailbox, "pkg-h1", &root_key, BASE_NOW).await;
+
+        // Open 1.0 BTC long.
+        let mut p1 = TargetPortfolio::new(TimestampUs::from_micros(BASE_NOW * 1_000_000));
+        p1.set_sleeve_qty(
+            InstrumentId::from_canonical_key("BTCUSDT-PERP"),
+            "s",
+            1.0,
+            ExecutionPreference::Taker,
+        )
+        .expect("q");
+        p1.set_stop_loss(
+            InstrumentId::from_canonical_key("BTCUSDT-PERP"),
+            StopLossHint::new(47_000.0, true, true).expect("sl"),
+        )
+        .expect("sl");
+        let _ = eng
+            .execute_rebalance(
+                "h1-open",
+                &p1,
+                BASE_NOW,
+                BASE_NOW + 5,
+                &mark_prices,
+                &BTreeMap::new(),
+            )
+            .await
+            .expect("open 1 BTC");
+
+        // Equity drops to 74,000 (-26% -> HALF); submit EMPTY portfolio -> exposure_halved MUST stay false!
+        venue.set_equity(74_000.0, 74_000.0).expect("dd -26%");
+        let empty = TargetPortfolio::new(TimestampUs::from_micros((BASE_NOW + 10) * 1_000_000));
+        let _ = eng
+            .execute_rebalance(
+                "h1-empty",
+                &empty,
+                BASE_NOW,
+                BASE_NOW + 10,
+                &mark_prices,
+                &BTreeMap::new(),
+            )
+            .await
+            .expect("empty rebalance");
+        assert!(matches!(
+            eng.nav_breaker().state(),
+            CircuitBreakerState::Half {
+                exposure_halved: false,
+                ..
+            }
+        ));
+
+        // Now submit portfolio reducing 1.0 BTC -> 0.5 BTC (scaled by 0.5) => exposure_halved becomes true!
+        let _ = eng
+            .execute_rebalance(
+                "h1-reduce",
+                &p1,
+                BASE_NOW,
+                BASE_NOW + 15,
+                &mark_prices,
+                &BTreeMap::new(),
+            )
+            .await
+            .expect("halve btc");
+        assert!(matches!(
+            eng.nav_breaker().state(),
+            CircuitBreakerState::Half {
+                exposure_halved: true,
+                ..
+            }
+        ));
+    }
+
+    // -------------------------------------------------------------------------
+    // HIGH 2: Stop readback/reuse must reject mismatched symbol and latch UNPROTECTED
+    // -------------------------------------------------------------------------
+    {
+        let tmp = TempDir::new().expect("h2 tmp");
+        let lock = tmp.path().join("gate2.lock.json");
+        write_dual_lock(&lock, "pkg-h2", BASE_NOW - 60, BASE_NOW + 3600, &root_key);
+        let mailbox = InMemoryMailboxStore::new();
+        let venue = SimulatedVenueAdapter::new("sim-h2", 100_000.0);
+        venue
+            .set_mark_price("BTCUSDT-PERP", 50_000.0)
+            .expect("mark");
+        venue
+            .set_faults(FaultConfig {
+                override_stop_readback_symbol: Some("ETHUSDT-PERP".to_string()),
+                ..Default::default()
+            })
+            .expect("fault");
+        let cfg = build_config(
+            &tmp.path().join("state"),
+            &lock,
+            true,
+            &root_key,
+            &p256_key,
+            &ed_hw_key,
+        );
+        let mut eng = ExecutionEngine::new(
+            cfg,
+            venue,
+            mailbox.clone(),
+            100_000.0,
+            BypassAlertDispatcher::new(Arc::new(NoopAlertSink)),
+        )
+        .expect("eng");
+        activate_signed_package(&mut eng, &mailbox, "pkg-h2", &root_key, BASE_NOW).await;
+
+        let mut p = TargetPortfolio::new(TimestampUs::from_micros(BASE_NOW * 1_000_000));
+        p.set_sleeve_qty(
+            InstrumentId::from_canonical_key("BTCUSDT-PERP"),
+            "s",
+            0.2,
+            ExecutionPreference::Taker,
+        )
+        .expect("q");
+        p.set_stop_loss(
+            InstrumentId::from_canonical_key("BTCUSDT-PERP"),
+            StopLossHint::new(47_000.0, true, true).expect("sl"),
+        )
+        .expect("sl");
+        let err = eng
+            .execute_rebalance(
+                "h2-sym",
+                &p,
+                BASE_NOW,
+                BASE_NOW + 5,
+                &mark_prices,
+                &BTreeMap::new(),
+            )
+            .await
+            .expect_err("wrong-symbol stop must be rejected");
+        assert!(matches!(err, ExecError::UnprotectedPosition { .. }));
+        assert!(matches!(
+            eng.runtime_state(),
+            ExecRuntimeState::Unprotected { .. }
+        ));
+    }
+
+    // -------------------------------------------------------------------------
+    // HIGH 3: Fill-vs-position visibility lag retains protection obligation until visible
+    // -------------------------------------------------------------------------
+    {
+        let tmp = TempDir::new().expect("h3 tmp");
+        let lock = tmp.path().join("gate2.lock.json");
+        write_dual_lock(&lock, "pkg-h3", BASE_NOW - 60, BASE_NOW + 3600, &root_key);
+        let mailbox = InMemoryMailboxStore::new();
+        let venue = SimulatedVenueAdapter::new("sim-h3", 100_000.0);
+        venue
+            .set_mark_price("BTCUSDT-PERP", 50_000.0)
+            .expect("mark");
+        venue
+            .set_faults(FaultConfig {
+                timeout_after_fill_remaining: 1,
+                hide_positions_in_snapshot: true,
+                ..Default::default()
+            })
+            .expect("fault");
+        let cfg = build_config(
+            &tmp.path().join("state"),
+            &lock,
+            true,
+            &root_key,
+            &p256_key,
+            &ed_hw_key,
+        );
+        let mut eng = ExecutionEngine::new(
+            cfg,
+            venue.clone(),
+            mailbox.clone(),
+            100_000.0,
+            BypassAlertDispatcher::new(Arc::new(NoopAlertSink)),
+        )
+        .expect("eng");
+        activate_signed_package(&mut eng, &mailbox, "pkg-h3", &root_key, BASE_NOW).await;
+
+        let mut p = TargetPortfolio::new(TimestampUs::from_micros(BASE_NOW * 1_000_000));
+        p.set_sleeve_qty(
+            InstrumentId::from_canonical_key("BTCUSDT-PERP"),
+            "s",
+            0.2,
+            ExecutionPreference::Taker,
+        )
+        .expect("q");
+        p.set_stop_loss(
+            InstrumentId::from_canonical_key("BTCUSDT-PERP"),
+            StopLossHint::new(47_000.0, true, true).expect("sl"),
+        )
+        .expect("sl");
+        let _ = eng
+            .execute_rebalance(
+                "h3-lag",
+                &p,
+                BASE_NOW,
+                BASE_NOW + 5,
+                &mark_prices,
+                &BTreeMap::new(),
+            )
+            .await
+            .expect_err("timeout");
+
+        // Reconcile while snapshot still hides position -> WAL MUST remain Pending!
+        let _ = eng
+            .reconcile_pending_wal(BASE_NOW + 10)
+            .await
+            .expect("reconcile");
+        assert_eq!(eng.wal().pending_intents().len(), 1);
+
+        // Once position becomes visible, reconciliation mounts stop and closes WAL intent.
+        venue
+            .set_faults(FaultConfig::default())
+            .expect("clear fault");
+        let rec = eng
+            .reconcile_pending_wal(BASE_NOW + 15)
+            .await
+            .expect("reconcile visible");
+        assert_eq!(rec.len(), 1);
+        assert!(eng.wal().pending_intents().is_empty());
+        assert!(
+            !venue
+                .fetch_open_stop_losses("BTCUSDT-PERP")
+                .await
+                .expect("stops")
+                .is_empty()
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // HIGH 4 + MEDIUM 1 + MEDIUM 3: Multi-FLATTEN ACK retention, future issued_at rejection,
+    //                               and tampered Gate 2 dual-lock rejection
+    // -------------------------------------------------------------------------
+    {
+        let tmp = TempDir::new().expect("h4 tmp");
+        let state_dir = tmp.path().join("state");
+        let lock = tmp.path().join("gate2.lock.json");
+
+        // MEDIUM 3: Tampered dual-lock file rejected.
+        write_dual_lock(&lock, "pkg-h4", BASE_NOW - 60, BASE_NOW + 3600, &root_key);
+        let mut tampered_lock: DualLockFile =
+            serde_json::from_str(&fs::read_to_string(&lock).expect("read")).expect("parse");
+        tampered_lock.payload.approved_by = "attacker".to_string();
+        fs::write(&lock, serde_json::to_vec(&tampered_lock).expect("json")).expect("write");
+
+        let mailbox = InMemoryMailboxStore::new();
+        let venue = SimulatedVenueAdapter::new("sim-h4", 100_000.0);
+        venue
+            .set_mark_price("BTCUSDT-PERP", 50_000.0)
+            .expect("mark");
+        let cfg = build_config(&state_dir, &lock, true, &root_key, &p256_key, &ed_hw_key);
+        let mut eng = ExecutionEngine::new(
+            cfg.clone(),
+            venue.clone(),
+            mailbox.clone(),
+            100_000.0,
+            BypassAlertDispatcher::new(Arc::new(NoopAlertSink)),
+        )
+        .expect("eng");
+
+        // Compile-time LIVE_BUILD constant tracks the `live-build` Cargo feature flag.
+        const {
+            assert!(LIVE_BUILD_COMPILED == cfg!(feature = "live-build"));
+        }
+
+        let pkg = sign_promotion_package(sample_promotion_payload("pkg-h4", BASE_NOW), &root_key)
+            .expect("sign");
+        mailbox
+            .put_bytes(
+                "inbox/promotions/h4.json",
+                serde_json::to_vec(&pkg).expect("json"),
+            )
+            .await
+            .expect("put");
+        let r_tamper = eng.poll_mailbox_once(BASE_NOW).await.expect("poll");
+        assert!(r_tamper.activated_packages.is_empty());
+
+        // MEDIUM 1: Future-issued PromotionPackage & KillOrder rejected.
+        let mut future_promo = sample_promotion_payload("pkg-h4-future", BASE_NOW);
+        future_promo.issued_at_secs = BASE_NOW + 60;
+        let future_pkg = sign_promotion_package(future_promo, &root_key).expect("sign");
+        mailbox
+            .put_bytes(
+                "inbox/promotions/h4-future.json",
+                serde_json::to_vec(&future_pkg).expect("json"),
+            )
+            .await
+            .expect("put");
+        let future_kill = sign_kill_order_p256(
+            KillOrderPayload {
+                nonce: 1,
+                issued_at_secs: BASE_NOW + 60,
+                expires_at_secs: BASE_NOW + 300,
+                action: KillAction::HaltNew,
+                reason: "future".into(),
+            },
+            "yubikey-p256-1",
+            RP_ID,
+            ORIGIN,
+            WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV,
+            1,
+            &p256_key,
+        )
+        .expect("sign");
+        mailbox
+            .put_bytes(
+                "inbox/kill_orders/00-future.json",
+                serde_json::to_vec(&future_kill).expect("json"),
+            )
+            .await
+            .expect("put");
+        let r_fut = eng.poll_mailbox_once(BASE_NOW).await.expect("poll");
+        assert!(r_fut.activated_packages.is_empty());
+        assert!(r_fut.executed_kill_orders.is_empty());
+        mailbox
+            .delete("inbox/promotions/h4-future.json")
+            .await
+            .expect("del");
+        mailbox
+            .delete("inbox/kill_orders/00-future.json")
+            .await
+            .expect("del");
+
+        // Restore valid signed dual-lock & activate.
+        write_dual_lock(&lock, "pkg-h4", BASE_NOW - 60, BASE_NOW + 3600, &root_key);
+        let r_act = eng.poll_mailbox_once(BASE_NOW).await.expect("activate");
+        assert_eq!(r_act.activated_packages, vec!["pkg-h4".to_string()]);
+
+        // HIGH 4: Back-to-back FLATTENs (nonce 1 & 2) while venue is unavailable -> both ACKs preserved!
+        venue
+            .set_faults(FaultConfig {
+                fail_venue_unavailable: true,
+                ..Default::default()
+            })
+            .expect("outage");
+        for nonce in [1u64, 2u64] {
+            let cmd = sign_kill_order_p256(
+                KillOrderPayload {
+                    nonce,
+                    issued_at_secs: BASE_NOW,
+                    expires_at_secs: BASE_NOW + 300,
+                    action: KillAction::Flatten,
+                    reason: format!("flatten-{nonce}"),
+                },
+                "yubikey-p256-1",
+                RP_ID,
+                ORIGIN,
+                WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV,
+                nonce as u32,
+                &p256_key,
+            )
+            .expect("sign");
+            mailbox
+                .put_bytes(
+                    &format!("inbox/kill_orders/0{nonce}-flat.json"),
+                    serde_json::to_vec(&cmd).expect("json"),
+                )
+                .await
+                .expect("put");
+        }
+        let _ = eng
+            .poll_mailbox_once(BASE_NOW + 10)
+            .await
+            .expect("poll during outage");
+        assert!(matches!(
+            eng.runtime_state(),
+            ExecRuntimeState::Flattening { .. }
+        ));
+
+        // Restart after original TTL expired (BASE_NOW + 900) and venue recovers -> BOTH nonces 1 & 2 ACKed!
+        venue
+            .set_faults(FaultConfig::default())
+            .expect("venue recovers");
+        let mut restarted = ExecutionEngine::new(
+            cfg,
+            venue,
+            mailbox.clone(),
+            100_000.0,
+            BypassAlertDispatcher::new(Arc::new(NoopAlertSink)),
+        )
+        .expect("restart");
+        let rec_poll = restarted
+            .poll_mailbox_once(BASE_NOW + 900)
+            .await
+            .expect("poll recovery");
+        assert_eq!(rec_poll.executed_kill_orders.len(), 2);
+        assert!(
+            mailbox
+                .get_bytes("telemetry/acks/kill-ack-1.json")
+                .await
+                .is_ok()
+        );
+        assert!(
+            mailbox
+                .get_bytes("telemetry/acks/kill-ack-2.json")
+                .await
+                .is_ok()
+        );
+    }
 }

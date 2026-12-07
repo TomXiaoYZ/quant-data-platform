@@ -22,10 +22,11 @@ pub use alert::{
     DEFAULT_BYPASS_ALERT_TIMEOUT, NoopAlertSink,
 };
 pub use crypto::{
-    DualLockFile, Gate2DualLockConfig, HardwareCredentialPublicKey, KillAction, KillOrderEnvelope,
-    KillOrderPayload, MAX_KILL_ORDER_TTL_SECS, NonceStore, PromotionPackage, PromotionPayload,
-    WEBAUTHN_FLAG_UP, WEBAUTHN_FLAG_UV, WebAuthnAssertion, WebAuthnVerifierConfig,
-    canonical_kill_order_bytes, canonical_promotion_bytes, kill_order_challenge_b64url,
+    DualLockFile, DualLockPayload, Gate2DualLockConfig, HardwareCredentialPublicKey, KillAction,
+    KillOrderEnvelope, KillOrderPayload, LIVE_BUILD_COMPILED, MAX_KILL_ORDER_TTL_SECS, NonceStore,
+    PromotionPackage, PromotionPayload, WEBAUTHN_FLAG_UP, WEBAUTHN_FLAG_UV, WebAuthnAssertion,
+    WebAuthnVerifierConfig, canonical_dual_lock_bytes, canonical_kill_order_bytes,
+    canonical_promotion_bytes, kill_order_challenge_b64url, sign_dual_lock_file,
     sign_kill_order_ed25519, sign_kill_order_p256, sign_promotion_package, verify_gate2_dual_lock,
     verify_kill_order, verify_promotion_package,
 };

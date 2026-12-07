@@ -6,8 +6,7 @@
 //!    ES256 or Ed25519 hardware signature with `UV == 1` & `rpIdHash` & `challenge` binding).
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -21,11 +20,14 @@ use p256::ecdsa::{
     DerSignature as P256DerSignature, Signature as P256Signature, SigningKey as P256SigningKey,
     VerifyingKey as P256VerifyingKey,
 };
-use qdp_access::{canonical_json_string, is_sha256_hex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::ExecError;
+use crate::wal::atomic_write_json;
+
+/// Compile-time `LIVE_BUILD` feature flag (`--features live-build`).
+pub const LIVE_BUILD_COMPILED: bool = cfg!(feature = "live-build");
 
 /// Maximum allowed lifetime (`expires_at_secs - issued_at_secs`) of a [`KillOrderPayload`].
 pub const MAX_KILL_ORDER_TTL_SECS: i64 = 600;
@@ -34,6 +36,32 @@ pub const MAX_KILL_ORDER_TTL_SECS: i64 = 600;
 pub const WEBAUTHN_FLAG_UV: u8 = 0x04;
 /// WebAuthn authenticatorData flag bit for User Present (`UP == 1`).
 pub const WEBAUTHN_FLAG_UP: u8 = 0x01;
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn canonicalize_json_value(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut sorted: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            sorted.sort_by(|a, b| a.0.cmp(b.0));
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, val) in sorted {
+                out.insert(k.clone(), canonicalize_json_value(val));
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(canonicalize_json_value).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+fn canonical_json_string(v: &serde_json::Value) -> Result<String, ExecError> {
+    Ok(serde_json::to_string(&canonicalize_json_value(v))?)
+}
 
 /// Canonical risk-increasing promotion payload signed offline by the owner's Ed25519 root key.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60,30 +88,63 @@ pub struct PromotionPackage {
     pub signature_hex: String,
 }
 
-/// Local maintenance-window dual-lock file manually placed on the air-gapped execution host.
+/// Canonical payload inside a local maintenance-window dual-lock file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DualLockFile {
+pub struct DualLockPayload {
     pub package_id: String,
     pub approved_by: String,
     pub window_start_secs: i64,
     pub window_end_secs: i64,
 }
 
+/// Cryptographically signed local maintenance-window dual-lock file manually placed on the
+/// air-gapped execution host. Any tampering with approver, package_id, or window is rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DualLockFile {
+    pub payload: DualLockPayload,
+    pub signature_hex: String,
+}
+
 /// Gate 2 local activation guard configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gate2DualLockConfig {
-    /// Local `LIVE_BUILD=true` build/runtime flag.
+    /// Local `LIVE_BUILD=true` build/runtime flag (defaults to [`LIVE_BUILD_COMPILED`]).
     pub live_build_enabled: bool,
     /// Path to the manually placed maintenance-window dual-lock JSON file.
     pub lock_file_path: PathBuf,
+    /// Trusted offline Ed25519 public key that must sign the [`DualLockFile`] payload.
+    pub approver_verifying_key: EdVerifyingKey,
+}
+
+/// Domain-separated canonical byte serialization of a [`DualLockPayload`].
+pub fn canonical_dual_lock_bytes(payload: &DualLockPayload) -> Result<Vec<u8>, ExecError> {
+    let val = serde_json::to_value(payload)?;
+    let canon = canonical_json_string(&val)?;
+    let mut out = Vec::with_capacity(28 + canon.len());
+    out.extend_from_slice(b"qdp-gate2-dual-lock/v1\0");
+    out.extend_from_slice(canon.as_bytes());
+    Ok(out)
+}
+
+/// Signs a [`DualLockPayload`] offline with the trusted approver Ed25519 signing key.
+pub fn sign_dual_lock_file(
+    payload: DualLockPayload,
+    approver_key: &EdSigningKey,
+) -> Result<DualLockFile, ExecError> {
+    let msg = canonical_dual_lock_bytes(&payload)?;
+    let sig = approver_key.sign(&msg);
+    Ok(DualLockFile {
+        payload,
+        signature_hex: hex::encode(sig.to_bytes()),
+    })
 }
 
 /// Domain-separated canonical byte serialization of a [`PromotionPayload`].
 pub fn canonical_promotion_bytes(payload: &PromotionPayload) -> Result<Vec<u8>, ExecError> {
     let val = serde_json::to_value(payload)?;
-    let canon = canonical_json_string(&val)
-        .map_err(|e| ExecError::InvalidInput(format!("canonical json failed: {e}")))?;
+    let canon = canonical_json_string(&val)?;
     let mut out = Vec::with_capacity(32 + canon.len());
     out.extend_from_slice(b"qdp-promotion-package/v1\0");
     out.extend_from_slice(canon.as_bytes());
@@ -151,9 +212,12 @@ pub fn verify_promotion_package(
             "max_drawdown_limit must be in (0, 1)".into(),
         ));
     }
-    if p.expires_at_secs < p.issued_at_secs || now_secs > p.expires_at_secs {
+    if p.expires_at_secs < p.issued_at_secs
+        || now_secs < p.issued_at_secs
+        || now_secs > p.expires_at_secs
+    {
         return Err(ExecError::SignatureInvalid(
-            "promotion package expired".into(),
+            "promotion package outside [issued_at_secs..=expires_at_secs] validity window".into(),
         ));
     }
     let sig_bytes: [u8; 64] = hex::decode(pkg.signature_hex.trim())
@@ -167,7 +231,8 @@ pub fn verify_promotion_package(
         .map_err(|e| ExecError::SignatureInvalid(format!("ed25519 verify_strict failed: {e}")))
 }
 
-/// Verifies local Gate 2 dual lock (`LIVE_BUILD=true` + maintenance-window dual-lock file).
+/// Verifies local Gate 2 dual lock (`LIVE_BUILD=true` + cryptographically signed
+/// maintenance-window dual-lock file).
 pub fn verify_gate2_dual_lock(
     cfg: &Gate2DualLockConfig,
     package_id: &str,
@@ -188,24 +253,34 @@ pub fn verify_gate2_dual_lock(
         .map_err(|e| ExecError::Gate2Locked(format!("cannot read dual-lock file: {e}")))?;
     let lock: DualLockFile = serde_json::from_str(&raw)
         .map_err(|e| ExecError::Gate2Locked(format!("corrupt dual-lock file: {e}")))?;
-    if lock.approved_by.trim().is_empty() {
+    let p = &lock.payload;
+    if p.approved_by.trim().is_empty() {
         return Err(ExecError::Gate2Locked("dual-lock approved_by empty".into()));
     }
-    if lock.package_id != package_id {
+    if p.package_id != package_id {
         return Err(ExecError::Gate2Locked(format!(
             "dual-lock package_id `{}` does not match `{package_id}`",
-            lock.package_id
+            p.package_id
         )));
     }
-    if lock.window_end_secs < lock.window_start_secs
-        || now_secs < lock.window_start_secs
-        || now_secs > lock.window_end_secs
+    if p.window_end_secs < p.window_start_secs
+        || now_secs < p.window_start_secs
+        || now_secs > p.window_end_secs
     {
         return Err(ExecError::Gate2Locked(format!(
             "now {now_secs} outside maintenance window [{}..={}]",
-            lock.window_start_secs, lock.window_end_secs
+            p.window_start_secs, p.window_end_secs
         )));
     }
+    let sig_bytes: [u8; 64] = hex::decode(lock.signature_hex.trim())
+        .map_err(|_| ExecError::Gate2Locked("invalid dual-lock signature hex".into()))?
+        .try_into()
+        .map_err(|_| ExecError::Gate2Locked("dual-lock signature must be 64 bytes".into()))?;
+    let sig = EdSignature::from_bytes(&sig_bytes);
+    let msg = canonical_dual_lock_bytes(p)?;
+    cfg.approver_verifying_key
+        .verify_strict(&msg, &sig)
+        .map_err(|e| ExecError::Gate2Locked(format!("dual-lock signature invalid: {e}")))?;
     Ok(lock)
 }
 
@@ -275,8 +350,7 @@ struct ClientDataJson {
 /// Domain-separated canonical byte serialization of a [`KillOrderPayload`].
 pub fn canonical_kill_order_bytes(payload: &KillOrderPayload) -> Result<Vec<u8>, ExecError> {
     let val = serde_json::to_value(payload)?;
-    let canon = canonical_json_string(&val)
-        .map_err(|e| ExecError::InvalidInput(format!("canonical json failed: {e}")))?;
+    let canon = canonical_json_string(&val)?;
     let mut out = Vec::with_capacity(28 + canon.len());
     out.extend_from_slice(b"qdp-kill-order/v1\0");
     out.extend_from_slice(canon.as_bytes());
@@ -308,13 +382,19 @@ pub fn verify_kill_order(
         });
     }
 
-    // Step 2: Expiry and <= 600s TTL bound.
+    // Step 2: Enforce issued_at <= now <= expires_at and <= 600s TTL bound.
     let ttl_secs = p.expires_at_secs.saturating_sub(p.issued_at_secs);
     if p.expires_at_secs < p.issued_at_secs || ttl_secs > MAX_KILL_ORDER_TTL_SECS {
         return Err(ExecError::KillOrderTtlExceeded {
             ttl_secs,
             max_ttl_secs: MAX_KILL_ORDER_TTL_SECS,
         });
+    }
+    if now_secs < p.issued_at_secs {
+        return Err(ExecError::InvalidInput(format!(
+            "kill order not yet valid: now {now_secs} < issued_at {}",
+            p.issued_at_secs
+        )));
     }
     if now_secs > p.expires_at_secs {
         return Err(ExecError::KillOrderExpired {
@@ -566,7 +646,7 @@ impl NonceStore {
         self.last_executed_nonce
     }
 
-    /// Atomically persists a strictly higher `nonce` with `fsync` + rename.
+    /// Atomically persists a strictly higher `nonce` with `fsync` + rename + parent-dir `fsync`.
     pub fn advance(&mut self, nonce: u64) -> Result<(), ExecError> {
         if nonce <= self.last_executed_nonce {
             return Err(ExecError::ReplayDetected {
@@ -574,20 +654,13 @@ impl NonceStore {
                 last_executed_nonce: self.last_executed_nonce,
             });
         }
-        let tmp_path = self.path.with_extension("nonce.tmp");
-        {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&tmp_path)?;
-            let bytes = serde_json::to_vec(&PersistedNonceState {
+        atomic_write_json(
+            &self.path,
+            &PersistedNonceState {
                 last_executed_nonce: nonce,
-            })?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        fs::rename(&tmp_path, &self.path)?;
+            },
+            "nonce.tmp",
+        )?;
         self.last_executed_nonce = nonce;
         Ok(())
     }

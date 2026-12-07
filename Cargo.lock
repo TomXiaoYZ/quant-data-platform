@@ -3933,7 +3933,6 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "p256",
- "qdp-access",
  "qdp-core",
  "qdp-strategy",
  "rust_decimal",

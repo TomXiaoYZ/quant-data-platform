@@ -3,8 +3,7 @@
 //! 5-step verification.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
@@ -21,11 +20,13 @@ use crate::error::{ExecError, VenueError};
 use crate::mailbox::{KillOrderAck, MailboxPrefixes, MailboxStore};
 use crate::nav::{CircuitBreakerState, UnitNavCircuitBreaker, UnitNavConfig};
 use crate::venue::{
-    IdleMarginConversion, IdleMarginDirection, InstrumentMapping, OrderAck, OrderRequest,
-    OrderSide, OrderStatus, OrderType, StopLossOrderRequest, StopTriggerType, VenueAdapter,
+    AccountSnapshot, IdleMarginConversion, IdleMarginDirection, InstrumentMapping, OrderAck,
+    OrderRequest, OrderSide, OrderStatus, OrderType, StopLossOrderRequest, StopTriggerType,
+    VenueAdapter,
 };
 use crate::wal::{
-    IntentStatus, IntentWal, OrderIntentRecord, OrderLegKind, deterministic_client_order_id,
+    IntentStatus, IntentWal, OrderIntentRecord, OrderLegKind, atomic_write_json,
+    deterministic_client_order_id,
 };
 
 const QTY_EPS: f64 = 1e-12;
@@ -168,6 +169,12 @@ struct LegSpec<'a> {
     now_secs: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingFlattenOp {
+    nonce: u64,
+    reason: String,
+}
+
 #[derive(Debug)]
 struct NettedSymbolTarget {
     mapping: InstrumentMapping,
@@ -205,10 +212,19 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             UnitNavCircuitBreaker::load_or_init(&nav_path, initial_equity, config.unit_nav)?;
         let state_path = config.state_dir.join("runtime_state.json");
         let persisted_state = load_runtime_state(&state_path)?;
+        let pending_flattens =
+            load_pending_flattens(&config.state_dir.join("pending_flattens.json"))?;
         let runtime_state = match (nav_breaker.state(), persisted_state) {
             (CircuitBreakerState::HardKill { drawdown, .. }, _) => ExecRuntimeState::HardKilled {
                 drawdown: *drawdown,
             },
+            (_, _) if !pending_flattens.is_empty() => {
+                let last = &pending_flattens[pending_flattens.len() - 1];
+                ExecRuntimeState::Flattening {
+                    nonce: last.nonce,
+                    reason: last.reason.clone(),
+                }
+            }
             (
                 _,
                 Some(
@@ -299,32 +315,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             ExecRuntimeState::HardKilled { .. } => {
                 let _ = self.retry_emergency_flatten(now_secs).await;
             }
-            ExecRuntimeState::Flattening { nonce, reason } => {
-                if let Ok((syms, cancelled)) = self
-                    .flatten_all_positions(
-                        &format!("kill-order-{nonce}-retry-{now_secs}"),
-                        OrderLegKind::Flatten,
-                        now_secs,
-                    )
-                    .await
-                {
-                    let ack = KillOrderAck {
-                        status: KillOrderAck::STATUS_ACKED_BY_EXEC.to_string(),
-                        nonce,
-                        action: KillAction::Flatten,
-                        acked_at_secs: now_secs,
-                        flattened_symbols: syms,
-                        cancelled_orders: cancelled,
-                    };
-                    // Durably queue ACK BEFORE transitioning out of Flattening so a crash cannot
-                    // lose the receipt.
-                    self.enqueue_pending_ack(&ack)?;
-                    self.set_and_persist_runtime_state(ExecRuntimeState::Flattened {
-                        nonce,
-                        reason,
-                    })?;
-                    let _ = self.flush_pending_acks().await;
-                    report.executed_kill_orders.push(ack);
+            ExecRuntimeState::Flattening { .. } => {
+                if let Ok(acks) = self.complete_pending_flattens(now_secs).await {
+                    report.executed_kill_orders.extend(acks);
                 }
             }
             ExecRuntimeState::Flattened { .. } => {}
@@ -368,14 +361,8 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     | ExecRuntimeState::Flattened { .. }
                     | ExecRuntimeState::HardKilled { .. }
             );
-            let ack = match action {
+            let acks = match action {
                 KillAction::HaltNew => {
-                    if !already_liquidating {
-                        self.set_and_persist_runtime_state(ExecRuntimeState::HaltedNew {
-                            nonce,
-                            reason: reason.clone(),
-                        })?;
-                    }
                     let ack = KillOrderAck {
                         status: KillOrderAck::STATUS_ACKED_BY_EXEC.to_string(),
                         nonce,
@@ -384,44 +371,51 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         flattened_symbols: Vec::new(),
                         cancelled_orders: 0,
                     };
-                    // Durably queue ACK BEFORE advancing nonce or deleting the inbox command.
+                    // Durably queue ACK BEFORE persisting HaltedNew / advancing nonce / deleting
+                    // the inbox message so a crash at any point still delivers ACKED_BY_EXEC even
+                    // if the original command later expires.
                     self.enqueue_pending_ack(&ack)?;
+                    if !already_liquidating {
+                        self.set_and_persist_runtime_state(ExecRuntimeState::HaltedNew {
+                            nonce,
+                            reason: reason.clone(),
+                        })?;
+                    }
                     self.nonce_store.advance(nonce)?;
                     let _ = self.mailbox.delete(&key).await;
-                    ack
+                    vec![ack]
                 }
                 KillAction::Flatten => {
-                    self.set_and_persist_runtime_state(ExecRuntimeState::Flattening {
+                    // Append this accepted FLATTEN nonce to the durable multi-nonce queue BEFORE
+                    // advancing nonce or deleting the inbox object, so back-to-back FLATTENs never
+                    // overwrite an earlier pending nonce's ACK obligation.
+                    self.enqueue_pending_flatten(PendingFlattenOp {
                         nonce,
                         reason: reason.clone(),
                     })?;
+                    if !matches!(self.runtime_state, ExecRuntimeState::HardKilled { .. }) {
+                        self.set_and_persist_runtime_state(ExecRuntimeState::Flattening {
+                            nonce,
+                            reason: reason.clone(),
+                        })?;
+                    }
                     self.nonce_store.advance(nonce)?;
                     let _ = self.mailbox.delete(&key).await;
-                    let (syms, cancelled) = self
-                        .flatten_all_positions(
-                            &format!("kill-order-{nonce}"),
-                            OrderLegKind::Flatten,
-                            now_secs,
-                        )
-                        .await?;
-                    let ack = KillOrderAck {
-                        status: KillOrderAck::STATUS_ACKED_BY_EXEC.to_string(),
-                        nonce,
-                        action,
-                        acked_at_secs: now_secs,
-                        flattened_symbols: syms,
-                        cancelled_orders: cancelled,
-                    };
-                    // Durably queue ACK BEFORE transitioning out of Flattening.
-                    self.enqueue_pending_ack(&ack)?;
-                    self.set_and_persist_runtime_state(ExecRuntimeState::Flattened {
-                        nonce,
-                        reason,
-                    })?;
-                    ack
+                    match self.complete_pending_flattens(now_secs).await {
+                        Ok(acks) => acks,
+                        Err(err) => {
+                            self.emit_alert(
+                                AlertSeverity::Critical,
+                                "FLATTEN_DEFERRED_RETRY",
+                                format!("flatten nonce={nonce} deferred due to venue error: {err}"),
+                                now_secs,
+                            );
+                            Vec::new()
+                        }
+                    }
                 }
             };
-            self.flush_pending_acks().await?;
+            let _ = self.flush_pending_acks().await;
 
             self.emit_alert(
                 AlertSeverity::Critical,
@@ -429,7 +423,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 format!("executed {action:?} nonce={nonce}"),
                 now_secs,
             );
-            report.executed_kill_orders.push(ack);
+            report.executed_kill_orders.extend(acks);
         }
 
         // 2. Risk-increasing PromotionPackages (blocked if already halted/flattened/hard-killed).
@@ -582,9 +576,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 let has_opening_fill = next_status == IntentStatus::Filled
                     || (next_status == IntentStatus::Cancelled && ack.filled_qty > QTY_EPS);
                 if has_opening_fill {
-                    // Verify protective stop BEFORE marking the WAL intent terminal so a crash or
-                    // transient snapshot error never retires the protection obligation (including
-                    // partially-filled orders that were subsequently cancelled).
+                    // Verify protective stop BEFORE marking the WAL intent terminal so a crash,
+                    // transient snapshot error, or fill-vs-position visibility lag never retires
+                    // the protection obligation.
                     if !intent.reduce_only
                         && let Some(sl_hint) = intent.stop_loss
                     {
@@ -602,6 +596,15 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             )
                             .await?;
                             protected_symbols.push(intent.symbol.clone());
+                        } else if !self
+                            .wal
+                            .has_filled_close_since(&intent.symbol, intent.updated_at_secs)
+                        {
+                            // Fill confirmed on venue but position not yet visible in account
+                            // snapshot (and no lawful close recorded): retain Pending protection
+                            // obligation until position appears and stop is verified.
+                            live_on_venue.push(intent.client_order_id);
+                            continue;
                         }
                     }
                     self.wal.mark_terminal(
@@ -690,6 +693,10 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         let nav_update = self
             .nav_breaker
             .update_equity(snapshot.total_equity, now_secs)?;
+        if matches!(nav_update.state, CircuitBreakerState::Half { .. }) {
+            let baseline = self.account_gross_notional(&snapshot, Some(mark_prices));
+            self.nav_breaker.record_half_baseline_notional(baseline);
+        }
         self.nav_breaker
             .persist(&self.config.state_dir.join("nav_state.json"))?;
 
@@ -1094,16 +1101,41 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             }
         }
 
-        // If operating in HALF mode and all reduction orders settled with zero skipped symbols
-        // (no pending intents, no spread/sub-lot skips), confirm live exposure is actually halved.
+        // If operating in HALF mode, verify against ALL actual account positions (including
+        // symbols omitted from `portfolio` or empty portfolios) that real gross exposure has
+        // actually been reduced to <= 50% of the HALF-entry baseline before enabling 2x shadow NAV.
         if matches!(self.nav_breaker.state(), CircuitBreakerState::Half { .. })
             && self.wal.pending_intents().is_empty()
             && spread_skipped.is_empty()
             && sub_lot_skipped.is_empty()
         {
-            self.nav_breaker.confirm_half_exposure_applied();
-            self.nav_breaker
-                .persist(&self.config.state_dir.join("nav_state.json"))?;
+            let post_snap = self.venue.fetch_account_snapshot().await?;
+            let post_gross = self.account_gross_notional(&post_snap, Some(mark_prices));
+            let baseline = self.nav_breaker.half_baseline_notional().unwrap_or(0.0);
+            let filled_reduction_notional: f64 = executed_orders
+                .iter()
+                .filter(|ack| ack.status == OrderStatus::Filled && ack.filled_qty > QTY_EPS)
+                .map(|ack| {
+                    let cs = self
+                        .config
+                        .instrument_mappings
+                        .values()
+                        .find(|m| m.venue_symbol == ack.symbol)
+                        .map_or(1.0, |m| m.contract_size);
+                    ack.filled_qty * ack.avg_fill_price * cs
+                })
+                .sum();
+            let confirmed_halved = if baseline > 1e-6 {
+                post_gross <= baseline * 0.5 + 1e-6
+                    && (filled_reduction_notional > 1e-6 || post_gross <= 1e-6)
+            } else {
+                !executed_orders.is_empty() && post_gross > 1e-6
+            };
+            if confirmed_halved {
+                self.nav_breaker.confirm_half_exposure_applied();
+                self.nav_breaker
+                    .persist(&self.config.state_dir.join("nav_state.json"))?;
+            }
         }
 
         // Guard 7: Idle margin yield conversion gate (blocked in any restricted state).
@@ -1316,7 +1348,8 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             let price_diff_bps = ((sl.trigger_price - hint.trigger_mark_price).abs()
                 / hint.trigger_mark_price)
                 * 10_000.0;
-            sl.trigger_type == StopTriggerType::MarkPrice
+            sl.symbol == symbol
+                && sl.trigger_type == StopTriggerType::MarkPrice
                 && sl.reduce_only
                 && sl.side == stop_side
                 && sl.quantity + 1e-9 >= qty
@@ -1379,6 +1412,10 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         let nav_update = self
             .nav_breaker
             .update_equity(snap.total_equity, now_secs)?;
+        if matches!(nav_update.state, CircuitBreakerState::Half { .. }) {
+            let baseline = self.account_gross_notional(&snap, None);
+            self.nav_breaker.record_half_baseline_notional(baseline);
+        }
         self.nav_breaker
             .persist(&self.config.state_dir.join("nav_state.json"))?;
         if nav_update.transitioned_to_hard_kill
@@ -1439,6 +1476,88 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             &self.config.state_dir.join("runtime_state.json"),
             &self.runtime_state,
         )
+    }
+
+    fn account_gross_notional(
+        &self,
+        snap: &AccountSnapshot,
+        mark_prices: Option<&BTreeMap<String, f64>>,
+    ) -> f64 {
+        snap.positions
+            .iter()
+            .map(|(sym, pos)| {
+                let cs = self
+                    .config
+                    .instrument_mappings
+                    .values()
+                    .find(|m| m.venue_symbol == *sym)
+                    .map_or(1.0, |m| m.contract_size);
+                let mp = mark_prices
+                    .and_then(|m| m.get(sym).copied())
+                    .unwrap_or(pos.mark_price);
+                pos.quantity.abs() * mp * cs
+            })
+            .sum()
+    }
+
+    fn pending_flattens_path(&self) -> PathBuf {
+        self.config.state_dir.join("pending_flattens.json")
+    }
+
+    fn enqueue_pending_flatten(&self, op: PendingFlattenOp) -> Result<(), ExecError> {
+        let path = self.pending_flattens_path();
+        let mut list = load_pending_flattens(&path)?;
+        if !list.iter().any(|x| x.nonce == op.nonce) {
+            list.push(op);
+            atomic_write_json(&path, &list, "flattens.tmp")?;
+        }
+        Ok(())
+    }
+
+    async fn complete_pending_flattens(
+        &mut self,
+        now_secs: i64,
+    ) -> Result<Vec<KillOrderAck>, ExecError> {
+        let path = self.pending_flattens_path();
+        let mut ops = load_pending_flattens(&path)?;
+        if ops.is_empty()
+            && let ExecRuntimeState::Flattening { nonce, reason } = self.runtime_state.clone()
+        {
+            ops.push(PendingFlattenOp { nonce, reason });
+        }
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        let latest = ops[ops.len() - 1].clone();
+        let (syms, cancelled) = self
+            .flatten_all_positions(
+                &format!("kill-order-{}-{now_secs}", latest.nonce),
+                OrderLegKind::Flatten,
+                now_secs,
+            )
+            .await?;
+        let mut acks = Vec::with_capacity(ops.len());
+        for op in &ops {
+            let ack = KillOrderAck {
+                status: KillOrderAck::STATUS_ACKED_BY_EXEC.to_string(),
+                nonce: op.nonce,
+                action: KillAction::Flatten,
+                acked_at_secs: now_secs,
+                flattened_symbols: syms.clone(),
+                cancelled_orders: cancelled,
+            };
+            self.enqueue_pending_ack(&ack)?;
+            acks.push(ack);
+        }
+        atomic_write_json(&path, &Vec::<PendingFlattenOp>::new(), "flattens.tmp")?;
+        if !matches!(self.runtime_state, ExecRuntimeState::HardKilled { .. }) {
+            self.set_and_persist_runtime_state(ExecRuntimeState::Flattened {
+                nonce: latest.nonce,
+                reason: latest.reason,
+            })?;
+        }
+        let _ = self.flush_pending_acks().await;
+        Ok(acks)
     }
 
     fn pending_acks_path(&self) -> PathBuf {
@@ -1551,21 +1670,14 @@ fn load_runtime_state(path: &Path) -> Result<Option<ExecRuntimeState>, ExecError
 }
 
 fn save_runtime_state(path: &Path, state: &ExecRuntimeState) -> Result<(), ExecError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    atomic_write_json(path, state, "state.tmp")
+}
+
+fn load_pending_flattens(path: &Path) -> Result<Vec<PendingFlattenOp>, ExecError> {
+    if !path.exists() {
+        return Ok(Vec::new());
     }
-    let tmp = path.with_extension("state.tmp");
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp)?;
-        f.write_all(&serde_json::to_vec(state)?)?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path)?;
-    Ok(())
+    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
 }
 
 fn load_pending_acks(path: &Path) -> Result<Vec<KillOrderAck>, ExecError> {
@@ -1576,21 +1688,7 @@ fn load_pending_acks(path: &Path) -> Result<Vec<KillOrderAck>, ExecError> {
 }
 
 fn save_pending_acks(path: &Path, acks: &[KillOrderAck]) -> Result<(), ExecError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("acks.tmp");
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp)?;
-        f.write_all(&serde_json::to_vec(acks)?)?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path)?;
-    Ok(())
+    atomic_write_json(path, &acks, "acks.tmp")
 }
 
 fn side_for_delta(delta: f64) -> OrderSide {

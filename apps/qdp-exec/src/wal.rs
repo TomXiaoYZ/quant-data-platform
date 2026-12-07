@@ -77,6 +77,42 @@ pub fn deterministic_client_order_id(
     format!("qdp-{}", &digest[..24])
 }
 
+/// Syncs the parent directory of `path` so file creation and atomic renames are durable across
+/// power loss (POSIX directory entry fsync).
+pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), ExecError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Atomically writes JSON to `path` via `<path>.<ext>.tmp` -> `sync_all` -> `rename` -> parent
+/// directory `sync_all`.
+pub(crate) fn atomic_write_json<T: Serialize>(
+    path: &Path,
+    value: &T,
+    ext: &str,
+) -> Result<(), ExecError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(ext);
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)?;
+        f.write_all(&serde_json::to_vec(value)?)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    sync_parent_dir(path)?;
+    Ok(())
+}
+
 /// Append-only `fsync`-durable Intent WAL with crash-recovery index and explicit compaction.
 #[derive(Debug)]
 pub struct IntentWal {
@@ -125,12 +161,14 @@ impl IntentWal {
                         offset = next_offset;
                         valid_end = offset;
                     }
-                    None if is_last => {
-                        // Torn trailing append from a mid-write crash: recover durable prefix.
+                    None if is_last && !has_newline => {
+                        // Confirmed mid-write tear (no terminating newline): recover durable prefix.
                         truncated_tail = true;
                         break;
                     }
                     None => {
+                        // Complete newline-terminated corrupt record: fail-closed and preserve the
+                        // original WAL file untouched as forensic evidence.
                         return Err(ExecError::Wal(format!(
                             "corrupt committed WAL record at line {line_no}"
                         )));
@@ -145,6 +183,7 @@ impl IntentWal {
         } else {
             let file = OpenOptions::new().create(true).append(true).open(&path)?;
             file.sync_all()?;
+            sync_parent_dir(&path)?;
         }
         Ok(Self { path, records })
     }
@@ -155,6 +194,17 @@ impl IntentWal {
 
     pub fn get(&self, client_order_id: &str) -> Option<&OrderIntentRecord> {
         self.records.get(client_order_id)
+    }
+
+    /// Returns true if a terminal `Filled` `reduce_only` intent for `symbol` was recorded at or
+    /// after `since_secs` (confirming a prior opening was lawfully closed).
+    pub fn has_filled_close_since(&self, symbol: &str, since_secs: i64) -> bool {
+        self.records.values().any(|r| {
+            r.symbol == symbol
+                && r.reduce_only
+                && r.status == IntentStatus::Filled
+                && r.updated_at_secs >= since_secs
+        })
     }
 
     /// Returns all intents still in `Pending` state (e.g. after timeout or process crash).
@@ -245,6 +295,7 @@ impl IntentWal {
             tmp.sync_all()?;
         }
         fs::rename(&tmp_path, &self.path)?;
+        sync_parent_dir(&self.path)?;
         self.records = retained;
         Ok(removed)
     }

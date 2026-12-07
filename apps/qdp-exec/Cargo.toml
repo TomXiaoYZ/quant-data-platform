@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+live-build = []
+
 [dependencies]
 async-trait = "0.1"
 base64 = "0.22"
@@ -12,7 +16,6 @@ chrono.workspace = true
 ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
 hex = "0.4"
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
-qdp-access = { path = "../../crates/qdp-access", version = "0.1.0" }
 qdp-core.workspace = true
 qdp-strategy = { path = "../qdp-strategy", version = "0.1.0" }
 rust_decimal.workspace = true
