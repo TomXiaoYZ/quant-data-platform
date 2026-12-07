@@ -315,8 +315,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
     ) -> Result<MailboxPollReport, ExecError> {
         let mut report = MailboxPollReport::default();
 
-        // Retry any previously persisted kill acknowledgements whose upload failed transiently.
+        // Retry any previously persisted kill acknowledgements and obsolete-stop cancellations.
         let _ = self.flush_pending_acks().await;
+        let _ = self.flush_pending_stop_cancels().await;
 
         // If an earlier local HARD_KILL or accepted FLATTEN failed transiently, keep trading halted
         // and automatically retry flattening residual positions independently of message TTL.
@@ -1385,14 +1386,8 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         if let Ok(existing_stops) = self.venue.fetch_open_stop_losses(symbol).await
             && let Some(active) = existing_stops.iter().find(|sl| stop_matches(sl))
         {
-            for old in &existing_stops {
-                if old.venue_order_id != active.venue_order_id {
-                    let _ = self
-                        .venue
-                        .cancel_stop_loss(symbol, &old.venue_order_id)
-                        .await;
-                }
-            }
+            self.retire_superseded_stops(symbol, &existing_stops, &active.venue_order_id)
+                .await?;
             return Ok(());
         }
 
@@ -1432,15 +1427,56 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             );
             return Err(self.mark_unprotected(symbol, reason, now_secs));
         };
-        for old in &open_stops {
-            if old.venue_order_id != verified.venue_order_id {
-                let _ = self
-                    .venue
-                    .cancel_stop_loss(symbol, &old.venue_order_id)
-                    .await;
+        self.retire_superseded_stops(symbol, &open_stops, &verified.venue_order_id)
+            .await?;
+        Ok(())
+    }
+
+    async fn retire_superseded_stops(
+        &self,
+        symbol: &str,
+        open_stops: &[crate::venue::StopLossOrderAck],
+        active_venue_order_id: &str,
+    ) -> Result<(), ExecError> {
+        let path = self.config.state_dir.join("pending_stop_cancels.json");
+        let mut queue = load_pending_stop_cancels(&path)?;
+        let mut changed = false;
+        for old in open_stops {
+            if old.venue_order_id == active_venue_order_id {
+                continue;
+            }
+            if self
+                .venue
+                .cancel_stop_loss(symbol, &old.venue_order_id)
+                .await
+                .is_err()
+            {
+                let item = (symbol.to_string(), old.venue_order_id.clone());
+                if !queue.contains(&item) {
+                    queue.push(item);
+                    changed = true;
+                }
             }
         }
+        if changed {
+            atomic_write_json(&path, &queue, "stopcancels.tmp")?;
+        }
         Ok(())
+    }
+
+    async fn flush_pending_stop_cancels(&self) -> Result<(), ExecError> {
+        let path = self.config.state_dir.join("pending_stop_cancels.json");
+        let queue = load_pending_stop_cancels(&path)?;
+        if queue.is_empty() {
+            return Ok(());
+        }
+        let mut remaining = Vec::new();
+        for (sym, vid) in queue {
+            if self.venue.cancel_stop_loss(&sym, &vid).await.is_err() {
+                remaining.push((sym, vid));
+            }
+        }
+        atomic_write_json(&path, &remaining, "stopcancels.tmp")
     }
 
     async fn check_local_hard_kill_only(&mut self, now_secs: i64) -> Result<bool, ExecError> {
@@ -1722,6 +1758,13 @@ fn load_runtime_state(path: &Path) -> Result<Option<ExecRuntimeState>, ExecError
 
 fn save_runtime_state(path: &Path, state: &ExecRuntimeState) -> Result<(), ExecError> {
     atomic_write_json(path, state, "state.tmp")
+}
+
+fn load_pending_stop_cancels(path: &Path) -> Result<Vec<(String, String)>, ExecError> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
 }
 
 fn load_pending_flattens(path: &Path) -> Result<Vec<PendingFlattenOp>, ExecError> {
