@@ -38,6 +38,7 @@ const ORIGIN: &str = "https://exec.qdp.local";
 
 #[derive(Debug, Clone, Default)]
 struct FaultConfig {
+    timeout_before_accept_remaining: usize,
     timeout_after_fill_remaining: usize,
     drop_stop_readback: bool,
     tamper_stop_readback_price_factor: Option<f64>,
@@ -151,6 +152,12 @@ impl VenueAdapter for SimulatedVenueAdapter {
         let mut st = self.lock_state()?;
         if st.faults.fail_venue_unavailable {
             return Err(VenueError::Transport("simulated venue outage".into()));
+        }
+        if st.faults.timeout_before_accept_remaining > 0 {
+            st.faults.timeout_before_accept_remaining -= 1;
+            return Err(VenueError::Timeout(
+                "simulated timeout before accept".into(),
+            ));
         }
         let price = st
             .mark_prices
@@ -447,17 +454,11 @@ fn classify_lsof_output(
             "lsof ({label}) emitted unexpected stderr: {stderr}"
         ));
     }
-    let lines: Vec<&str> = stdout
-        .lines()
-        .skip(1)
-        .filter(|l| !l.trim().is_empty())
-        .collect();
-    if !lines.is_empty() {
-        return Err(format!("qdp-exec opened {label} sockets: {lines:?}"));
+    if !stdout.trim().is_empty() {
+        return Err(format!("lsof ({label}) emitted non-empty stdout: {stdout}"));
     }
     match exit_code {
-        0 => Ok(()),
-        1 if stdout.trim().is_empty() => Ok(()),
+        0 | 1 => Ok(()),
         other => Err(format!(
             "lsof ({label}) exited abnormally with code {other}"
         )),
@@ -2492,5 +2493,220 @@ async fn m4_2b_half_add_protection_lag_flatten_nonce_and_lsof_status_regressions
             eng.runtime_state(),
             ExecRuntimeState::Flattened { nonce: 9, .. }
         ));
+    }
+}
+
+#[derive(Clone)]
+struct FaultyMailbox {
+    inner: InMemoryMailboxStore,
+    fail_key: String,
+}
+
+#[async_trait]
+impl MailboxStore for FaultyMailbox {
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, ExecError> {
+        self.inner.list_prefix(prefix).await
+    }
+    async fn get_bytes(&self, key: &str) -> Result<Vec<u8>, ExecError> {
+        if key == self.fail_key {
+            return Err(ExecError::Mailbox(format!("simulated read error: {key}")));
+        }
+        self.inner.get_bytes(key).await
+    }
+    async fn put_bytes(&self, key: &str, bytes: Vec<u8>) -> Result<(), ExecError> {
+        self.inner.put_bytes(key, bytes).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), ExecError> {
+        self.inner.delete(key).await
+    }
+}
+
+fn new_eng<M: MailboxStore>(
+    cfg: ExecConfig,
+    venue: SimulatedVenueAdapter,
+    mb: M,
+) -> ExecutionEngine<SimulatedVenueAdapter, M> {
+    let al = BypassAlertDispatcher::new(Arc::new(NoopAlertSink));
+    ExecutionEngine::new(cfg, venue, mb, 100_000.0, al).expect("eng")
+}
+
+async fn reb<M: MailboxStore>(
+    e: &mut ExecutionEngine<SimulatedVenueAdapter, M>,
+    id: &str,
+    p: &TargetPortfolio,
+    now: i64,
+    m: &BTreeMap<String, f64>,
+) -> Result<qdp_exec::engine::RebalanceReport, ExecError> {
+    e.execute_rebalance(id, p, BASE_NOW, now, m, &BTreeMap::new())
+        .await
+}
+
+#[tokio::test]
+async fn m4_2c_r3_verdict_closure_regressions() {
+    let rk = EdSigningKey::from_bytes(&[81u8; 32]);
+    let pk = P256SigningKey::from_slice(&[82u8; 32]).expect("p256");
+    let ek = EdSigningKey::from_bytes(&[83u8; 32]);
+    let btc = InstrumentId::from_canonical_key("BTCUSDT-PERP");
+    let m50 = BTreeMap::from([("BTCUSDT-PERP".to_string(), 50_000.0)]);
+    let mk_t = |ts: i64, qty: f64, stop: f64| {
+        let mut p = TargetPortfolio::new(TimestampUs::from_micros(ts * 1_000_000));
+        p.set_sleeve_qty(btc, "s", qty, ExecutionPreference::Taker)
+            .expect("q");
+        p.set_stop_loss(btc, StopLossHint::new(stop, true, true).expect("sl"))
+            .expect("sl");
+        p
+    };
+    let mk_env = |tmp: &TempDir, pkg: &str| {
+        let lock = tmp.path().join("gate2.lock.json");
+        write_dual_lock(&lock, pkg, BASE_NOW - 60, BASE_NOW + 3600, &rk);
+        let v = SimulatedVenueAdapter::new(pkg, 100_000.0);
+        v.set_mark_price("BTCUSDT-PERP", 50_000.0).expect("px");
+        let c = build_config(&tmp.path().join("state"), &lock, true, &rk, &pk, &ek);
+        (c, InMemoryMailboxStore::new(), v)
+    };
+    let mk_f = |pre, post, stale: Option<f64>| FaultConfig {
+        timeout_before_accept_remaining: pre,
+        timeout_after_fill_remaining: post,
+        stale_position_qty: stale.map(|q| ("BTCUSDT-PERP".into(), q)),
+        ..Default::default()
+    };
+    let halved = |e: &ExecutionEngine<SimulatedVenueAdapter, InMemoryMailboxStore>| {
+        matches!(
+            e.nav_breaker().state(),
+            CircuitBreakerState::Half {
+                exposure_halved: true,
+                ..
+            }
+        )
+    };
+
+    // 1. MEDIUM 1: lsof strict empty stdout on Some(0) (single-line non-empty stdout must fail).
+    assert!(classify_lsof_output("TCP", Some(0), "", "").is_ok());
+    assert!(classify_lsof_output("TCP", Some(1), "", "").is_ok());
+    assert!(classify_lsof_output("TCP", Some(0), "SINGLE-LINE-HEADER-ONLY\n", "").is_err());
+
+    // 2. HIGH 1: Stale low snapshot (0.4, 0 trades) in HALF keeps exposure_halved == false;
+    //    multi-cycle real reduction fills (1.1 -> 0.8 -> 0.5) confirm exposure_halved == true.
+    let b = BASE_NOW;
+    {
+        let tmp = TempDir::new().expect("h1");
+        let (cfg, mb, v) = mk_env(&tmp, "pkg-2c-h1");
+        let mut eng = new_eng(cfg, v.clone(), mb.clone());
+        activate_signed_package(&mut eng, &mb, "pkg-2c-h1", &rk, b).await;
+        let mut m = m50.clone();
+        let (t0, t1) = (mk_t(b, 1.0, 45e3), mk_t(b + 10, 2.2, 18e3));
+        assert!(reb(&mut eng, "c1-i", &t0, b + 5, &m).await.is_ok());
+        v.set_equity(74_000.0, 74_000.0).expect("dd");
+        v.set_mark_price("BTCUSDT-PERP", 20_000.0).expect("px");
+        m.insert("BTCUSDT-PERP".into(), 20_000.0);
+        assert!(reb(&mut eng, "c1-a", &t1, b + 10, &m).await.is_ok());
+        v.set_faults(mk_f(0, 0, Some(0.4))).expect("stale");
+        let ep = TargetPortfolio::new(TimestampUs::from_micros((b + 15) * 1_000_000));
+        let rs = reb(&mut eng, "c1-s", &ep, b + 15, &m).await.expect("s");
+        assert!(rs.executed_orders.is_empty() && !halved(&eng));
+        v.set_faults(FaultConfig::default()).expect("clear");
+        let (t2, t3) = (mk_t(b + 20, 1.6, 18e3), mk_t(b + 25, 1.0, 18e3));
+        assert!(reb(&mut eng, "c1-r1", &t2, b + 20, &m).await.is_ok() && !halved(&eng));
+        assert!(reb(&mut eng, "c1-r2", &t3, b + 25, &m).await.is_ok() && halved(&eng));
+    }
+
+    // 3. HIGH 2: Unreadable kill-order object does not block readable FLATTEN/HALT_NEW & error is surfaced.
+    {
+        let tmp = TempDir::new().expect("h2");
+        let (cfg, inner, v) = mk_env(&tmp, "pkg-2c-h2");
+        let mb = FaultyMailbox {
+            inner: inner.clone(),
+            fail_key: "inbox/kill_orders/00-bad.json".into(),
+        };
+        let mut eng = new_eng(cfg, v, mb);
+        let fl = WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV;
+        let mk_k = |n: u64, action: KillAction| {
+            let p = KillOrderPayload {
+                nonce: n,
+                issued_at_secs: b,
+                expires_at_secs: b + 300,
+                action,
+                reason: format!("k-{n}"),
+            };
+            serde_json::to_vec(
+                &sign_kill_order_p256(p, "yubikey-p256-1", RP_ID, ORIGIN, fl, n as u32, &pk)
+                    .expect("s"),
+            )
+            .expect("j")
+        };
+        let (k10, k9) = (mk_k(10, KillAction::HaltNew), mk_k(9, KillAction::Flatten));
+        for (k, raw) in [
+            ("inbox/kill_orders/00-bad.json", b"x".to_vec()),
+            ("inbox/kill_orders/kill-10.json", k10),
+            ("inbox/kill_orders/kill-9.json", k9),
+        ] {
+            inner.put_bytes(k, raw).await.expect("put");
+        }
+        assert!(eng.poll_mailbox_once(b + 10).await.is_err());
+        assert_eq!(eng.nonce_store().last_executed_nonce(), 10);
+        assert!(matches!(
+            eng.runtime_state(),
+            ExecRuntimeState::Flattened { nonce: 9, .. }
+        ));
+        for a in [
+            "telemetry/acks/kill-ack-9.json",
+            "telemetry/acks/kill-ack-10.json",
+        ] {
+            assert!(inner.get_bytes(a).await.is_ok());
+        }
+    }
+
+    // 4. HIGH 3: Legacy WAL missing `pre_order_qty` stays Pending (fail-closed) on stale 1.0 snapshot.
+    {
+        let tmp = TempDir::new().expect("h3");
+        let (cfg, mb, v) = mk_env(&tmp, "pkg-2c-h3");
+        let mut eng = new_eng(cfg.clone(), v.clone(), mb.clone());
+        activate_signed_package(&mut eng, &mb, "pkg-2c-h3", &rk, b).await;
+        let (t1, t2) = (mk_t(b, 1.0, 47e3), mk_t(b + 10, 1.4, 47_500.0));
+        assert!(reb(&mut eng, "c3-o", &t1, b + 5, &m50).await.is_ok());
+        v.set_faults(mk_f(0, 1, Some(1.0))).expect("f");
+        assert!(reb(&mut eng, "c3-a", &t2, b + 10, &m50).await.is_err());
+        let wp = cfg.state_dir.join("intent.wal");
+        let raw = fs::read_to_string(&wp).expect("r");
+        fs::write(&wp, raw.replace(",\"pre_order_qty\":1.0", "")).expect("w");
+        let mut re = new_eng(cfg, v, mb);
+        assert!(re.reconcile_pending_wal(b + 15).await.is_ok());
+        assert_eq!(re.wal().pending_intents().len(), 1);
+    }
+
+    // 5. MEDIUM 2: Pre-accept timeout recovers on restart+retry; post-accept timeout deduplicates.
+    {
+        let tmp = TempDir::new().expect("m2");
+        let (cfg, mb, v) = mk_env(&tmp, "pkg-2c-m2");
+        let mut eng = new_eng(cfg.clone(), v.clone(), mb.clone());
+        activate_signed_package(&mut eng, &mb, "pkg-2c-m2", &rk, b).await;
+        let (t1, t2) = (mk_t(b, 1.0, 45e3), mk_t(b + 20, 1.5, 45_500.0));
+        v.set_faults(mk_f(1, 0, None)).expect("pre");
+        assert!(reb(&mut eng, "c5-pre", &t1, b + 5, &m50).await.is_err());
+        assert!(
+            v.submitted_orders().expect("o").is_empty() && eng.wal().pending_intents().len() == 1
+        );
+        let mut r1 = new_eng(cfg.clone(), v.clone(), mb.clone());
+        activate_signed_package(&mut r1, &mb, "pkg-2c-m2", &rk, b).await;
+        let ok1 = reb(&mut r1, "c5-pre", &t1, b + 10, &m50).await.expect("ok");
+        assert!(
+            ok1.executed_orders.len() == 1
+                && v.submitted_orders().expect("o").len() == 1
+                && r1.wal().pending_intents().is_empty()
+        );
+
+        v.set_faults(mk_f(0, 1, None)).expect("post");
+        assert!(reb(&mut r1, "c5-post", &t2, b + 20, &m50).await.is_err());
+        assert_eq!(v.submitted_orders().expect("o").len(), 2);
+        let mut r2 = new_eng(cfg, v.clone(), mb.clone());
+        activate_signed_package(&mut r2, &mb, "pkg-2c-m2", &rk, b).await;
+        let ok2 = reb(&mut r2, "c5-post", &t2, b + 25, &m50)
+            .await
+            .expect("dedup");
+        assert!(
+            ok2.executed_orders.is_empty()
+                && v.submitted_orders().expect("o").len() == 2
+                && r2.wal().pending_intents().is_empty()
+        );
     }
 }

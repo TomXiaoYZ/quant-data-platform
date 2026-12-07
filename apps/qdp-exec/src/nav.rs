@@ -46,6 +46,8 @@ pub enum CircuitBreakerState {
         baseline_gross_notional: Option<f64>,
         #[serde(default)]
         baseline_positions: Option<BTreeMap<String, f64>>,
+        #[serde(default)]
+        net_reduced_positions: BTreeMap<String, f64>,
     },
     HardKill {
         triggered_at_secs: i64,
@@ -143,6 +145,30 @@ impl UnitNavCircuitBreaker {
             CircuitBreakerState::Half {
                 baseline_positions, ..
             } => baseline_positions.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Accumulates attributable net exposure-quantity reduction (`prev_abs - new_abs`) in `Half`.
+    pub fn record_half_exposure_delta(&mut self, symbol: &str, delta_reduced_qty: f64) {
+        if delta_reduced_qty.is_finite()
+            && delta_reduced_qty.abs() > 1e-12
+            && let CircuitBreakerState::Half {
+                net_reduced_positions,
+                ..
+            } = &mut self.state
+        {
+            *net_reduced_positions.entry(symbol.to_string()).or_default() += delta_reduced_qty;
+        }
+    }
+
+    /// Returns cumulative attributable net reduced quantities recorded during `Half`.
+    pub fn half_net_reduced_positions(&self) -> Option<&BTreeMap<String, f64>> {
+        match &self.state {
+            CircuitBreakerState::Half {
+                net_reduced_positions,
+                ..
+            } => Some(net_reduced_positions),
             _ => None,
         }
     }
@@ -282,6 +308,7 @@ impl UnitNavCircuitBreaker {
                         exposure_halved: false,
                         baseline_gross_notional: None,
                         baseline_positions: None,
+                        net_reduced_positions: BTreeMap::new(),
                     };
                     transitioned_to_half = true;
                 }

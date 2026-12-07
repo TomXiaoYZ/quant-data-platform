@@ -363,19 +363,27 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             ExecRuntimeState::Flattened { .. } => {}
         }
 
-        // 1. Risk-reducing KillOrders take strict priority, processed in ascending signed nonce order.
+        // 1. Risk-reducing KillOrders take strict priority in ascending signed nonce order.
         let kill_keys = self
             .mailbox
             .list_prefix(&self.config.mailbox_prefixes.kill_order_prefix)
             .await?;
         let mut queued_kills: Vec<(String, KillOrderEnvelope)> = Vec::new();
+        let mut kill_read_err: Option<ExecError> = None;
         for key in kill_keys {
-            let bytes = self.mailbox.get_bytes(&key).await?;
-            match serde_json::from_slice::<KillOrderEnvelope>(&bytes) {
-                Ok(env) => queued_kills.push((key, env)),
-                Err(err) => report
-                    .rejected_kill_orders
-                    .push((key, format!("invalid kill order JSON/action: {err}"))),
+            match self.mailbox.get_bytes(&key).await {
+                Ok(bytes) => match serde_json::from_slice::<KillOrderEnvelope>(&bytes) {
+                    Ok(env) => queued_kills.push((key, env)),
+                    Err(err) => report
+                        .rejected_kill_orders
+                        .push((key, format!("invalid kill order JSON/action: {err}"))),
+                },
+                Err(err) => {
+                    report
+                        .rejected_kill_orders
+                        .push((key, format!("mailbox read error: {err}")));
+                    kill_read_err.get_or_insert(err);
+                }
             }
         }
         queued_kills.sort_by_key(|(k, env)| (env.payload.nonce, k.clone()));
@@ -465,6 +473,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 now_secs,
             );
             report.executed_kill_orders.extend(acks);
+        }
+        if let Some(err) = kill_read_err {
+            return Err(err);
         }
 
         // 2. Risk-increasing PromotionPackages (blocked if already halted/flattened/hard-killed).
@@ -633,15 +644,13 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             OrderSide::Buy => ack.filled_qty,
                             OrderSide::Sell => -ack.filled_qty,
                         };
-                        let expected_min_abs = match intent.pre_order_qty {
-                            Some(pre)
-                                if pre.abs() > QTY_EPS
-                                    && pre.signum() == filled_signed.signum() =>
-                            {
+                        let expected_min_abs = intent.pre_order_qty.map(|pre| {
+                            if pre.abs() > QTY_EPS && pre.signum() == filled_signed.signum() {
                                 (pre + filled_signed).abs()
+                            } else {
+                                ack.filled_qty
                             }
-                            _ => ack.filled_qty,
-                        };
+                        });
                         let visible_qty = snap
                             .positions
                             .get(&intent.symbol)
@@ -663,8 +672,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             .await?;
                             protected_symbols.push(intent.symbol.clone());
                         }
-                        let full_exposure_covered =
-                            direction_matches && visible_qty.abs() + 1e-9 >= expected_min_abs;
+                        let full_exposure_covered = direction_matches
+                            && expected_min_abs
+                                .is_some_and(|min_abs| visible_qty.abs() + 1e-9 >= min_abs);
                         if !full_exposure_covered
                             && !self
                                 .wal
@@ -684,6 +694,21 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         (ack.filled_qty > QTY_EPS).then_some(ack.filled_qty),
                         now_secs,
                     )?;
+                    if ack.filled_qty > QTY_EPS {
+                        let dr = if intent.reduce_only {
+                            ack.filled_qty
+                        } else if let Some(pre) = intent.pre_order_qty {
+                            let s = if intent.side == OrderSide::Buy {
+                                ack.filled_qty
+                            } else {
+                                -ack.filled_qty
+                            };
+                            pre.abs() - (pre + s).abs()
+                        } else {
+                            0.0
+                        };
+                        self.record_half_delta(&intent.symbol, dr)?;
+                    }
                     if next_status == IntentStatus::Filled {
                         recovered.push(ack);
                     }
@@ -824,12 +849,25 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             });
         }
 
-        // Block ordinary execution whenever ANY resting/uncertain pending intent remains
-        // unsettled after reconciliation (including same-rebalance uncertain orders).
+        // Block ordinary execution whenever ANY resting/uncertain pending intent remains unsettled,
+        // EXCEPT an exact same-rebalance pre-accept timeout where venue query returned None AND
+        // the account snapshot confirms zero position change since pre_order_qty (provably no fill).
         let unsettled_pending: Vec<String> = self
             .wal
             .pending_intents()
             .into_iter()
+            .filter(|i| {
+                let is_unseen_pre_accept_retry = i.rebalance_id == rebalance_id
+                    && !live_on_venue_ids.contains(&i.client_order_id)
+                    && i.pre_order_qty.is_some_and(|pre| {
+                        let cur = snapshot
+                            .positions
+                            .get(&i.symbol)
+                            .map_or(0.0, |p| p.quantity);
+                        (cur - pre).abs() <= QTY_EPS
+                    });
+                !is_unseen_pre_accept_retry
+            })
             .map(|i| i.client_order_id)
             .collect();
         if !live_on_venue_ids.is_empty() || !unsettled_pending.is_empty() {
@@ -974,7 +1012,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             let delta_notional = quantized_delta_abs * mark_price * target.mapping.contract_size;
 
             let mut final_qty = cur_qty;
-            let mut deferred_wal_terminals: Vec<(String, IntentStatus, String)> = Vec::new();
+            let mut deferred_wal_terminals: Vec<(String, IntentStatus, String, f64)> = Vec::new();
             if delta_lots == 0 || delta_notional < target.mapping.min_notional {
                 if delta.abs() > QTY_EPS {
                     sub_lot_skipped.push(SubLotSkipped {
@@ -1091,20 +1129,38 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         let cid = ack.client_order_id.clone();
                         let vid = ack.venue_order_id.clone();
                         executed_orders.push(ack);
-                        if !reduce_only && target.stop_loss.is_some() {
-                            if status == OrderStatus::Filled {
-                                deferred_wal_terminals.push((cid, IntentStatus::Filled, vid));
-                            } else if status == OrderStatus::Cancelled && filled > QTY_EPS {
-                                deferred_wal_terminals.push((cid, IntentStatus::Cancelled, vid));
-                            }
-                        }
+                        let mut is_deferred = false;
                         let filled_signed = if side == OrderSide::Buy {
                             filled
                         } else {
                             -filled
                         };
+                        let prev_abs = final_qty.abs();
                         if filled > QTY_EPS {
                             final_qty += filled_signed;
+                        }
+                        let delta_reduced = prev_abs - final_qty.abs();
+                        if !reduce_only && target.stop_loss.is_some() {
+                            if status == OrderStatus::Filled {
+                                deferred_wal_terminals.push((
+                                    cid,
+                                    IntentStatus::Filled,
+                                    vid,
+                                    delta_reduced,
+                                ));
+                                is_deferred = true;
+                            } else if status == OrderStatus::Cancelled && filled > QTY_EPS {
+                                deferred_wal_terminals.push((
+                                    cid,
+                                    IntentStatus::Cancelled,
+                                    vid,
+                                    delta_reduced,
+                                ));
+                                is_deferred = true;
+                            }
+                        }
+                        if !is_deferred && status != OrderStatus::Accepted {
+                            self.record_half_delta(&symbol, delta_reduced)?;
                         }
                         if let Some(entry) = live_positions.get_mut(&symbol) {
                             if !reduce_only {
@@ -1142,8 +1198,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             now_secs,
                         )
                         .await?;
-                        for (cid, st, vid) in deferred_wal_terminals.drain(..) {
+                        for (cid, st, vid, dr) in deferred_wal_terminals.drain(..) {
                             self.wal.mark_terminal(&cid, st, Some(vid), now_secs)?;
+                            self.record_half_delta(&symbol, dr)?;
                         }
                         verified_stop_symbols.push(symbol);
                     }
@@ -1166,10 +1223,11 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     now_secs,
                 )
                 .await?;
-                verified_stop_symbols.push(symbol);
+                verified_stop_symbols.push(symbol.clone());
             }
-            for (cid, st, vid) in deferred_wal_terminals {
+            for (cid, st, vid, dr) in deferred_wal_terminals {
                 self.wal.mark_terminal(&cid, st, Some(vid), now_secs)?;
+                self.record_half_delta(&symbol, dr)?;
             }
         }
 
@@ -1187,18 +1245,21 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             let baseline_at_current_px = baseline_positions
                 .map(|bp| self.positions_gross_notional(bp, &post_snap, Some(mark_prices)))
                 .unwrap_or(0.0);
-            let any_baseline_qty_reduced = baseline_positions.is_some_and(|bp| {
-                bp.iter().any(|(sym, base_qty)| {
-                    let cur_abs = post_snap
-                        .positions
-                        .get(sym)
-                        .map_or(0.0, |p| p.quantity.abs());
-                    *base_qty > QTY_EPS && cur_abs + QTY_EPS < *base_qty
+            let reduced_at_current_px = self
+                .nav_breaker
+                .half_net_reduced_positions()
+                .map(|rp| {
+                    let pos_only: BTreeMap<String, f64> = rp
+                        .iter()
+                        .filter(|&(_, &v)| v > QTY_EPS)
+                        .map(|(k, &v)| (k.clone(), v))
+                        .collect();
+                    self.positions_gross_notional(&pos_only, &post_snap, Some(mark_prices))
                 })
-            });
+                .unwrap_or(0.0);
             let confirmed_halved = if baseline_at_current_px > 1e-6 {
                 post_gross <= baseline_at_current_px * 0.5 + 1e-6
-                    && (any_baseline_qty_reduced || post_gross <= 1e-6)
+                    && reduced_at_current_px + 1e-6 >= baseline_at_current_px * 0.5
             } else {
                 (!executed_orders.is_empty() || !recovered_orders.is_empty()) && post_gross > 1e-6
             };
@@ -1306,6 +1367,18 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         Ok(IdleMarginAction::Noop)
     }
 
+    fn record_half_delta(&mut self, symbol: &str, delta_reduced: f64) -> Result<(), ExecError> {
+        if delta_reduced.abs() > QTY_EPS
+            && matches!(self.nav_breaker.state(), CircuitBreakerState::Half { .. })
+        {
+            self.nav_breaker
+                .record_half_exposure_delta(symbol, delta_reduced);
+            self.nav_breaker
+                .persist(&self.config.state_dir.join("nav_state.json"))?;
+        }
+        Ok(())
+    }
+
     async fn submit_leg_with_wal(
         &mut self,
         leg: LegSpec<'_>,
@@ -1344,6 +1417,18 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 }
             }
         } else {
+            if let Some(other) = self.wal.pending_intents().into_iter().find(|i| {
+                i.rebalance_id == leg.rebalance_id
+                    && i.symbol == leg.symbol
+                    && i.client_order_id != client_order_id
+            }) {
+                return Err(ExecError::TradingHalted {
+                    reason: format!(
+                        "cannot derive new client_order_id `{client_order_id}` while `{}` is pending",
+                        other.client_order_id
+                    ),
+                });
+            }
             self.wal.record_pending(OrderIntentRecord {
                 client_order_id: client_order_id.clone(),
                 rebalance_id: leg.rebalance_id.to_string(),
