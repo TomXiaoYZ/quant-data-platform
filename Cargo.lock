@@ -3647,6 +3647,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tempfile",
  "thiserror",
@@ -3809,6 +3810,37 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
+]
+
+[[package]]
+name = "qdp-demo"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "ed25519-dalek",
+ "qdp",
+ "qdp-access",
+ "qdp-api",
+ "qdp-bt",
+ "qdp-catalog",
+ "qdp-core",
+ "qdp-ingest",
+ "qdp-scheduler",
+ "qdp-sim",
+ "qdp-strategy",
+ "qdp-trial-judge",
+ "qdp-web",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]

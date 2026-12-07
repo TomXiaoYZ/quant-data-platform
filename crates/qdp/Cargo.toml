@@ -33,6 +33,7 @@ qdp-scheduler = { path = "../qdp-scheduler", version = "0.1.0" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sqlx.workspace = true
 tempfile = "3"
 thiserror.workspace = true

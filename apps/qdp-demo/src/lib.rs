@@ -1,0 +1,799 @@
+//! Full-suite zero-Docker 3-second single-binary demo (`qdp-demo`).
+//!
+//! Composes the pure-lakehouse `qdp::demo::DemoLakehouse` (SQLite Unity Catalog + `file://`
+//! Iceberg v2 5-layer tables + bounded synthetic real-time stream) with:
+//! - `apps/qdp-web`: all 5 embedded workspaces (`Operations`, `Query & Indicator IDE`,
+//!   `Catalog`, `Pipelines & Streams`, `Strategy Lab`) + Quant MCP extensions;
+//! - `apps/qdp-sim`: parallel `Paper-Sim` multi-candidate forward horse race over attested
+//!   synthetic perpetual bars;
+//! - `apps/qdp-trial-judge`: authoritative `LORD++` + `DSR` Planted Signal Benchmark verifying
+//!   that 1 planted true causal carry/trend signal is passed (`SURVIVOR`) and 100 pure
+//!   random-walk decoy signals are rejected.
+
+use async_trait::async_trait;
+use axum::extract::State;
+use axum::routing::get;
+use axum::{Json, Router};
+use ed25519_dalek::SigningKey;
+use qdp::demo::{
+    DEMO_CATALOG_NAME, DEMO_PRINCIPAL, DEMO_WORKSPACE_ID, DemoConfig, DemoLakehouse,
+    DemoLakehouseSummary, TABLE_SILVER_PERP_BARS, current_rss_bytes, wait_shutdown_signal,
+};
+use qdp_access::{AccessRequestContext, AttestedInputRow};
+use qdp_api::{
+    ExtensionHealth, PlatformApiBuilder, PlatformApiConfig, PlatformServerHandle, RouteExtension,
+    spawn_platform_server,
+};
+use qdp_bt::{
+    AssetMode, InstrumentSpec, MarginTier, MarketTick, ReceiptEnvelope, StrategyBarFrame,
+    StrategyInputReceipts,
+};
+use qdp_core::{ClosedBar, ClosedBarInput, InstrumentId, TimestampUs};
+use qdp_ingest::DEFAULT_SYNTHETIC_SEED;
+use qdp_sim::{CandidateSummary, PaperSimConfig, PaperSimEngine};
+use qdp_strategy::{DualMaFundingConfig, DualMaFundingStrategy, erase_strategy};
+use qdp_trial_judge::{
+    CandidateEvaluationInput, JudgeConfig, LordPlusPlus, ReceiptAttestation, TrialJudge,
+    TrialVerdict, verify_proof_bundle,
+};
+use qdp_web::{
+    QUANT_APPS_MIGRATIONS, QuantLabConfig, QuantLabExtension, QuantLabState, QuantMcpExtension,
+    WebOpsConfig, WebOpsExtension, attach_web_shell,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+pub const DEMO_STATUS_EXTENSION_NAME: &str = "qdp-demo-status";
+pub const DEMO_STATUS_PREFIX: &str = "/ext/demo";
+pub const BENCHMARK_FAMILY_ID: &str = "demo-planted-benchmark";
+pub const PAPER_SIM_FAMILY_ID: &str = "demo-paper-sim-arena";
+
+#[derive(Debug, thiserror::Error)]
+pub enum FullDemoError {
+    #[error("invalid CLI: {0}")]
+    InvalidCli(String),
+    #[error("runtime: {0}")]
+    Runtime(#[from] qdp::RuntimeError),
+    #[error("catalog: {0}")]
+    Catalog(#[from] qdp_catalog::CatalogError),
+    #[error("access: {0}")]
+    Access(#[from] qdp_access::AccessError),
+    #[error("api: {0}")]
+    Api(#[from] qdp_api::ApiError),
+    #[error("core: {0}")]
+    Core(#[from] qdp_core::CoreInvariantError),
+    #[error("strategy: {0}")]
+    Strategy(#[from] qdp_strategy::StrategyError),
+    #[error("paper-sim: {0}")]
+    Sim(#[from] qdp_sim::SimError),
+    #[error("trial-judge: {0}")]
+    Judge(#[from] qdp_trial_judge::JudgeError),
+    #[error("scheduler: {0}")]
+    Scheduler(#[from] qdp_scheduler::SchedulerError),
+}
+
+/// Configuration for the full-suite `qdp-demo` binary.
+#[derive(Debug, Clone)]
+pub struct FullDemoConfig {
+    pub data_dir: Option<PathBuf>,
+    pub bind: SocketAddr,
+    pub seed: u64,
+    pub benchmark_only: bool,
+    pub reset: bool,
+    pub stream_interval: Duration,
+    pub max_stream_ticks: u64,
+}
+
+impl Default for FullDemoConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: None,
+            bind: ([127, 0, 0, 1], 8080).into(),
+            seed: DEFAULT_SYNTHETIC_SEED,
+            benchmark_only: false,
+            reset: false,
+            stream_interval: Duration::from_secs(1),
+            max_stream_ticks: 240,
+        }
+    }
+}
+
+impl FullDemoConfig {
+    fn to_lakehouse_config(&self) -> DemoConfig {
+        DemoConfig {
+            data_dir: self.data_dir.clone(),
+            bind: self.bind,
+            seed: self.seed,
+            once: self.benchmark_only,
+            reset: self.reset,
+            stream_interval: self.stream_interval,
+            max_stream_ticks: self.max_stream_ticks,
+        }
+    }
+
+    /// Parses CLI arguments for `qdp-demo` (external boundary validation).
+    pub fn from_args<I, S>(args: I) -> Result<FullDemoCliAction, FullDemoError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut cfg = Self::default();
+        let mut it = args.into_iter().map(|s| s.as_ref().to_owned()).skip(1);
+        while let Some(arg) = it.next() {
+            match arg.as_str() {
+                "--help" | "-h" => {
+                    return Ok(FullDemoCliAction::PrintAndExit(
+                        "qdp-demo [--data-dir <PATH>] [--bind <ADDR>] [--seed <U64>] [--benchmark-only] [--reset]"
+                            .into(),
+                    ));
+                }
+                "--benchmark-only" => cfg.benchmark_only = true,
+                "--reset" => cfg.reset = true,
+                _ => {
+                    let (fl, val) = match arg.split_once('=') {
+                        Some((k, v)) => (k.to_owned(), v.to_owned()),
+                        None => {
+                            let v = it.next().ok_or_else(|| {
+                                FullDemoError::InvalidCli(format!("missing value for `{arg}`"))
+                            })?;
+                            (arg, v)
+                        }
+                    };
+                    match fl.as_str() {
+                        "--data-dir" => {
+                            if val.trim().is_empty() {
+                                return Err(FullDemoError::InvalidCli(
+                                    "--data-dir must not be empty".into(),
+                                ));
+                            }
+                            cfg.data_dir = Some(PathBuf::from(val));
+                        }
+                        "--bind" => {
+                            cfg.bind = val.parse().map_err(|_| {
+                                FullDemoError::InvalidCli(format!("bad --bind `{val}`"))
+                            })?;
+                        }
+                        "--seed" => {
+                            cfg.seed = val.parse().map_err(|_| {
+                                FullDemoError::InvalidCli(format!("bad --seed `{val}`"))
+                            })?;
+                        }
+                        _ => {
+                            return Err(FullDemoError::InvalidCli(format!("unknown flag `{fl}`")));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(FullDemoCliAction::Run(cfg))
+    }
+}
+
+#[derive(Debug)]
+pub enum FullDemoCliAction {
+    Run(FullDemoConfig),
+    PrintAndExit(String),
+}
+
+/// Summary of the `Paper-Sim` multi-candidate horse race.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaperSimDemoSummary {
+    pub arena_id: String,
+    pub symbol: String,
+    pub bars_replayed: usize,
+    pub leaderboard: Vec<CandidateSummary>,
+    pub elapsed_ms: u64,
+}
+
+/// Summary of the `LORD++` / `DSR` Planted Signal Benchmark run through `apps/qdp-trial-judge`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlantedBenchmarkReport {
+    pub family_id: String,
+    pub observations: usize,
+    pub true_signal_id: String,
+    pub true_signal_verdict: TrialVerdict,
+    pub true_signal_dsr: f64,
+    pub true_signal_sharpe: f64,
+    pub true_signal_lord_discovery: bool,
+    pub proof_bundle_verified: bool,
+    pub decoys_evaluated: usize,
+    pub decoys_rejected: usize,
+    pub false_positives: usize,
+    pub n_eff: f64,
+    pub final_lord_wealth: f64,
+    pub elapsed_ms: u64,
+}
+
+/// Unified status payload served at `GET /ext/demo/summary`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FullDemoSummary {
+    pub lakehouse: DemoLakehouseSummary,
+    pub paper_sim: PaperSimDemoSummary,
+    pub planted_benchmark: Option<PlantedBenchmarkReport>,
+    pub web_workspaces: Vec<String>,
+    pub ticks_emitted: u64,
+    pub startup_ms: u64,
+    pub rss_bytes: Option<u64>,
+    pub rss_mb: Option<f64>,
+}
+
+#[derive(Clone)]
+struct DemoStatusExtension {
+    base_summary: Arc<FullDemoSummary>,
+    benchmark_rx: watch::Receiver<Option<PlantedBenchmarkReport>>,
+    ticks_emitted: Arc<AtomicU64>,
+}
+
+#[async_trait]
+impl RouteExtension for DemoStatusExtension {
+    fn name(&self) -> &str {
+        DEMO_STATUS_EXTENSION_NAME
+    }
+    fn prefix(&self) -> &str {
+        DEMO_STATUS_PREFIX
+    }
+    fn router(&self) -> Router {
+        Router::new()
+            .route("/summary", get(handle_demo_summary))
+            .with_state(self.clone())
+    }
+    async fn health_check(&self) -> ExtensionHealth {
+        ExtensionHealth {
+            healthy: true,
+            detail: Some("qdp-demo full suite ready".into()),
+        }
+    }
+}
+
+async fn handle_demo_summary(State(st): State<DemoStatusExtension>) -> Json<FullDemoSummary> {
+    let mut out = (*st.base_summary).clone();
+    out.planted_benchmark = st.benchmark_rx.borrow().clone();
+    out.ticks_emitted = st.ticks_emitted.load(Ordering::Relaxed);
+    out.rss_bytes = current_rss_bytes();
+    out.rss_mb = out.rss_bytes.map(|b| (b as f64) / (1024.0 * 1024.0));
+    Json(out)
+}
+
+/// Running full-suite `qdp-demo` server + lakehouse + real-time stream + Paper-Sim + TrialJudge.
+pub struct FullDemoRuntime {
+    pub lakehouse: DemoLakehouse,
+    pub summary: FullDemoSummary,
+    pub server: PlatformServerHandle,
+    benchmark_rx: watch::Receiver<Option<PlantedBenchmarkReport>>,
+    benchmark_task: Option<JoinHandle<Result<PlantedBenchmarkReport, FullDemoError>>>,
+    stream_task: JoinHandle<()>,
+    cancel: CancellationToken,
+}
+
+impl FullDemoRuntime {
+    /// Bootstraps the full suite: lakehouse + quant migrations + Paper-Sim + embedded 5-workspace
+    /// `qdp-web` + background synthetic real-time stream + async `LORD++`/`DSR` benchmark task.
+    pub async fn start(
+        cfg: FullDemoConfig,
+        cancel: CancellationToken,
+    ) -> Result<Self, FullDemoError> {
+        let t0 = Instant::now();
+        let mut lakehouse = DemoLakehouse::bootstrap(cfg.to_lakehouse_config()).await?;
+        lakehouse
+            .store
+            .apply_migrations(&QUANT_APPS_MIGRATIONS)
+            .await?;
+
+        let judge_key = deterministic_judge_key(cfg.seed);
+        let ops_ext = Arc::new(WebOpsExtension::new(
+            lakehouse.store.clone(),
+            lakehouse.resolver.clone(),
+            lakehouse.gateway.clone(),
+            WebOpsConfig::new(DEMO_CATALOG_NAME),
+        ));
+        ops_ext.ensure_scheduler_schema().await?;
+
+        // Run Paper-Sim multi-candidate horse race over attested synthetic perp bars.
+        let paper_sim = run_paper_sim_horse_race(&lakehouse).await?;
+
+        let (bench_tx, bench_rx) = watch::channel(None);
+
+        let rss_bytes = current_rss_bytes();
+        let rss_mb = rss_bytes.map(|b| (b as f64) / (1024.0 * 1024.0));
+        let summary = FullDemoSummary {
+            lakehouse: lakehouse.summary.clone(),
+            paper_sim,
+            planted_benchmark: None,
+            web_workspaces: vec![
+                "Operations (/)".into(),
+                "Query & Indicator IDE (/ide)".into(),
+                "Catalog (/catalog)".into(),
+                "Pipelines & Streams (/pipelines)".into(),
+                "Strategy Lab (/lab)".into(),
+            ],
+            ticks_emitted: lakehouse.ticks_emitted(),
+            startup_ms: t0.elapsed().as_millis() as u64,
+            rss_bytes,
+            rss_mb,
+        };
+
+        let mut api_cfg = PlatformApiConfig::new(
+            DEMO_CATALOG_NAME,
+            &lakehouse.warehouse_uri,
+            format!("grpc://{}", cfg.bind),
+        );
+        api_cfg.default_workspace_id = DEMO_WORKSPACE_ID;
+        api_cfg.research_holdout_cutoff_us = Some(lakehouse.summary.holdout_cutoff_us);
+
+        let mut quant_cfg =
+            QuantLabConfig::new(DEMO_CATALOG_NAME, DEMO_WORKSPACE_ID, judge_key.clone());
+        quant_cfg.holdout_cutoff_us = Some(lakehouse.summary.holdout_cutoff_us);
+
+        let quant_state = QuantLabState::new(
+            lakehouse.store.clone(),
+            lakehouse.resolver.clone(),
+            lakehouse.gateway.clone(),
+            quant_cfg,
+        );
+        let quant_ext = Arc::new(QuantLabExtension::new(quant_state.clone()));
+        let mcp_ext = Arc::new(QuantMcpExtension::new(quant_state));
+        let status_ext = Arc::new(DemoStatusExtension {
+            base_summary: Arc::new(summary.clone()),
+            benchmark_rx: bench_rx.clone(),
+            ticks_emitted: lakehouse.ticks_emitted.clone(),
+        });
+
+        let api_router = PlatformApiBuilder::new(
+            lakehouse.store.clone(),
+            lakehouse.resolver.clone(),
+            lakehouse.gateway.clone(),
+            api_cfg,
+        )
+        .with_health(lakehouse.health.clone())
+        .with_extension(ops_ext)
+        .with_extension(quant_ext)
+        .with_extension(status_ext)
+        .with_mcp_extension(mcp_ext)
+        .build()?;
+        let router = attach_web_shell(api_router);
+        let server = spawn_platform_server(router, cfg.bind, cancel.clone()).await?;
+        let stream_task = lakehouse.spawn_stream_task(cancel.clone());
+
+        // Launch the 101-trial LORD++ / DSR Planted Signal Benchmark asynchronously so HTTP
+        // health checks become ready well under 3s while the judge completes in the background.
+        let bench_gw = lakehouse.gateway.clone();
+        let bench_gate_vk = lakehouse.signing_key.verifying_key();
+        let bench_data = lakehouse.benchmark.clone();
+        let benchmark_task = tokio::spawn(async move {
+            let res = run_planted_signal_benchmark_parts(
+                &bench_gw,
+                bench_gate_vk,
+                &bench_data,
+                judge_key,
+            )
+            .await;
+            if let Ok(ref rep) = res {
+                let _ = bench_tx.send(Some(rep.clone()));
+            }
+            res
+        });
+
+        Ok(Self {
+            lakehouse,
+            summary,
+            server,
+            benchmark_rx: bench_rx,
+            benchmark_task: Some(benchmark_task),
+            stream_task,
+            cancel,
+        })
+    }
+
+    /// Awaits completion of the background `LORD++` / `DSR` Planted Signal Benchmark.
+    pub async fn wait_benchmark(&mut self) -> Result<PlantedBenchmarkReport, FullDemoError> {
+        if let Some(rep) = self.benchmark_rx.borrow().clone() {
+            return Ok(rep);
+        }
+        if let Some(handle) = self.benchmark_task.take() {
+            return handle
+                .await
+                .map_err(|e| FullDemoError::InvalidCli(format!("benchmark task panicked: {e}")))?;
+        }
+        Err(FullDemoError::InvalidCli(
+            "planted benchmark task already consumed".into(),
+        ))
+    }
+
+    pub fn base_url(&self) -> String {
+        self.server.base_url()
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.server.addr
+    }
+
+    pub async fn shutdown(mut self) {
+        self.cancel.cancel();
+        if let Some(h) = self.benchmark_task.take() {
+            h.abort();
+            let _ = h.await;
+        }
+        self.server.shutdown().await;
+        let _ = self.stream_task.await;
+        self.lakehouse.store.close().await;
+    }
+}
+
+/// Runs the `Paper-Sim` multi-candidate parallel horse race over attested synthetic `SYN-BTC-PERP` bars.
+pub async fn run_paper_sim_horse_race(
+    lakehouse: &DemoLakehouse,
+) -> Result<PaperSimDemoSummary, FullDemoError> {
+    let t0 = Instant::now();
+    let req = AccessRequestContext::new(DEMO_PRINCIPAL, DEMO_WORKSPACE_ID, PAPER_SIM_FAMILY_ID);
+    let sql = format!(
+        "SELECT * FROM {TABLE_SILVER_PERP_BARS} \
+         WHERE symbol = 'SYN-BTC-PERP' \
+         ORDER BY id LIMIT 96"
+    );
+    let (receipt, bars) = lakehouse.gateway.export_attested_bars(&req, &sql).await?;
+    let (input_receipt, input_rows) = lakehouse
+        .gateway
+        .export_attested_input_rows(&req, &sql, None)
+        .await?;
+    let mut frames = Vec::with_capacity(bars.len());
+    let mut inst = InstrumentId(1);
+    for (bar, row) in bars.iter().zip(input_rows.iter()) {
+        let tick = MarketTick {
+            timestamp_us: bar.timestamp_us,
+            trade_price: bar.trade_price,
+            trade_high: bar.trade_high,
+            trade_low: bar.trade_low,
+            mark_price: bar.mark_price,
+            mark_high: bar.mark_high,
+            mark_low: bar.mark_low,
+            funding_rate: bar.funding_rate,
+        };
+        let AttestedInputRow::Bar(id, ts, ohlcv, opt, _) = row else {
+            continue;
+        };
+        inst = InstrumentId(*id);
+        let closed = ClosedBar::try_new(ClosedBarInput {
+            instrument_id: inst,
+            open_time: TimestampUs::from_micros(ts[0]),
+            close_time: TimestampUs::from_micros(ts[1]),
+            available_at: TimestampUs::from_micros(ts[2]),
+            open: ohlcv[0],
+            high: ohlcv[1],
+            low: ohlcv[2],
+            close: ohlcv[3],
+            volume: ohlcv[4],
+            turnover: opt[0],
+            mark_close: opt[1],
+            funding_rate: opt[2],
+        })?;
+        frames.push(StrategyBarFrame {
+            bar: closed,
+            tick,
+            auxiliary_bars: Vec::new(),
+            indicators: Vec::new(),
+            degraded_signals: Vec::new(),
+        });
+    }
+
+    let spec = InstrumentSpec {
+        symbol: "SYN-BTC-PERP".into(),
+        mode: AssetMode::LinearPerp,
+        contract_size: 1.0,
+        funding_interval_h: 8,
+        margin_tiers: vec![MarginTier {
+            max_notional: f64::INFINITY,
+            mmr: 0.05,
+        }],
+        bankruptcy_fee_rate: 0.0005,
+        maker_fee_rate: 0.0002,
+        taker_fee_rate: 0.0005,
+        half_spread_bps: 1.5,
+        slippage_bps: 1.0,
+    };
+
+    let mut sim = PaperSimEngine::new(
+        PaperSimConfig {
+            workspace_id: DEMO_WORKSPACE_ID,
+            family_id: PAPER_SIM_FAMILY_ID.into(),
+            arena_id: "demo-arena-btc-perp".into(),
+            instrument_id: inst,
+            instrument: spec,
+            initial_cash: 100_000.0,
+            collateral: None,
+            lot_size: None,
+        },
+        lakehouse.signing_key.verifying_key(),
+    )?;
+
+    let variants = [
+        ("carry-fast-4-12", 4usize, 12usize, 0.40_f64),
+        ("carry-balanced-8-21", 8, 21, 0.50),
+        ("carry-slow-12-34", 12, 34, 0.35),
+        ("carry-conservative-16-48", 16, 48, 0.25),
+    ];
+    for (name, fast, slow, qty) in variants {
+        let strat = DualMaFundingStrategy::try_new(DualMaFundingConfig {
+            strategy_id: name.into(),
+            instrument_id: inst,
+            fast_period: fast,
+            slow_period: slow,
+            max_abs_funding_rate: 0.0010,
+            trend_qty: qty,
+            carry_qty: qty * 0.5,
+            stop_loss_pct: 0.08,
+            fast_indicator_hash: None,
+            slow_indicator_hash: None,
+        })?;
+        sim.register_candidate(name, erase_strategy(strat))?;
+    }
+
+    let ledger = lakehouse.gateway.ledger();
+    let env = ReceiptEnvelope {
+        receipt,
+        allow_holdout_ceremony: false,
+    };
+    let inputs = StrategyInputReceipts {
+        primary_bars: Some(ReceiptEnvelope {
+            receipt: input_receipt,
+            allow_holdout_ceremony: false,
+        }),
+        ..Default::default()
+    };
+    sim.authorize_batch_with_inputs(&frames, &[], None, &inputs, &env, &ledger, None)
+        .await?;
+
+    for frame in &frames {
+        sim.on_closed_bar(frame, 0.0)?;
+    }
+
+    Ok(PaperSimDemoSummary {
+        arena_id: "demo-arena-btc-perp".into(),
+        symbol: "SYN-BTC-PERP".into(),
+        bars_replayed: frames.len(),
+        leaderboard: sim.leaderboard(),
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+    })
+}
+
+/// Runs the authoritative `LORD++` / `DSR` Planted Signal Benchmark through `apps/qdp-trial-judge`.
+///
+/// Evaluates all 100 pure random-walk decoy signals first, then the 1 planted true causal
+/// carry/trend composite signal at step 101 (worst-case `N_eff` and `LORD++` alpha-wealth),
+/// proving 100% decoy rejection and true-signal survival with offline `ProofBundle` verification.
+pub async fn run_planted_signal_benchmark(
+    lakehouse: &DemoLakehouse,
+    judge_key: SigningKey,
+) -> Result<PlantedBenchmarkReport, FullDemoError> {
+    run_planted_signal_benchmark_parts(
+        &lakehouse.gateway,
+        lakehouse.signing_key.verifying_key(),
+        &lakehouse.benchmark,
+        judge_key,
+    )
+    .await
+}
+
+async fn run_planted_signal_benchmark_parts(
+    gateway: &qdp_access::AccessGateway,
+    gate_vk: ed25519_dalek::VerifyingKey,
+    benchmark: &qdp_ingest::PlantedSignalBenchmark,
+    judge_key: SigningKey,
+) -> Result<PlantedBenchmarkReport, FullDemoError> {
+    let t0 = Instant::now();
+    let req = AccessRequestContext::new(DEMO_PRINCIPAL, DEMO_WORKSPACE_ID, BENCHMARK_FAMILY_ID);
+    let sql = format!(
+        "SELECT * FROM {TABLE_SILVER_PERP_BARS} \
+         WHERE symbol = 'SYN-BTC-PERP' \
+         ORDER BY id LIMIT 360"
+    );
+    let (receipt, bars) = gateway.export_attested_bars(&req, &sql).await?;
+    let obs_len = bars.len().min(benchmark.true_signal.returns.len());
+    let att = ReceiptAttestation::from(receipt);
+
+    let mut judge = TrialJudge::new(
+        gateway.ledger(),
+        gate_vk,
+        judge_key,
+        JudgeConfig::default(),
+        LordPlusPlus::default(),
+    );
+
+    let mut family_pool: Vec<Vec<f64>> = Vec::with_capacity(benchmark.decoy_signals.len() + 1);
+    let mut decoys_rejected = 0usize;
+    let mut false_positives = 0usize;
+
+    for decoy in &benchmark.decoy_signals {
+        let outcome = evaluate_one_signal(
+            &mut judge,
+            &mut family_pool,
+            &att,
+            &decoy.signal_id,
+            &decoy.returns[..obs_len],
+        )
+        .await?;
+        if outcome.verdict == TrialVerdict::Rejected {
+            decoys_rejected += 1;
+        } else {
+            false_positives += 1;
+        }
+    }
+
+    // Evaluate the 1 planted true causal carry/trend signal last (step 101, full N_eff penalty).
+    let true_sig = &benchmark.true_signal;
+    let true_outcome = evaluate_one_signal(
+        &mut judge,
+        &mut family_pool,
+        &att,
+        &true_sig.signal_id,
+        &true_sig.returns[..obs_len],
+    )
+    .await?;
+
+    let proof_bundle_verified = verify_proof_bundle(
+        &true_outcome.proof_bundle,
+        &gate_vk,
+        &judge.judge_verifying_key(),
+    )
+    .is_ok();
+
+    Ok(PlantedBenchmarkReport {
+        family_id: BENCHMARK_FAMILY_ID.into(),
+        observations: obs_len,
+        true_signal_id: true_sig.signal_id.clone(),
+        true_signal_verdict: true_outcome.verdict,
+        true_signal_dsr: true_outcome.stats.dsr,
+        true_signal_sharpe: true_outcome.stats.sharpe,
+        true_signal_lord_discovery: true_outcome.lord.discovery,
+        proof_bundle_verified,
+        decoys_evaluated: benchmark.decoy_signals.len(),
+        decoys_rejected,
+        false_positives,
+        n_eff: true_outcome.stats.n_eff,
+        final_lord_wealth: true_outcome.lord.wealth_after,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+    })
+}
+
+async fn evaluate_one_signal(
+    judge: &mut TrialJudge,
+    family_pool: &mut Vec<Vec<f64>>,
+    att: &ReceiptAttestation,
+    signal_id: &str,
+    returns: &[f64],
+) -> Result<qdp_trial_judge::JudgeOutcome, FullDemoError> {
+    let rets = returns.to_vec();
+    judge
+        .record_external_evaluation(
+            (DEMO_WORKSPACE_ID, BENCHMARK_FAMILY_ID, signal_id),
+            &rets,
+            att,
+            false,
+            None,
+        )
+        .await?;
+    family_pool.push(rets.clone());
+    Ok(judge
+        .judge_candidate(CandidateEvaluationInput {
+            workspace_id: DEMO_WORKSPACE_ID,
+            family_id: BENCHMARK_FAMILY_ID.into(),
+            candidate_id: signal_id.into(),
+            trial_id: None,
+            candidate_returns: rets,
+            family_returns: family_pool.clone(),
+            incumbent_returns: Vec::new(),
+            crisis_mask: None,
+            receipts: vec![att.clone()],
+            allow_holdout_ceremony: false,
+            recorded_at: None,
+        })
+        .await?)
+}
+
+/// CLI entrypoint for `qdp-demo`.
+pub async fn cli_main<I, S>(args: I) -> ExitCode
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let cfg = match FullDemoConfig::from_args(args) {
+        Ok(FullDemoCliAction::PrintAndExit(msg)) => {
+            println!("{msg}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(FullDemoCliAction::Run(cfg)) => cfg,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if cfg.benchmark_only {
+        let t0 = Instant::now();
+        let lakehouse = match DemoLakehouse::bootstrap(cfg.to_lakehouse_config()).await {
+            Ok(lh) => lh,
+            Err(err) => {
+                eprintln!("demo bootstrap failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(err) = lakehouse
+            .store
+            .apply_migrations(&QUANT_APPS_MIGRATIONS)
+            .await
+        {
+            eprintln!("quant migrations failed: {err}");
+            lakehouse.store.close().await;
+            return ExitCode::FAILURE;
+        }
+        let judge_key = deterministic_judge_key(cfg.seed);
+        let paper_sim = match run_paper_sim_horse_race(&lakehouse).await {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("paper-sim failed: {err}");
+                lakehouse.store.close().await;
+                return ExitCode::FAILURE;
+            }
+        };
+        let bench = match run_planted_signal_benchmark(&lakehouse, judge_key).await {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("planted benchmark failed: {err}");
+                lakehouse.store.close().await;
+                return ExitCode::FAILURE;
+            }
+        };
+        let rss_bytes = current_rss_bytes();
+        let summary = FullDemoSummary {
+            lakehouse: lakehouse.summary.clone(),
+            paper_sim,
+            planted_benchmark: Some(bench),
+            web_workspaces: Vec::new(),
+            ticks_emitted: lakehouse.ticks_emitted(),
+            startup_ms: t0.elapsed().as_millis() as u64,
+            rss_bytes,
+            rss_mb: rss_bytes.map(|b| (b as f64) / (1024.0 * 1024.0)),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&summary) {
+            println!("{json}");
+        }
+        lakehouse.store.close().await;
+        return ExitCode::SUCCESS;
+    }
+
+    let cancel = CancellationToken::new();
+    let rt = match FullDemoRuntime::start(cfg, cancel.clone()).await {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("qdp-demo startup failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "qdp-demo ready in {} ms | url={} | workspaces={} | paper_sim_candidates={} | rss={:.1} MB",
+        rt.summary.startup_ms,
+        rt.base_url(),
+        rt.summary.web_workspaces.len(),
+        rt.summary.paper_sim.leaderboard.len(),
+        rt.summary.rss_mb.unwrap_or(0.0),
+    );
+    wait_shutdown_signal().await;
+    rt.shutdown().await;
+    ExitCode::SUCCESS
+}
+
+fn deterministic_judge_key(seed: u64) -> SigningKey {
+    let mut h = Sha256::new();
+    h.update(b"qdp.demo.judge_key.v1:");
+    h.update(seed.to_le_bytes());
+    let bytes: [u8; 32] = h.finalize().into();
+    SigningKey::from_bytes(&bytes)
+}

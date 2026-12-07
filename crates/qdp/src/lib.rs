@@ -1,6 +1,7 @@
 //! Single-binary multi-role QDP platform runtime (`qdp --roles ...`), zero `apps/*` deps.
 
 pub mod bench;
+pub mod demo;
 
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
