@@ -1084,9 +1084,22 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         || (cur_qty < -QTY_EPS
                             && delta > 0.0
                             && quantized_delta_abs <= cur_qty.abs() + QTY_EPS);
+                    let side = side_for_delta(delta);
+                    let replay_open_flip = !reduce_only
+                        && self.wal.pending_intents().into_iter().any(|i| {
+                            i.rebalance_id == rebalance_id
+                                && i.symbol == symbol
+                                && i.leg_kind == OrderLegKind::OpenFlip
+                                && i.side == side
+                                && (i.quantity - quantized_delta_abs).abs() <= QTY_EPS
+                        });
                     legs.push((
-                        OrderLegKind::Direct,
-                        side_for_delta(delta),
+                        if replay_open_flip {
+                            OrderLegKind::OpenFlip
+                        } else {
+                            OrderLegKind::Direct
+                        },
+                        side,
                         delta_lots,
                         quantized_delta_abs,
                         reduce_only,
@@ -1431,6 +1444,20 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             leg.side,
             leg.lots,
         );
+        if !leg.reduce_only
+            && let Some(other) = self
+                .wal
+                .pending_intents()
+                .into_iter()
+                .find(|i| i.client_order_id != client_order_id)
+        {
+            return Err(ExecError::TradingHalted {
+                reason: format!(
+                    "cannot submit opening `{client_order_id}` while `{}` is pending",
+                    other.client_order_id
+                ),
+            });
+        }
         if let Some(existing) = self.wal.get(&client_order_id).cloned() {
             match existing.status {
                 IntentStatus::Filled => return Ok(None),
@@ -1466,20 +1493,6 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 }
             }
         } else {
-            if !leg.reduce_only
-                && let Some(other) = self
-                    .wal
-                    .pending_intents()
-                    .into_iter()
-                    .find(|i| i.client_order_id != client_order_id)
-            {
-                return Err(ExecError::TradingHalted {
-                    reason: format!(
-                        "cannot open new client_order_id `{client_order_id}` while `{}` is pending",
-                        other.client_order_id
-                    ),
-                });
-            }
             self.wal.record_pending(OrderIntentRecord {
                 client_order_id: client_order_id.clone(),
                 rebalance_id: leg.rebalance_id.to_string(),
