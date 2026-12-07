@@ -1,0 +1,1003 @@
+//! Zero-trust live execution engine integrating all eight runtime guards, unidirectional
+//! object-storage mailbox polling, offline Ed25519 + Gate 2 activation, and WebAuthn `KillOrder`
+//! 5-step verification.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use ed25519_dalek::VerifyingKey as EdVerifyingKey;
+use qdp_core::InstrumentId;
+use qdp_strategy::{StopLossHint, TargetPortfolio};
+use serde::{Deserialize, Serialize};
+
+use crate::alert::{AlertEvent, AlertSeverity, BypassAlertDispatcher};
+use crate::crypto::{
+    Gate2DualLockConfig, KillAction, KillOrderEnvelope, NonceStore, PromotionPackage,
+    WebAuthnVerifierConfig, verify_gate2_dual_lock, verify_kill_order, verify_promotion_package,
+};
+use crate::error::{ExecError, VenueError};
+use crate::mailbox::{KillOrderAck, MailboxPrefixes, MailboxStore};
+use crate::nav::{CircuitBreakerState, UnitNavCircuitBreaker, UnitNavConfig};
+use crate::venue::{
+    IdleMarginConversion, IdleMarginDirection, InstrumentMapping, OrderAck, OrderRequest,
+    OrderSide, OrderStatus, OrderType, StopLossOrderRequest, StopTriggerType, VenueAdapter,
+};
+use crate::wal::{
+    IntentStatus, IntentWal, OrderIntentRecord, OrderLegKind, deterministic_client_order_id,
+};
+
+const QTY_EPS: f64 = 1e-12;
+
+/// High/low watermark configuration for idle margin yield conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct IdleMarginPolicy {
+    /// Convert idle margin to yield when `available_margin / total_equity > high_watermark_ratio`.
+    pub high_watermark_ratio: f64,
+    /// Target available margin ratio after converting excess into yield.
+    pub target_buffer_ratio: f64,
+    /// Redeem yield back to cash when `available_margin / total_equity < low_watermark_ratio`.
+    pub low_watermark_ratio: f64,
+    /// Minimum conversion notional to avoid dust conversions.
+    pub min_conversion_amount: f64,
+}
+
+impl Default for IdleMarginPolicy {
+    fn default() -> Self {
+        Self {
+            high_watermark_ratio: 0.40,
+            target_buffer_ratio: 0.25,
+            low_watermark_ratio: 0.15,
+            min_conversion_amount: 100.0,
+        }
+    }
+}
+
+/// Top-level configuration for [`ExecutionEngine`].
+#[derive(Debug, Clone)]
+pub struct ExecConfig {
+    /// Maximum allowed seconds after bar close to accept a rebalance (default: 45 minutes).
+    pub rebalance_window_secs: i64,
+    /// Maximum allowed stop-loss readback trigger-price discrepancy in basis points.
+    pub stop_price_tolerance_bps: f64,
+    /// Local state directory holding `intent.wal` and `nonce.json`.
+    pub state_dir: PathBuf,
+    /// Offline Ed25519 root public key for `PromotionPackage` verification.
+    pub root_verifying_key: EdVerifyingKey,
+    /// Gate 2 local dual-lock configuration (`LIVE_BUILD` + maintenance-window lock file).
+    pub gate2_lock: Gate2DualLockConfig,
+    /// WebAuthn hardware passkey verifier config for `KillOrder` verification.
+    pub webauthn: WebAuthnVerifierConfig,
+    /// Unidirectional object-storage mailbox prefixes.
+    pub mailbox_prefixes: MailboxPrefixes,
+    /// Local Unit NAV circuit breaker thresholds.
+    pub unit_nav: UnitNavConfig,
+    /// Idle margin yield conversion watermarks.
+    pub idle_margin: IdleMarginPolicy,
+    /// Research `InstrumentId` -> execution symbol & microstructure mapping.
+    pub instrument_mappings: BTreeMap<InstrumentId, InstrumentMapping>,
+}
+
+/// Runtime lifecycle state of [`ExecutionEngine`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ExecRuntimeState {
+    Standby,
+    Active {
+        package_id: String,
+        strategy_id: String,
+        max_leverage: f64,
+        max_drawdown_limit: f64,
+    },
+    Unprotected {
+        symbol: String,
+        reason: String,
+    },
+    HaltedNew {
+        nonce: u64,
+        reason: String,
+    },
+    Flattened {
+        nonce: u64,
+        reason: String,
+    },
+    HardKilled {
+        drawdown: f64,
+    },
+}
+
+/// Audit summary of a single unidirectional mailbox poll cycle.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MailboxPollReport {
+    pub activated_packages: Vec<String>,
+    pub rejected_promotions: Vec<(String, String)>,
+    pub executed_kill_orders: Vec<KillOrderAck>,
+    pub rejected_kill_orders: Vec<(String, String)>,
+}
+
+/// Reason a symbol order was skipped during microstructure pre-checks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubLotSkipped {
+    pub symbol: String,
+    pub requested_delta_qty: f64,
+    pub reason: String,
+}
+
+/// Outcome of the idle margin conversion gate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum IdleMarginAction {
+    Noop,
+    BlockedRestricted { reason: String },
+    ConvertedToYield { amount: f64 },
+    RedeemedToCash { amount: f64 },
+}
+
+/// Summary of one rebalance execution cycle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RebalanceReport {
+    pub rebalance_id: String,
+    pub executed_orders: Vec<OrderAck>,
+    pub recovered_orders: Vec<OrderAck>,
+    pub sub_lot_skipped: Vec<SubLotSkipped>,
+    pub spread_skipped: Vec<String>,
+    pub verified_stop_symbols: Vec<String>,
+    pub unit_nav: f64,
+    pub drawdown: f64,
+    pub position_scale: f64,
+    pub hard_kill_triggered: bool,
+    pub idle_margin_action: IdleMarginAction,
+}
+
+struct LegSpec<'a> {
+    rebalance_id: &'a str,
+    symbol: &'a str,
+    leg_kind: OrderLegKind,
+    side: OrderSide,
+    lots: u64,
+    quantity: f64,
+    order_type: OrderType,
+    reduce_only: bool,
+    limit_price: Option<f64>,
+    now_secs: i64,
+}
+
+#[derive(Debug)]
+struct NettedSymbolTarget {
+    mapping: InstrumentMapping,
+    target_qty: f64,
+    is_taker: bool,
+    stop_loss: Option<StopLossHint>,
+}
+
+/// Zero-trust air-gapped execution engine (0 inbound network ports).
+pub struct ExecutionEngine<V: VenueAdapter, M: MailboxStore> {
+    config: ExecConfig,
+    venue: V,
+    mailbox: M,
+    wal: IntentWal,
+    nonce_store: NonceStore,
+    nav_breaker: UnitNavCircuitBreaker,
+    alerts: BypassAlertDispatcher,
+    runtime_state: ExecRuntimeState,
+}
+
+impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
+    /// Initializes the execution engine, replaying durable WAL and monotonic nonce state from
+    /// `config.state_dir`. Opens zero inbound network sockets.
+    pub fn new(
+        config: ExecConfig,
+        venue: V,
+        mailbox: M,
+        initial_equity: f64,
+        alerts: BypassAlertDispatcher,
+    ) -> Result<Self, ExecError> {
+        let wal = IntentWal::open(config.state_dir.join("intent.wal"))?;
+        let nonce_store = NonceStore::open(config.state_dir.join("nonce.json"))?;
+        let nav_breaker = UnitNavCircuitBreaker::new(initial_equity, config.unit_nav)?;
+        Ok(Self {
+            config,
+            venue,
+            mailbox,
+            wal,
+            nonce_store,
+            nav_breaker,
+            alerts,
+            runtime_state: ExecRuntimeState::Standby,
+        })
+    }
+
+    pub fn runtime_state(&self) -> &ExecRuntimeState {
+        &self.runtime_state
+    }
+    pub fn nav_breaker(&self) -> &UnitNavCircuitBreaker {
+        &self.nav_breaker
+    }
+    pub fn wal(&self) -> &IntentWal {
+        &self.wal
+    }
+    pub fn nonce_store(&self) -> &NonceStore {
+        &self.nonce_store
+    }
+    pub fn alerts(&self) -> &BypassAlertDispatcher {
+        &self.alerts
+    }
+    fn emit_alert(&self, severity: AlertSeverity, category: &str, message: String, ts: i64) {
+        self.alerts.dispatch(AlertEvent {
+            severity,
+            category: category.into(),
+            message,
+            timestamp_secs: ts,
+        });
+    }
+
+    /// Records an external deposit (`> 0`) or withdrawal (`< 0`) into the cash-flow-immune Unit
+    /// NAV tracker so transfers never trigger false drawdown circuit breakers.
+    pub fn record_cash_flow(&mut self, delta_cash: f64) -> Result<(), ExecError> {
+        self.nav_breaker.record_cash_flow(delta_cash)
+    }
+
+    /// Compacts the durable Intent WAL on disk, keeping only non-terminal intents.
+    pub fn compact_wal(&mut self) -> Result<usize, ExecError> {
+        self.wal.compact()
+    }
+
+    /// Polls the unidirectional object-storage mailbox once:
+    /// 1. Processes risk-reducing WebAuthn `KillOrder` messages first (5-step verification).
+    /// 2. Processes risk-increasing Ed25519 `PromotionPackage` messages with local Gate 2 dual lock.
+    pub async fn poll_mailbox_once(
+        &mut self,
+        now_secs: i64,
+    ) -> Result<MailboxPollReport, ExecError> {
+        let mut report = MailboxPollReport::default();
+
+        // 1. Risk-reducing KillOrders take strict priority.
+        let kill_keys = self
+            .mailbox
+            .list_prefix(&self.config.mailbox_prefixes.kill_order_prefix)
+            .await?;
+        for key in kill_keys {
+            let bytes = self.mailbox.get_bytes(&key).await?;
+            let envelope: KillOrderEnvelope = match serde_json::from_slice(&bytes) {
+                Ok(env) => env,
+                Err(err) => {
+                    report
+                        .rejected_kill_orders
+                        .push((key, format!("invalid kill order JSON/action: {err}")));
+                    continue;
+                }
+            };
+            if let Err(err) = verify_kill_order(
+                &envelope,
+                self.nonce_store.last_executed_nonce(),
+                now_secs,
+                &self.config.webauthn,
+            ) {
+                report.rejected_kill_orders.push((key, err.to_string()));
+                continue;
+            }
+
+            // Step 5: execute HALT_NEW / FLATTEN, persist nonce, emit ACKED_BY_EXEC.
+            let nonce = envelope.payload.nonce;
+            let action = envelope.payload.action;
+            let (flattened_symbols, cancelled_orders) = match action {
+                KillAction::HaltNew => {
+                    self.runtime_state = ExecRuntimeState::HaltedNew {
+                        nonce,
+                        reason: envelope.payload.reason.clone(),
+                    };
+                    (Vec::new(), 0)
+                }
+                KillAction::Flatten => {
+                    let (syms, cancelled) = self
+                        .flatten_all_positions(
+                            &format!("kill-order-{nonce}"),
+                            OrderLegKind::Flatten,
+                            now_secs,
+                        )
+                        .await?;
+                    self.runtime_state = ExecRuntimeState::Flattened {
+                        nonce,
+                        reason: envelope.payload.reason.clone(),
+                    };
+                    (syms, cancelled)
+                }
+            };
+
+            self.nonce_store.advance(nonce)?;
+
+            let ack = KillOrderAck {
+                status: KillOrderAck::STATUS_ACKED_BY_EXEC.to_string(),
+                nonce,
+                action,
+                acked_at_secs: now_secs,
+                flattened_symbols,
+                cancelled_orders,
+            };
+            let ack_key = format!(
+                "{}kill-ack-{nonce}.json",
+                self.config.mailbox_prefixes.telemetry_prefix
+            );
+            let ack_bytes = serde_json::to_vec(&ack)?;
+            self.mailbox.put_bytes(&ack_key, ack_bytes).await?;
+            self.mailbox.delete(&key).await?;
+
+            self.emit_alert(
+                AlertSeverity::Critical,
+                "KILL_ORDER_EXECUTED",
+                format!("executed {action:?} nonce={nonce}"),
+                now_secs,
+            );
+            report.executed_kill_orders.push(ack);
+        }
+
+        // 2. Risk-increasing PromotionPackages (blocked if already halted/flattened/hard-killed).
+        let promo_keys = self
+            .mailbox
+            .list_prefix(&self.config.mailbox_prefixes.promotion_prefix)
+            .await?;
+        for key in promo_keys {
+            if matches!(
+                self.runtime_state,
+                ExecRuntimeState::HaltedNew { .. }
+                    | ExecRuntimeState::Flattened { .. }
+                    | ExecRuntimeState::HardKilled { .. }
+            ) {
+                report.rejected_promotions.push((
+                    key,
+                    format!(
+                        "cannot activate promotion while in {:?}",
+                        self.runtime_state
+                    ),
+                ));
+                continue;
+            }
+            let bytes = self.mailbox.get_bytes(&key).await?;
+            let pkg: PromotionPackage = match serde_json::from_slice(&bytes) {
+                Ok(p) => p,
+                Err(err) => {
+                    report
+                        .rejected_promotions
+                        .push((key, format!("invalid promotion package JSON: {err}")));
+                    continue;
+                }
+            };
+            if let Err(err) =
+                verify_promotion_package(&pkg, &self.config.root_verifying_key, now_secs)
+            {
+                report.rejected_promotions.push((key, err.to_string()));
+                continue;
+            }
+            if let Err(err) =
+                verify_gate2_dual_lock(&self.config.gate2_lock, &pkg.payload.package_id, now_secs)
+            {
+                report.rejected_promotions.push((key, err.to_string()));
+                continue;
+            }
+
+            let pkg_id = pkg.payload.package_id.clone();
+            self.runtime_state = ExecRuntimeState::Active {
+                package_id: pkg_id.clone(),
+                strategy_id: pkg.payload.strategy_id.clone(),
+                max_leverage: pkg.payload.max_leverage,
+                max_drawdown_limit: pkg.payload.max_drawdown_limit,
+            };
+            self.mailbox.delete(&key).await?;
+            self.emit_alert(
+                AlertSeverity::Info,
+                "PROMOTION_ACTIVATED",
+                format!("activated package {pkg_id}"),
+                now_secs,
+            );
+            report.activated_packages.push(pkg_id);
+        }
+
+        Ok(report)
+    }
+
+    /// Reconciles all `Pending` intents in the WAL against the venue by `client_order_id`
+    /// (called automatically at the start of each rebalance and safe to invoke on restart).
+    pub async fn reconcile_pending_wal(
+        &mut self,
+        now_secs: i64,
+    ) -> Result<Vec<OrderAck>, ExecError> {
+        let mut recovered = Vec::new();
+        for intent in self.wal.pending_intents() {
+            if let Some(ack) = self
+                .venue
+                .query_order_by_client_id(&intent.client_order_id)
+                .await?
+            {
+                let next_status = match ack.status {
+                    OrderStatus::Filled => IntentStatus::Filled,
+                    OrderStatus::Cancelled => IntentStatus::Cancelled,
+                    OrderStatus::Rejected => IntentStatus::Rejected,
+                    OrderStatus::Accepted => continue,
+                };
+                self.wal.mark_terminal(
+                    &intent.client_order_id,
+                    next_status,
+                    Some(ack.venue_order_id.clone()),
+                    now_secs,
+                )?;
+                if next_status == IntentStatus::Filled {
+                    recovered.push(ack);
+                }
+            }
+        }
+        Ok(recovered)
+    }
+
+    /// Executes a full guarded rebalance cycle consuming `qdp-strategy::TargetPortfolio`.
+    pub async fn execute_rebalance(
+        &mut self,
+        rebalance_id: &str,
+        portfolio: &TargetPortfolio,
+        bar_close_secs: i64,
+        now_secs: i64,
+        mark_prices: &BTreeMap<String, f64>,
+        spreads_bps: &BTreeMap<String, f64>,
+    ) -> Result<RebalanceReport, ExecError> {
+        // Gate 0: must be Active.
+        match &self.runtime_state {
+            ExecRuntimeState::Active { .. } => {}
+            ExecRuntimeState::Unprotected { symbol, reason } => {
+                return Err(ExecError::UnprotectedPosition {
+                    symbol: symbol.clone(),
+                    reason: reason.clone(),
+                });
+            }
+            other => {
+                return Err(ExecError::TradingHalted {
+                    reason: format!("engine state is {other:?}"),
+                });
+            }
+        }
+
+        // Guard 2: Post-close rebalance time window lock.
+        let elapsed_secs = now_secs - bar_close_secs;
+        if elapsed_secs < 0 || elapsed_secs > self.config.rebalance_window_secs {
+            self.emit_alert(
+                AlertSeverity::Warning,
+                "REBALANCE_WINDOW_CLOSED",
+                format!(
+                    "rebalance {rebalance_id} rejected: elapsed={elapsed_secs}s > max={}s",
+                    self.config.rebalance_window_secs
+                ),
+                now_secs,
+            );
+            return Err(ExecError::RebalanceWindowClosed {
+                elapsed_secs,
+                max_window_secs: self.config.rebalance_window_secs,
+            });
+        }
+
+        // Guard 4 (recovery): Reconcile any pending WAL intents before computing deltas.
+        let recovered_orders = self.reconcile_pending_wal(now_secs).await?;
+
+        // Fetch fresh venue snapshot & evaluate Guard 6: local cash-flow-immune Unit NAV breaker.
+        let snapshot = self.venue.fetch_account_snapshot().await?;
+        let nav_update = self
+            .nav_breaker
+            .update_equity(snapshot.total_equity, now_secs)?;
+
+        if nav_update.transitioned_to_half {
+            self.emit_alert(
+                AlertSeverity::Warning,
+                "UNIT_NAV_HALF",
+                format!(
+                    "Unit NAV drawdown {:.2}% triggered HALF exposure",
+                    nav_update.drawdown * 100.0
+                ),
+                now_secs,
+            );
+        }
+
+        if nav_update.transitioned_to_hard_kill
+            || matches!(nav_update.state, CircuitBreakerState::HardKill { .. })
+        {
+            let _ = self
+                .flatten_all_positions(
+                    &format!("hard-kill-{rebalance_id}"),
+                    OrderLegKind::HardKillFlatten,
+                    now_secs,
+                )
+                .await?;
+            self.runtime_state = ExecRuntimeState::HardKilled {
+                drawdown: nav_update.drawdown,
+            };
+            self.emit_alert(
+                AlertSeverity::Critical,
+                "UNIT_NAV_HARD_KILL",
+                format!(
+                    "Unit NAV drawdown {:.2}% triggered local HARD_KILL flatten & halt",
+                    nav_update.drawdown * 100.0
+                ),
+                now_secs,
+            );
+            return Ok(RebalanceReport {
+                rebalance_id: rebalance_id.to_string(),
+                executed_orders: Vec::new(),
+                recovered_orders,
+                sub_lot_skipped: Vec::new(),
+                spread_skipped: Vec::new(),
+                verified_stop_symbols: Vec::new(),
+                unit_nav: nav_update.unit_nav,
+                drawdown: nav_update.drawdown,
+                position_scale: 0.0,
+                hard_kill_triggered: true,
+                idle_margin_action: IdleMarginAction::BlockedRestricted {
+                    reason: "HARD_KILL active".into(),
+                },
+            });
+        }
+
+        let position_scale = self.nav_breaker.position_scale();
+
+        // Guard 1: Cross-instrument mapping & multi-sleeve signed in-memory netting.
+        let mut netted: BTreeMap<String, NettedSymbolTarget> = BTreeMap::new();
+        for &inst_id in portfolio.targets.keys() {
+            let mapping = self
+                .config
+                .instrument_mappings
+                .get(&inst_id)
+                .ok_or_else(|| {
+                    ExecError::InvalidInput(format!(
+                        "missing InstrumentMapping for instrument_id {}",
+                        inst_id.as_i64()
+                    ))
+                })?;
+            let mark_price = mark_prices
+                .get(&mapping.venue_symbol)
+                .copied()
+                .ok_or_else(|| {
+                    ExecError::InvalidInput(format!(
+                        "missing mark price for venue symbol `{}`",
+                        mapping.venue_symbol
+                    ))
+                })?;
+            let inst_qty = portfolio.net_quantity(
+                inst_id,
+                mark_price,
+                mapping.contract_size,
+                snapshot.total_equity,
+            )? * mapping.price_ratio;
+
+            let entry = netted
+                .entry(mapping.venue_symbol.clone())
+                .or_insert_with(|| NettedSymbolTarget {
+                    mapping: mapping.clone(),
+                    target_qty: 0.0,
+                    is_taker: false,
+                    stop_loss: None,
+                });
+            entry.target_qty += inst_qty;
+            entry.is_taker |= portfolio.is_any_taker(inst_id);
+            if let Some(sl) = portfolio.stop_loss(inst_id) {
+                entry.stop_loss = Some(sl);
+            }
+        }
+
+        // Apply Unit NAV exposure scaling (1.0 in Normal, 0.5 in Half).
+        for target in netted.values_mut() {
+            target.target_qty *= position_scale;
+        }
+
+        let mut executed_orders = Vec::new();
+        let mut sub_lot_skipped = Vec::new();
+        let mut spread_skipped = Vec::new();
+        let mut verified_stop_symbols = Vec::new();
+
+        for (symbol, target) in netted {
+            let mark_price = mark_prices.get(&symbol).copied().unwrap_or(0.0);
+            if let Some(&spread_bps) = spreads_bps.get(&symbol)
+                && spread_bps > target.mapping.max_spread_bps
+            {
+                spread_skipped.push(symbol);
+                continue;
+            }
+
+            let cur_qty = snapshot.positions.get(&symbol).map_or(0.0, |p| p.quantity);
+            let delta = target.target_qty - cur_qty;
+
+            // Guard 3: Lot size & min notional pre-check (SUB_LOT_SKIPPED).
+            let delta_lots = quantize_lots(delta.abs(), target.mapping.lot_size);
+            let quantized_delta_abs = (delta_lots as f64) * target.mapping.lot_size;
+            let delta_notional = quantized_delta_abs * mark_price * target.mapping.contract_size;
+
+            let mut final_qty = cur_qty;
+            if delta_lots == 0 || delta_notional < target.mapping.min_notional {
+                if delta.abs() > QTY_EPS {
+                    sub_lot_skipped.push(SubLotSkipped {
+                        symbol: symbol.clone(),
+                        requested_delta_qty: delta,
+                        reason: format!(
+                            "SUB_LOT_SKIPPED: lots={delta_lots}, notional={delta_notional:.4} < min_notional={:.4}",
+                            target.mapping.min_notional
+                        ),
+                    });
+                }
+            } else {
+                let order_type = if target.is_taker {
+                    OrderType::Market
+                } else {
+                    OrderType::LimitPostOnly
+                };
+                let is_flip = (cur_qty > QTY_EPS && target.target_qty < -QTY_EPS)
+                    || (cur_qty < -QTY_EPS && target.target_qty > QTY_EPS);
+                let mut legs = Vec::new();
+                if is_flip {
+                    let close_lots = quantize_lots(cur_qty.abs(), target.mapping.lot_size);
+                    if close_lots > 0 {
+                        let q = (close_lots as f64) * target.mapping.lot_size;
+                        legs.push((
+                            OrderLegKind::CloseFlip,
+                            side_for_delta(-cur_qty),
+                            close_lots,
+                            q,
+                            true,
+                        ));
+                    }
+                    let open_lots = quantize_lots(target.target_qty.abs(), target.mapping.lot_size);
+                    let open_qty = (open_lots as f64) * target.mapping.lot_size;
+                    if open_lots > 0
+                        && open_qty * mark_price * target.mapping.contract_size
+                            >= target.mapping.min_notional
+                    {
+                        legs.push((
+                            OrderLegKind::OpenFlip,
+                            side_for_delta(target.target_qty),
+                            open_lots,
+                            open_qty,
+                            false,
+                        ));
+                    }
+                } else {
+                    let reduce_only = (cur_qty > QTY_EPS
+                        && delta < 0.0
+                        && quantized_delta_abs <= cur_qty.abs() + QTY_EPS)
+                        || (cur_qty < -QTY_EPS
+                            && delta > 0.0
+                            && quantized_delta_abs <= cur_qty.abs() + QTY_EPS);
+                    legs.push((
+                        OrderLegKind::Direct,
+                        side_for_delta(delta),
+                        delta_lots,
+                        quantized_delta_abs,
+                        reduce_only,
+                    ));
+                }
+                for (leg_kind, side, lots, quantity, reduce_only) in legs {
+                    if let Some(ack) = self
+                        .submit_leg_with_wal(LegSpec {
+                            rebalance_id,
+                            symbol: &symbol,
+                            leg_kind,
+                            side,
+                            lots,
+                            quantity,
+                            order_type,
+                            reduce_only,
+                            limit_price: Some(mark_price),
+                            now_secs,
+                        })
+                        .await?
+                    {
+                        executed_orders.push(ack);
+                    }
+                    final_qty += if side == OrderSide::Buy {
+                        quantity
+                    } else {
+                        -quantity
+                    };
+                }
+            }
+
+            // Guard 5 (part B): Always ensure server-side MarkPrice protective stop-loss is mounted
+            // and readback-verified whenever a non-zero position exists (including after WAL
+            // timeout/crash recovery where delta == 0).
+            if final_qty.abs() > QTY_EPS
+                && let Some(sl_hint) = target.stop_loss
+            {
+                self.place_and_verify_stop_loss(
+                    rebalance_id,
+                    &symbol,
+                    final_qty,
+                    sl_hint,
+                    now_secs,
+                )
+                .await?;
+                verified_stop_symbols.push(symbol);
+            }
+        }
+
+        // Guard 7: Idle margin yield conversion gate (blocked in any restricted state).
+        let idle_margin_action = self.evaluate_idle_margin_gate().await?;
+
+        // Guard 8: Post-execution non-blocking 3s-timeout zero-retry bypass alert.
+        self.emit_alert(
+            AlertSeverity::Info,
+            "REBALANCE_COMPLETED",
+            format!(
+                "rebalance {rebalance_id}: executed={} recovered={} sub_lot_skipped={}",
+                executed_orders.len(),
+                recovered_orders.len(),
+                sub_lot_skipped.len()
+            ),
+            now_secs,
+        );
+
+        Ok(RebalanceReport {
+            rebalance_id: rebalance_id.to_string(),
+            executed_orders,
+            recovered_orders,
+            sub_lot_skipped,
+            spread_skipped,
+            verified_stop_symbols,
+            unit_nav: nav_update.unit_nav,
+            drawdown: nav_update.drawdown,
+            position_scale,
+            hard_kill_triggered: false,
+            idle_margin_action,
+        })
+    }
+
+    /// Evaluates the idle margin high/low watermark conversion gate.
+    /// Strictly blocked whenever the engine is not both `Active` and in `CircuitBreakerState::Normal`.
+    pub async fn evaluate_idle_margin_gate(&self) -> Result<IdleMarginAction, ExecError> {
+        if !matches!(self.runtime_state, ExecRuntimeState::Active { .. }) {
+            return Ok(IdleMarginAction::BlockedRestricted {
+                reason: format!(
+                    "engine state {:?} blocks yield conversion",
+                    self.runtime_state
+                ),
+            });
+        }
+        if !matches!(self.nav_breaker.state(), CircuitBreakerState::Normal) {
+            return Ok(IdleMarginAction::BlockedRestricted {
+                reason: format!(
+                    "circuit breaker {:?} blocks yield conversion",
+                    self.nav_breaker.state()
+                ),
+            });
+        }
+
+        let snap = self.venue.fetch_account_snapshot().await?;
+        if snap.total_equity <= 0.0 {
+            return Ok(IdleMarginAction::Noop);
+        }
+        let avail_ratio = snap.available_margin / snap.total_equity;
+        let policy = self.config.idle_margin;
+
+        if avail_ratio > policy.high_watermark_ratio {
+            let excess = snap.available_margin - snap.total_equity * policy.target_buffer_ratio;
+            if excess >= policy.min_conversion_amount {
+                let receipt = self
+                    .venue
+                    .convert_idle_margin(&IdleMarginConversion {
+                        direction: IdleMarginDirection::ConvertToYield,
+                        amount: excess,
+                    })
+                    .await?;
+                return Ok(IdleMarginAction::ConvertedToYield {
+                    amount: receipt.converted_amount,
+                });
+            }
+        } else if avail_ratio < policy.low_watermark_ratio && snap.yield_bearing_balance > 0.0 {
+            let needed = (snap.total_equity * policy.target_buffer_ratio - snap.available_margin)
+                .min(snap.yield_bearing_balance);
+            if needed >= policy.min_conversion_amount {
+                let receipt = self
+                    .venue
+                    .convert_idle_margin(&IdleMarginConversion {
+                        direction: IdleMarginDirection::RedeemToCash,
+                        amount: needed,
+                    })
+                    .await?;
+                return Ok(IdleMarginAction::RedeemedToCash {
+                    amount: receipt.converted_amount,
+                });
+            }
+        }
+
+        Ok(IdleMarginAction::Noop)
+    }
+
+    async fn submit_leg_with_wal(
+        &mut self,
+        leg: LegSpec<'_>,
+    ) -> Result<Option<OrderAck>, ExecError> {
+        let client_order_id = deterministic_client_order_id(
+            leg.rebalance_id,
+            leg.symbol,
+            leg.leg_kind,
+            leg.side,
+            leg.lots,
+        );
+        if let Some(existing) = self.wal.get(&client_order_id).cloned() {
+            match existing.status {
+                IntentStatus::Filled => return Ok(None),
+                IntentStatus::Pending => {
+                    if let Some(ack) = self
+                        .venue
+                        .query_order_by_client_id(&client_order_id)
+                        .await?
+                        && ack.status == OrderStatus::Filled
+                    {
+                        self.wal.mark_terminal(
+                            &client_order_id,
+                            IntentStatus::Filled,
+                            Some(ack.venue_order_id.clone()),
+                            leg.now_secs,
+                        )?;
+                        return Ok(None);
+                    }
+                }
+                IntentStatus::Rejected | IntentStatus::Cancelled => {}
+            }
+        } else {
+            self.wal.record_pending(OrderIntentRecord {
+                client_order_id: client_order_id.clone(),
+                rebalance_id: leg.rebalance_id.to_string(),
+                symbol: leg.symbol.to_string(),
+                leg_kind: leg.leg_kind,
+                side: leg.side,
+                quantity: leg.quantity,
+                reduce_only: leg.reduce_only,
+                status: IntentStatus::Pending,
+                venue_order_id: None,
+                updated_at_secs: leg.now_secs,
+            })?;
+        }
+        let req = OrderRequest {
+            client_order_id: client_order_id.clone(),
+            symbol: leg.symbol.to_string(),
+            side: leg.side,
+            quantity: leg.quantity,
+            order_type: leg.order_type,
+            reduce_only: leg.reduce_only,
+            limit_price: leg.limit_price,
+        };
+        match self.venue.submit_order(&req).await {
+            Ok(ack) => {
+                let status = match ack.status {
+                    OrderStatus::Filled => IntentStatus::Filled,
+                    OrderStatus::Cancelled => IntentStatus::Cancelled,
+                    OrderStatus::Rejected => IntentStatus::Rejected,
+                    OrderStatus::Accepted => IntentStatus::Pending,
+                };
+                if status.is_terminal() {
+                    self.wal.mark_terminal(
+                        &client_order_id,
+                        status,
+                        Some(ack.venue_order_id.clone()),
+                        leg.now_secs,
+                    )?;
+                }
+                Ok(Some(ack))
+            }
+            Err(VenueError::Rejected(msg)) => {
+                self.wal.mark_terminal(
+                    &client_order_id,
+                    IntentStatus::Rejected,
+                    None,
+                    leg.now_secs,
+                )?;
+                Err(ExecError::Venue(VenueError::Rejected(msg)))
+            }
+            Err(err @ (VenueError::Timeout(_) | VenueError::Transport(_))) => {
+                Err(ExecError::Venue(err))
+            }
+        }
+    }
+
+    async fn place_and_verify_stop_loss(
+        &mut self,
+        rebalance_id: &str,
+        symbol: &str,
+        signed_position_qty: f64,
+        hint: StopLossHint,
+        now_secs: i64,
+    ) -> Result<(), ExecError> {
+        let stop_side = side_for_delta(-signed_position_qty);
+        let qty = signed_position_qty.abs();
+        let _ = self.venue.cancel_all_open_orders(Some(symbol)).await?;
+
+        let sl_req = StopLossOrderRequest {
+            client_order_id: format!("sl-{rebalance_id}-{symbol}"),
+            symbol: symbol.to_string(),
+            side: stop_side,
+            quantity: qty,
+            trigger_price: hint.trigger_mark_price,
+            trigger_type: StopTriggerType::MarkPrice,
+            reduce_only: true,
+        };
+        let _ = self.venue.place_stop_loss(&sl_req).await?;
+
+        // Mandatory readback verification.
+        let open_stops = self.venue.fetch_open_stop_losses(symbol).await?;
+        let verified = open_stops.iter().any(|sl| {
+            let price_diff_bps = ((sl.trigger_price - hint.trigger_mark_price).abs()
+                / hint.trigger_mark_price)
+                * 10_000.0;
+            sl.trigger_type == StopTriggerType::MarkPrice
+                && sl.reduce_only
+                && sl.side == stop_side
+                && sl.quantity + 1e-9 >= qty
+                && price_diff_bps <= self.config.stop_price_tolerance_bps
+        });
+
+        if !verified {
+            let reason = format!(
+                "MarkPrice stop-loss readback missing or mismatched (expected trigger={}, qty={}, found {} stops)",
+                hint.trigger_mark_price,
+                qty,
+                open_stops.len()
+            );
+            self.runtime_state = ExecRuntimeState::Unprotected {
+                symbol: symbol.to_string(),
+                reason: reason.clone(),
+            };
+            self.emit_alert(
+                AlertSeverity::Critical,
+                "UNPROTECTED_POSITION",
+                format!("{symbol}: {reason}"),
+                now_secs,
+            );
+            return Err(ExecError::UnprotectedPosition {
+                symbol: symbol.to_string(),
+                reason,
+            });
+        }
+        Ok(())
+    }
+
+    async fn flatten_all_positions(
+        &mut self,
+        rebalance_id: &str,
+        leg_kind: OrderLegKind,
+        now_secs: i64,
+    ) -> Result<(Vec<String>, usize), ExecError> {
+        let cancelled = self.venue.cancel_all_open_orders(None).await?;
+        let snap = self.venue.fetch_account_snapshot().await?;
+        let mut flattened = Vec::new();
+
+        for (symbol, pos) in snap.positions {
+            if pos.quantity.abs() <= QTY_EPS {
+                continue;
+            }
+            let side = side_for_delta(-pos.quantity);
+            let lots = ((pos.quantity.abs() * 1_000_000.0).round() as u64).max(1);
+            let _ = self
+                .submit_leg_with_wal(LegSpec {
+                    rebalance_id,
+                    symbol: &symbol,
+                    leg_kind,
+                    side,
+                    lots,
+                    quantity: pos.quantity.abs(),
+                    order_type: OrderType::Market,
+                    reduce_only: true,
+                    limit_price: Some(pos.mark_price),
+                    now_secs,
+                })
+                .await?;
+            flattened.push(symbol);
+        }
+        Ok((flattened, cancelled))
+    }
+}
+
+fn side_for_delta(delta: f64) -> OrderSide {
+    if delta > 0.0 {
+        OrderSide::Buy
+    } else {
+        OrderSide::Sell
+    }
+}
+
+fn quantize_lots(abs_qty: f64, lot_size: f64) -> u64 {
+    if !abs_qty.is_finite() || !lot_size.is_finite() || abs_qty <= 0.0 || lot_size <= 0.0 {
+        return 0;
+    }
+    ((abs_qty + 1e-12) / lot_size).floor().max(0.0) as u64
+}

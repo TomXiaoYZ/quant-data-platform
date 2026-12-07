@@ -1,0 +1,209 @@
+//! Durable `fsync`-backed Intent Write-Ahead Log (`IntentWal`) with deterministic
+//! `client_order_id` generation, crash recovery replay, and explicit compaction.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::ExecError;
+use crate::venue::OrderSide;
+
+/// Leg classification for deterministic order intent identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderLegKind {
+    Direct,
+    CloseFlip,
+    OpenFlip,
+    Flatten,
+    HardKillFlatten,
+}
+
+/// Persisted lifecycle status of an order intent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentStatus {
+    Pending,
+    Filled,
+    Rejected,
+    Cancelled,
+}
+
+impl IntentStatus {
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::Pending)
+    }
+}
+
+/// One durable order intent record persisted before remote venue submission.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrderIntentRecord {
+    pub client_order_id: String,
+    pub rebalance_id: String,
+    pub symbol: String,
+    pub leg_kind: OrderLegKind,
+    pub side: OrderSide,
+    pub quantity: f64,
+    pub reduce_only: bool,
+    pub status: IntentStatus,
+    pub venue_order_id: Option<String>,
+    pub updated_at_secs: i64,
+}
+
+/// Deterministic idempotent `client_order_id` derived from rebalance identity, symbol, leg, side,
+/// and quantized integer lot count.
+pub fn deterministic_client_order_id(
+    rebalance_id: &str,
+    symbol: &str,
+    leg_kind: OrderLegKind,
+    side: OrderSide,
+    quantized_lots: u64,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"qdp-exec-intent/v1\0");
+    hasher.update(rebalance_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(symbol.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(format!("{leg_kind:?}:{side:?}:{quantized_lots}").as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("qdp-{}", &digest[..24])
+}
+
+/// Append-only `fsync`-durable Intent WAL with crash-recovery index and explicit compaction.
+#[derive(Debug)]
+pub struct IntentWal {
+    path: PathBuf,
+    records: BTreeMap<String, OrderIntentRecord>,
+}
+
+impl IntentWal {
+    /// Opens or creates the WAL file at `path`, replaying all existing records into memory.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ExecError> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut records = BTreeMap::new();
+        if path.exists() {
+            let file = File::open(&path)?;
+            let reader = BufReader::new(file);
+            for (line_idx, line) in reader.lines().enumerate() {
+                let line = line?;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let rec: OrderIntentRecord = serde_json::from_str(trimmed).map_err(|e| {
+                    ExecError::Wal(format!("corrupt WAL record at line {}: {e}", line_idx + 1))
+                })?;
+                records.insert(rec.client_order_id.clone(), rec);
+            }
+        } else {
+            let file = OpenOptions::new().create(true).append(true).open(&path)?;
+            file.sync_all()?;
+        }
+        Ok(Self { path, records })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn get(&self, client_order_id: &str) -> Option<&OrderIntentRecord> {
+        self.records.get(client_order_id)
+    }
+
+    /// Returns all intents still in `Pending` state (e.g. after timeout or process crash).
+    pub fn pending_intents(&self) -> Vec<OrderIntentRecord> {
+        self.records
+            .values()
+            .filter(|r| !r.status.is_terminal())
+            .cloned()
+            .collect()
+    }
+
+    /// Durably records a new `Pending` intent before sending it to the venue.
+    /// If the same `client_order_id` already exists in the WAL, returns the existing record
+    /// without duplicating or overwriting its status.
+    pub fn record_pending(
+        &mut self,
+        record: OrderIntentRecord,
+    ) -> Result<OrderIntentRecord, ExecError> {
+        if let Some(existing) = self.records.get(&record.client_order_id) {
+            return Ok(existing.clone());
+        }
+        self.append_and_fsync(&record)?;
+        self.records
+            .insert(record.client_order_id.clone(), record.clone());
+        Ok(record)
+    }
+
+    /// Durably transitions an existing intent to a terminal status (`Filled`, `Rejected`, `Cancelled`).
+    pub fn mark_terminal(
+        &mut self,
+        client_order_id: &str,
+        status: IntentStatus,
+        venue_order_id: Option<String>,
+        updated_at_secs: i64,
+    ) -> Result<OrderIntentRecord, ExecError> {
+        let mut rec = self
+            .records
+            .get(client_order_id)
+            .cloned()
+            .ok_or_else(|| ExecError::Wal(format!("unknown intent `{client_order_id}`")))?;
+        rec.status = status;
+        if venue_order_id.is_some() {
+            rec.venue_order_id = venue_order_id;
+        }
+        rec.updated_at_secs = updated_at_secs;
+        self.append_and_fsync(&rec)?;
+        self.records
+            .insert(client_order_id.to_string(), rec.clone());
+        Ok(rec)
+    }
+
+    /// Retention & cleanup: atomically compacts the WAL on disk, keeping only non-terminal
+    /// (`Pending`) intents so the state file never grows unboundedly.
+    pub fn compact(&mut self) -> Result<usize, ExecError> {
+        let retained: BTreeMap<String, OrderIntentRecord> = self
+            .records
+            .iter()
+            .filter(|(_, r)| !r.status.is_terminal())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let removed = self.records.len().saturating_sub(retained.len());
+
+        let tmp_path = self.path.with_extension("wal.tmp");
+        {
+            let mut tmp = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp_path)?;
+            for rec in retained.values() {
+                let line = serde_json::to_string(rec)?;
+                writeln!(tmp, "{line}")?;
+            }
+            tmp.sync_all()?;
+        }
+        fs::rename(&tmp_path, &self.path)?;
+        self.records = retained;
+        Ok(removed)
+    }
+
+    fn append_and_fsync(&self, record: &OrderIntentRecord) -> Result<(), ExecError> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        let line = serde_json::to_string(record)?;
+        writeln!(file, "{line}")?;
+        file.sync_all()?;
+        Ok(())
+    }
+}
