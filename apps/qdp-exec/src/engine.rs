@@ -411,10 +411,20 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     | ExecRuntimeState::HardKilled { .. }
             );
             // When an unreadable mailbox object exists in this batch and we are not yet
-            // liquidating, immediately persist local HaltedNew (blocking new openings across
-            // restarts and TTL expiry) WITHOUT advancing last_executed_nonce or deleting the
-            // inbox object, so any lower-nonce FLATTEN behind the read error can still execute.
+            // liquidating, immediately persist HaltedNew and durably record a deferred ACK
+            // WITHOUT advancing last_executed_nonce past the unread object, so any lower-nonce
+            // FLATTEN still executes once readable and this HALT_NEW still publishes its ACK even
+            // if its original TTL expires before mailbox recovery.
             if kill_read_err.is_some() && action == KillAction::HaltNew && !already_liquidating {
+                let ack = KillOrderAck {
+                    status: KillOrderAck::STATUS_ACKED_BY_EXEC.to_string(),
+                    nonce,
+                    action,
+                    acked_at_secs: now_secs,
+                    flattened_symbols: Vec::new(),
+                    cancelled_orders: 0,
+                };
+                self.enqueue_deferred_halt_ack(&ack)?;
                 if !matches!(self.runtime_state, ExecRuntimeState::HaltedNew { .. }) {
                     let wm = self.nonce_store.last_executed_nonce();
                     self.set_and_persist_runtime_state(ExecRuntimeState::HaltedNew {
@@ -422,6 +432,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         reason: format!("provisional_halt_new(nonce={nonce}): {reason}"),
                     })?;
                 }
+                let _ = self.mailbox.delete(&key).await;
                 continue;
             }
             let acks = match action {
@@ -490,6 +501,21 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         }
         if let Some(err) = kill_read_err {
             return Err(err);
+        }
+        // Mailbox read succeeded with no unread objects: promote any deferred HALT_NEW ACKs
+        // (persisted during an earlier read outage) into pending_acks and advance nonce watermark.
+        let deferred_path = self.config.state_dir.join("deferred_halt_acks.json");
+        let deferred_acks = load_pending_acks(&deferred_path)?;
+        if !deferred_acks.is_empty() {
+            for ack in &deferred_acks {
+                self.enqueue_pending_ack(ack)?;
+                if ack.nonce > self.nonce_store.last_executed_nonce() {
+                    self.nonce_store.advance(ack.nonce)?;
+                }
+            }
+            save_pending_acks(&deferred_path, &[])?;
+            let _ = self.flush_pending_acks().await;
+            report.executed_kill_orders.extend(deferred_acks);
         }
 
         // 2. Risk-increasing PromotionPackages (blocked if already halted/flattened/hard-killed).
@@ -1462,10 +1488,12 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 ),
             });
         }
+        let mut was_existing_pending = false;
         if let Some(existing) = self.wal.get(&client_order_id).cloned() {
             match existing.status {
                 IntentStatus::Filled => return Ok(None),
                 IntentStatus::Pending => {
+                    was_existing_pending = true;
                     if let Some(ack) = self
                         .venue
                         .query_order_by_client_id(&client_order_id)
@@ -1536,8 +1564,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 Ok(Some(ack))
             }
             Err(VenueError::Rejected(msg)) => {
-                // Distinguish duplicate-ID rejection (original order still live/filled on venue)
-                // from a genuine rejection of the order itself before retiring WAL tracking.
+                // Distinguish duplicate-ID rejection from genuine rejection before retiring WAL.
+                // On retry of an existing Pending intent, Ok(None) cannot prove the original
+                // order was rejected (visibility lag), so fail-closed and retain Pending.
                 match self.venue.query_order_by_client_id(&client_order_id).await {
                     Ok(Some(existing_ack))
                         if matches!(
@@ -1548,7 +1577,10 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     {
                         return self.finalize_queried_ack(&leg, &client_order_id, existing_ack);
                     }
-                    Ok(_) => {
+                    Ok(Some(terminal_ack)) => {
+                        let _ = self.finalize_queried_ack(&leg, &client_order_id, terminal_ack)?;
+                    }
+                    Ok(None) if !was_existing_pending => {
                         self.wal.mark_terminal(
                             &client_order_id,
                             IntentStatus::Rejected,
@@ -1556,7 +1588,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             leg.now_secs,
                         )?;
                     }
-                    Err(_) => {}
+                    Ok(None) | Err(_) => {}
                 }
                 Err(ExecError::Venue(VenueError::Rejected(msg)))
             }
@@ -1897,6 +1929,16 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         }
         let _ = self.flush_pending_acks().await;
         Ok(acks)
+    }
+
+    fn enqueue_deferred_halt_ack(&self, ack: &KillOrderAck) -> Result<(), ExecError> {
+        let path = self.config.state_dir.join("deferred_halt_acks.json");
+        let mut list = load_pending_acks(&path)?;
+        if !list.iter().any(|a| a.nonce == ack.nonce) {
+            list.push(ack.clone());
+            save_pending_acks(&path, &list)?;
+        }
+        Ok(())
     }
 
     fn pending_acks_path(&self) -> PathBuf {

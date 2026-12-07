@@ -2896,3 +2896,120 @@ async fn m4_2d_r4_verdict_three_high_regressions() {
         ));
     }
 }
+
+#[tokio::test]
+async fn m4_2e_r5_verdict_final_two_gaps_regression() {
+    let rk = EdSigningKey::from_bytes(&[95u8; 32]);
+    let pk = P256SigningKey::from_slice(&[96u8; 32]).expect("p256");
+    let ek = EdSigningKey::from_bytes(&[97u8; 32]);
+    let btc = InstrumentId::from_canonical_key("BTCUSDT-PERP");
+    let b = BASE_NOW;
+    let m50 = BTreeMap::from([("BTCUSDT-PERP".to_string(), 50_000.0)]);
+    let mk_t = |ts: i64, qty: f64, stop: f64| {
+        let mut p = TargetPortfolio::new(TimestampUs::from_micros(ts * 1_000_000));
+        p.set_sleeve_qty(btc, "s", qty, ExecutionPreference::Taker)
+            .expect("q");
+        p.set_stop_loss(btc, StopLossHint::new(stop, true, true).expect("sl"))
+            .expect("sl");
+        p
+    };
+    let mk_env = |tmp: &TempDir, pkg: &str| {
+        let lock = tmp.path().join("gate2.lock.json");
+        write_dual_lock(&lock, pkg, b - 60, b + 3600, &rk);
+        let v = SimulatedVenueAdapter::new(pkg, 100_000.0);
+        v.set_mark_price("BTCUSDT-PERP", 50_000.0).expect("px");
+        let c = build_config(&tmp.path().join("state"), &lock, true, &rk, &pk, &ek);
+        (c, InMemoryMailboxStore::new(), v)
+    };
+
+    // 1. HIGH 1: Retry of Pending intent gets duplicate Rejected while 3rd query STILL returns Ok(None)
+    //    -> WAL MUST stay Pending (1) and original order remains Accepted on venue.
+    {
+        let tmp = TempDir::new().expect("e-h1");
+        let (cfg, mb, v) = mk_env(&tmp, "pkg-2e-h1");
+        let mut eng = new_eng(cfg, v.clone(), mb.clone());
+        activate_signed_package(&mut eng, &mb, "pkg-2e-h1", &rk, b).await;
+        let t1 = mk_t(b + 5, 1.0, 45e3);
+        let f1 = FaultConfig {
+            accept_and_timeout_remaining: 1,
+            ..Default::default()
+        };
+        v.set_faults(f1).expect("f1");
+        assert!(reb(&mut eng, "e1-acc", &t1, b + 5, &m50).await.is_err());
+        let cid = eng.wal().pending_intents()[0].client_order_id.clone();
+        let f3 = FaultConfig {
+            hide_first_n_queries: 3,
+            reject_duplicate_client_id: true,
+            ..Default::default()
+        };
+        v.set_faults(f3).expect("f3");
+        assert!(reb(&mut eng, "e1-acc", &t1, b + 10, &m50).await.is_err());
+        assert_eq!(eng.wal().pending_intents().len(), 1);
+        let ord = v
+            .query_order_by_client_id(&cid)
+            .await
+            .expect("q")
+            .expect("ord");
+        assert_eq!(ord.status, OrderStatus::Accepted);
+    }
+
+    // 2. MEDIUM 1 (strictly monotonic timestamps b+10 -> b+50 -> b+80):
+    //    Unreadable FLATTEN (13, TTL 200s) + readable HALT_NEW (14, TTL 45s) ->
+    //    at b+80 (after HALT_NEW TTL expired!), FLATTEN 13 runs, BOTH ACK 13 & ACK 14 publish, watermark=14!
+    {
+        let tmp = TempDir::new().expect("e-m1");
+        let (cfg, inner, v) = mk_env(&tmp, "pkg-2e-m1");
+        let mb = FaultyMailbox {
+            inner: inner.clone(),
+            fail_key: "inbox/kill_orders/kill-13.json".into(),
+        };
+        let mut eng = new_eng(cfg.clone(), v.clone(), mb);
+        let fl = WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV;
+        let mk_k = |n: u64, ttl: i64, action: KillAction| {
+            let p = KillOrderPayload {
+                nonce: n,
+                issued_at_secs: b,
+                expires_at_secs: b + ttl,
+                action,
+                reason: format!("k-{n}"),
+            };
+            serde_json::to_vec(
+                &sign_kill_order_p256(p, "yubikey-p256-1", RP_ID, ORIGIN, fl, n as u32, &pk)
+                    .expect("s"),
+            )
+            .expect("j")
+        };
+        let (k13, k14) = (
+            mk_k(13, 200, KillAction::Flatten),
+            mk_k(14, 45, KillAction::HaltNew),
+        );
+        for (k, raw) in [
+            ("inbox/kill_orders/kill-13.json", k13),
+            ("inbox/kill_orders/kill-14.json", k14),
+        ] {
+            inner.put_bytes(k, raw).await.expect("put");
+        }
+        assert!(eng.poll_mailbox_once(b + 10).await.is_err());
+        assert!(matches!(
+            eng.runtime_state(),
+            ExecRuntimeState::HaltedNew { .. }
+        ));
+        assert_eq!(eng.nonce_store().last_executed_nonce(), 0);
+
+        let mut re = new_eng(cfg, v, inner.clone());
+        let blk = mk_t(b + 50, 1.0, 45e3);
+        assert!(reb(&mut re, "e2-blk", &blk, b + 50, &m50).await.is_err());
+        assert!(re.poll_mailbox_once(b + 80).await.is_ok());
+        assert_eq!(re.nonce_store().last_executed_nonce(), 14);
+        assert!(matches!(
+            re.runtime_state(),
+            ExecRuntimeState::Flattened { nonce: 13, .. }
+        ));
+        for a in [
+            "telemetry/acks/kill-ack-13.json",
+            "telemetry/acks/kill-ack-14.json",
+        ] {
+            assert!(inner.get_bytes(a).await.is_ok());
+        }
+    }
+}
