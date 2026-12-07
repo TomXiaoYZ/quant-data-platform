@@ -649,13 +649,8 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             OrderSide::Buy => ack.filled_qty,
                             OrderSide::Sell => -ack.filled_qty,
                         };
-                        let expected_min_abs = intent.pre_order_qty.map(|pre| {
-                            if pre.abs() > QTY_EPS && pre.signum() == filled_signed.signum() {
-                                (pre + filled_signed).abs()
-                            } else {
-                                ack.filled_qty
-                            }
-                        });
+                        let expected_min_abs =
+                            intent.pre_order_qty.map(|pre| (pre + filled_signed).abs());
                         let visible_qty = snap
                             .positions
                             .get(&intent.symbol)
@@ -680,11 +675,11 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         let full_exposure_covered = direction_matches
                             && expected_min_abs
                                 .is_some_and(|min_abs| visible_qty.abs() + 1e-9 >= min_abs);
-                        if !full_exposure_covered
-                            && !self
-                                .wal
-                                .has_subsequent_full_close(&intent.client_order_id, ack.filled_qty)
-                        {
+                        let fully_closed = expected_min_abs.is_some_and(|min_abs| {
+                            self.wal
+                                .has_subsequent_full_close(&intent.client_order_id, min_abs)
+                        });
+                        if !full_exposure_covered && !fully_closed {
                             // Fill confirmed on venue but full post-fill position is not yet
                             // visible in account snapshot (e.g. stale pre-add qty returned):
                             // retain Pending protection obligation until full exposure is covered.
