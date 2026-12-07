@@ -2219,7 +2219,7 @@ async fn m4_2b_half_add_protection_lag_flatten_nonce_and_lsof_status_regressions
     let p256_key = P256SigningKey::from_slice(&[72u8; 32]).expect("p256");
     let ed_hw_key = EdSigningKey::from_bytes(&[73u8; 32]);
     let btc = InstrumentId::from_canonical_key("BTCUSDT-PERP");
-    let empty_meta = BTreeMap::new();
+    let empty = BTreeMap::new();
     let mk_target = |ts: i64, qty: f64, stop: f64| {
         let mut p = TargetPortfolio::new(TimestampUs::from_micros(ts * 1_000_000));
         p.set_sleeve_qty(btc, "s", qty, ExecutionPreference::Taker)
@@ -2263,43 +2263,29 @@ async fn m4_2b_half_add_protection_lag_flatten_nonce_and_lsof_status_regressions
     assert!(classify_lsof_output("UDP", Some(1), "", "permission denied").is_err());
     assert!(classify_lsof_output("TCP", Some(0), "CMD PID\nqdp 1 *:8080 (LISTEN)\n", "").is_err());
 
-    // 2. HIGH 1: Price drop (50k -> 20k) + buying +0.1 (1.0 -> 1.1) in HALF keeps exposure_halved == false.
+    // 2. HIGH 1: Price drop + add in HALF stays false; async HALF reduction confirms on next cycle.
     {
         let tmp = TempDir::new().expect("h1");
         let (mut eng, venue, mb) = mk_eng(&tmp, "pkg-2b-h1");
         activate_signed_package(&mut eng, &mb, "pkg-2b-h1", &root_key, BASE_NOW).await;
         let mut marks = BTreeMap::from([("BTCUSDT-PERP".to_string(), 50_000.0)]);
+        let (t0, t1) = (
+            mk_target(BASE_NOW, 1.0, 45_000.0),
+            mk_target(BASE_NOW + 10, 2.2, 18_000.0),
+        );
         let _ = eng
-            .execute_rebalance(
-                "h1-init",
-                &mk_target(BASE_NOW, 1.0, 45_000.0),
-                BASE_NOW,
-                BASE_NOW + 5,
-                &marks,
-                &empty_meta,
-            )
+            .execute_rebalance("h1-i", &t0, BASE_NOW, BASE_NOW + 5, &marks, &empty)
             .await
-            .expect("open 1");
+            .expect("o");
         venue.set_equity(74_000.0, 74_000.0).expect("dd -26%");
         venue.set_mark_price("BTCUSDT-PERP", 20_000.0).expect("px");
         marks.insert("BTCUSDT-PERP".to_string(), 20_000.0);
         let _ = eng
-            .execute_rebalance(
-                "h1-add",
-                &mk_target(BASE_NOW + 10, 2.2, 18_000.0),
-                BASE_NOW,
-                BASE_NOW + 10,
-                &marks,
-                &empty_meta,
-            )
+            .execute_rebalance("h1-a", &t1, BASE_NOW, BASE_NOW + 10, &marks, &empty)
             .await
-            .expect("add 0.1");
-        let qty = venue
-            .fetch_account_snapshot()
-            .await
-            .expect("snap")
-            .positions["BTCUSDT-PERP"]
-            .quantity;
+            .expect("a");
+        let qty =
+            venue.fetch_account_snapshot().await.expect("s").positions["BTCUSDT-PERP"].quantity;
         assert!((qty - 1.1).abs() < 1e-9);
         assert!(matches!(
             eng.nav_breaker().state(),
@@ -2308,54 +2294,112 @@ async fn m4_2b_half_add_protection_lag_flatten_nonce_and_lsof_status_regressions
                 ..
             }
         ));
+        venue
+            .set_faults(FaultConfig {
+                timeout_after_fill_remaining: 1,
+                ..Default::default()
+            })
+            .expect("fault");
+        let th = mk_target(BASE_NOW + 15, 1.0, 18_000.0);
+        let _ = eng
+            .execute_rebalance("h1-r1", &th, BASE_NOW, BASE_NOW + 15, &marks, &empty)
+            .await
+            .expect_err("to");
+        venue.set_faults(FaultConfig::default()).expect("clear");
+        let _ = eng
+            .execute_rebalance("h1-r2", &th, BASE_NOW, BASE_NOW + 20, &marks, &empty)
+            .await
+            .expect("ok");
+        assert!(matches!(
+            eng.nav_breaker().state(),
+            CircuitBreakerState::Half {
+                exposure_halved: true,
+                ..
+            }
+        ));
     }
 
-    // 3. HIGH 3: Add-position visibility lag (1.0 + 0.4 filled, stale 1.0 snapshot) keeps intent Pending until 1.4 is visible.
+    // 3. HIGH 3: Add-position visibility lag (1.0 + 0.4 filled, stale 1.0) & compact() close retention.
     {
         let tmp = TempDir::new().expect("h3");
         let (mut eng, venue, mb) = mk_eng(&tmp, "pkg-2b-h3");
         activate_signed_package(&mut eng, &mb, "pkg-2b-h3", &root_key, BASE_NOW).await;
         let marks = BTreeMap::from([("BTCUSDT-PERP".to_string(), 50_000.0)]);
+        let (t1, t2) = (
+            mk_target(BASE_NOW, 1.0, 47_000.0),
+            mk_target(BASE_NOW + 10, 1.4, 47_500.0),
+        );
         let _ = eng
-            .execute_rebalance(
-                "h3-open1",
-                &mk_target(BASE_NOW, 1.0, 47_000.0),
-                BASE_NOW,
-                BASE_NOW + 5,
-                &marks,
-                &empty_meta,
-            )
+            .execute_rebalance("h3-o", &t1, BASE_NOW, BASE_NOW + 5, &marks, &empty)
             .await
-            .expect("open 1.0");
-        venue
-            .set_faults(FaultConfig {
-                timeout_after_fill_remaining: 1,
-                stale_position_qty: Some(("BTCUSDT-PERP".to_string(), 1.0)),
-                ..Default::default()
-            })
-            .expect("fault");
+            .expect("o");
+        let stale_f = FaultConfig {
+            timeout_after_fill_remaining: 1,
+            stale_position_qty: Some(("BTCUSDT-PERP".to_string(), 1.0)),
+            ..Default::default()
+        };
+        venue.set_faults(stale_f).expect("fault");
         let _ = eng
-            .execute_rebalance(
-                "h3-add04",
-                &mk_target(BASE_NOW + 10, 1.4, 47_500.0),
-                BASE_NOW,
-                BASE_NOW + 10,
-                &marks,
-                &empty_meta,
-            )
+            .execute_rebalance("h3-a", &t2, BASE_NOW, BASE_NOW + 10, &marks, &empty)
             .await
-            .expect_err("timeout");
+            .expect_err("to");
         let _ = eng.reconcile_pending_wal(BASE_NOW + 15).await.expect("lag");
         assert_eq!(eng.wal().pending_intents().len(), 1);
         venue.set_faults(FaultConfig::default()).expect("clear");
-        let rec = eng.reconcile_pending_wal(BASE_NOW + 20).await.expect("ok");
-        assert_eq!(rec.len(), 1);
+        assert_eq!(
+            eng.reconcile_pending_wal(BASE_NOW + 20)
+                .await
+                .expect("ok")
+                .len(),
+            1
+        );
         assert!(eng.wal().pending_intents().is_empty());
         let stops = venue
             .fetch_open_stop_losses("BTCUSDT-PERP")
             .await
             .expect("sl");
         assert!(stops.iter().any(|s| (s.quantity - 1.4).abs() < 1e-9));
+
+        use qdp_exec::wal::{IntentStatus, IntentWal, OrderIntentRecord, OrderLegKind};
+        let wal_path = tmp.path().join("compact_evidence.wal");
+        let mut wal = IntentWal::open(&wal_path).expect("wal");
+        let mk_rec = |cid: &str, close: bool, sl| OrderIntentRecord {
+            client_order_id: cid.into(),
+            rebalance_id: "r".into(),
+            symbol: "BTCUSDT-PERP".into(),
+            leg_kind: if close {
+                OrderLegKind::HardKillFlatten
+            } else {
+                OrderLegKind::Direct
+            },
+            side: if close {
+                OrderSide::Sell
+            } else {
+                OrderSide::Buy
+            },
+            quantity: 1.0,
+            reduce_only: close,
+            pre_order_qty: Some(0.0),
+            stop_loss: sl,
+            status: if close {
+                IntentStatus::Filled
+            } else {
+                IntentStatus::Pending
+            },
+            venue_order_id: None,
+            updated_at_secs: BASE_NOW,
+        };
+        let sl = Some(StopLossHint::new(45_000.0, true, true).expect("sl"));
+        let _ = wal.record_pending(mk_rec("z-open", false, sl)).expect("o");
+        let _ = wal
+            .record_pending(mk_rec("a-close", true, None))
+            .expect("c");
+        assert_eq!(wal.compact().expect("compact"), 0);
+        assert!(
+            IntentWal::open(&wal_path)
+                .expect("reload")
+                .has_subsequent_full_close("z-open", 1.0)
+        );
     }
 
     // 4. HIGH 4: Crash between pending_flattens (nonce=7) and nonce_store (0) aligns nonce=7 BEFORE liquidation/ACK.
@@ -2378,30 +2422,21 @@ async fn m4_2b_half_add_protection_lag_flatten_nonce_and_lsof_status_regressions
         ));
         assert!(mb.get_bytes("telemetry/acks/kill-ack-7.json").await.is_ok());
 
-        let replay = sign_kill_order_p256(
-            KillOrderPayload {
-                nonce: 7,
-                issued_at_secs: BASE_NOW,
-                expires_at_secs: BASE_NOW + 300,
-                action: KillAction::HaltNew,
-                reason: "replay-7".into(),
-            },
-            "yubikey-p256-1",
-            RP_ID,
-            ORIGIN,
-            WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV,
-            7,
-            &p256_key,
-        )
-        .expect("sign");
-        mb.put_bytes(
-            "inbox/kill_orders/replay-7.json",
-            serde_json::to_vec(&replay).expect("json"),
-        )
-        .await
-        .expect("put");
+        let p = KillOrderPayload {
+            nonce: 7,
+            issued_at_secs: BASE_NOW,
+            expires_at_secs: BASE_NOW + 300,
+            action: KillAction::HaltNew,
+            reason: "replay-7".into(),
+        };
+        let fl = WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV;
+        let rep_ord = sign_kill_order_p256(p, "yubikey-p256-1", RP_ID, ORIGIN, fl, 7, &p256_key)
+            .expect("sign");
+        let raw = serde_json::to_vec(&rep_ord).expect("json");
+        mb.put_bytes("inbox/kill_orders/r7.json", raw)
+            .await
+            .expect("put");
         let rep = eng.poll_mailbox_once(BASE_NOW + 40).await.expect("replay");
-        assert!(rep.executed_kill_orders.is_empty());
-        assert_eq!(rep.rejected_kill_orders.len(), 1);
+        assert!(rep.executed_kill_orders.is_empty() && rep.rejected_kill_orders.len() == 1);
     }
 }

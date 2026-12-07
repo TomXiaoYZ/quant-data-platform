@@ -931,7 +931,6 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         }
 
         let mut executed_orders = Vec::new();
-        let mut real_reduced_notional = 0.0_f64;
         let mut sub_lot_skipped = Vec::new();
         let mut spread_skipped = Vec::new();
         let mut verified_stop_symbols = Vec::new();
@@ -1076,7 +1075,6 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     {
                         let status = ack.status;
                         let filled = ack.filled_qty;
-                        let fill_px = ack.avg_fill_price;
                         let cid = ack.client_order_id.clone();
                         let vid = ack.venue_order_id.clone();
                         executed_orders.push(ack);
@@ -1092,14 +1090,8 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         } else {
                             -filled
                         };
-                        let prev_abs = final_qty.abs();
                         if filled > QTY_EPS {
                             final_qty += filled_signed;
-                            let reduced_abs = (prev_abs - final_qty.abs()).max(0.0);
-                            if reduced_abs > QTY_EPS {
-                                real_reduced_notional +=
-                                    reduced_abs * fill_px * target.mapping.contract_size;
-                            }
                         }
                         if let Some(entry) = live_positions.get_mut(&symbol) {
                             if !reduce_only {
@@ -1178,16 +1170,24 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         {
             let post_snap = self.venue.fetch_account_snapshot().await?;
             let post_gross = self.account_gross_notional(&post_snap, Some(mark_prices));
-            let baseline_at_current_px = self
-                .nav_breaker
-                .half_baseline_positions()
+            let baseline_positions = self.nav_breaker.half_baseline_positions();
+            let baseline_at_current_px = baseline_positions
                 .map(|bp| self.positions_gross_notional(bp, &post_snap, Some(mark_prices)))
                 .unwrap_or(0.0);
+            let any_baseline_qty_reduced = baseline_positions.is_some_and(|bp| {
+                bp.iter().any(|(sym, base_qty)| {
+                    let cur_abs = post_snap
+                        .positions
+                        .get(sym)
+                        .map_or(0.0, |p| p.quantity.abs());
+                    *base_qty > QTY_EPS && cur_abs + QTY_EPS < *base_qty
+                })
+            });
             let confirmed_halved = if baseline_at_current_px > 1e-6 {
                 post_gross <= baseline_at_current_px * 0.5 + 1e-6
-                    && (real_reduced_notional > 1e-6 || post_gross <= 1e-6)
+                    && (any_baseline_qty_reduced || post_gross <= 1e-6)
             } else {
-                !executed_orders.is_empty() && post_gross > 1e-6
+                (!executed_orders.is_empty() || !recovered_orders.is_empty()) && post_gross > 1e-6
             };
             if confirmed_halved {
                 self.nav_breaker.confirm_half_exposure_applied();

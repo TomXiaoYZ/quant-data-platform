@@ -312,16 +312,30 @@ impl IntentWal {
         Ok(rec)
     }
 
-    /// Retention & cleanup: atomically compacts the WAL on disk, keeping only non-terminal
-    /// (`Pending`) intents so the state file never grows unboundedly.
+    /// Retention & cleanup: atomically compacts the WAL on disk, keeping non-terminal intents and
+    /// subsequent filled `reduce_only` closes needed to prove pending opening closure in causal order.
     pub fn compact(&mut self) -> Result<usize, ExecError> {
-        let retained: BTreeMap<String, OrderIntentRecord> = self
+        let mut pending_min: BTreeMap<&str, u64> = BTreeMap::new();
+        for (cid, r) in &self.records {
+            if !r.status.is_terminal() && !r.reduce_only && r.stop_loss.is_some() {
+                let s = self.order_seq.get(cid).copied().unwrap_or(0);
+                let cur = pending_min.entry(r.symbol.as_str()).or_insert(s);
+                *cur = (*cur).min(s);
+            }
+        }
+        let mut kept: Vec<(u64, String, OrderIntentRecord)> = self
             .records
             .iter()
-            .filter(|(_, r)| !r.status.is_terminal())
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .filter_map(|(cid, r)| {
+                let s = self.order_seq.get(cid).copied().unwrap_or(0);
+                let keep_close = r.reduce_only
+                    && r.status == IntentStatus::Filled
+                    && pending_min.get(r.symbol.as_str()).is_some_and(|&m| s > m);
+                (!r.status.is_terminal() || keep_close).then(|| (s, cid.clone(), r.clone()))
+            })
             .collect();
-        let removed = self.records.len().saturating_sub(retained.len());
+        kept.sort_by_key(|(s, _, _)| *s);
+        let removed = self.records.len().saturating_sub(kept.len());
 
         let tmp_path = self.path.with_extension("wal.tmp");
         {
@@ -330,15 +344,20 @@ impl IntentWal {
                 .truncate(true)
                 .write(true)
                 .open(&tmp_path)?;
-            for rec in retained.values() {
-                let line = serde_json::to_string(rec)?;
-                writeln!(tmp, "{line}")?;
+            for (_, _, rec) in &kept {
+                writeln!(tmp, "{}", serde_json::to_string(rec)?)?;
             }
             tmp.sync_all()?;
         }
         fs::rename(&tmp_path, &self.path)?;
         sync_parent_dir(&self.path)?;
-        self.records = retained;
+        self.records.clear();
+        self.order_seq.clear();
+        for (idx, (_, cid, rec)) in kept.into_iter().enumerate() {
+            self.order_seq.insert(cid.clone(), idx as u64);
+            self.records.insert(cid, rec);
+        }
+        self.next_seq = self.order_seq.len() as u64;
         Ok(removed)
     }
 
