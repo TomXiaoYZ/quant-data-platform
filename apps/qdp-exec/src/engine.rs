@@ -98,6 +98,10 @@ pub enum ExecRuntimeState {
         nonce: u64,
         reason: String,
     },
+    Flattening {
+        nonce: u64,
+        reason: String,
+    },
     Flattened {
         nonce: u64,
         reason: String,
@@ -208,6 +212,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 _,
                 Some(
                     st @ (ExecRuntimeState::HaltedNew { .. }
+                    | ExecRuntimeState::Flattening { .. }
                     | ExecRuntimeState::Flattened { .. }
                     | ExecRuntimeState::HardKilled { .. }
                     | ExecRuntimeState::Unprotected { .. }),
@@ -276,10 +281,39 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         // Retry any previously persisted kill acknowledgements whose upload failed transiently.
         let _ = self.flush_pending_acks().await;
 
-        // If an earlier local HARD_KILL liquidation failed transiently, keep trading halted and
-        // automatically retry flattening any residual positions on each poll cycle.
-        if matches!(self.runtime_state, ExecRuntimeState::HardKilled { .. }) {
-            let _ = self.retry_emergency_flatten(now_secs).await;
+        // If an earlier local HARD_KILL or accepted FLATTEN failed transiently, keep trading halted
+        // and automatically retry flattening residual positions independently of message TTL.
+        match self.runtime_state.clone() {
+            ExecRuntimeState::HardKilled { .. } => {
+                let _ = self.retry_emergency_flatten(now_secs).await;
+            }
+            ExecRuntimeState::Flattening { nonce, reason } => {
+                if let Ok((syms, cancelled)) = self
+                    .flatten_all_positions(
+                        &format!("kill-order-{nonce}-retry-{now_secs}"),
+                        OrderLegKind::Flatten,
+                        now_secs,
+                    )
+                    .await
+                {
+                    self.set_and_persist_runtime_state(ExecRuntimeState::Flattened {
+                        nonce,
+                        reason,
+                    })?;
+                    let ack = KillOrderAck {
+                        status: KillOrderAck::STATUS_ACKED_BY_EXEC.to_string(),
+                        nonce,
+                        action: KillAction::Flatten,
+                        acked_at_secs: now_secs,
+                        flattened_symbols: syms,
+                        cancelled_orders: cancelled,
+                    };
+                    self.enqueue_pending_ack(&ack)?;
+                    let _ = self.flush_pending_acks().await;
+                    report.executed_kill_orders.push(ack);
+                }
+            }
+            _ => {}
         }
 
         // 1. Risk-reducing KillOrders take strict priority.
@@ -308,14 +342,26 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 continue;
             }
 
-            // Step 5: Latch trading halt BEFORE any venue I/O so partial/failed FLATTEN can never
-            // leave the engine Active; then persist nonce and queue durable ACKED_BY_EXEC receipt.
+            // Step 5: Latch restricted state (HaltedNew or Flattening) and persist nonce BEFORE
+            // venue I/O so an accepted FLATTEN is automatically retried even if venue outage
+            // outlasts the original message TTL.
             let nonce = envelope.payload.nonce;
             let action = envelope.payload.action;
-            self.set_and_persist_runtime_state(ExecRuntimeState::HaltedNew {
-                nonce,
-                reason: envelope.payload.reason.clone(),
-            })?;
+            let reason = envelope.payload.reason.clone();
+            let initial_state = match action {
+                KillAction::HaltNew => ExecRuntimeState::HaltedNew {
+                    nonce,
+                    reason: reason.clone(),
+                },
+                KillAction::Flatten => ExecRuntimeState::Flattening {
+                    nonce,
+                    reason: reason.clone(),
+                },
+            };
+            self.set_and_persist_runtime_state(initial_state)?;
+            self.nonce_store.advance(nonce)?;
+            let _ = self.mailbox.delete(&key).await;
+
             let (flattened_symbols, cancelled_orders) = match action {
                 KillAction::HaltNew => (Vec::new(), 0),
                 KillAction::Flatten => {
@@ -328,13 +374,11 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         .await?;
                     self.set_and_persist_runtime_state(ExecRuntimeState::Flattened {
                         nonce,
-                        reason: envelope.payload.reason.clone(),
+                        reason,
                     })?;
                     (syms, cancelled)
                 }
             };
-
-            self.nonce_store.advance(nonce)?;
 
             let ack = KillOrderAck {
                 status: KillOrderAck::STATUS_ACKED_BY_EXEC.to_string(),
@@ -346,7 +390,6 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             };
             self.enqueue_pending_ack(&ack)?;
             self.flush_pending_acks().await?;
-            let _ = self.mailbox.delete(&key).await;
 
             self.emit_alert(
                 AlertSeverity::Critical,
@@ -367,6 +410,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 self.runtime_state,
                 ExecRuntimeState::Unprotected { .. }
                     | ExecRuntimeState::HaltedNew { .. }
+                    | ExecRuntimeState::Flattening { .. }
                     | ExecRuntimeState::Flattened { .. }
                     | ExecRuntimeState::HardKilled { .. }
             ) {
@@ -432,6 +476,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             self.runtime_state,
             ExecRuntimeState::HardKilled { .. }
                 | ExecRuntimeState::HaltedNew { .. }
+                | ExecRuntimeState::Flattening { .. }
                 | ExecRuntimeState::Flattened { .. }
         ) {
             return Ok((Vec::new(), 0));
@@ -614,6 +659,22 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             .map(|i| i.client_order_id)
             .collect();
         if !live_on_venue_ids.is_empty() || !foreign_pending.is_empty() {
+            // Protect any already-filled partial positions without cancelling resting maker orders.
+            let partial_stops: Vec<(String, f64, StopLossHint)> = portfolio
+                .targets
+                .iter()
+                .filter_map(|(&inst_id, inst_target)| {
+                    let mapping = self.config.instrument_mappings.get(&inst_id)?;
+                    let sl_hint = inst_target.stop_loss?;
+                    let pos = snapshot.positions.get(&mapping.venue_symbol)?;
+                    (pos.quantity.abs() > QTY_EPS)
+                        .then(|| (mapping.venue_symbol.clone(), pos.quantity, sl_hint))
+                })
+                .collect();
+            for (sym, qty, sl_hint) in partial_stops {
+                self.place_and_verify_stop_loss(rebalance_id, &sym, qty, sl_hint, false, now_secs)
+                    .await?;
+            }
             return Err(ExecError::TradingHalted {
                 reason: format!(
                     "outstanding pending intents must settle before rebalance `{rebalance_id}`: live={live_on_venue_ids:?}, foreign={foreign_pending:?}"
@@ -836,7 +897,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         let status = ack.status;
                         let filled = ack.filled_qty;
                         executed_orders.push(ack);
-                        if status == OrderStatus::Filled {
+                        if filled > QTY_EPS {
                             final_qty += if side == OrderSide::Buy {
                                 filled
                             } else {
@@ -845,7 +906,8 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             if let Some(entry) = live_positions.get_mut(&symbol) {
                                 entry.0 = final_qty;
                             }
-                        } else {
+                        }
+                        if status != OrderStatus::Filled {
                             // Do not advance flip legs or cancel resting maker orders until filled.
                             pending_resting_order = true;
                             break;
@@ -853,6 +915,20 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     }
                 }
                 if pending_resting_order {
+                    if final_qty.abs() > QTY_EPS
+                        && let Some(sl_hint) = target.stop_loss
+                    {
+                        self.place_and_verify_stop_loss(
+                            rebalance_id,
+                            &symbol,
+                            final_qty,
+                            sl_hint,
+                            false,
+                            now_secs,
+                        )
+                        .await?;
+                        verified_stop_symbols.push(symbol);
+                    }
                     continue;
                 }
             }
@@ -868,6 +944,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     &symbol,
                     final_qty,
                     sl_hint,
+                    true,
                     now_secs,
                 )
                 .await?;
@@ -1061,6 +1138,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         symbol: &str,
         signed_position_qty: f64,
         hint: StopLossHint,
+        cancel_existing_orders: bool,
         now_secs: i64,
     ) -> Result<(), ExecError> {
         let stop_side = side_for_delta(-signed_position_qty);
@@ -1075,29 +1153,19 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             reduce_only: true,
         };
 
-        let open_stops = match self.venue.cancel_all_open_orders(Some(symbol)).await {
+        if cancel_existing_orders
+            && let Err(e) = self.venue.cancel_all_open_orders(Some(symbol)).await
+        {
+            return Err(self.mark_unprotected(symbol, format!("cancel stops: {e}"), now_secs));
+        }
+        if let Err(e) = self.venue.place_stop_loss(&sl_req).await {
+            return Err(self.mark_unprotected(symbol, format!("place stop: {e}"), now_secs));
+        }
+        let open_stops = match self.venue.fetch_open_stop_losses(symbol).await {
             Err(e) => {
-                return Err(self.mark_unprotected(symbol, format!("cancel stops: {e}"), now_secs));
+                return Err(self.mark_unprotected(symbol, format!("readback: {e}"), now_secs));
             }
-            Ok(_) => match self.venue.place_stop_loss(&sl_req).await {
-                Err(e) => {
-                    return Err(self.mark_unprotected(
-                        symbol,
-                        format!("place stop: {e}"),
-                        now_secs,
-                    ));
-                }
-                Ok(_) => match self.venue.fetch_open_stop_losses(symbol).await {
-                    Err(e) => {
-                        return Err(self.mark_unprotected(
-                            symbol,
-                            format!("readback: {e}"),
-                            now_secs,
-                        ));
-                    }
-                    Ok(stops) => stops,
-                },
-            },
+            Ok(stops) => stops,
         };
 
         let verified = open_stops.iter().any(|sl| {

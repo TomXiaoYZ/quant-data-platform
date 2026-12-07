@@ -183,9 +183,9 @@ impl UnitNavCircuitBreaker {
         total_equity: f64,
         now_secs: i64,
     ) -> Result<UnitNavUpdate, ExecError> {
-        if !total_equity.is_finite() || total_equity < 0.0 {
+        if !total_equity.is_finite() {
             return Err(ExecError::InvalidInput(
-                "total_equity must be finite and >= 0".into(),
+                "total_equity must be finite".into(),
             ));
         }
         let prev_nav = self.unit_nav;
