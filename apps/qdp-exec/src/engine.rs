@@ -410,6 +410,11 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     | ExecRuntimeState::Flattened { .. }
                     | ExecRuntimeState::HardKilled { .. }
             );
+            // Never advance nonce via HaltNew while an unreadable mailbox object might hold a
+            // lower-nonce FLATTEN; once already liquidating/flattened, advancing is safe.
+            if kill_read_err.is_some() && action == KillAction::HaltNew && !already_liquidating {
+                continue;
+            }
             let acks = match action {
                 KillAction::HaltNew => {
                     let ack = KillOrderAck {
@@ -896,6 +901,8 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         // Apply `price_ratio` only to `Quantity` sleeves; `Weight` sleeves are already converted
         // directly into venue contract units via `(weight * equity) / (mark_price * contract_size)`.
         let mut netted: BTreeMap<String, NettedSymbolTarget> = BTreeMap::new();
+        let mut stop_hints: BTreeMap<String, (Option<StopLossHint>, Option<StopLossHint>)> =
+            BTreeMap::new();
         for (&inst_id, inst_target) in &portfolio.targets {
             let mapping = self
                 .config
@@ -944,13 +951,28 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             entry.target_qty += inst_qty;
             entry.is_taker |= portfolio.is_any_taker(inst_id);
             if let Some(sl) = portfolio.stop_loss(inst_id) {
-                entry.stop_loss = Some(sl);
+                let slot = stop_hints.entry(mapping.venue_symbol.clone()).or_default();
+                if sl.is_long_stop_below {
+                    slot.0 = Some(sl);
+                } else {
+                    slot.1 = Some(sl);
+                }
             }
         }
 
-        // Apply Unit NAV exposure scaling (1.0 in Normal, 0.5 in Half).
-        for target in netted.values_mut() {
+        // Apply Unit NAV exposure scaling (1.0 in Normal, 0.5 in Half) and resolve stop-loss
+        // hints against the final netted direction so opposing instruments never overwrite it.
+        for (sym, target) in &mut netted {
             target.target_qty *= position_scale;
+            if let Some((long_sl, short_sl)) = stop_hints.get(sym) {
+                target.stop_loss = if target.target_qty > QTY_EPS {
+                    *long_sl
+                } else if target.target_qty < -QTY_EPS {
+                    *short_sl
+                } else {
+                    None
+                };
+            }
         }
 
         // Track live projected positions across ALL symbols (including symbols not in `netted` or
@@ -1226,27 +1248,36 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             let baseline_at_current_px = baseline_positions
                 .map(|bp| self.positions_gross_notional(bp, &post_snap, Some(mark_prices)))
                 .unwrap_or(0.0);
-            let reduced_at_current_px: f64 = self.nav_breaker.half_fill_deltas().map_or(0.0, |d| {
-                d.values()
-                    .map(|(s, q)| {
-                        let px = mark_prices
-                            .get(s)
-                            .copied()
-                            .or_else(|| post_snap.positions.get(s).map(|p| p.mark_price))
-                            .unwrap_or(0.0);
+            let price_of = |s: &str| {
+                mark_prices
+                    .get(s)
+                    .copied()
+                    .or_else(|| post_snap.positions.get(s).map(|p| p.mark_price))
+                    .filter(|p| p.is_finite() && *p > 0.0)
+            };
+            let baseline_prices_ok = baseline_positions.is_none_or(|bp| {
+                bp.iter()
+                    .all(|(s, &q)| q <= QTY_EPS || price_of(s).is_some())
+            });
+            let reduced_at_current_px: Option<f64> =
+                self.nav_breaker.half_fill_deltas().map_or(Some(0.0), |d| {
+                    d.values().try_fold(0.0, |acc, (s, q)| {
+                        let px = price_of(s)?;
                         let cs = self
                             .config
                             .instrument_mappings
                             .values()
                             .find(|m| m.venue_symbol == *s)
                             .map_or(1.0, |m| m.contract_size);
-                        q * px * cs
+                        Some(acc + q * px * cs)
                     })
-                    .sum()
-            });
-            let confirmed_halved = if baseline_at_current_px > 1e-6 {
+                });
+            let confirmed_halved = if !baseline_prices_ok {
+                false
+            } else if baseline_at_current_px > 1e-6 {
                 post_gross <= baseline_at_current_px * 0.5 + 1e-6
-                    && reduced_at_current_px + 1e-6 >= baseline_at_current_px * 0.5
+                    && reduced_at_current_px
+                        .is_some_and(|r| r + 1e-6 >= baseline_at_current_px * 0.5)
             } else {
                 (!executed_orders.is_empty() || !recovered_orders.is_empty()) && post_gross > 1e-6
             };
