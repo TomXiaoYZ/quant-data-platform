@@ -230,20 +230,38 @@ impl DemoLakehouse {
         let dataset = generate_synthetic_market(&syn_cfg);
         let holdout_cutoff_us = compute_holdout_cutoff(&dataset);
 
-        // Reopen existing persistent catalog cleanly when already initialized; otherwise seed.
+        // Reopen existing persistent catalog only when initialization completed cleanly
+        // (`.qdp-demo-seed` marker matches `cfg.seed` AND all 5 demo tables exist).
         let seed_file = data_dir.join(".qdp-demo-seed");
         let mut ticks_init: u64 = 1;
         let mut next_wal_seq: i64 = 2;
         if let Ok((_, raw_meta)) = committer.load_table(TABLE_RAW_PERP_TICKS).await {
-            if let Ok(raw_seed) = std::fs::read_to_string(&seed_file)
-                && let Ok(persisted_seed) = raw_seed.trim().parse::<u64>()
-                && persisted_seed != cfg.seed
-            {
-                store.close().await;
-                return Err(RuntimeError::InvalidCli(format!(
-                    "existing --data-dir was initialized with seed {persisted_seed}, got {} (pass --reset to reinitialize)",
-                    cfg.seed
-                )));
+            let persisted_seed = std::fs::read_to_string(&seed_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let mut all_five_present = true;
+            for fqn in DEMO_FIVE_LAYER_TABLES {
+                if committer.load_table(fqn).await.is_err() {
+                    all_five_present = false;
+                    break;
+                }
+            }
+            match persisted_seed {
+                Some(s) if s == cfg.seed && all_five_present => {}
+                Some(s) if s != cfg.seed => {
+                    store.close().await;
+                    return Err(RuntimeError::InvalidCli(format!(
+                        "existing --data-dir was initialized with seed {s}, got {} (pass --reset to reinitialize)",
+                        cfg.seed
+                    )));
+                }
+                _ => {
+                    store.close().await;
+                    return Err(RuntimeError::InvalidCli(
+                        "incomplete demo initialization detected in --data-dir (pass --reset to reinitialize)"
+                            .into(),
+                    ));
+                }
             }
             let hw =
                 qdp_catalog::wal_high_watermark(raw_meta.current_snapshot().map(|s| s.as_ref()));
