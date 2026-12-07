@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
 use qdp_core::InstrumentId;
-use qdp_strategy::{StopLossHint, TargetPortfolio};
+use qdp_strategy::{StopLossHint, TargetPortfolio, TargetUnits};
 use serde::{Deserialize, Serialize};
 
 use crate::alert::{AlertEvent, AlertSeverity, BypassAlertDispatcher};
@@ -772,8 +772,10 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         let position_scale = self.nav_breaker.position_scale();
 
         // Guard 1: Cross-instrument mapping & multi-sleeve signed in-memory netting.
+        // Apply `price_ratio` only to `Quantity` sleeves; `Weight` sleeves are already converted
+        // directly into venue contract units via `(weight * equity) / (mark_price * contract_size)`.
         let mut netted: BTreeMap<String, NettedSymbolTarget> = BTreeMap::new();
-        for &inst_id in portfolio.targets.keys() {
+        for (&inst_id, inst_target) in &portfolio.targets {
             let mapping = self
                 .config
                 .instrument_mappings
@@ -793,12 +795,22 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         mapping.venue_symbol
                     ))
                 })?;
-            let inst_qty = portfolio.net_quantity(
-                inst_id,
-                mark_price,
-                mapping.contract_size,
-                snapshot.total_equity,
-            )? * mapping.price_ratio;
+            if mark_price <= 0.0 || !mark_price.is_finite() || mapping.contract_size <= 0.0 {
+                return Err(ExecError::InvalidInput(format!(
+                    "invalid mark_price/contract_size for `{}`",
+                    mapping.venue_symbol
+                )));
+            }
+            let mut inst_qty = 0.0_f64;
+            for sleeve in inst_target.sleeves.values() {
+                inst_qty += match sleeve.units {
+                    TargetUnits::Quantity => sleeve.target_value * mapping.price_ratio,
+                    TargetUnits::Weight => {
+                        (sleeve.target_value * snapshot.total_equity)
+                            / (mark_price * mapping.contract_size)
+                    }
+                };
+            }
 
             let entry = netted
                 .entry(mapping.venue_symbol.clone())
@@ -1015,9 +1027,11 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     }
                 }
                 if pending_resting_order {
-                    if final_qty.abs() > QTY_EPS
-                        && let Some(sl_hint) = target.stop_loss
-                    {
+                    // Only apply the new target's stop hint when `final_qty` is already in the
+                    // target direction; while a flip-close leg is pending, keep the old-direction stop.
+                    let same_direction = (final_qty > QTY_EPS && target.target_qty > QTY_EPS)
+                        || (final_qty < -QTY_EPS && target.target_qty < -QTY_EPS);
+                    if same_direction && let Some(sl_hint) = target.stop_loss {
                         self.place_and_verify_stop_loss(
                             rebalance_id,
                             &symbol,
@@ -1263,6 +1277,25 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
     ) -> Result<(), ExecError> {
         let stop_side = side_for_delta(-signed_position_qty);
         let qty = signed_position_qty.abs();
+        let stop_matches = |sl: &crate::venue::StopLossOrderAck| {
+            let price_diff_bps = ((sl.trigger_price - hint.trigger_mark_price).abs()
+                / hint.trigger_mark_price)
+                * 10_000.0;
+            sl.trigger_type == StopTriggerType::MarkPrice
+                && sl.reduce_only
+                && sl.side == stop_side
+                && sl.quantity + 1e-9 >= qty
+                && price_diff_bps <= self.config.stop_price_tolerance_bps
+        };
+
+        // Reuse an already-verified adequate MarkPrice stop instead of cancelling & recreating
+        // the same client_order_id on idempotent retries.
+        if let Ok(existing_stops) = self.venue.fetch_open_stop_losses(symbol).await
+            && existing_stops.iter().any(&stop_matches)
+        {
+            return Ok(());
+        }
+
         let sl_req = StopLossOrderRequest {
             client_order_id: format!(
                 "sl-{rebalance_id}-{symbol}-{}-{}",
@@ -1292,16 +1325,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             Ok(stops) => stops,
         };
 
-        let verified = open_stops.iter().any(|sl| {
-            let price_diff_bps = ((sl.trigger_price - hint.trigger_mark_price).abs()
-                / hint.trigger_mark_price)
-                * 10_000.0;
-            sl.trigger_type == StopTriggerType::MarkPrice
-                && sl.reduce_only
-                && sl.side == stop_side
-                && sl.quantity + 1e-9 >= qty
-                && price_diff_bps <= self.config.stop_price_tolerance_bps
-        });
+        let verified = open_stops.iter().any(stop_matches);
 
         if !verified {
             let reason = format!(
