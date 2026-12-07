@@ -648,7 +648,10 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             .map_or(0.0, |p| p.quantity);
                         let direction_matches = visible_qty.abs() > QTY_EPS
                             && visible_qty.signum() == filled_signed.signum();
-                        if direction_matches && visible_qty.abs() + 1e-9 >= expected_min_abs {
+                        if direction_matches {
+                            // Always protect confirmed visible same-direction exposure immediately
+                            // (including when a prior stop executed during add recovery), while
+                            // retaining Pending until full expected_min_abs is covered.
                             self.place_and_verify_stop_loss(
                                 &intent.rebalance_id,
                                 &intent.symbol,
@@ -659,9 +662,13 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             )
                             .await?;
                             protected_symbols.push(intent.symbol.clone());
-                        } else if !self
-                            .wal
-                            .has_subsequent_full_close(&intent.client_order_id, ack.filled_qty)
+                        }
+                        let full_exposure_covered =
+                            direction_matches && visible_qty.abs() + 1e-9 >= expected_min_abs;
+                        if !full_exposure_covered
+                            && !self
+                                .wal
+                                .has_subsequent_full_close(&intent.client_order_id, ack.filled_qty)
                         {
                             // Fill confirmed on venue but full post-fill position is not yet
                             // visible in account snapshot (e.g. stale pre-add qty returned):
