@@ -288,6 +288,10 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             ExecRuntimeState::Active { .. } if !self.wal.pending_intents().is_empty() => {
                 let _ = self.reconcile_pending_wal(now_secs).await;
             }
+            ExecRuntimeState::HaltedNew { .. } => {
+                // Keep monitoring local Unit NAV drawdown even while new orders are halted.
+                let _ = self.check_local_hard_kill_only(now_secs).await;
+            }
             ExecRuntimeState::HardKilled { .. } => {
                 let _ = self.retry_emergency_flatten(now_secs).await;
             }
@@ -537,15 +541,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         continue;
                     }
                 };
-                self.wal.mark_terminal(
-                    &intent.client_order_id,
-                    next_status,
-                    Some(ack.venue_order_id.clone()),
-                    now_secs,
-                )?;
                 if next_status == IntentStatus::Filled {
-                    // Immediately protect any recovered risk-increasing fill regardless of whether
-                    // a subsequent portfolio still references this symbol.
+                    // Verify protective stop BEFORE marking the WAL intent terminal so a crash or
+                    // transient snapshot error never retires the protection obligation.
                     if !intent.reduce_only
                         && let Some(sl_hint) = intent.stop_loss
                     {
@@ -565,7 +563,20 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             protected_symbols.push(intent.symbol.clone());
                         }
                     }
+                    self.wal.mark_terminal(
+                        &intent.client_order_id,
+                        IntentStatus::Filled,
+                        Some(ack.venue_order_id.clone()),
+                        now_secs,
+                    )?;
                     recovered.push(ack);
+                } else {
+                    self.wal.mark_terminal(
+                        &intent.client_order_id,
+                        next_status,
+                        Some(ack.venue_order_id.clone()),
+                        now_secs,
+                    )?;
                 }
             }
         }
@@ -583,12 +594,19 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         spreads_bps: &BTreeMap<String, f64>,
     ) -> Result<RebalanceReport, ExecError> {
         // Gate 0: must be Active; extract signed leverage and drawdown ceilings.
+        // Even in HaltedNew, still evaluate local Unit NAV hard-kill before rejecting new orders.
         let (max_leverage, max_drawdown_limit) = match &self.runtime_state {
             ExecRuntimeState::Active {
                 max_leverage,
                 max_drawdown_limit,
                 ..
             } => (*max_leverage, *max_drawdown_limit),
+            ExecRuntimeState::HaltedNew { .. } => {
+                let _ = self.check_local_hard_kill_only(now_secs).await;
+                return Err(ExecError::TradingHalted {
+                    reason: format!("engine state is {:?}", self.runtime_state),
+                });
+            }
             ExecRuntimeState::Unprotected { symbol, reason } => {
                 return Err(ExecError::UnprotectedPosition {
                     symbol: symbol.clone(),
@@ -1249,6 +1267,40 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             return Err(self.mark_unprotected(symbol, reason, now_secs));
         }
         Ok(())
+    }
+
+    async fn check_local_hard_kill_only(&mut self, now_secs: i64) -> Result<bool, ExecError> {
+        let snap = self.venue.fetch_account_snapshot().await?;
+        let nav_update = self
+            .nav_breaker
+            .update_equity(snap.total_equity, now_secs)?;
+        self.nav_breaker
+            .persist(&self.config.state_dir.join("nav_state.json"))?;
+        if nav_update.transitioned_to_hard_kill
+            || matches!(nav_update.state, CircuitBreakerState::HardKill { .. })
+        {
+            self.set_and_persist_runtime_state(ExecRuntimeState::HardKilled {
+                drawdown: nav_update.drawdown,
+            })?;
+            let _ = self
+                .flatten_all_positions(
+                    &format!("hard-kill-halted-{now_secs}"),
+                    OrderLegKind::HardKillFlatten,
+                    now_secs,
+                )
+                .await?;
+            self.emit_alert(
+                AlertSeverity::Critical,
+                "UNIT_NAV_HARD_KILL",
+                format!(
+                    "Unit NAV drawdown {:.2}% triggered local HARD_KILL while HALT_NEW",
+                    nav_update.drawdown * 100.0
+                ),
+                now_secs,
+            );
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn mark_unprotected(&mut self, symbol: &str, reason: String, now_secs: i64) -> ExecError {
