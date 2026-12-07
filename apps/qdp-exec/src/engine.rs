@@ -276,6 +276,12 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         // Retry any previously persisted kill acknowledgements whose upload failed transiently.
         let _ = self.flush_pending_acks().await;
 
+        // If an earlier local HARD_KILL liquidation failed transiently, keep trading halted and
+        // automatically retry flattening any residual positions on each poll cycle.
+        if matches!(self.runtime_state, ExecRuntimeState::HardKilled { .. }) {
+            let _ = self.retry_emergency_flatten(now_secs).await;
+        }
+
         // 1. Risk-reducing KillOrders take strict priority.
         let kill_keys = self
             .mailbox
@@ -416,13 +422,44 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         Ok(report)
     }
 
+    /// Retries emergency liquidation while keeping trading halted whenever a prior `HardKilled`
+    /// or `FLATTEN` sequence failed transiently with residual venue exposure.
+    pub async fn retry_emergency_flatten(
+        &mut self,
+        now_secs: i64,
+    ) -> Result<(Vec<String>, usize), ExecError> {
+        if !matches!(
+            self.runtime_state,
+            ExecRuntimeState::HardKilled { .. }
+                | ExecRuntimeState::HaltedNew { .. }
+                | ExecRuntimeState::Flattened { .. }
+        ) {
+            return Ok((Vec::new(), 0));
+        }
+        self.flatten_all_positions(
+            &format!("emergency-retry-{now_secs}"),
+            OrderLegKind::HardKillFlatten,
+            now_secs,
+        )
+        .await
+    }
+
     /// Reconciles all `Pending` intents in the WAL against the venue by `client_order_id`
     /// (called automatically at the start of each rebalance and safe to invoke on restart).
     pub async fn reconcile_pending_wal(
         &mut self,
         now_secs: i64,
     ) -> Result<Vec<OrderAck>, ExecError> {
+        let (recovered, _) = self.reconcile_pending_wal_detailed(now_secs).await?;
+        Ok(recovered)
+    }
+
+    async fn reconcile_pending_wal_detailed(
+        &mut self,
+        now_secs: i64,
+    ) -> Result<(Vec<OrderAck>, Vec<String>), ExecError> {
         let mut recovered = Vec::new();
+        let mut live_on_venue = Vec::new();
         for intent in self.wal.pending_intents() {
             if let Some(ack) = self
                 .venue
@@ -433,7 +470,10 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     OrderStatus::Filled => IntentStatus::Filled,
                     OrderStatus::Cancelled => IntentStatus::Cancelled,
                     OrderStatus::Rejected => IntentStatus::Rejected,
-                    OrderStatus::Accepted => continue,
+                    OrderStatus::Accepted => {
+                        live_on_venue.push(intent.client_order_id);
+                        continue;
+                    }
                 };
                 self.wal.mark_terminal(
                     &intent.client_order_id,
@@ -446,7 +486,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 }
             }
         }
-        Ok(recovered)
+        Ok((recovered, live_on_venue))
     }
 
     /// Executes a full guarded rebalance cycle consuming `qdp-strategy::TargetPortfolio`.
@@ -497,25 +537,12 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             });
         }
 
-        // Guard 4 (recovery): Reconcile pending WAL intents; block new rebalance_ids while older
-        // intents remain unsettled so outstanding resting orders cannot double-stack exposure.
-        let recovered_orders = self.reconcile_pending_wal(now_secs).await?;
-        let foreign_pending: Vec<String> = self
-            .wal
-            .pending_intents()
-            .into_iter()
-            .filter(|i| i.rebalance_id != rebalance_id)
-            .map(|i| i.client_order_id)
-            .collect();
-        if !foreign_pending.is_empty() {
-            return Err(ExecError::TradingHalted {
-                reason: format!(
-                    "outstanding pending WAL intents must settle before rebalance `{rebalance_id}`: {foreign_pending:?}"
-                ),
-            });
-        }
+        // Guard 4 (recovery): Reconcile pending WAL intents first.
+        let (recovered_orders, live_on_venue_ids) =
+            self.reconcile_pending_wal_detailed(now_secs).await?;
 
-        // Fetch fresh venue snapshot & evaluate Guard 6: local cash-flow-immune Unit NAV breaker.
+        // Fetch fresh venue snapshot & evaluate Guard 6 (local Unit NAV + signed drawdown ceiling)
+        // BEFORE blocking on outstanding intents so emergency liquidation is never starved.
         let snapshot = self.venue.fetch_account_snapshot().await?;
         let nav_update = self
             .nav_breaker
@@ -576,6 +603,24 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             });
         }
 
+        // Now enforce the pending-intent gate for ordinary execution: block if any resting order is
+        // still live/Accepted on the venue (including partial fills on the same rebalance_id) OR if
+        // another rebalance_id still has unsettled pending intents.
+        let foreign_pending: Vec<String> = self
+            .wal
+            .pending_intents()
+            .into_iter()
+            .filter(|i| i.rebalance_id != rebalance_id)
+            .map(|i| i.client_order_id)
+            .collect();
+        if !live_on_venue_ids.is_empty() || !foreign_pending.is_empty() {
+            return Err(ExecError::TradingHalted {
+                reason: format!(
+                    "outstanding pending intents must settle before rebalance `{rebalance_id}`: live={live_on_venue_ids:?}, foreign={foreign_pending:?}"
+                ),
+            });
+        }
+
         let position_scale = self.nav_breaker.position_scale();
 
         // Guard 1: Cross-instrument mapping & multi-sleeve signed in-memory netting.
@@ -622,23 +667,30 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             }
         }
 
-        // Apply Unit NAV exposure scaling (1.0 in Normal, 0.5 in Half) and enforce signed
-        // PromotionPackage max_leverage ceiling before submitting risk-increasing orders.
-        let mut gross_target_notional = 0.0_f64;
-        for (symbol, target) in &mut netted {
+        // Apply Unit NAV exposure scaling (1.0 in Normal, 0.5 in Half).
+        for target in netted.values_mut() {
             target.target_qty *= position_scale;
-            let mp = mark_prices.get(symbol).copied().unwrap_or(0.0);
-            gross_target_notional += target.target_qty.abs() * mp * target.mapping.contract_size;
         }
-        if snapshot.total_equity > 0.0 {
-            let target_leverage = gross_target_notional / snapshot.total_equity;
-            if target_leverage > max_leverage + 1e-9 {
-                return Err(ExecError::TradingHalted {
-                    reason: format!(
-                        "target gross leverage {target_leverage:.3}x exceeds signed max_leverage {max_leverage:.3}x"
-                    ),
-                });
-            }
+
+        // Track live projected positions across ALL symbols (including symbols not in `netted` or
+        // skipped by spread/sub-lot guards) so every risk-increasing leg is checked against actual
+        // retained exposure and the signed `max_leverage` ceiling.
+        let mut live_positions: BTreeMap<String, (f64, f64, f64)> = BTreeMap::new();
+        for (sym, pos) in &snapshot.positions {
+            let cs = self
+                .config
+                .instrument_mappings
+                .values()
+                .find(|m| m.venue_symbol == *sym)
+                .map_or(1.0, |m| m.contract_size);
+            let mp = mark_prices.get(sym).copied().unwrap_or(pos.mark_price);
+            live_positions.insert(sym.clone(), (pos.quantity, mp, cs));
+        }
+        for (sym, target) in &netted {
+            let mp = mark_prices.get(sym).copied().unwrap_or(0.0);
+            live_positions
+                .entry(sym.clone())
+                .or_insert((0.0, mp, target.mapping.contract_size));
         }
 
         let mut executed_orders = Vec::new();
@@ -646,7 +698,15 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         let mut spread_skipped = Vec::new();
         let mut verified_stop_symbols = Vec::new();
 
-        for (symbol, target) in netted {
+        // Execute risk-reducing symbols before risk-increasing symbols so freed margin is confirmed
+        // before checking projected leverage on new openings.
+        let mut ordered_targets: Vec<(String, NettedSymbolTarget)> = netted.into_iter().collect();
+        ordered_targets.sort_by_key(|(sym, t)| {
+            let cur = snapshot.positions.get(sym).map_or(0.0, |p| p.quantity);
+            u8::from(t.target_qty.abs() > cur.abs() + QTY_EPS)
+        });
+
+        for (symbol, target) in ordered_targets {
             let mark_price = mark_prices.get(&symbol).copied().unwrap_or(0.0);
             if let Some(&spread_bps) = spreads_bps.get(&symbol)
                 && spread_bps > target.mapping.max_spread_bps
@@ -735,6 +795,29 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 }
                 let mut pending_resting_order = false;
                 for (leg_kind, side, lots, quantity, reduce_only) in legs {
+                    if !reduce_only && snapshot.total_equity > 0.0 {
+                        let signed_step = if side == OrderSide::Buy {
+                            quantity
+                        } else {
+                            -quantity
+                        };
+                        let projected_sym_qty = final_qty + signed_step;
+                        let projected_gross: f64 = live_positions
+                            .iter()
+                            .map(|(s, &(q, mp, cs))| {
+                                let eff_q = if s == &symbol { projected_sym_qty } else { q };
+                                eff_q.abs() * mp * cs
+                            })
+                            .sum();
+                        let projected_lev = projected_gross / snapshot.total_equity;
+                        if projected_lev > max_leverage + 1e-9 {
+                            return Err(ExecError::TradingHalted {
+                                reason: format!(
+                                    "projected gross leverage {projected_lev:.3}x (with retained positions) exceeds signed max_leverage {max_leverage:.3}x"
+                                ),
+                            });
+                        }
+                    }
                     if let Some(ack) = self
                         .submit_leg_with_wal(LegSpec {
                             rebalance_id,
@@ -759,6 +842,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             } else {
                                 -filled
                             };
+                            if let Some(entry) = live_positions.get_mut(&symbol) {
+                                entry.0 = final_qty;
+                            }
                         } else {
                             // Do not advance flip legs or cancel resting maker orders until filled.
                             pending_resting_order = true;
