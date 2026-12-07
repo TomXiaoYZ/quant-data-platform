@@ -114,11 +114,21 @@ async fn zero_docker_demo_starts_under_3s_and_filters_planted_signals() {
         .await
         .expect("initial persistent start");
     rt1.shutdown().await;
-    let rt2 = DemoRuntime::start(persist_cfg, Vec::new(), CancellationToken::new())
+    let rt2 = DemoRuntime::start(persist_cfg.clone(), Vec::new(), CancellationToken::new())
         .await
         .expect("reopen persistent data-dir without --reset");
     assert_eq!(rt2.lakehouse.summary.tables.len(), 5);
     rt2.shutdown().await;
+    let mismatch_cfg = DemoConfig {
+        seed: 99,
+        ..persist_cfg
+    };
+    assert!(
+        DemoRuntime::start(mismatch_cfg, Vec::new(), CancellationToken::new())
+            .await
+            .is_err(),
+        "reopening persistent --data-dir with mismatched seed must fail without --reset"
+    );
 
     // 3. Full-suite `qdp-demo`: lakehouse + 5 embedded Web workspaces + Paper-Sim + LORD++/DSR benchmark.
     let full_cfg = FullDemoConfig {
@@ -180,7 +190,12 @@ async fn zero_docker_demo_starts_under_3s_and_filters_planted_signals() {
         .expect("auth.js");
     assert_eq!(auth_js_resp.status(), StatusCode::OK);
     let auth_js = auth_js_resp.text().await.expect("auth.js text");
-    assert!(auth_js.contains("qdp-bearer-token") && auth_js.contains(DEMO_BEARER_TOKEN));
+    assert!(
+        auth_js.contains("qdp-bearer-token")
+            && auth_js.contains(DEMO_BEARER_TOKEN)
+            && auth_js.contains("silver.synthetic_perp_bars_8h")
+            && auth_js.contains("SYN-BTC-PERP")
+    );
 
     let tables_resp = client
         .get(format!("{base}/ext/web-ops/lakehouse/tables"))

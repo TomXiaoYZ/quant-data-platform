@@ -272,7 +272,19 @@ async fn handle_demo_summary(State(st): State<DemoStatusExtension>) -> Json<Full
 
 async fn handle_demo_auth_js() -> Response {
     let body = format!(
-        "if(!sessionStorage.getItem('qdp-bearer-token')){{sessionStorage.setItem('qdp-bearer-token','{DEMO_BEARER_TOKEN}');}}\n"
+        "if(!sessionStorage.getItem('qdp-bearer-token')){{sessionStorage.setItem('qdp-bearer-token','{DEMO_BEARER_TOKEN}');}}\n\
+         (function(){{\
+         const u=new URL(location.href);\
+         let ch=false;\
+         if(!u.searchParams.get('ide_table')){{u.searchParams.set('ide_table','{TABLE_SILVER_PERP_BARS}');ch=true;}}\
+         if(!u.searchParams.get('sym')){{u.searchParams.set('sym','SYN-BTC-PERP');ch=true;}}\
+         if(ch){{history.replaceState(null,'',u.toString());}}\
+         const patch=()=>{{const t=document.querySelector('select[aria-label=\"行情数据源表\"]');\
+         if(t&&!t.dataset.demoInit){{t.value='{TABLE_SILVER_PERP_BARS}';t.dataset.demoInit='1';}}\
+         const s=document.querySelector('input[aria-label=\"回测标的\"]');\
+         if(s&&!s.dataset.demoInit&&s.value==='BTC-PERP'){{s.value='SYN-BTC-PERP';s.dataset.demoInit='1';}}}};\
+         new MutationObserver(patch).observe(document.documentElement,{{childList:true,subtree:true}});\
+         }})();\n"
     );
     let mut resp = (StatusCode::OK, body).into_response();
     let h = resp.headers_mut();
@@ -429,17 +441,19 @@ impl FullDemoRuntime {
         };
         let stream_task = lakehouse.spawn_stream_task(cancel.clone());
 
-        // Launch the 101-trial LORD++ / DSR Planted Signal Benchmark asynchronously so HTTP
-        // health checks become ready well under 3s while the judge completes in the background.
+        // Launch the 101-trial LORD++ / DSR Planted Signal Benchmark asynchronously (or reuse the
+        // persisted report if this `--data-dir` already committed its verdicts).
         let bench_gw = lakehouse.gateway.clone();
         let bench_gate_vk = lakehouse.signing_key.verifying_key();
         let bench_data = lakehouse.benchmark.clone();
+        let bench_cache = lakehouse.data_dir.join(".qdp-demo-benchmark.json");
         let benchmark_task = tokio::spawn(async move {
-            let res = run_planted_signal_benchmark_parts(
+            let res = run_or_reuse_planted_benchmark(
                 &bench_gw,
                 bench_gate_vk,
                 &bench_data,
                 judge_key,
+                &bench_cache,
             )
             .await;
             if let Ok(ref rep) = res {
@@ -646,13 +660,41 @@ pub async fn run_planted_signal_benchmark(
     lakehouse: &DemoLakehouse,
     judge_key: SigningKey,
 ) -> Result<PlantedBenchmarkReport, FullDemoError> {
-    run_planted_signal_benchmark_parts(
+    let cache = lakehouse.data_dir.join(".qdp-demo-benchmark.json");
+    run_or_reuse_planted_benchmark(
         &lakehouse.gateway,
         lakehouse.signing_key.verifying_key(),
         &lakehouse.benchmark,
         judge_key,
+        &cache,
     )
     .await
+}
+
+async fn run_or_reuse_planted_benchmark(
+    gateway: &qdp_access::AccessGateway,
+    gate_vk: ed25519_dalek::VerifyingKey,
+    benchmark: &qdp_ingest::PlantedSignalBenchmark,
+    judge_key: SigningKey,
+    cache_path: &std::path::Path,
+) -> Result<PlantedBenchmarkReport, FullDemoError> {
+    if let Ok(raw) = std::fs::read_to_string(cache_path)
+        && let Ok(cached) = serde_json::from_str::<PlantedBenchmarkReport>(&raw)
+        && let Ok(chain) = gateway
+            .ledger()
+            .verify_ledger_chain(DEMO_WORKSPACE_ID, BENCHMARK_FAMILY_ID)
+            .await
+        && chain.iter().any(|e| {
+            e.kind == "verdict" && e.candidate_id.as_deref() == Some(cached.true_signal_id.as_str())
+        })
+    {
+        return Ok(cached);
+    }
+    let report = run_planted_signal_benchmark_parts(gateway, gate_vk, benchmark, judge_key).await?;
+    if let Ok(json) = serde_json::to_vec(&report) {
+        let _ = std::fs::write(cache_path, json);
+    }
+    Ok(report)
 }
 
 async fn run_planted_signal_benchmark_parts(

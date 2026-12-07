@@ -231,9 +231,20 @@ impl DemoLakehouse {
         let holdout_cutoff_us = compute_holdout_cutoff(&dataset);
 
         // Reopen existing persistent catalog cleanly when already initialized; otherwise seed.
+        let seed_file = data_dir.join(".qdp-demo-seed");
         let mut ticks_init: u64 = 1;
         let mut next_wal_seq: i64 = 2;
         if let Ok((_, raw_meta)) = committer.load_table(TABLE_RAW_PERP_TICKS).await {
+            if let Ok(raw_seed) = std::fs::read_to_string(&seed_file)
+                && let Ok(persisted_seed) = raw_seed.trim().parse::<u64>()
+                && persisted_seed != cfg.seed
+            {
+                store.close().await;
+                return Err(RuntimeError::InvalidCli(format!(
+                    "existing --data-dir was initialized with seed {persisted_seed}, got {} (pass --reset to reinitialize)",
+                    cfg.seed
+                )));
+            }
             let hw =
                 qdp_catalog::wal_high_watermark(raw_meta.current_snapshot().map(|s| s.as_ref()));
             let pending = store
@@ -245,6 +256,7 @@ impl DemoLakehouse {
         } else {
             seed_five_layer_tables(&store, &committer, &resolver, &warehouse_uri, &dataset).await?;
             seed_lineage_graph(&store).await?;
+            std::fs::write(&seed_file, cfg.seed.to_string())?;
         }
 
         let (signing_key, ticket_mac_key) = deterministic_demo_keys(cfg.seed);
