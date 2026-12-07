@@ -37,8 +37,8 @@ use qdp_ingest::{DEFAULT_SYNTHETIC_SEED, PERP_BAR_US, causal_carry_trend_positio
 use qdp_sim::{CandidateSummary, PaperSimConfig, PaperSimEngine};
 use qdp_strategy::{DualMaFundingConfig, DualMaFundingStrategy, erase_strategy};
 use qdp_trial_judge::{
-    CandidateEvaluationInput, JudgeConfig, LordPlusPlus, ReceiptAttestation, TrialJudge,
-    TrialVerdict, verify_proof_bundle,
+    CandidateEvaluationInput, DsrMetrics, JudgeConfig, LordPlusPlus, LordSummary, ProofBundle,
+    ReceiptAttestation, TrialJudge, TrialVerdict, verify_proof_bundle,
 };
 use qdp_web::{
     QUANT_APPS_MIGRATIONS, QuantLabConfig, QuantLabExtension, QuantLabState, QuantMcpExtension,
@@ -223,7 +223,7 @@ pub struct PlantedBenchmarkReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FullDemoSummary {
     pub lakehouse: DemoLakehouseSummary,
-    pub paper_sim: PaperSimDemoSummary,
+    pub paper_sim: Option<PaperSimDemoSummary>,
     pub planted_benchmark: Option<PlantedBenchmarkReport>,
     pub web_workspaces: Vec<String>,
     pub ticks_emitted: u64,
@@ -235,6 +235,7 @@ pub struct FullDemoSummary {
 #[derive(Clone)]
 struct DemoStatusExtension {
     base_summary: Arc<FullDemoSummary>,
+    paper_sim_rx: watch::Receiver<Option<PaperSimDemoSummary>>,
     benchmark_rx: watch::Receiver<Option<PlantedBenchmarkReport>>,
     ticks_emitted: Arc<AtomicU64>,
 }
@@ -263,6 +264,7 @@ impl RouteExtension for DemoStatusExtension {
 
 async fn handle_demo_summary(State(st): State<DemoStatusExtension>) -> Json<FullDemoSummary> {
     let mut out = (*st.base_summary).clone();
+    out.paper_sim = st.paper_sim_rx.borrow().clone();
     out.planted_benchmark = st.benchmark_rx.borrow().clone();
     out.ticks_emitted = st.ticks_emitted.load(Ordering::Relaxed);
     out.rss_bytes = current_rss_bytes();
@@ -331,16 +333,17 @@ pub struct FullDemoRuntime {
     pub summary: FullDemoSummary,
     pub server: PlatformServerHandle,
     pub flight: FlightServerHandle,
+    paper_sim_rx: watch::Receiver<Option<PaperSimDemoSummary>>,
     benchmark_rx: watch::Receiver<Option<PlantedBenchmarkReport>>,
-    benchmark_task: Option<JoinHandle<Result<PlantedBenchmarkReport, FullDemoError>>>,
+    bg_suite_task: Option<JoinHandle<Result<(), FullDemoError>>>,
     stream_task: JoinHandle<()>,
     cancel: CancellationToken,
 }
 
 impl FullDemoRuntime {
-    /// Bootstraps the full suite: lakehouse + quant migrations + Paper-Sim + Flight SQL
-    /// + embedded 5-workspace `qdp-web` (with demo browser auth bootstrap) + background stream
-    /// + async `LORD++`/`DSR` benchmark task.
+    /// Bootstraps the full suite: lakehouse + quant migrations + Flight SQL + embedded 5-workspace
+    /// `qdp-web` (with demo browser auth bootstrap) + background stream + async `Paper-Sim` &
+    /// `LORD++`/`DSR` benchmark tasks so cold subprocess startup reaches HTTP `/healthz` in `< 3s`.
     pub async fn start(
         cfg: FullDemoConfig,
         cancel: CancellationToken,
@@ -361,16 +364,14 @@ impl FullDemoRuntime {
         ));
         ops_ext.ensure_scheduler_schema().await?;
 
-        // Run Paper-Sim multi-candidate horse race over attested synthetic perp bars.
-        let paper_sim = run_paper_sim_horse_race(&lakehouse).await?;
-
+        let (paper_sim_tx, paper_sim_rx) = watch::channel(None);
         let (bench_tx, bench_rx) = watch::channel(None);
 
         let rss_bytes = current_rss_bytes();
         let rss_mb = rss_bytes.map(|b| (b as f64) / (1024.0 * 1024.0));
         let summary = FullDemoSummary {
             lakehouse: lakehouse.summary.clone(),
-            paper_sim,
+            paper_sim: None,
             planted_benchmark: None,
             web_workspaces: vec![
                 "Operations (/)".into(),
@@ -410,6 +411,7 @@ impl FullDemoRuntime {
         let mcp_ext = Arc::new(QuantMcpExtension::new(quant_state));
         let status_ext = Arc::new(DemoStatusExtension {
             base_summary: Arc::new(summary.clone()),
+            paper_sim_rx: paper_sim_rx.clone(),
             benchmark_rx: bench_rx.clone(),
             ticks_emitted: lakehouse.ticks_emitted.clone(),
         });
@@ -441,25 +443,26 @@ impl FullDemoRuntime {
         };
         let stream_task = lakehouse.spawn_stream_task(cancel.clone());
 
-        // Launch the 101-trial LORD++ / DSR Planted Signal Benchmark asynchronously (or reuse the
-        // persisted report if this `--data-dir` already committed its verdicts).
-        let bench_gw = lakehouse.gateway.clone();
-        let bench_gate_vk = lakehouse.signing_key.verifying_key();
-        let bench_data = lakehouse.benchmark.clone();
-        let bench_cache = lakehouse.data_dir.join(".qdp-demo-benchmark.json");
-        let benchmark_task = tokio::spawn(async move {
-            let res = run_or_reuse_planted_benchmark(
-                &bench_gw,
-                bench_gate_vk,
-                &bench_data,
+        // Launch Paper-Sim horse race followed sequentially by the 101-trial LORD++ / DSR
+        // benchmark in a single background task after HTTP /healthz is live, avoiding SQLite
+        // write-lock contention while keeping cold subprocess startup well under 3s.
+        let bg_gw = lakehouse.gateway.clone();
+        let bg_gate_vk = lakehouse.signing_key.verifying_key();
+        let bg_bench_data = lakehouse.benchmark.clone();
+        let proof_bundle_path = lakehouse.data_dir.join(".qdp-demo-proof-bundle.json");
+        let bg_suite_task = tokio::spawn(async move {
+            let sim_rep = run_paper_sim_horse_race_parts(&bg_gw, bg_gate_vk).await?;
+            let _ = paper_sim_tx.send(Some(sim_rep));
+            let bench_rep = run_or_reconstruct_planted_benchmark(
+                &bg_gw,
+                bg_gate_vk,
+                &bg_bench_data,
                 judge_key,
-                &bench_cache,
+                &proof_bundle_path,
             )
-            .await;
-            if let Ok(ref rep) = res {
-                let _ = bench_tx.send(Some(rep.clone()));
-            }
-            res
+            .await?;
+            let _ = bench_tx.send(Some(bench_rep));
+            Ok(())
         });
 
         Ok(Self {
@@ -467,26 +470,46 @@ impl FullDemoRuntime {
             summary,
             server,
             flight,
+            paper_sim_rx,
             benchmark_rx: bench_rx,
-            benchmark_task: Some(benchmark_task),
+            bg_suite_task: Some(bg_suite_task),
             stream_task,
             cancel,
         })
     }
 
+    /// Awaits completion of the background `Paper-Sim` multi-candidate horse race.
+    pub async fn wait_paper_sim(&mut self) -> Result<PaperSimDemoSummary, FullDemoError> {
+        loop {
+            if let Some(rep) = self.paper_sim_rx.borrow().clone() {
+                return Ok(rep);
+            }
+            if self.paper_sim_rx.changed().await.is_err() {
+                if let Some(h) = self.bg_suite_task.take() {
+                    h.await.map_err(|e| {
+                        FullDemoError::InvalidCli(format!("suite task panicked: {e}"))
+                    })??;
+                }
+                return Err(FullDemoError::InvalidCli("paper-sim channel closed".into()));
+            }
+        }
+    }
+
     /// Awaits completion of the background `LORD++` / `DSR` Planted Signal Benchmark.
     pub async fn wait_benchmark(&mut self) -> Result<PlantedBenchmarkReport, FullDemoError> {
-        if let Some(rep) = self.benchmark_rx.borrow().clone() {
-            return Ok(rep);
+        loop {
+            if let Some(rep) = self.benchmark_rx.borrow().clone() {
+                return Ok(rep);
+            }
+            if self.benchmark_rx.changed().await.is_err() {
+                if let Some(h) = self.bg_suite_task.take() {
+                    h.await.map_err(|e| {
+                        FullDemoError::InvalidCli(format!("suite task panicked: {e}"))
+                    })??;
+                }
+                return Err(FullDemoError::InvalidCli("benchmark channel closed".into()));
+            }
         }
-        if let Some(handle) = self.benchmark_task.take() {
-            return handle
-                .await
-                .map_err(|e| FullDemoError::InvalidCli(format!("benchmark task panicked: {e}")))?;
-        }
-        Err(FullDemoError::InvalidCli(
-            "planted benchmark task already consumed".into(),
-        ))
     }
 
     pub fn base_url(&self) -> String {
@@ -504,7 +527,7 @@ impl FullDemoRuntime {
     pub async fn shutdown(mut self) {
         self.cancel.cancel();
         self.flight.trigger_shutdown();
-        if let Some(h) = self.benchmark_task.take() {
+        if let Some(h) = self.bg_suite_task.take() {
             h.abort();
             let _ = h.await;
         }
@@ -519,6 +542,13 @@ impl FullDemoRuntime {
 pub async fn run_paper_sim_horse_race(
     lakehouse: &DemoLakehouse,
 ) -> Result<PaperSimDemoSummary, FullDemoError> {
+    run_paper_sim_horse_race_parts(&lakehouse.gateway, lakehouse.signing_key.verifying_key()).await
+}
+
+async fn run_paper_sim_horse_race_parts(
+    gateway: &qdp_access::AccessGateway,
+    gate_vk: ed25519_dalek::VerifyingKey,
+) -> Result<PaperSimDemoSummary, FullDemoError> {
     let t0 = Instant::now();
     let req = AccessRequestContext::new(DEMO_PRINCIPAL, DEMO_WORKSPACE_ID, PAPER_SIM_FAMILY_ID);
     let sql = format!(
@@ -526,11 +556,8 @@ pub async fn run_paper_sim_horse_race(
          WHERE symbol = 'SYN-BTC-PERP' \
          ORDER BY id LIMIT 96"
     );
-    let (receipt, bars) = lakehouse.gateway.export_attested_bars(&req, &sql).await?;
-    let (input_receipt, input_rows) = lakehouse
-        .gateway
-        .export_attested_input_rows(&req, &sql, None)
-        .await?;
+    let (receipt, bars) = gateway.export_attested_bars(&req, &sql).await?;
+    let (input_receipt, input_rows) = gateway.export_attested_input_rows(&req, &sql, None).await?;
     let mut frames = Vec::with_capacity(bars.len());
     let mut inst = InstrumentId(1);
     for (bar, row) in bars.iter().zip(input_rows.iter()) {
@@ -598,7 +625,7 @@ pub async fn run_paper_sim_horse_race(
             collateral: None,
             lot_size: None,
         },
-        lakehouse.signing_key.verifying_key(),
+        gate_vk,
     )?;
 
     let variants = [
@@ -623,7 +650,7 @@ pub async fn run_paper_sim_horse_race(
         sim.register_candidate(name, erase_strategy(strat))?;
     }
 
-    let ledger = lakehouse.gateway.ledger();
+    let ledger = gateway.ledger();
     let env = ReceiptEnvelope {
         receipt,
         allow_holdout_ceremony: false,
@@ -660,41 +687,158 @@ pub async fn run_planted_signal_benchmark(
     lakehouse: &DemoLakehouse,
     judge_key: SigningKey,
 ) -> Result<PlantedBenchmarkReport, FullDemoError> {
-    let cache = lakehouse.data_dir.join(".qdp-demo-benchmark.json");
-    run_or_reuse_planted_benchmark(
+    let proof_bundle_path = lakehouse.data_dir.join(".qdp-demo-proof-bundle.json");
+    run_or_reconstruct_planted_benchmark(
         &lakehouse.gateway,
         lakehouse.signing_key.verifying_key(),
         &lakehouse.benchmark,
         judge_key,
-        &cache,
+        &proof_bundle_path,
     )
     .await
 }
 
-async fn run_or_reuse_planted_benchmark(
+/// Reconstructs the benchmark report directly from the authoritative hash-chained `TrialLedger`
+/// when all 101 verdicts (`100` decoys + `1` true signal) are already committed, never trusting
+/// unverified cache JSON files on disk; otherwise executes the full 101-trial adjudication.
+async fn run_or_reconstruct_planted_benchmark(
     gateway: &qdp_access::AccessGateway,
     gate_vk: ed25519_dalek::VerifyingKey,
     benchmark: &qdp_ingest::PlantedSignalBenchmark,
     judge_key: SigningKey,
-    cache_path: &std::path::Path,
+    proof_bundle_path: &std::path::Path,
 ) -> Result<PlantedBenchmarkReport, FullDemoError> {
-    if let Ok(raw) = std::fs::read_to_string(cache_path)
-        && let Ok(cached) = serde_json::from_str::<PlantedBenchmarkReport>(&raw)
-        && let Ok(chain) = gateway
-            .ledger()
-            .verify_ledger_chain(DEMO_WORKSPACE_ID, BENCHMARK_FAMILY_ID)
-            .await
-        && chain.iter().any(|e| {
-            e.kind == "verdict" && e.candidate_id.as_deref() == Some(cached.true_signal_id.as_str())
-        })
+    let judge_vk = judge_key.verifying_key();
+    if let Some(reconstructed) = reconstruct_benchmark_from_ledger(
+        gateway,
+        &gate_vk,
+        &judge_vk,
+        benchmark,
+        proof_bundle_path,
+    )
+    .await?
     {
-        return Ok(cached);
+        return Ok(reconstructed);
     }
-    let report = run_planted_signal_benchmark_parts(gateway, gate_vk, benchmark, judge_key).await?;
-    if let Ok(json) = serde_json::to_vec(&report) {
-        let _ = std::fs::write(cache_path, json);
+    let (report, bundle) =
+        run_planted_signal_benchmark_parts(gateway, gate_vk, benchmark, judge_key).await?;
+    if let Ok(json) = serde_json::to_vec(&bundle) {
+        let _ = std::fs::write(proof_bundle_path, json);
     }
     Ok(report)
+}
+
+async fn reconstruct_benchmark_from_ledger(
+    gateway: &qdp_access::AccessGateway,
+    gate_vk: &ed25519_dalek::VerifyingKey,
+    judge_vk: &ed25519_dalek::VerifyingKey,
+    benchmark: &qdp_ingest::PlantedSignalBenchmark,
+    proof_bundle_path: &std::path::Path,
+) -> Result<Option<PlantedBenchmarkReport>, FullDemoError> {
+    let t0 = Instant::now();
+    let chain = match gateway
+        .ledger()
+        .verify_ledger_chain(DEMO_WORKSPACE_ID, BENCHMARK_FAMILY_ID)
+        .await
+    {
+        Ok(c) if !c.is_empty() => c,
+        _ => return Ok(None),
+    };
+
+    let mut by_cand = std::collections::HashMap::new();
+    for entry in &chain {
+        if entry.kind == "verdict"
+            && let Some(cid) = entry.candidate_id.as_deref()
+        {
+            by_cand.insert(cid, entry);
+        }
+    }
+
+    let Some(true_entry) = by_cand
+        .get(benchmark.true_signal.signal_id.as_str())
+        .copied()
+    else {
+        return Ok(None);
+    };
+
+    let mut decoys_rejected = 0usize;
+    let mut false_positives = 0usize;
+    for decoy in &benchmark.decoy_signals {
+        let Some(entry) = by_cand.get(decoy.signal_id.as_str()).copied() else {
+            return Ok(None);
+        };
+        let v: TrialVerdict = serde_json::from_value(
+            entry
+                .payload
+                .get("verdict")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+        )
+        .map_err(|e| FullDemoError::InvalidCli(format!("corrupt ledger verdict: {e}")))?;
+        if v == TrialVerdict::Rejected {
+            decoys_rejected += 1;
+        } else {
+            false_positives += 1;
+        }
+    }
+
+    let true_verdict: TrialVerdict = serde_json::from_value(
+        true_entry
+            .payload
+            .get("verdict")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+    )
+    .map_err(|e| FullDemoError::InvalidCli(format!("corrupt true verdict: {e}")))?;
+    let stats: DsrMetrics = serde_json::from_value(
+        true_entry
+            .payload
+            .get("stats")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+    )
+    .map_err(|e| FullDemoError::InvalidCli(format!("corrupt ledger stats: {e}")))?;
+    let lord: LordSummary = serde_json::from_value(
+        true_entry
+            .payload
+            .get("lord")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+    )
+    .map_err(|e| FullDemoError::InvalidCli(format!("corrupt ledger lord: {e}")))?;
+    let observations = true_entry
+        .payload
+        .get("candidate_returns_len")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+
+    // Cryptographically verify persisted ProofBundle against both trust anchors AND ledger tail.
+    let proof_bundle_verified = std::fs::read_to_string(proof_bundle_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ProofBundle>(&raw).ok())
+        .is_some_and(|bundle| {
+            bundle.ledger_tail_sha256 == true_entry.entry_sha256
+                && bundle.candidate_id == benchmark.true_signal.signal_id
+                && bundle.verdict == true_verdict
+                && verify_proof_bundle(&bundle, gate_vk, judge_vk).is_ok()
+        });
+
+    Ok(Some(PlantedBenchmarkReport {
+        family_id: BENCHMARK_FAMILY_ID.into(),
+        observations,
+        true_signal_id: benchmark.true_signal.signal_id.clone(),
+        true_signal_verdict: true_verdict,
+        true_signal_dsr: stats.dsr,
+        true_signal_sharpe: stats.sharpe,
+        true_signal_lord_discovery: lord.discovery,
+        proof_bundle_verified,
+        decoys_evaluated: benchmark.decoy_signals.len(),
+        decoys_rejected,
+        false_positives,
+        n_eff: stats.n_eff,
+        final_lord_wealth: lord.wealth_after,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+    }))
 }
 
 async fn run_planted_signal_benchmark_parts(
@@ -702,7 +846,7 @@ async fn run_planted_signal_benchmark_parts(
     gate_vk: ed25519_dalek::VerifyingKey,
     benchmark: &qdp_ingest::PlantedSignalBenchmark,
     judge_key: SigningKey,
-) -> Result<PlantedBenchmarkReport, FullDemoError> {
+) -> Result<(PlantedBenchmarkReport, ProofBundle), FullDemoError> {
     let t0 = Instant::now();
     let req = AccessRequestContext::new(DEMO_PRINCIPAL, DEMO_WORKSPACE_ID, BENCHMARK_FAMILY_ID);
     let sql = format!(
@@ -763,22 +907,25 @@ async fn run_planted_signal_benchmark_parts(
     )
     .is_ok();
 
-    Ok(PlantedBenchmarkReport {
-        family_id: BENCHMARK_FAMILY_ID.into(),
-        observations: obs_len,
-        true_signal_id: true_sig.signal_id.clone(),
-        true_signal_verdict: true_outcome.verdict,
-        true_signal_dsr: true_outcome.stats.dsr,
-        true_signal_sharpe: true_outcome.stats.sharpe,
-        true_signal_lord_discovery: true_outcome.lord.discovery,
-        proof_bundle_verified,
-        decoys_evaluated: benchmark.decoy_signals.len(),
-        decoys_rejected,
-        false_positives,
-        n_eff: true_outcome.stats.n_eff,
-        final_lord_wealth: true_outcome.lord.wealth_after,
-        elapsed_ms: t0.elapsed().as_millis() as u64,
-    })
+    Ok((
+        PlantedBenchmarkReport {
+            family_id: BENCHMARK_FAMILY_ID.into(),
+            observations: obs_len,
+            true_signal_id: true_sig.signal_id.clone(),
+            true_signal_verdict: true_outcome.verdict,
+            true_signal_dsr: true_outcome.stats.dsr,
+            true_signal_sharpe: true_outcome.stats.sharpe,
+            true_signal_lord_discovery: true_outcome.lord.discovery,
+            proof_bundle_verified,
+            decoys_evaluated: benchmark.decoy_signals.len(),
+            decoys_rejected,
+            false_positives,
+            n_eff: true_outcome.stats.n_eff,
+            final_lord_wealth: true_outcome.lord.wealth_after,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        },
+        true_outcome.proof_bundle,
+    ))
 }
 
 /// Computes the planted carry/trend return series strictly through `qdp_indicators::Ema`
@@ -929,7 +1076,7 @@ where
         let rss_bytes = current_rss_bytes();
         let summary = FullDemoSummary {
             lakehouse: lakehouse.summary.clone(),
-            paper_sim,
+            paper_sim: Some(paper_sim),
             planted_benchmark: Some(bench),
             web_workspaces: Vec::new(),
             ticks_emitted: lakehouse.ticks_emitted(),
@@ -953,11 +1100,10 @@ where
         }
     };
     println!(
-        "qdp-demo ready in {} ms | url={} | workspaces={} | paper_sim_candidates={} | rss={:.1} MB",
+        "qdp-demo ready in {} ms | url={} | workspaces={} | rss={:.1} MB",
         rt.summary.startup_ms,
         rt.base_url(),
         rt.summary.web_workspaces.len(),
-        rt.summary.paper_sim.leaderboard.len(),
         rt.summary.rss_mb.unwrap_or(0.0),
     );
     wait_shutdown_signal().await;

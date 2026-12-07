@@ -1,21 +1,30 @@
 //! [M4-3] Zero-Docker E2E contract tests for pure-lakehouse `qdp demo` and full-suite `qdp-demo`.
 
 use qdp::demo::{
-    DEMO_BEARER_TOKEN, DEMO_FIVE_LAYER_TABLES, DemoCliAction, DemoConfig, DemoRuntime,
-    current_rss_bytes,
+    DEMO_BEARER_TOKEN, DEMO_FIVE_LAYER_TABLES, DEMO_OWNER_FILE, DEMO_SUBDIR, DemoCliAction,
+    DemoConfig, DemoRuntime, current_rss_bytes,
 };
 use qdp_demo::{FullDemoCliAction, FullDemoConfig, FullDemoRuntime, FullDemoSummary};
 use qdp_trial_judge::TrialVerdict;
 use reqwest::{Client, StatusCode};
 use serde_json::Value;
+use std::net::TcpListener;
+use std::process::{Command, Stdio};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 const MAX_STARTUP_MS: u128 = 3_000;
 const MAX_IDLE_RSS_BYTES: u64 = 150 * 1024 * 1024;
 
+/// Serializes E2E runtime tests so parallel tests in the same test binary do not contend
+/// on CPU or accumulate combined RSS inside the shared test-runner process.
+static E2E_GUARD: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
 #[tokio::test]
 async fn zero_docker_demo_starts_under_3s_and_filters_planted_signals() {
+    let _guard = E2E_GUARD.lock().await;
     let client = Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
@@ -214,8 +223,9 @@ async fn zero_docker_demo_starts_under_3s_and_filters_planted_signals() {
         );
     }
 
-    // Wait for the background LORD++ / DSR Planted Signal Benchmark to complete, then let the
-    // live synthetic stream emit at least one post-bootstrap tick before fetching summary.
+    // Wait for both background Paper-Sim horse race and LORD++ / DSR Planted Signal Benchmark
+    // to complete, then let the live synthetic stream emit at least one post-bootstrap tick.
+    let sim_rep = full_rt.wait_paper_sim().await.expect("paper-sim complete");
     let bench = full_rt
         .wait_benchmark()
         .await
@@ -235,12 +245,13 @@ async fn zero_docker_demo_starts_under_3s_and_filters_planted_signals() {
         summary.ticks_emitted
     );
     assert_eq!(summary.web_workspaces.len(), 5);
+    assert!(summary.paper_sim.is_some());
     assert!(summary.planted_benchmark.is_some());
 
     // Verify Paper-Sim multi-candidate horse race ran over attested synthetic perp bars.
-    assert_eq!(summary.paper_sim.bars_replayed, 96);
-    assert_eq!(summary.paper_sim.leaderboard.len(), 4);
-    for cand in &summary.paper_sim.leaderboard {
+    assert_eq!(sim_rep.bars_replayed, 96);
+    assert_eq!(sim_rep.leaderboard.len(), 4);
+    for cand in &sim_rep.leaderboard {
         assert_eq!(cand.bars_processed, 96);
         assert!(cand.final_unit_nav.is_finite() && cand.final_unit_nav > 0.0);
     }
@@ -274,7 +285,7 @@ async fn zero_docker_demo_starts_under_3s_and_filters_planted_signals() {
         (lake_rss as f64) / (1024.0 * 1024.0),
         full_ready_ms,
         full_rss_mb,
-        summary.paper_sim.elapsed_ms,
+        sim_rep.elapsed_ms,
         bench.elapsed_ms,
         bench.true_signal_dsr,
         bench.n_eff,
@@ -288,4 +299,254 @@ async fn zero_docker_demo_starts_under_3s_and_filters_planted_signals() {
         !full_tmp_dir.exists(),
         "qdp-demo temp --data-dir must be cleaned up on shutdown"
     );
+}
+
+fn free_local_port() -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral");
+    listener.local_addr().expect("local addr").port()
+}
+
+fn pid_rss_bytes(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb * 1024);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let kb: u64 = String::from_utf8(out.stdout).ok()?.trim().parse().ok()?;
+        Some(kb * 1024)
+    }
+}
+
+#[tokio::test]
+async fn subprocess_cold_start_under_3s_and_rss_under_150mb() {
+    let _guard = E2E_GUARD.lock().await;
+    // Warm OS Mach-O / dynamic-linker cache once (zero data dir created) before timing cold start.
+    let help = Command::new(env!("CARGO_BIN_EXE_qdp-demo"))
+        .arg("--help")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("qdp-demo --help");
+    assert!(help.success());
+
+    let tmp = tempfile::TempDir::new().expect("tmp");
+    let port = free_local_port();
+    let bind = format!("127.0.0.1:{port}");
+    let client = Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .expect("client");
+
+    let t0 = Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qdp-demo"))
+        .args([
+            "--bind",
+            &bind,
+            "--data-dir",
+            tmp.path().to_str().expect("utf8 path"),
+            "--seed",
+            "42",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn qdp-demo");
+
+    let health_url = format!("http://{bind}/healthz");
+    let mut ready_ms = None;
+    while t0.elapsed() < Duration::from_secs(6) {
+        if let Ok(resp) = client.get(&health_url).send().await
+            && resp.status() == StatusCode::OK
+        {
+            ready_ms = Some(t0.elapsed().as_millis());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let index_ok = client
+        .get(format!("http://{bind}/"))
+        .send()
+        .await
+        .map(|r| r.status() == StatusCode::OK)
+        .unwrap_or(false);
+    let rss = pid_rss_bytes(child.id()).expect("child rss");
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let ms = ready_ms.expect("qdp-demo subprocess did not become healthy in time");
+    let rss_mb = (rss as f64) / (1024.0 * 1024.0);
+    eprintln!("[M4-3 Subprocess] qdp-demo cold start={ms}ms rss={rss_mb:.1}MB index_ok={index_ok}");
+    assert!(
+        ms < MAX_STARTUP_MS,
+        "subprocess cold start took {ms}ms (limit {MAX_STARTUP_MS}ms)"
+    );
+    assert!(index_ok, "embedded web index must return HTTP 200");
+    assert!(
+        rss < MAX_IDLE_RSS_BYTES,
+        "subprocess RSS {rss_mb:.1} MB exceeds 150 MB"
+    );
+}
+
+#[tokio::test]
+async fn reset_preserves_user_sentinel_files_and_rebuilds_owned_subdir() {
+    let _guard = E2E_GUARD.lock().await;
+    let dir = tempfile::TempDir::new().expect("tmp");
+    let sentinel = dir.path().join("keep-me.txt");
+    std::fs::write(&sentinel, "do-not-delete-user-data").expect("write sentinel");
+
+    let cfg1 = DemoConfig {
+        data_dir: Some(dir.path().to_path_buf()),
+        bind: ([127, 0, 0, 1], 0).into(),
+        seed: 42,
+        once: false,
+        reset: false,
+        stream_interval: Duration::from_secs(60),
+        max_stream_ticks: 10,
+    };
+    let rt1 = DemoRuntime::start(cfg1.clone(), Vec::new(), CancellationToken::new())
+        .await
+        .expect("initial start");
+    let owned_dir = dir.path().join(DEMO_SUBDIR);
+    assert!(owned_dir.join(DEMO_OWNER_FILE).exists());
+    rt1.shutdown().await;
+
+    // Reset with a different seed must delete ONLY `.qdp-demo-data` and preserve `keep-me.txt`.
+    let cfg_reset = DemoConfig {
+        seed: 77,
+        reset: true,
+        ..cfg1.clone()
+    };
+    let rt2 = DemoRuntime::start(cfg_reset, Vec::new(), CancellationToken::new())
+        .await
+        .expect("reset start");
+    assert_eq!(
+        std::fs::read_to_string(&sentinel).expect("sentinel still present"),
+        "do-not-delete-user-data"
+    );
+    assert_eq!(rt2.lakehouse.summary.seed, 77);
+    rt2.shutdown().await;
+
+    // Removing ownership marker must make `--reset` fail closed rather than deleting blindly.
+    std::fs::remove_file(owned_dir.join(DEMO_OWNER_FILE)).expect("remove owner marker");
+    let bad_reset = DemoConfig {
+        reset: true,
+        ..cfg1
+    };
+    assert!(
+        DemoRuntime::start(bad_reset, Vec::new(), CancellationToken::new())
+            .await
+            .is_err(),
+        "--reset without valid ownership marker must fail closed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&sentinel).expect("sentinel untouched after refused reset"),
+        "do-not-delete-user-data"
+    );
+}
+
+#[tokio::test]
+async fn tampered_cache_cannot_forge_authoritative_ledger_verdicts() {
+    let _guard = E2E_GUARD.lock().await;
+    let dir = tempfile::TempDir::new().expect("tmp");
+    let cfg = FullDemoConfig {
+        data_dir: Some(dir.path().to_path_buf()),
+        bind: ([127, 0, 0, 1], 0).into(),
+        seed: 42,
+        benchmark_only: false,
+        reset: false,
+        stream_interval: Duration::from_secs(60),
+        max_stream_ticks: 10,
+    };
+    let mut rt1 = FullDemoRuntime::start(cfg.clone(), CancellationToken::new())
+        .await
+        .expect("first start");
+    let orig = rt1.wait_benchmark().await.expect("first benchmark");
+    assert_eq!(orig.true_signal_verdict, TrialVerdict::Survivor);
+    assert_eq!(orig.decoys_rejected, 100);
+    assert!(orig.proof_bundle_verified);
+    let owned_dir = rt1.lakehouse.data_dir.clone();
+    rt1.shutdown().await;
+
+    // Plant a forged legacy cache JSON AND tamper the persisted proof bundle on disk.
+    std::fs::write(
+        owned_dir.join(".qdp-demo-benchmark.json"),
+        r#"{"family_id":"demo-planted-benchmark","observations":1,"true_signal_id":"planted_true_carry_trend","true_signal_verdict":"REJECTED","true_signal_dsr":0.01,"true_signal_sharpe":0.0,"true_signal_lord_discovery":false,"proof_bundle_verified":true,"decoys_evaluated":100,"decoys_rejected":0,"false_positives":100,"n_eff":1.0,"final_lord_wealth":0.0,"elapsed_ms":0}"#,
+    )
+    .expect("plant forged cache");
+    let bundle_path = owned_dir.join(".qdp-demo-proof-bundle.json");
+    let tampered = std::fs::read_to_string(&bundle_path)
+        .expect("read bundle")
+        .replacen("SURVIVOR", "REJECTED", 1);
+    std::fs::write(&bundle_path, tampered).expect("tamper bundle");
+
+    let mut rt2 = FullDemoRuntime::start(cfg, CancellationToken::new())
+        .await
+        .expect("restart");
+    let reloaded = rt2.wait_benchmark().await.expect("reconstructed benchmark");
+    rt2.shutdown().await;
+
+    // Authoritative ledger verdicts MUST override forged cache JSON, and tampered bundle fails verification.
+    assert_eq!(reloaded.true_signal_verdict, TrialVerdict::Survivor);
+    assert!((reloaded.true_signal_dsr - orig.true_signal_dsr).abs() < 1e-12);
+    assert_eq!(reloaded.decoys_rejected, 100);
+    assert_eq!(reloaded.false_positives, 0);
+    assert!(
+        !reloaded.proof_bundle_verified,
+        "tampered proof bundle must fail cryptographic verification"
+    );
+}
+
+#[tokio::test]
+async fn live_stream_rotates_sliding_window_without_stalling() {
+    let _guard = E2E_GUARD.lock().await;
+    let cfg = DemoConfig {
+        data_dir: None,
+        bind: ([127, 0, 0, 1], 0).into(),
+        seed: 42,
+        once: false,
+        reset: false,
+        stream_interval: Duration::from_millis(75),
+        max_stream_ticks: 4,
+    };
+    let rt = DemoRuntime::start(cfg, Vec::new(), CancellationToken::new())
+        .await
+        .expect("start");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while rt.lakehouse.ticks_emitted() < 7 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let ticks = rt.lakehouse.ticks_emitted();
+    assert!(
+        ticks >= 7,
+        "stream must keep emitting past window limit 4 (got {ticks})"
+    );
+    let wal_dir = rt
+        .lakehouse
+        .data_dir
+        .join("warehouse/wal/raw_synthetic_perp_ticks");
+    let wal_files = std::fs::read_dir(&wal_dir)
+        .expect("read wal dir")
+        .filter_map(Result::ok)
+        .count();
+    assert!(
+        wal_files <= 4,
+        "retained WAL files must be bounded by sliding window 4 (got {wal_files})"
+    );
+    rt.shutdown().await;
 }

@@ -213,7 +213,31 @@ fn deterministic_cross_asset_synthetic_and_planted_signals() {
         "true planted signal Sharpe ({true_sr:.4}) must strongly exceed max random-walk decoy ({max_decoy_sr:.4})"
     );
 
-    // 7. Continuous real-time stream cursor determinism.
+    // 7. Explicit OU basis memory (positive lag-1 residual autocorrelation) & history->stream continuity.
+    let btc_bars: Vec<_> = ds1
+        .perp_bars
+        .iter()
+        .filter(|b| b.symbol == "SYN-BTC-PERP")
+        .collect();
+    let basis_resids: Vec<f64> = btc_bars
+        .iter()
+        .map(|b| ((b.mark_close - b.close) / b.close) * 10_000.0 - 25_000.0 * b.funding_rate)
+        .collect();
+    let basis_ac1 = pearson_corr(&basis_resids[..basis_resids.len() - 1], &basis_resids[1..]);
+    assert!(
+        basis_ac1 > 0.35,
+        "expected significant positive lag-1 autocorrelation for OU basis residual, got {basis_ac1:.3}"
+    );
+    let last_hist_btc = btc_bars.last().expect("last btc bar");
+    let last_hist_basis_bps =
+        ((last_hist_btc.mark_close - last_hist_btc.close) / last_hist_btc.close) * 10_000.0;
+    let cursor_basis_bps = ds1.stream_cursor.perp_basis_bps()[0];
+    assert!(
+        (last_hist_basis_bps - cursor_basis_bps).abs() < 0.5,
+        "cursor OU basis ({cursor_basis_bps:.3} bps) must match terminal historical bar ({last_hist_basis_bps:.3} bps)"
+    );
+
+    // 8. Continuous real-time stream cursor determinism & OU basis continuity.
     let mut c1 = ds1.stream_cursor.clone();
     let mut c2 = ds2.stream_cursor.clone();
     let tick1_a = c1.next_perp_tick();
@@ -224,4 +248,10 @@ fn deterministic_cross_asset_synthetic_and_planted_signals() {
         "stream cursor ticks must be deterministic"
     );
     assert_eq!(c1.tick_seq(), 1);
+    let tick1_basis_bps =
+        ((tick1_a[0].mark_close - tick1_a[0].close) / tick1_a[0].close) * 10_000.0;
+    assert!(
+        (tick1_basis_bps - c1.perp_basis_bps()[0]).abs() < 0.5,
+        "live stream tick basis must reflect updated OU cursor state"
+    );
 }

@@ -201,6 +201,7 @@ pub struct SyntheticStreamCursor {
     perp_specs: Vec<SyntheticInstrument>,
     perp_prices: Vec<f64>,
     perp_fundings: Vec<f64>,
+    perp_basis_bps: Vec<f64>,
     perp_fast_ema: Vec<SmaSeededEma>,
     perp_slow_ema: Vec<SmaSeededEma>,
     tick_seq: u64,
@@ -267,6 +268,7 @@ impl SyntheticStreamCursor {
             let spec = &self.perp_specs[i];
             let prev_close = self.perp_prices[i];
             let prev_funding = self.perp_fundings[i];
+            let prev_basis_bps = self.perp_basis_bps[i];
             let lagged_trend = match (
                 self.perp_fast_ema[i].current(),
                 self.perp_slow_ema[i].current(),
@@ -277,7 +279,7 @@ impl SyntheticStreamCursor {
             };
             let causal_edge = planted_causal_edge(lagged_trend, prev_funding);
 
-            let bar = step_perp_bar(
+            let (bar, next_basis_bps) = step_perp_bar(
                 &mut self.rng,
                 PerpStepInput {
                     bar_id: self.next_bar_id,
@@ -286,6 +288,7 @@ impl SyntheticStreamCursor {
                     timestamp_us: ts,
                     prev_close,
                     prev_funding,
+                    prev_basis_bps,
                     z_macro,
                     z_crypto,
                     dt,
@@ -302,11 +305,17 @@ impl SyntheticStreamCursor {
             self.next_bar_id += 1;
             self.perp_prices[i] = bar.close;
             self.perp_fundings[i] = bar.funding_rate;
+            self.perp_basis_bps[i] = next_basis_bps;
             self.perp_fast_ema[i].step(bar.close);
             self.perp_slow_ema[i].step(bar.close);
             out.push(bar);
         }
         out
+    }
+
+    /// Exposes current per-perpetual OU basis state (in bps) for state-continuity verification.
+    pub fn perp_basis_bps(&self) -> &[f64] {
+        &self.perp_basis_bps
     }
 
     pub fn tick_seq(&self) -> u64 {
@@ -516,6 +525,7 @@ pub fn generate_synthetic_market(cfg: &SyntheticConfig) -> SyntheticMarketDatase
 
     let mut perp_prices: Vec<f64> = perp_specs.iter().map(|s| s.initial_price).collect();
     let mut perp_fundings: Vec<f64> = vec![0.0001; perp_specs.len()];
+    let mut perp_basis_bps: Vec<f64> = vec![2.5; perp_specs.len()];
     let mut perp_fast_ema: Vec<SmaSeededEma> = (0..perp_specs.len())
         .map(|_| SmaSeededEma::new(8))
         .collect();
@@ -562,6 +572,7 @@ pub fn generate_synthetic_market(cfg: &SyntheticConfig) -> SyntheticMarketDatase
             let spec = &perp_specs[i];
             let prev_close = perp_prices[i];
             let prev_funding = perp_fundings[i];
+            let prev_basis_bps = perp_basis_bps[i];
             let lagged_trend = match (perp_fast_ema[i].current(), perp_slow_ema[i].current()) {
                 (Some(f), Some(s)) if f >= s => 1.0,
                 (Some(_), Some(_)) => -1.0,
@@ -569,7 +580,7 @@ pub fn generate_synthetic_market(cfg: &SyntheticConfig) -> SyntheticMarketDatase
             };
             let causal_edge = planted_causal_edge(lagged_trend, prev_funding);
 
-            let bar = step_perp_bar(
+            let (bar, next_basis_bps) = step_perp_bar(
                 &mut rng,
                 PerpStepInput {
                     bar_id: next_bar_id,
@@ -578,6 +589,7 @@ pub fn generate_synthetic_market(cfg: &SyntheticConfig) -> SyntheticMarketDatase
                     timestamp_us: ts,
                     prev_close,
                     prev_funding,
+                    prev_basis_bps,
                     z_macro,
                     z_crypto,
                     dt: dt_perp,
@@ -606,6 +618,7 @@ pub fn generate_synthetic_market(cfg: &SyntheticConfig) -> SyntheticMarketDatase
 
             perp_prices[i] = bar.close;
             perp_fundings[i] = bar.funding_rate;
+            perp_basis_bps[i] = next_basis_bps;
             perp_fast_ema[i].step(bar.close);
             perp_slow_ema[i].step(bar.close);
             perp_bars.push(bar);
@@ -784,6 +797,7 @@ pub fn generate_synthetic_market(cfg: &SyntheticConfig) -> SyntheticMarketDatase
         perp_specs,
         perp_prices,
         perp_fundings,
+        perp_basis_bps,
         perp_fast_ema,
         perp_slow_ema,
         tick_seq: 0,
@@ -807,6 +821,7 @@ struct PerpStepInput<'a> {
     timestamp_us: i64,
     prev_close: f64,
     prev_funding: f64,
+    prev_basis_bps: f64,
     z_macro: f64,
     z_crypto: f64,
     dt: f64,
@@ -820,7 +835,7 @@ struct PerpStepInput<'a> {
     causal_edge: f64,
 }
 
-fn step_perp_bar(rng: &mut DeterministicRng, inp: PerpStepInput<'_>) -> SyntheticBar {
+fn step_perp_bar(rng: &mut DeterministicRng, inp: PerpStepInput<'_>) -> (SyntheticBar, f64) {
     let z_idio = rng.next_normal();
     let factor = inp.spec.beta_crypto * inp.z_crypto + inp.spec.beta_macro * inp.z_macro;
     let sigma = inp.spec.annual_vol * inp.reg_vol_mult;
@@ -843,7 +858,7 @@ fn step_perp_bar(rng: &mut DeterministicRng, inp: PerpStepInput<'_>) -> Syntheti
     let high = round4(open.max(close) * (1.0 + spread));
     let low = round4((open.min(close) * (1.0 - spread)).max(0.02));
 
-    // Ornstein-Uhlenbeck 8h funding rate: df = kappa * (theta - f) * dt_bar + sigma_f * eps
+    // Ornstein-Uhlenbeck 8h funding rate: df = kappa * (theta - f) + sigma_f * eps
     let kappa = 0.28;
     let sigma_f = 0.00008;
     let funding_rate = round6(
@@ -853,14 +868,22 @@ fn step_perp_bar(rng: &mut DeterministicRng, inp: PerpStepInput<'_>) -> Syntheti
         .clamp(-0.0025, 0.0035),
     );
 
-    // Mark/Trade basis coupled to funding rate (sustained positive basis in CrowdedBull).
-    let basis = (funding_rate * 2.5 + 0.00015 * rng.next_normal()).clamp(-0.015, 0.015);
+    // Explicit stateful Ornstein-Uhlenbeck Mark/Trade basis (in bps) reverting toward
+    // the funding-rate-driven equilibrium `25_000 * funding_rate` (2.5x funding in bps).
+    let kappa_basis = 0.30;
+    let sigma_basis_bps = 2.4;
+    let theta_basis_bps = funding_rate * 25_000.0;
+    let next_basis_bps = (inp.prev_basis_bps
+        + kappa_basis * (theta_basis_bps - inp.prev_basis_bps)
+        + sigma_basis_bps * rng.next_normal())
+    .clamp(-150.0, 150.0);
+    let basis = next_basis_bps / 10_000.0;
     let mark_close = round4((close * (1.0 + basis)).max(0.05));
     let mark_high = round4(high.max(mark_close) * (1.0 + 0.0005));
     let mark_low = round4((low.min(mark_close) * (1.0 - 0.0005)).max(0.02));
     let volume = round4(inp.spec.base_volume * (0.7 + 0.6 * rng.next_f64()) * inp.reg_vol_mult);
 
-    SyntheticBar {
+    let bar = SyntheticBar {
         id: inp.bar_id,
         symbol: inp.spec.symbol.clone(),
         kind: SyntheticAssetKind::LinearPerp,
@@ -880,7 +903,8 @@ fn step_perp_bar(rng: &mut DeterministicRng, inp: PerpStepInput<'_>) -> Syntheti
         session_kind: None,
         split_factor: 1.0,
         cash_dividend: 0.0,
-    }
+    };
+    (bar, next_basis_bps)
 }
 
 fn next_regime(rng: &mut DeterministicRng, cur: MarketRegime) -> MarketRegime {

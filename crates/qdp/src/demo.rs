@@ -58,6 +58,9 @@ pub const DEMO_CATALOG_NAME: &str = "qdp";
 pub const DEMO_BEARER_TOKEN: &str = "qdp-demo-bearer";
 pub const DEMO_PRINCIPAL: &str = "demo-researcher";
 pub const DEMO_WORKSPACE_ID: Uuid = Uuid::from_u128(0x0195_d300_0000_7000_8000_0000_0000_0042);
+pub const DEMO_SUBDIR: &str = ".qdp-demo-data";
+pub const DEMO_OWNER_FILE: &str = ".qdp-demo-owner.json";
+const DEMO_OWNER_TAG: &str = "qdp-synthetic-demo-v1";
 
 pub const TABLE_RAW_PERP_TICKS: &str = "raw.synthetic_perp_ticks";
 pub const TABLE_BRONZE_CORP_ACTIONS: &str = "bronze.synthetic_corporate_actions";
@@ -355,10 +358,6 @@ impl DemoLakehouse {
                 tokio::select! {
                     () = cancel.cancelled() => break,
                     _ = ticker.tick() => {
-                        if ticks_emitted.load(Ordering::Relaxed) >= max_ticks {
-                            // Bounded retention: keep service healthy without unbounded disk growth.
-                            continue;
-                        }
                         let bars = cursor.next_perp_tick();
                         let seq = wal_seq;
                         wal_seq += 1;
@@ -373,6 +372,12 @@ impl DemoLakehouse {
                         .await;
                         if res.is_ok() {
                             ticks_emitted.fetch_add(1, Ordering::Relaxed);
+                            let _ = prune_stream_wal_window(
+                                &store,
+                                &resolver,
+                                max_ticks.max(1) as usize,
+                            )
+                            .await;
                             health.set_role("ingest", true, true);
                         } else {
                             health.set_role("ingest", true, false);
@@ -538,27 +543,77 @@ pub fn current_rss_bytes() -> Option<u64> {
 }
 
 fn prepare_data_dir(cfg: &DemoConfig) -> Result<(PathBuf, Option<TempDir>), RuntimeError> {
-    if let Some(dir) = &cfg.data_dir {
-        if dir.exists() && !dir.is_dir() {
+    if let Some(root) = &cfg.data_dir {
+        if root.exists() && !root.is_dir() {
             return Err(RuntimeError::InvalidCli(format!(
                 "--data-dir `{}` exists and is not a directory",
-                dir.display()
+                root.display()
             )));
         }
-        if cfg.reset && dir.exists() {
-            std::fs::remove_dir_all(dir)?;
+        std::fs::create_dir_all(root)?;
+        let owned = root.join(DEMO_SUBDIR);
+        let owner_marker = owned.join(DEMO_OWNER_FILE);
+        if cfg.reset && owned.exists() {
+            let valid_owner = std::fs::read_to_string(&owner_marker)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v.get("owner").and_then(|o| o.as_str()).map(str::to_owned))
+                .is_some_and(|tag| tag == DEMO_OWNER_TAG);
+            if !valid_owner {
+                return Err(RuntimeError::InvalidCli(format!(
+                    "refusing to --reset `{}` without valid `{DEMO_OWNER_FILE}` ownership marker",
+                    owned.display()
+                )));
+            }
+            std::fs::remove_dir_all(&owned)?;
         }
-        std::fs::create_dir_all(dir)?;
-        // Verify directory is writable before creating catalog artifacts.
-        let probe = dir.join(".qdp-write-probe");
+        std::fs::create_dir_all(&owned)?;
+        // Verify owned directory is writable before creating catalog artifacts.
+        let probe = owned.join(".qdp-write-probe");
         std::fs::write(&probe, b"ok")?;
         let _ = std::fs::remove_file(&probe);
-        Ok((dir.clone(), None))
+        if !owner_marker.exists() {
+            std::fs::write(
+                &owner_marker,
+                serde_json::to_vec(&json!({ "owner": DEMO_OWNER_TAG, "seed": cfg.seed }))
+                    .unwrap_or_default(),
+            )?;
+        }
+        Ok((owned, None))
     } else {
         let tmp = TempDir::new()?;
-        let path = tmp.path().to_path_buf();
-        Ok((path, Some(tmp)))
+        let owned = tmp.path().join(DEMO_SUBDIR);
+        std::fs::create_dir_all(&owned)?;
+        std::fs::write(
+            owned.join(DEMO_OWNER_FILE),
+            serde_json::to_vec(&json!({ "owner": DEMO_OWNER_TAG, "seed": cfg.seed }))
+                .unwrap_or_default(),
+        )?;
+        Ok((owned, Some(tmp)))
     }
+}
+
+async fn prune_stream_wal_window(
+    store: &CatalogStore,
+    resolver: &ObjectStoreResolver,
+    max_window: usize,
+) -> Result<usize, RuntimeError> {
+    let cands = store
+        .wal_gc_candidates(TABLE_RAW_PERP_TICKS, i64::MAX)
+        .await?;
+    let total_retained = cands.len() + 1;
+    let to_drop = total_retained.saturating_sub(max_window);
+    let mut dropped = 0usize;
+    for seg in cands.into_iter().take(to_drop) {
+        if let Ok((os, path)) = resolver.resolve(&seg.uri) {
+            let _ = os.delete(&path).await;
+        }
+        store
+            .delete_wal_segment(TABLE_RAW_PERP_TICKS, seg.seq)
+            .await?;
+        dropped += 1;
+    }
+    Ok(dropped)
 }
 
 fn deterministic_demo_keys(seed: u64) -> (SigningKey, [u8; 32]) {
