@@ -895,6 +895,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             let delta_notional = quantized_delta_abs * mark_price * target.mapping.contract_size;
 
             let mut final_qty = cur_qty;
+            let mut deferred_wal_terminals: Vec<(String, IntentStatus, String)> = Vec::new();
             if delta_lots == 0 || delta_notional < target.mapping.min_notional {
                 if delta.abs() > QTY_EPS {
                     sub_lot_skipped.push(SubLotSkipped {
@@ -1007,7 +1008,16 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     {
                         let status = ack.status;
                         let filled = ack.filled_qty;
+                        let cid = ack.client_order_id.clone();
+                        let vid = ack.venue_order_id.clone();
                         executed_orders.push(ack);
+                        if !reduce_only && target.stop_loss.is_some() {
+                            if status == OrderStatus::Filled {
+                                deferred_wal_terminals.push((cid, IntentStatus::Filled, vid));
+                            } else if status == OrderStatus::Cancelled && filled > QTY_EPS {
+                                deferred_wal_terminals.push((cid, IntentStatus::Cancelled, vid));
+                            }
+                        }
                         let filled_signed = if side == OrderSide::Buy {
                             filled
                         } else {
@@ -1052,6 +1062,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             now_secs,
                         )
                         .await?;
+                        for (cid, st, vid) in deferred_wal_terminals.drain(..) {
+                            self.wal.mark_terminal(&cid, st, Some(vid), now_secs)?;
+                        }
                         verified_stop_symbols.push(symbol);
                     }
                     continue;
@@ -1074,6 +1087,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 )
                 .await?;
                 verified_stop_symbols.push(symbol);
+            }
+            for (cid, st, vid) in deferred_wal_terminals {
+                self.wal.mark_terminal(&cid, st, Some(vid), now_secs)?;
             }
         }
 
@@ -1252,7 +1268,11 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     OrderStatus::Rejected => IntentStatus::Rejected,
                     OrderStatus::Accepted => IntentStatus::Pending,
                 };
-                if status.is_terminal() {
+                let defer_until_stop_verified = !leg.reduce_only
+                    && leg.stop_loss.is_some()
+                    && (status == IntentStatus::Filled
+                        || (status == IntentStatus::Cancelled && ack.filled_qty > QTY_EPS));
+                if status.is_terminal() && !defer_until_stop_verified {
                     self.wal.mark_terminal(
                         &client_order_id,
                         status,
