@@ -515,53 +515,46 @@ fn count_files_recursive(dir: &std::path::Path, ext_filter: Option<&str>) -> usi
     total
 }
 
-#[tokio::test]
-async fn live_stream_rotates_sliding_window_without_stalling() {
-    let _guard = E2E_GUARD.lock().await;
-    let cfg = DemoConfig {
-        data_dir: None,
+fn fast_window_cfg() -> DemoConfig {
+    DemoConfig {
         bind: ([127, 0, 0, 1], 0).into(),
-        seed: 42,
-        once: false,
-        reset: false,
         stream_interval: Duration::from_millis(90),
         max_stream_ticks: 4,
         orphan_grace: Duration::ZERO,
-    };
+        ..DemoConfig::default()
+    }
+}
+
+async fn wait_stream_ticks(rt: &DemoRuntime, target: u64) -> u64 {
+    let dl = Instant::now() + Duration::from_secs(8);
+    while rt.lakehouse.ticks_emitted() < target && Instant::now() < dl {
+        tokio::time::sleep(Duration::from_millis(35)).await;
+    }
+    let ticks = rt.lakehouse.ticks_emitted();
+    assert!(
+        ticks >= target,
+        "stream did not reach {target} ticks (got {ticks})"
+    );
+    ticks
+}
+
+#[tokio::test]
+async fn live_stream_rotates_sliding_window_without_stalling() {
+    let _guard = E2E_GUARD.lock().await;
     let cancel = CancellationToken::new();
-    let rt = DemoRuntime::start(cfg, Vec::new(), cancel.clone())
+    let rt = DemoRuntime::start(fast_window_cfg(), Vec::new(), cancel.clone())
         .await
         .expect("start");
     let wh_dir = rt.lakehouse.data_dir.join("warehouse");
     let raw_dir = wh_dir.join("raw/synthetic_perp_ticks");
     let wal_dir = wh_dir.join("wal/raw_synthetic_perp_ticks");
 
-    let deadline1 = Instant::now() + Duration::from_secs(8);
-    while rt.lakehouse.ticks_emitted() < 8 && Instant::now() < deadline1 {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-    }
-    assert!(
-        rt.lakehouse.ticks_emitted() >= 8,
-        "stream must advance to >= 8 ticks (got {})",
-        rt.lakehouse.ticks_emitted()
-    );
+    wait_stream_ticks(&rt, 8).await;
     let files_at_8 = count_files_recursive(&wh_dir, None);
+    let ticks = wait_stream_ticks(&rt, 12).await;
 
-    let deadline2 = Instant::now() + Duration::from_secs(8);
-    while rt.lakehouse.ticks_emitted() < 12 && Instant::now() < deadline2 {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-    }
-    let ticks = rt.lakehouse.ticks_emitted();
-    assert!(
-        ticks >= 12,
-        "stream must keep emitting past 3x window limit (got {ticks})"
-    );
     // Verify latest raw stream window via live Iceberg REST Catalog BEFORE stopping server.
-    let client = Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .expect("client");
-    let tbl_resp = client
+    let tbl_resp = Client::new()
         .get(format!(
             "{}/iceberg/v1/qdp/namespaces/raw/tables/synthetic_perp_ticks",
             rt.base_url()
@@ -573,18 +566,18 @@ async fn live_stream_rotates_sliding_window_without_stalling() {
     let tbl_json: Value = tbl_resp.json().await.expect("iceberg table json");
     let snaps = tbl_json["metadata"]["snapshots"]
         .as_array()
-        .expect("snapshots array");
+        .expect("snapshots");
     assert!(
         snaps.len() <= 2,
         "expired snapshots must be pruned (got {})",
         snaps.len()
     );
-    let cur_snap = snaps.last().expect("current snapshot");
-    let total_records: usize = cur_snap["summary"]["total-records"]
+    let sum = &snaps.last().expect("current snapshot")["summary"];
+    let total_records: usize = sum["total-records"]
         .as_str()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let total_data_files: usize = cur_snap["summary"]["total-data-files"]
+    let total_data_files: usize = sum["total-data-files"]
         .as_str()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
@@ -593,10 +586,8 @@ async fn live_stream_rotates_sliding_window_without_stalling() {
         "raw.synthetic_perp_ticks must keep bounded live window (records={total_records}, files={total_data_files})"
     );
 
-    // Cancel background stream and wait briefly so no mid-flight tick skews the final file count.
     cancel.cancel();
     tokio::time::sleep(Duration::from_millis(150)).await;
-
     let wal_files = count_files_recursive(&wal_dir, None);
     let raw_parquet = count_files_recursive(&raw_dir, Some("parquet"));
     let files_at_12 = count_files_recursive(&wh_dir, None);
@@ -604,17 +595,84 @@ async fn live_stream_rotates_sliding_window_without_stalling() {
         "[M4-3b Window] ticks={ticks} wal_files={wal_files} raw_parquet={raw_parquet} \
          warehouse_files@8={files_at_8} warehouse_files@12={files_at_12}"
     );
-    assert!(
-        wal_files <= 4,
-        "retained WAL files must be bounded by sliding window 4 (got {wal_files})"
-    );
+    assert!(wal_files <= 4, "retained WAL files > 4 (got {wal_files})");
     assert!(
         raw_parquet <= 4,
-        "raw Parquet files must be bounded by sliding window 4 (got {raw_parquet})"
+        "raw Parquet files > 4 (got {raw_parquet})"
     );
     assert!(
         files_at_12 <= files_at_8 + 4,
-        "warehouse total file count must stay bounded across windows (at 8: {files_at_8}, at 12: {files_at_12})"
+        "warehouse files grew ({files_at_8} -> {files_at_12})"
+    );
+    rt.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn maintenance_io_fault_surfaces_degraded_health_and_recovers_backlog() {
+    use std::os::unix::fs::PermissionsExt;
+    struct RestorePerm(std::path::PathBuf);
+    impl Drop for RestorePerm {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let _guard = E2E_GUARD.lock().await;
+    let cancel = CancellationToken::new();
+    let rt = DemoRuntime::start(fast_window_cfg(), Vec::new(), cancel.clone())
+        .await
+        .expect("start");
+    let wh_dir = rt.lakehouse.data_dir.join("warehouse");
+    let raw_dir = wh_dir.join("raw/synthetic_perp_ticks");
+
+    wait_stream_ticks(&rt, 6).await;
+    let steady_files = count_files_recursive(&wh_dir, None);
+    let h0 = &rt.lakehouse.health.snapshot()["ingest"];
+    assert!(h0.healthy && h0.note.is_none());
+
+    // Inject untraversable subdir in `raw` table dir to trigger LocalFileSystem PermissionDenied.
+    let fault_dir = raw_dir.join("00_fault_unreadable_dir");
+    std::fs::create_dir(&fault_dir).expect("create fault dir");
+    let _perm_guard = RestorePerm(fault_dir.clone());
+    std::fs::set_permissions(&fault_dir, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+
+    wait_stream_ticks(&rt, rt.lakehouse.ticks_emitted() + 4).await;
+    let ingest = &rt.lakehouse.health.snapshot()["ingest"];
+    let note = ingest.note.as_deref().unwrap_or("");
+    assert!(
+        !ingest.healthy && note.contains("window maintenance failed"),
+        "got {ingest:?}"
+    );
+    let readyz = Client::new()
+        .get(format!("{}/readyz", rt.base_url()))
+        .send()
+        .await
+        .expect("readyz");
+    assert_eq!(readyz.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let backlog_pq = count_files_recursive(&raw_dir, Some("parquet"));
+    #[cfg(target_os = "macos")]
+    assert!(backlog_pq > 4, "backlog parquet={backlog_pq}");
+
+    // Clear fault and verify automatic self-healing + full backlog reclamation.
+    std::fs::set_permissions(&fault_dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    std::fs::remove_dir(&fault_dir).expect("remove fault dir");
+    wait_stream_ticks(&rt, rt.lakehouse.ticks_emitted() + 3).await;
+    cancel.cancel();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let h2 = &rt.lakehouse.health.snapshot()["ingest"];
+    assert!(h2.healthy && h2.note.is_none(), "not recovered: {h2:?}");
+    let (healed_pq, healed_files) = (
+        count_files_recursive(&raw_dir, Some("parquet")),
+        count_files_recursive(&wh_dir, None),
+    );
+    eprintln!(
+        "[M4-3b Fault] backlog_pq={backlog_pq} healed_pq={healed_pq} steady={steady_files} healed={healed_files}"
+    );
+    assert!(
+        healed_pq <= 4 && healed_files <= steady_files + 4,
+        "healed_pq={healed_pq} healed_files={healed_files}"
     );
     rt.shutdown().await;
 }

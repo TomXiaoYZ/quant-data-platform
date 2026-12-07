@@ -368,7 +368,7 @@ impl DemoLakehouse {
                         let bars = cursor.next_perp_tick();
                         let seq = wal_seq;
                         wal_seq += 1;
-                        let res = write_and_compact_stream_tick(
+                        match write_and_compact_stream_tick(
                             &store,
                             &resolver,
                             &compactor,
@@ -376,20 +376,34 @@ impl DemoLakehouse {
                             seq,
                             &bars,
                         )
-                        .await;
-                        if res.is_ok() {
-                            let _ = prune_stream_window(
-                                &store,
-                                &resolver,
-                                &wh,
-                                max_ticks.max(1) as usize,
-                                orphan_grace,
-                            )
-                            .await;
-                            ticks_emitted.fetch_add(1, Ordering::Relaxed);
-                            health.set_role("ingest", true, true);
-                        } else {
-                            health.set_role("ingest", true, false);
+                        .await
+                        {
+                            Ok(()) => {
+                                match prune_stream_window(
+                                    &store,
+                                    &resolver,
+                                    &wh,
+                                    max_ticks.max(1) as usize,
+                                    orphan_grace,
+                                )
+                                .await
+                                {
+                                    Ok(_) => health.set_role("ingest", true, true),
+                                    Err(err) => health.set_role_with_note(
+                                        "ingest",
+                                        true,
+                                        false,
+                                        Some(format!("window maintenance failed: {err}")),
+                                    ),
+                                }
+                                ticks_emitted.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(err) => health.set_role_with_note(
+                                "ingest",
+                                true,
+                                false,
+                                Some(format!("stream tick failed: {err}")),
+                            ),
                         }
                     }
                 }
@@ -622,8 +636,19 @@ async fn prune_stream_window(
     let to_drop = total_retained.saturating_sub(max_window);
     let mut dropped = 0usize;
     for seg in cands.into_iter().take(to_drop) {
-        if let Ok((os, path)) = resolver.resolve(&seg.uri) {
-            let _ = os.delete(&path).await;
+        let (os, path) = resolver
+            .resolve(&seg.uri)
+            .map_err(|e| RuntimeError::RoleFailed {
+                role: "ingest".into(),
+                detail: format!("wal gc resolve `{}` failed: {e}", seg.uri),
+            })?;
+        if let Err(err) = os.delete(&path).await
+            && !matches!(err, object_store::Error::NotFound { .. })
+        {
+            return Err(RuntimeError::RoleFailed {
+                role: "ingest".into(),
+                detail: format!("wal gc delete `{}` failed: {err}", seg.uri),
+            });
         }
         store
             .delete_wal_segment(TABLE_RAW_PERP_TICKS, seg.seq)
@@ -680,7 +705,7 @@ async fn prune_stream_window(
     // 3. Compact manifests, expire superseded snapshots/metadata past `orphan_grace`, and GC
     //    unreferenced orphan files older than `orphan_grace` (protecting unexpired query tickets).
     let maint = LakeMaintainer::new(committer);
-    let _ = maint
+    maint
         .rewrite_manifests(
             WriterRole::Ingest,
             TABLE_RAW_PERP_TICKS,
@@ -689,7 +714,8 @@ async fn prune_stream_window(
                 ..Default::default()
             },
         )
-        .await;
+        .await
+        .map_err(lake_err)?;
     let expire_now_ms = orphan_grace.is_zero().then_some(i64::MAX);
     maint
         .expire_snapshots(
