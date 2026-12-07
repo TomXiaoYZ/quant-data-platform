@@ -6,6 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use qdp_strategy::StopLossHint;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -49,6 +50,8 @@ pub struct OrderIntentRecord {
     pub side: OrderSide,
     pub quantity: f64,
     pub reduce_only: bool,
+    #[serde(default)]
+    pub stop_loss: Option<StopLossHint>,
     pub status: IntentStatus,
     pub venue_order_id: Option<String>,
     pub updated_at_secs: i64,

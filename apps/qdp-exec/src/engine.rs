@@ -163,6 +163,7 @@ struct LegSpec<'a> {
     quantity: f64,
     order_type: OrderType,
     reduce_only: bool,
+    stop_loss: Option<StopLossHint>,
     limit_price: Option<f64>,
     now_secs: i64,
 }
@@ -284,6 +285,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         // If an earlier local HARD_KILL or accepted FLATTEN failed transiently, keep trading halted
         // and automatically retry flattening residual positions independently of message TTL.
         match self.runtime_state.clone() {
+            ExecRuntimeState::Active { .. } if !self.wal.pending_intents().is_empty() => {
+                let _ = self.reconcile_pending_wal(now_secs).await;
+            }
             ExecRuntimeState::HardKilled { .. } => {
                 let _ = self.retry_emergency_flatten(now_secs).await;
             }
@@ -507,16 +511,17 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         &mut self,
         now_secs: i64,
     ) -> Result<Vec<OrderAck>, ExecError> {
-        let (recovered, _) = self.reconcile_pending_wal_detailed(now_secs).await?;
+        let (recovered, _, _) = self.reconcile_pending_wal_detailed(now_secs).await?;
         Ok(recovered)
     }
 
     async fn reconcile_pending_wal_detailed(
         &mut self,
         now_secs: i64,
-    ) -> Result<(Vec<OrderAck>, Vec<String>), ExecError> {
+    ) -> Result<(Vec<OrderAck>, Vec<String>, Vec<String>), ExecError> {
         let mut recovered = Vec::new();
         let mut live_on_venue = Vec::new();
+        let mut protected_symbols = Vec::new();
         for intent in self.wal.pending_intents() {
             if let Some(ack) = self
                 .venue
@@ -539,11 +544,32 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     now_secs,
                 )?;
                 if next_status == IntentStatus::Filled {
+                    // Immediately protect any recovered risk-increasing fill regardless of whether
+                    // a subsequent portfolio still references this symbol.
+                    if !intent.reduce_only
+                        && let Some(sl_hint) = intent.stop_loss
+                    {
+                        let snap = self.venue.fetch_account_snapshot().await?;
+                        if let Some(pos) = snap.positions.get(&intent.symbol)
+                            && pos.quantity.abs() > QTY_EPS
+                        {
+                            self.place_and_verify_stop_loss(
+                                &intent.rebalance_id,
+                                &intent.symbol,
+                                pos.quantity,
+                                sl_hint,
+                                false,
+                                now_secs,
+                            )
+                            .await?;
+                            protected_symbols.push(intent.symbol.clone());
+                        }
+                    }
                     recovered.push(ack);
                 }
             }
         }
-        Ok((recovered, live_on_venue))
+        Ok((recovered, live_on_venue, protected_symbols))
     }
 
     /// Executes a full guarded rebalance cycle consuming `qdp-strategy::TargetPortfolio`.
@@ -594,8 +620,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             });
         }
 
-        // Guard 4 (recovery): Reconcile pending WAL intents first.
-        let (recovered_orders, live_on_venue_ids) =
+        // Guard 4 (recovery): Reconcile pending WAL intents and immediately protect any recovered
+        // risk-increasing fills before evaluating ordinary deltas.
+        let (recovered_orders, live_on_venue_ids, _recovered_protected) =
             self.reconcile_pending_wal_detailed(now_secs).await?;
 
         // Fetch fresh venue snapshot & evaluate Guard 6 (local Unit NAV + signed drawdown ceiling)
@@ -901,6 +928,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             quantity,
                             order_type,
                             reduce_only,
+                            stop_loss: target.stop_loss,
                             limit_price: Some(mark_price),
                             now_secs,
                         })
@@ -1026,6 +1054,11 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 ),
             });
         }
+        if !self.wal.pending_intents().is_empty() {
+            return Ok(IdleMarginAction::BlockedRestricted {
+                reason: "unreconciled pending WAL intents block yield conversion".into(),
+            });
+        }
 
         let snap = self.venue.fetch_account_snapshot().await?;
         if snap.total_equity <= 0.0 {
@@ -1111,6 +1144,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 side: leg.side,
                 quantity: leg.quantity,
                 reduce_only: leg.reduce_only,
+                stop_loss: leg.stop_loss,
                 status: IntentStatus::Pending,
                 venue_order_id: None,
                 updated_at_secs: leg.now_secs,
@@ -1314,6 +1348,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     quantity: pos.quantity.abs(),
                     order_type: OrderType::Market,
                     reduce_only: true,
+                    stop_loss: None,
                     limit_price: Some(pos.mark_price),
                     now_secs,
                 })
