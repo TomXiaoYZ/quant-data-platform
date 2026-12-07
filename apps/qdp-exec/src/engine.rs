@@ -216,6 +216,8 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         let pending_flattens =
             load_pending_flattens(&config.state_dir.join("pending_flattens.json"))?;
         let pending_acks = load_pending_acks(&config.state_dir.join("pending_acks.json"))?;
+        let deferred_halt_acks =
+            load_pending_acks(&config.state_dir.join("deferred_halt_acks.json"))?;
         let pending_halt_ack = pending_acks
             .iter()
             .rev()
@@ -244,6 +246,10 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             (_, _) if let Some(ack) = pending_halt_ack => ExecRuntimeState::HaltedNew {
                 nonce: ack.nonce,
                 reason: "recovered pending HALT_NEW acknowledgement".into(),
+            },
+            (_, _) if let Some(ack) = deferred_halt_acks.last() => ExecRuntimeState::HaltedNew {
+                nonce: nonce_store.last_executed_nonce(),
+                reason: format!("recovered deferred HALT_NEW(nonce={})", ack.nonce),
             },
             _ => ExecRuntimeState::Standby,
         };
@@ -276,7 +282,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         {
             engine.nonce_store.advance(max_nonce)?;
         }
-        if pending_halt_ack.is_some()
+        if (pending_halt_ack.is_some() || !deferred_halt_acks.is_empty())
             && matches!(engine.runtime_state, ExecRuntimeState::HaltedNew { .. })
         {
             save_runtime_state(&state_path, &engine.runtime_state)?;
