@@ -641,9 +641,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             .positions
                             .get(&intent.symbol)
                             .map_or(0.0, |p| p.quantity);
-                        if visible_qty.abs() + 1e-9 >= expected_min_abs
-                            && visible_qty.abs() > QTY_EPS
-                        {
+                        let direction_matches = visible_qty.abs() > QTY_EPS
+                            && visible_qty.signum() == filled_signed.signum();
+                        if direction_matches && visible_qty.abs() + 1e-9 >= expected_min_abs {
                             self.place_and_verify_stop_loss(
                                 &intent.rebalance_id,
                                 &intent.symbol,

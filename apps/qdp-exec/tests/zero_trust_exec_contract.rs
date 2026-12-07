@@ -2333,26 +2333,26 @@ async fn m4_2b_half_add_protection_lag_flatten_nonce_and_lsof_status_regressions
             .execute_rebalance("h3-o", &t1, BASE_NOW, BASE_NOW + 5, &marks, &empty)
             .await
             .expect("o");
-        let stale_f = FaultConfig {
+        let mut f = FaultConfig {
             timeout_after_fill_remaining: 1,
-            stale_position_qty: Some(("BTCUSDT-PERP".to_string(), 1.0)),
+            stale_position_qty: Some(("BTCUSDT-PERP".into(), 1.0)),
             ..Default::default()
         };
-        venue.set_faults(stale_f).expect("fault");
+        venue.set_faults(f.clone()).expect("fault");
         let _ = eng
             .execute_rebalance("h3-a", &t2, BASE_NOW, BASE_NOW + 10, &marks, &empty)
             .await
             .expect_err("to");
         let _ = eng.reconcile_pending_wal(BASE_NOW + 15).await.expect("lag");
         assert_eq!(eng.wal().pending_intents().len(), 1);
+        f.timeout_after_fill_remaining = 0;
+        f.stale_position_qty = Some(("BTCUSDT-PERP".into(), -1.4));
+        venue.set_faults(f).expect("opp");
+        let _ = eng.reconcile_pending_wal(BASE_NOW + 17).await.expect("opp");
+        assert_eq!(eng.wal().pending_intents().len(), 1);
         venue.set_faults(FaultConfig::default()).expect("clear");
-        assert_eq!(
-            eng.reconcile_pending_wal(BASE_NOW + 20)
-                .await
-                .expect("ok")
-                .len(),
-            1
-        );
+        let rec = eng.reconcile_pending_wal(BASE_NOW + 20).await.expect("ok");
+        assert_eq!(rec.len(), 1);
         assert!(eng.wal().pending_intents().is_empty());
         let stops = venue
             .fetch_open_stop_losses("BTCUSDT-PERP")
