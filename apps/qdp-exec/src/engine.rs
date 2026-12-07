@@ -1025,10 +1025,12 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             }
         }
 
-        // If operating in HALF mode and all reduction orders settled (no pending intents), confirm
-        // that live exposure is actually halved so shadow-NAV recovery tracks 2x returns accurately.
+        // If operating in HALF mode and all reduction orders settled with zero skipped symbols
+        // (no pending intents, no spread/sub-lot skips), confirm live exposure is actually halved.
         if matches!(self.nav_breaker.state(), CircuitBreakerState::Half { .. })
             && self.wal.pending_intents().is_empty()
+            && spread_skipped.is_empty()
+            && sub_lot_skipped.is_empty()
         {
             self.nav_breaker.confirm_half_exposure_applied();
             self.nav_breaker
