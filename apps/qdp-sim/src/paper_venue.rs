@@ -3,14 +3,17 @@
 //! `reduce_only` `MarkPrice` stop readback with flat zero-residue check, full-account
 //! bidirectional pagination reconciliation, and sealed [`PaperVenueRunArtifact`].
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use qdp_access::{canonical_json_string, sha256_hex};
+use ed25519_dalek::VerifyingKey;
+use qdp_access::{TrialLedger, canonical_json_string, is_sha256_hex, sha256_hex};
+use qdp_bt::engine::accounting_config_digest_sha256;
 use qdp_bt::{
-    AssetMode, CausalFrameScheduler, Clock, FrozenBacktestBaseline, MarginTier, StrategyBarFrame,
-    frame_bar_matches_tick, tiered_maintenance_margin,
+    AssetMode, BacktestEngine, BacktestError, CausalFrameScheduler, Clock, FrozenBacktestBaseline,
+    InstrumentSpec, MarginTier, ReceiptEnvelope, StrategyBarFrame, StrategyInputReceipts,
+    frame_bar_matches_tick, tiered_maintenance_margin, verify_strategy_input_receipts,
 };
 use qdp_core::{InstrumentId, TimestampUs};
 use qdp_strategy::{DynStrategy, PortfolioSnapshot, StopLossHint, TargetPortfolio};
@@ -20,6 +23,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
+use uuid::Uuid;
 
 use crate::{Gate1Input, SimError, compare_target_signals, norm_finite};
 
@@ -735,6 +739,20 @@ fn default_max_gap() -> i64 {
     DEFAULT_MAX_OBSERVATION_GAP_US
 }
 
+#[derive(Clone)]
+pub struct PaperVenueMetering<'a> {
+    pub workspace_id: Uuid,
+    pub family_id: &'a str,
+    pub candidate_id: &'a str,
+    pub trial_id: Option<&'a str>,
+    pub gate_vk: &'a VerifyingKey,
+    pub receipt: &'a ReceiptEnvelope,
+    pub input_receipts: &'a StrategyInputReceipts,
+    pub ledger: &'a TrialLedger,
+    pub clock: Arc<dyn Clock>,
+    pub at: Option<TimestampUs>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct ArtifactBody {
     execution_mode: ExecutionMode,
@@ -747,6 +765,7 @@ struct ArtifactBody {
     venue_name: String,
     sandbox_endpoint: String,
     baseline_sha256: Option<String>,
+    attempt_ledger_entry_sha256: String,
     started_at: TimestampUs,
     ended_at: TimestampUs,
     targets: Vec<TargetPortfolio>,
@@ -788,6 +807,7 @@ fn artifact_hash(b: &ArtifactBody) -> Result<String, SimError> {
         "strategy_spec_hash": b.strategy_spec_hash, "instrument_id": b.instrument_id,
         "contract_size": b.contract_size, "venue_name": b.venue_name,
         "sandbox_endpoint": b.sandbox_endpoint, "baseline_sha256": b.baseline_sha256,
+        "attempt_ledger_entry_sha256": b.attempt_ledger_entry_sha256,
         "started_at": b.started_at.as_micros(), "ended_at": b.ended_at.as_micros(),
         "target_digests": b.target_digests, "decision_marks_bits": m_bits,
         "decision_equities_bits": e_bits, "stop_readback_failures": b.stop_readback_failures,
@@ -815,7 +835,9 @@ impl TryFrom<RawPaperVenueRunArtifact> for PaperVenueRunArtifact {
                 ));
             }
         }
-        if raw.artifact_sha256 != artifact_hash(&b)? {
+        if !is_sha256_hex(&b.attempt_ledger_entry_sha256)
+            || raw.artifact_sha256 != artifact_hash(&b)?
+        {
             return Err(SimError::InvalidInput("artifact_sha256 mismatch".into()));
         }
         Ok(Self {
@@ -840,6 +862,7 @@ impl PaperVenueRunArtifact {
         venue_name: &str => &self.b.venue_name,
         sandbox_endpoint: &str => &self.b.sandbox_endpoint,
         baseline_sha256: Option<&str> => self.b.baseline_sha256.as_deref(),
+        attempt_ledger_entry_sha256: &str => &self.b.attempt_ledger_entry_sha256,
         started_at: TimestampUs => self.b.started_at,
         ended_at: TimestampUs => self.b.ended_at,
         targets: &[TargetPortfolio] => &self.b.targets,
@@ -966,6 +989,7 @@ impl PaperVenueRunner {
         strat: &dyn DynStrategy,
         frames: &[StrategyBarFrame],
         baseline: Option<&FrozenBacktestBaseline>,
+        metering: &PaperVenueMetering<'_>,
     ) -> Result<PaperVenueRunArtifact, SimError> {
         self.execute(
             strat,
@@ -974,6 +998,7 @@ impl PaperVenueRunner {
             ExecutionMode::DeterministicReplay,
             None,
             ClockSource::Synthetic,
+            metering,
         )
         .await
     }
@@ -986,6 +1011,7 @@ impl PaperVenueRunner {
         frames: &[StrategyBarFrame],
         baseline: &FrozenBacktestBaseline,
         observation_clock: &dyn Clock,
+        metering: &PaperVenueMetering<'_>,
     ) -> Result<PaperVenueRunArtifact, SimError> {
         if !self.adapter.is_live_sandbox_adapter() {
             return Err(SimError::InvalidInput(
@@ -999,6 +1025,7 @@ impl PaperVenueRunner {
             ExecutionMode::LiveSandboxBurnIn,
             Some(observation_clock),
             ClockSource::Synthetic,
+            metering,
         )
         .await
     }
@@ -1007,6 +1034,7 @@ impl PaperVenueRunner {
         strat: &dyn DynStrategy,
         frames: &[StrategyBarFrame],
         bl: &FrozenBacktestBaseline,
+        metering: &PaperVenueMetering<'_>,
     ) -> Result<PaperVenueRunArtifact, SimError> {
         if !self.adapter.is_live_sandbox_adapter() {
             return Err(SimError::InvalidInput("replay-only adapter".into()));
@@ -1020,8 +1048,99 @@ impl PaperVenueRunner {
             m,
             Some(&clk),
             ClockSource::SystemWallClock,
+            metering,
         )
         .await
+    }
+    async fn meter_before_execute(
+        &self,
+        strat: &dyn DynStrategy,
+        frames: &[StrategyBarFrame],
+        mode: ExecutionMode,
+        m: &PaperVenueMetering<'_>,
+    ) -> Result<String, SimError> {
+        let csha = |v: &Value| Ok::<_, SimError>(sha256_hex(canonical_json_string(v)?.as_bytes()));
+        let (r, ho) = (&self.config.rules, m.receipt.allow_holdout_ceremony);
+        let (ws, fam, sym) = (m.workspace_id, m.family_id, r.symbol.as_str());
+        let ticks: Vec<_> = frames.iter().map(|f| f.tick.clone()).collect();
+        let fshas = frames
+            .iter()
+            .map(|f| csha(&serde_json::to_value(f)?))
+            .collect::<Result<Vec<_>, _>>()?;
+        let map_e = |e| match e {
+            BacktestError::ReceiptGuard(s) => SimError::ReceiptGuard(s),
+            BacktestError::IdempotencyConflict(s) => SimError::IdempotencyConflict(s),
+            o => SimError::Backtest(o),
+        };
+        let vk_c = (m.gate_vk, Some(m.clock.now_us()), m.ledger);
+        let ins = m.input_receipts;
+        let in_shas = verify_strategy_input_receipts(frames, sym, vk_c, (ws, fam, ho), ins)
+            .await
+            .map_err(map_e)?;
+        let rs = [&ins.primary_bars, &ins.auxiliary_bars, &ins.indicators];
+        let ex: Vec<_> = in_shas
+            .iter()
+            .zip(rs)
+            .filter_map(|(s, e)| e.as_ref().filter(|_| !s.is_empty()))
+            .collect();
+        let canon: Vec<_> = in_shas
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let r_sha = m
+            .receipt
+            .receipt
+            .ledger_entry_sha256
+            .as_deref()
+            .ok_or_else(|| SimError::ReceiptGuard("missing ledger_entry_sha256".into()))?;
+        let (f_sha, cfg_sha) = (
+            csha(&json!(fshas))?,
+            csha(&serde_json::to_value(&self.config)?)?,
+        );
+        let (vn, ep) = (self.adapter.venue_name(), self.adapter.endpoint().as_str());
+        let b_dig = csha(&json!([mode, vn, ep, cfg_sha, r_sha, f_sha, canon]))?;
+        let spec = InstrumentSpec {
+            symbol: r.symbol.clone(),
+            mode: r.mode,
+            contract_size: r.contract_size,
+            funding_interval_h: r.funding_interval_h,
+            margin_tiers: r.margin_tiers.clone(),
+            bankruptcy_fee_rate: r.bankruptcy_fee_rate,
+            maker_fee_rate: r.maker_fee_rate,
+            taker_fee_rate: r.taker_fee_rate,
+            half_spread_bps: r.half_spread_bps,
+            slippage_bps: r.slippage_bps,
+        };
+        let cfg_dig = accounting_config_digest_sha256(&spec, self.config.initial_cash, None)?;
+        let tid = match m.trial_id {
+            Some(t) => t.to_owned(),
+            None => format!(
+                "pven:{}",
+                csha(&json!([
+                    ws,
+                    fam,
+                    m.candidate_id,
+                    strat.spec().spec_hash(),
+                    r_sha,
+                    b_dig
+                ]))?
+            ),
+        };
+        let eng = BacktestEngine::with_clock(*m.gate_vk, m.clock.clone());
+        let auth = eng
+            .authorize_forward_attempt_with_inputs(
+                (ws, fam, m.candidate_id, &tid),
+                ((sym, r.mode), &ticks),
+                (m.receipt, &ex),
+                (&cfg_dig, &b_dig),
+                m.ledger,
+                m.at,
+            )
+            .await
+            .map_err(map_e)?;
+        Ok(auth.attempt_ledger_entry_sha256().to_owned())
     }
 
     async fn verify_stops(
@@ -1287,6 +1406,7 @@ impl PaperVenueRunner {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute(
         &self,
         strat: &dyn DynStrategy,
@@ -1295,17 +1415,22 @@ impl PaperVenueRunner {
         mode: ExecutionMode,
         obs_clock: Option<&dyn Clock>,
         clock_source: ClockSource,
+        metering: &PaperVenueMetering<'_>,
     ) -> Result<PaperVenueRunArtifact, SimError> {
         if frames.is_empty() {
             return Err(SimError::InvalidInput("empty frames".into()));
         }
-        if let Some(bl) = baseline
-            && (bl.strategy_spec_hash() != strat.spec().spec_hash()
-                || bl.instrument_id() != self.config.instrument_id)
-        {
-            return Err(SimError::InvalidInput(
-                "FrozenBacktestBaseline mismatch".into(),
-            ));
+        if let Some(bl) = baseline {
+            if bl.strategy_spec_hash() != strat.spec().spec_hash()
+                || bl.instrument_id() != self.config.instrument_id
+                || bl.workspace_id() != metering.workspace_id
+                || bl.family_id() != metering.family_id
+            {
+                return Err(SimError::InvalidInput(
+                    "FrozenBacktestBaseline mismatch".into(),
+                ));
+            }
+            bl.verify_against_ledger(metering.ledger).await?;
         }
         let (inst, sym, r) = (
             self.config.instrument_id,
@@ -1339,6 +1464,9 @@ impl PaperVenueRunner {
             }
             prev = Some(f.tick.timestamp_us);
         }
+        let attempt_ledger_entry_sha256 = self
+            .meter_before_execute(strat, frames, mode, metering)
+            .await?;
         let (mut st, mut pm, mut sched, mut last_f, mut bankrupt) = (
             strat.init_state(),
             frames[0].tick.mark_price,
@@ -1589,6 +1717,7 @@ impl PaperVenueRunner {
             venue_name: self.adapter.venue_name().to_owned(),
             sandbox_endpoint: self.adapter.endpoint().as_str().to_owned(),
             baseline_sha256: baseline.map(|b| b.baseline_sha256().to_owned()),
+            attempt_ledger_entry_sha256,
             started_at,
             ended_at,
             targets,

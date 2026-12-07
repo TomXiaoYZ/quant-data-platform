@@ -382,9 +382,17 @@ impl Gate1Evaluator {
         mut inp: Gate1Input,
     ) -> Result<(Vec<Gate1FailureReason>, Gate1Input, f64), SimError> {
         use Gate1FailureReason as F;
-        baseline
-            .verify_against_ledger(&TrialLedger::new(db.clone()))
+        let tl = TrialLedger::new(db.clone());
+        baseline.verify_against_ledger(&tl).await?;
+        let ch = tl
+            .verify_ledger_chain(baseline.workspace_id(), baseline.family_id())
             .await?;
+        let att_ok = ch.iter().any(|e| {
+            e.kind == "evaluation"
+                && e.entry_sha256 == artifact.attempt_ledger_entry_sha256()
+                && e.payload.get("phase").and_then(|v| v.as_str()) == Some("bt_attempt")
+        });
+        rej_rg(att_ok, "missing paper-venue bt_attempt on ledger")?;
         let mut fails = Vec::new();
         if artifact.execution_mode() != ExecutionMode::LiveSandboxBurnIn
             || !artifact.adapter_is_live_sandbox()

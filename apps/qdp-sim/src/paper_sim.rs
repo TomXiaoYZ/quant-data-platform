@@ -374,14 +374,24 @@ fn step_strat_cf(
 struct CounterfactualTracks([(AccountingStepper, Option<ProtectiveStop>); 3]);
 
 impl CounterfactualTracks {
-    fn fork(stp: &AccountingStepper, spec: &InstrumentSpec) -> Result<Self, SimError> {
+    fn fork(stp: &AccountingStepper, bl: &FrozenBacktestBaseline) -> Result<Self, SimError> {
+        let (spec, col) = (bl.instrument(), bl.collateral().cloned());
         let mut fill_spec = spec.clone();
         fill_spec.half_spread_bps = stp.spec().half_spread_bps;
         fill_spec.slippage_bps = stp.spec().slippage_bps;
         Ok(Self([
-            (stp.fork_counterfactual(spec.clone())?, None),
-            (stp.fork_counterfactual(spec.clone())?, None),
-            (stp.fork_counterfactual(fill_spec)?, None),
+            (
+                stp.fork_counterfactual_with_collateral(spec.clone(), col.clone())?,
+                None,
+            ),
+            (
+                stp.fork_counterfactual_with_collateral(spec.clone(), col.clone())?,
+                None,
+            ),
+            (
+                stp.fork_counterfactual_with_collateral(fill_spec, col)?,
+                None,
+            ),
         ]))
     }
     fn clone_heads(&self) -> Result<Self, SimError> {
@@ -571,7 +581,7 @@ impl PaperSimEngine {
             .find(|c| c.id == candidate_id)
             .ok_or_else(|| SimError::InvalidInput(format!("unknown `{candidate_id}`")))?;
         if let Some(ref stp) = slot.stp {
-            slot.cf_tracks = Some(CounterfactualTracks::fork(stp, baseline.instrument())?);
+            slot.cf_tracks = Some(CounterfactualTracks::fork(stp, &baseline)?);
         }
         let same = slot.strat.spec().spec_hash() == baseline.strategy_spec_hash();
         let obs = baseline_strategy
@@ -734,6 +744,13 @@ impl PaperSimEngine {
         let config_sha256 =
             sha256_hex(canonical_json_string(&serde_json::to_value(&self.cfg)?)?.as_bytes());
         let (prev_batch_digest, next_batch) = (self.last_batch_digest.clone(), self.batch_seq + 1);
+        let canon_in: Vec<_> = in_shas
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let batch_digest = sha256_hex(
             canonical_json_string(&json!([
                 prev_batch_digest,
@@ -745,7 +762,7 @@ impl PaperSimEngine {
                 quotes_sha256,
                 bbo_r_sha,
                 bbo_dig,
-                in_shas
+                canon_in
             ]))?
             .as_bytes(),
         );
@@ -813,7 +830,7 @@ impl PaperSimEngine {
                         auth,
                     )?;
                     if let Some(ref bl) = s.baseline {
-                        s.cf_tracks = Some(CounterfactualTracks::fork(&stp, bl.instrument())?);
+                        s.cf_tracks = Some(CounterfactualTracks::fork(&stp, bl)?);
                     }
                     s.stp = Some(stp);
                 }

@@ -949,10 +949,30 @@ impl AccountingStepper {
         Ok(())
     }
     pub fn fork_counterfactual(&self, ovr: crate::InstrumentSpec) -> Result<Self, BE> {
+        self.fork_counterfactual_with_collateral(ovr, self.col.clone())
+    }
+    pub fn fork_counterfactual_with_collateral(
+        &self,
+        ovr: crate::InstrumentSpec,
+        ovr_col: Option<crate::YieldCollateral>,
+    ) -> Result<Self, BE> {
         let ok = self.cf_bind.0 == 0 && self.cf_bind.1.is_some() && self.authorized_ticks.is_some();
         rej(ok && ovr.symbol == self.spec.symbol, "cf requires auth")?;
-        validate_instrument_and_cash(&ovr, self.s[0].max(1.0), self.col.as_ref())?;
         let mut cf = self.clone_head_without_history()?;
+        if ovr_col != cf.col {
+            rej(self.steps.is_empty(), "cf collateral override after step")?;
+            if cf.s[0] == 0.0 && ovr_col.is_none() {
+                cf.s[0] = self.col_b();
+            }
+            cf.col = ovr_col;
+            let init_eq = cf.s[0] + cf.col_b();
+            (cf.s[1], cf.s[2]) = (init_eq, init_eq);
+        }
+        validate_instrument_and_cash(&ovr, cf.s[0].max(1.0), cf.col.as_ref())?;
+        bad(
+            cf.s[0] + cf.col_b() > 0.0,
+            "initial equity must be positive",
+        )?;
         (cf.spec, cf.authorized_ticks, cf.cf_bind.0, cf.staged_from) =
             (ovr, Some(VecDeque::new()), 1, None);
         Ok(cf)

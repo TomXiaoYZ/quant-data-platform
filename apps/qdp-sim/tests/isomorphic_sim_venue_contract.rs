@@ -493,6 +493,50 @@ async fn issue_inputs(
     }
 }
 
+struct PvAuth {
+    vk: ed25519_dalek::VerifyingKey,
+    rcpt: ReceiptEnvelope,
+    ins: StrategyInputReceipts,
+    tl: TrialLedger,
+    now: i64,
+}
+impl PvAuth {
+    async fn issue(
+        tl: &TrialLedger,
+        sk: &SigningKey,
+        sym: &str,
+        fs: &[StrategyBarFrame],
+        now: i64,
+    ) -> Self {
+        let rcpt = ReceiptEnvelope {
+            receipt: issue_receipt(tl, sk, sym, fs, now).await,
+            allow_holdout_ceremony: false,
+        };
+        let ins = issue_inputs(tl, sk, sym, fs, now).await;
+        Self {
+            vk: sk.verifying_key(),
+            rcpt,
+            ins,
+            tl: tl.clone(),
+            now,
+        }
+    }
+    fn m<'a>(&'a self, cid: &'a str) -> qdp_sim::paper_venue::PaperVenueMetering<'a> {
+        qdp_sim::paper_venue::PaperVenueMetering {
+            workspace_id: WS,
+            family_id: FAM,
+            candidate_id: cid,
+            trial_id: None,
+            gate_vk: &self.vk,
+            receipt: &self.rcpt,
+            input_receipts: &self.ins,
+            ledger: &self.tl,
+            clock: Arc::new(FixedClock(self.now)),
+            at: Some(TimestampUs(self.now)),
+        }
+    }
+}
+
 fn base_strategy_cfg(
     inst: InstrumentId,
     id: &str,
@@ -876,8 +920,14 @@ async fn same_strategy_produces_zero_l1_signal_drift_across_backtest_paper_sim_a
                 .expect("runner");
         let champion_venue =
             erase_strategy(DualMaFundingStrategy::try_new(champion_cfg).expect("sv"));
+        let pva_880 = PvAuth::issue(&trial_ledger, &gate_key, &spec.symbol, &frames, now).await;
         let venue_out = venue_runner
-            .run_replay(champion_venue.as_ref(), &frames, Some(&baseline))
+            .run_replay(
+                champion_venue.as_ref(),
+                &frames,
+                Some(&baseline),
+                &pva_880.m("cand-00"),
+            )
             .await
             .expect("venue replay");
         assert_eq!(venue_out.gate1_input().l1_bars_compared, frames.len());
@@ -998,6 +1048,17 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
             venue_rules(),
             SandboxFaults::default(),
         ));
+        let trial_ledger = TrialLedger::new(store.clone());
+        let gate_key = SigningKey::from_bytes(&[7u8; 32]);
+        let sh_now = stop_frames.last().expect("l").tick.timestamp_us + 1000;
+        let sh_pva = PvAuth::issue(
+            &trial_ledger,
+            &gate_key,
+            "BTC-USDT-PERP",
+            &stop_frames,
+            sh_now,
+        )
+        .await;
         let sh_res = PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), sh_venue)
             .expect("sh")
             .run_replay(
@@ -1008,6 +1069,7 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
                 .as_ref(),
                 &stop_frames,
                 None,
+                &sh_pva.m("stop-hit"),
             )
             .await
             .expect("sh replay");
@@ -1019,14 +1081,13 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
         let frames = build_frames(inst, 96); // 16 days
         let strat_cfg = base_strategy_cfg(inst, "gate1-cand-v1", 3, 7);
         let strat = erase_strategy(DualMaFundingStrategy::try_new(strat_cfg.clone()).expect("s"));
-        let trial_ledger = TrialLedger::new(store.clone());
         let shadow_ledger = ShadowForwardLedger::new(store.clone());
-        let gate_key = SigningKey::from_bytes(&[7u8; 32]);
         let now = frames.last().expect("last").tick.timestamp_us + 1000;
         let bt_engine =
             BacktestEngine::with_clock(gate_key.verifying_key(), Arc::new(FixedClock(now)));
         let rcpt = issue_receipt(&trial_ledger, &gate_key, "BTC-USDT-PERP", &frames, now).await;
         let inps = issue_inputs(&trial_ledger, &gate_key, "BTC-USDT-PERP", &frames, now).await;
+        let g1_pva = PvAuth::issue(&trial_ledger, &gate_key, "BTC-USDT-PERP", &frames, now).await;
         let bt_out = bt_engine
             .run_dyn_strategy(
                 strat.as_ref(),
@@ -1057,12 +1118,18 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
                     &frames,
                     &baseline,
                     &StepObservationClock::from_frames(&frames),
+                    &g1_pva.m("gate1-cand"),
                 )
                 .await
                 .is_err()
         );
         let replay_art = replay_runner
-            .run_replay(strat.as_ref(), &frames, Some(&baseline))
+            .run_replay(
+                strat.as_ref(),
+                &frames,
+                Some(&baseline),
+                &g1_pva.m("gate1-cand"),
+            )
             .await
             .expect("replay");
         assert_eq!(
@@ -1089,7 +1156,13 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
         )));
         let fast_art = PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), fast_venue)
             .expect("fast")
-            .run_burn_in(strat.as_ref(), &frames, &baseline, &FixedClock(now))
+            .run_burn_in(
+                strat.as_ref(),
+                &frames,
+                &baseline,
+                &FixedClock(now),
+                &g1_pva.m("gate1-cand"),
+            )
             .await
             .expect("fast burn-in");
         let fast_v = evaluator
@@ -1138,6 +1211,7 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
                 &frames,
                 &baseline,
                 &StepObservationClock::from_frames(&frames),
+                &g1_pva.m("gate1-cand"),
             )
             .await
             .expect("burn-in");
@@ -1210,6 +1284,7 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
                     &frames,
                     &baseline,
                     &StepObservationClock::from_frames(&frames),
+                    &g1_pva.m("gate1-cand"),
                 )
                 .await
                 .expect("stop fault");
@@ -1260,6 +1335,7 @@ async fn paper_venue_paginated_reconciliation_and_stop_readback_enforce_gate1() 
                     &frames,
                     &baseline,
                     &StepObservationClock::from_frames(&frames),
+                    &g1_pva.m("gate1-cand"),
                 )
                 .await
                 .expect("drift");
@@ -1511,6 +1587,7 @@ async fn h1_h2_h7_m2_cleanroom_causal_clock_univariate_drift_and_idempotent_reco
             d_sim.on_closed_bar(f, 0.0).expect("step");
         }
         assert_eq!(d_sim.candidate_target_digests("spy").expect("dig"), d_bt.target_digests);
+        let d_pva = PvAuth::issue(&trial_ledger, &gate_key, &spec.symbol, &delayed_frames, now).await;
         let d_pv = PaperVenueRunner::new(
             pv_cfg(inst_a, venue_rules(), 100_000.0, 2),
             Arc::new(InMemorySandboxVenue::new(
@@ -1521,7 +1598,7 @@ async fn h1_h2_h7_m2_cleanroom_causal_clock_univariate_drift_and_idempotent_reco
             )),
         )
         .expect("d_pv")
-        .run_replay(spy.as_ref(), &delayed_frames, Some(&d_bt.freeze_baseline().expect("ok")))
+        .run_replay(spy.as_ref(), &delayed_frames, Some(&d_bt.freeze_baseline().expect("ok")), &d_pva.m("spy"))
         .await
         .expect("d_pv run");
         assert_eq!(d_pv.target_digests(), d_bt.target_digests);
@@ -1807,8 +1884,24 @@ async fn h1_h2_h7_m2_cleanroom_causal_clock_univariate_drift_and_idempotent_reco
 
 #[tokio::test]
 async fn h3_h4_h6_adversarial_stops_reconciliation_and_spot_gap_probes() {
+    let tmp_d = TempDir::new().expect("t");
+    let st = CatalogStore::connect(&format!(
+        "sqlite://{}?mode=rwc",
+        tmp_d.path().join("h.db").display()
+    ))
+    .await
+    .expect("sq");
+    st.run_migrations().await.expect("m1");
+    st.apply_migrations(&QUANT_APPS_MIGRATIONS)
+        .await
+        .expect("m2");
+    let (tl, sk) = (TrialLedger::new(st), SigningKey::from_bytes(&[7u8; 32]));
     let inst = InstrumentId::from_canonical_key("sandbox:BTC-USDT-PERP");
     let frames = build_frames(inst, 16);
+    let now = frames.last().expect("l").tick.timestamp_us + 20 * DAY_US;
+    let pva4 = PvAuth::issue(&tl, &sk, "BTC-USDT-PERP", &frames[..4], now).await;
+    let pva6 = PvAuth::issue(&tl, &sk, "BTC-USDT-PERP", &frames[..6], now).await;
+    let pva2 = PvAuth::issue(&tl, &sk, "BTC-USDT-PERP", &frames[..2], now).await;
 
     // Audit line 52: lot_size = 1e-10, 15 lots open, readback 5 lots short -> MUST FAIL!
     struct TinyLotStrat(StrategySpec, InstrumentId);
@@ -1853,6 +1946,7 @@ async fn h3_h4_h6_adversarial_stops_reconciliation_and_spot_gap_probes() {
             .as_ref(),
             &frames[..4],
             None,
+            &pva4.m("tiny"),
         )
         .await
         .expect("ok");
@@ -1901,6 +1995,7 @@ async fn h3_h4_h6_adversarial_stops_reconciliation_and_spot_gap_probes() {
                 .as_ref(),
                 &frames[..4],
                 None,
+                &pva4.m("bad-stop"),
             )
             .await
             .expect("ok");
@@ -1963,6 +2058,7 @@ async fn h3_h4_h6_adversarial_stops_reconciliation_and_spot_gap_probes() {
             .as_ref(),
             &frames[..6],
             None,
+            &pva6.m("alt-flat"),
         )
         .await
         .expect("ok");
@@ -2002,6 +2098,7 @@ async fn h3_h4_h6_adversarial_stops_reconciliation_and_spot_gap_probes() {
                 .as_ref(),
                 &frames[..2],
                 None,
+                &pva2.m("alt-flat"),
             )
             .await
             .expect("ok");
@@ -2043,6 +2140,7 @@ async fn h3_h4_h6_adversarial_stops_reconciliation_and_spot_gap_probes() {
         spot_rules.clone(),
         SandboxFaults::default(),
     ));
+    let gap_pva = PvAuth::issue(&tl, &sk, "BTC-USDT", &gapped, now).await;
     let gap_art = PaperVenueRunner::new(pv_cfg(inst, spot_rules, 100_000.0, 2), spot_venue)
         .expect("ok")
         .run_replay(
@@ -2053,6 +2151,7 @@ async fn h3_h4_h6_adversarial_stops_reconciliation_and_spot_gap_probes() {
             .as_ref(),
             &gapped,
             None,
+            &gap_pva.m("spot-gap"),
         )
         .await
         .expect("ok");
@@ -2380,6 +2479,7 @@ fn as_remote_observer_artifact(art: &PaperVenueRunArtifact) -> PaperVenueRunArti
         "strategy_spec_hash": b["strategy_spec_hash"], "instrument_id": b["instrument_id"],
         "contract_size": b["contract_size"], "venue_name": b["venue_name"],
         "sandbox_endpoint": b["sandbox_endpoint"], "baseline_sha256": b["baseline_sha256"],
+        "attempt_ledger_entry_sha256": b["attempt_ledger_entry_sha256"],
         "started_at": b["started_at"], "ended_at": b["ended_at"],
         "target_digests": b["target_digests"], "decision_marks_bits": to_bits(&b["decision_marks"]),
         "decision_equities_bits": to_bits(&b["decision_equities"]),
@@ -2505,9 +2605,10 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         let pv_venue = Arc::new(InMemorySandboxVenue::new(
             "h2-sbx", SandboxEndpoint::parse("in-memory://sandbox/h2", true).expect("ep"), venue_rules(), SandboxFaults::default(),
         ));
+        let pv_pva = PvAuth::issue(&tl, &gate_sk, &spec.symbol, &h2_frames, h2_now).await;
         let _ = PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), pv_venue)
             .expect("pv")
-            .run_replay(mk_audit(pv_log.clone()).as_ref(), &h2_frames, None)
+            .run_replay(mk_audit(pv_log.clone()).as_ref(), &h2_frames, None, &pv_pva.m("h2-pv"))
             .await
             .expect("pv h2");
         for (name, log, exp_cash) in [
@@ -2645,14 +2746,15 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
             )));
             PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), v).expect("pv")
         };
+        let g_pva = PvAuth::issue(&tl, &gate_sk, &spec.symbol, &g_frames, g_now).await;
         let mem_art = mk_burn("in-memory://sandbox/local")
-            .run_burn_in(g_strat.as_ref(), &g_frames, &bl, &StepObservationClock::from_frames(&g_frames))
+            .run_burn_in(g_strat.as_ref(), &g_frames, &bl, &StepObservationClock::from_frames(&g_frames), &g_pva.m("m4-1b-cand"))
             .await.expect("mem art");
         let sim_pass = ev.evaluate_simulated(store, &bl, &mem_art).await.expect("sim pass");
         assert!(sim_pass.simulated_passed && !sim_pass.is_promotion_eligible);
         assert!(matches!(ev.issue_gate1_promotion_certificate(store, &bl, &mem_art, "run-mem").await, Err(SimError::LiveEndpointRejected(_))));
         let local_remote_url_art = mk_burn("https://testnet.binancefuture.com")
-            .run_burn_in(g_strat.as_ref(), &g_frames, &bl, &StepObservationClock::from_frames(&g_frames))
+            .run_burn_in(g_strat.as_ref(), &g_frames, &bl, &StepObservationClock::from_frames(&g_frames), &g_pva.m("m4-1b-cand"))
             .await.expect("rem art");
         assert_eq!(local_remote_url_art.execution_medium(), ExecutionMedium::LocalInMemory);
         assert_eq!(local_remote_url_art.clock_source(), ClockSource::Synthetic);
@@ -2683,14 +2785,14 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         // Future clock (ended_at > Utc::now()) and short wall-clock span (< 14d) both rejected!
         let fut_art = as_remote_observer_artifact(
             &mk_burn("https://testnet.binancefuture.com")
-                .run_burn_in(g_strat.as_ref(), &g_frames, &bl, &FixedClock(chrono::Utc::now().timestamp_micros() + DAY_US))
+                .run_burn_in(g_strat.as_ref(), &g_frames, &bl, &FixedClock(chrono::Utc::now().timestamp_micros() + DAY_US), &g_pva.m("m4-1b-cand"))
                 .await.expect("fut art"),
         );
         record_sandbox_observation(store, &sign_obs(&obs_sk, "obs-sbx-1", "run-fut", &bl, &fut_art)).await.expect("rec fut");
         assert!(ev.issue_gate1_promotion_certificate(store, &bl, &fut_art, "run-fut").await.is_err());
         let short_art = as_remote_observer_artifact(
             &mk_burn("https://testnet.binancefuture.com")
-                .run_burn_in(g_strat.as_ref(), &g_frames, &bl, &FixedClock(g_now))
+                .run_burn_in(g_strat.as_ref(), &g_frames, &bl, &FixedClock(g_now), &g_pva.m("m4-1b-cand"))
                 .await.expect("short art"),
         );
         record_sandbox_observation(store, &sign_obs(&obs_sk, "obs-sbx-1", "run-short", &bl, &short_art)).await.expect("rec short");
@@ -2698,11 +2800,13 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         // H5 + Codex Thread 2: Tampered bt_result hash OR tampered instrument/step_funding_rates MUST be rejected!
         let rehash_bl = |mut v: serde_json::Value| -> FrozenBacktestBaseline {
             let b = &v["body"];
+            let cb = b["initial_cash"].as_f64().map(|x| if x == 0.0 { 0.0 } else { x }.to_bits());
             let pre = json!({
                 "domain": "qdp.frozen_backtest_baseline.v1",
                 "source": b["source"], "workspace_id": b["workspace_id"], "family_id": b["family_id"],
                 "candidate_id": b["candidate_id"], "trial_id": b["trial_id"], "instrument_id": b["instrument_id"],
-                "instrument": b["instrument"], "strategy_spec_hash": b["strategy_spec_hash"],
+                "instrument": b["instrument"], "initial_cash_bits": cb, "collateral": b["collateral"],
+                "strategy_spec_hash": b["strategy_spec_hash"],
                 "receipt_sha256": b["receipt_sha256"], "attempt_ledger_entry_sha256": b["attempt_ledger_entry_sha256"],
                 "result_ledger_entry_sha256": b["result_ledger_entry_sha256"], "returns_sha256": b["returns_sha256"],
                 "step_timestamps": b["step_timestamps"], "step_funding_rates": b["step_funding_rates"],
@@ -2984,7 +3088,8 @@ async fn late_events_never_observe_future_cash_and_provenance_guards_block_unatt
         (fl_frames[1].tick.trade_price, fl_frames[1].tick.trade_high, fl_frames[1].tick.trade_low, fl_frames[1].tick.mark_price, fl_frames[1].tick.mark_high, fl_frames[1].tick.mark_low) = (99.0, 99.0, 99.0, 99.0, 99.0, 99.0);
         let fl_rules = VenueRules { lot_size: 1.0, min_notional: 1000.0, maker_fee_rate: 0.0, taker_fee_rate: 0.0, half_spread_bps: 0.0, slippage_bps: 0.0, ..venue_rules() };
         let fl_venue = Arc::new(InMemorySandboxVenue::new("fl-sbx", SandboxEndpoint::parse("in-memory://sandbox/fl", true).expect("ok"), fl_rules.clone(), SandboxFaults::default()));
-        let fl_art = PaperVenueRunner::new(pv_cfg(inst, fl_rules, 1_000.0, 2), fl_venue.clone()).expect("pv").run_replay(os_strat.as_ref(), &fl_frames, None).await.expect("run");
+        let fl_pva = PvAuth::issue(&tl, &gate_sk, &spec.symbol, &fl_frames, fl_frames[1].tick.timestamp_us + 1000).await;
+        let fl_art = PaperVenueRunner::new(pv_cfg(inst, fl_rules, 1_000.0, 2), fl_venue.clone()).expect("pv").run_replay(os_strat.as_ref(), &fl_frames, None, &fl_pva.m("fl-os")).await.expect("run");
         assert!(fl_art.stop_readback_failures().is_empty(), "filtered flatten must keep stop: {:?}", fl_art.stop_readback_failures());
         assert_eq!(fl_art.gate1_input().stop_orders_confirmed, 2);
         let stops: Vec<MarkStopOrder> = qdp_sim::fetch_all_pages(fl_venue.as_ref(), VenueResource::MarkStops, None, 10).await.expect("stops");
@@ -3283,12 +3388,13 @@ async fn apply_head_from_rejects_foreign_or_stale_primary_and_rebind_without_bas
         assert!(matches!(issue_remote_medium_seal(store, rem_ad.as_ref(), &bad_sig_p).await, Err(SimError::ReceiptGuard(_))));
         let seal = issue_remote_medium_seal(store, rem_ad.as_ref(), &proof).await.expect("mint seal");
         rem_ad.1.set(seal).expect("attach seal");
+        let r48_pva = PvAuth::issue(&tl, &gate_sk, &spec.symbol, &frames, now).await;
         let rem_runner = PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), rem_ad).expect("runner");
-        let syn_art = rem_runner.run_burn_in(bl_s_for_r48.as_ref(), &frames, &bl_for_r48, &StepObservationClock::from_frames(&frames)).await.expect("syn");
+        let syn_art = rem_runner.run_burn_in(bl_s_for_r48.as_ref(), &frames, &bl_for_r48, &StepObservationClock::from_frames(&frames), &r48_pva.m("r48")).await.expect("syn");
         assert_eq!((syn_art.execution_medium(), syn_art.clock_source()), (ExecutionMedium::LocalInMemory, ClockSource::Synthetic));
         let (ev_48, sh_48) = (Gate1Evaluator::strict(), ShadowForwardLedger::new(store.clone()));
         assert!(matches!(ev_48.evaluate_and_persist_promotion(store, &sh_48, &bl_for_r48, &syn_art, "r48-syn").await, Err(SimError::LiveEndpointRejected(_))));
-        let real_art = rem_runner.run_live_burn_in_system_clock(bl_s_for_r48.as_ref(), &frames, &bl_for_r48).await.expect("real live");
+        let real_art = rem_runner.run_live_burn_in_system_clock(bl_s_for_r48.as_ref(), &frames, &bl_for_r48, &r48_pva.m("r48")).await.expect("real live");
         assert_eq!((real_art.execution_medium(), real_art.clock_source()), (ExecutionMedium::RemoteExchangeSandbox, ClockSource::SystemWallClock));
         let real_obs = sign_obs(&obs_sk, "obs-r48", "r48-real-runner", &bl_for_r48, &real_art);
         record_sandbox_observation(store, &real_obs).await.expect("rec real obs");
@@ -3715,6 +3821,105 @@ async fn backtest_slot_reordered_same_receipt_set_reuses_trial_and_int32_macro_r
         assert!(gw.export_attested_input_rows_with_domain(&g_req, &format!("{rsel} qdp.silver.m41e_r32"), None, PriceDomain::PositiveOnly).await.is_err());
         assert!(gw.export_attested_input_rows(&g_req, &format!("{rsel} qdp.silver.m41e_ovf"), None).await.is_err());
         assert!(gw.export_attested_input_rows(&g_req, &format!("{rsel} qdp.silver.m41e_str"), None).await.is_err());
+
+        // (3) Codex #53 (P1): Paper-Venue verifies all input receipts & commits bt_attempt BEFORE any strategy callback or venue order!
+        use qdp_bt::YieldCollateral;
+        use qdp_sim::paper_venue::PaperVenueMetering;
+        struct SpyOrd(StrategySpec, InstrumentId, Arc<std::sync::atomic::AtomicUsize>);
+        impl Strategy for SpyOrd {
+            type State = ();
+            fn spec(&self) -> &StrategySpec { &self.0 }
+            fn init_state(&self) {}
+            fn on_bar(&self, _: &mut (), ctx: &dyn DecisionCtx) -> TargetPortfolio {
+                self.2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut t = TargetPortfolio::new(ctx.decision_time());
+                let _ = t.set_sleeve_qty(self.1, "s", 1.0, ExecutionPreference::Taker);
+                t
+            }
+        }
+        let (vk, calls) = (gate_sk.verifying_key(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let spy = erase_strategy(SpyOrd(StrategySpec::new("pv53", 1, vec![inst], vec![], BTreeMap::new()), inst, calls.clone()));
+        let mk_v = || Arc::new(InMemorySandboxVenue::new("pv53", SandboxEndpoint::parse("in-memory://sandbox/pv53", true).expect("ep"), venue_rules(), SandboxFaults::default()));
+        let (rt_env, ra_env, rb_env, rc_env) = (
+            ReceiptEnvelope { receipt: r_t.clone(), allow_holdout_ceremony: false },
+            ReceiptEnvelope { receipt: r_a.clone(), allow_holdout_ceremony: false },
+            ReceiptEnvelope { receipt: r_b.clone(), allow_holdout_ceremony: false },
+            ReceiptEnvelope { receipt: r_c.clone(), allow_holdout_ceremony: false },
+        );
+        let ins_empty = StrategyInputReceipts::default();
+        let ins_ab = StrategyInputReceipts { primary_bars: Some(ra_env.clone()), auxiliary_bars: Some(rb_env.clone()), indicators: None };
+        let ins_ba = StrategyInputReceipts { primary_bars: Some(rb_env.clone()), auxiliary_bars: Some(ra_env.clone()), indicators: None };
+        let ins_ac = StrategyInputReceipts { primary_bars: Some(ra_env.clone()), auxiliary_bars: Some(rc_env.clone()), indicators: None };
+        let m0 = PaperVenueMetering { workspace_id: WS, family_id: fam, candidate_id: "pv53-c", trial_id: None, gate_vk: &vk, receipt: &rt_env, input_receipts: &ins_empty, ledger: &tl, clock: Arc::new(FixedClock(now)), at: Some(TimestampUs(now)) };
+        let (v_bad, n_pre) = (mk_v(), tl.verify_ledger_chain(WS, fam).await.expect("ch").len());
+        let r_bad = PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), v_bad.clone()).expect("r");
+        let mut bad_fs = rich.clone();
+        bad_fs[0].bar = ClosedBar::try_new_with_domain(ClosedBarInput { volume: bad_fs[0].bar.volume + 7.0, ..*bad_fs[0].bar }, PriceDomain::PositiveOnly).expect("b");
+        assert!(matches!(r_bad.run_replay(spy.as_ref(), &rich, None, &PaperVenueMetering { trial_id: Some("pv-b1"), ..m0.clone() }).await, Err(SimError::ReceiptGuard(_))));
+        assert!(matches!(r_bad.run_replay(spy.as_ref(), &bad_fs, None, &PaperVenueMetering { trial_id: Some("pv-b2"), input_receipts: &ins_ab, ..m0.clone() }).await, Err(SimError::ReceiptGuard(_))));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(qdp_sim::fetch_all_pages::<VenueFill>(v_bad.as_ref(), VenueResource::Fills, None, 10).await.expect("fills").is_empty());
+        assert_eq!(tl.verify_ledger_chain(WS, fam).await.expect("ch").len(), n_pre);
+        let art_ab = PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), mk_v()).expect("r").run_replay(spy.as_ref(), &rich, None, &PaperVenueMetering { trial_id: Some("pv-t1"), input_receipts: &ins_ab, ..m0.clone() }).await.expect("ab");
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        let art_ba = PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), mk_v()).expect("r").run_replay(spy.as_ref(), &rich, None, &PaperVenueMetering { trial_id: Some("pv-t1"), input_receipts: &ins_ba, ..m0.clone() }).await.expect("ba");
+        assert_eq!(art_ba.attempt_ledger_entry_sha256(), art_ab.attempt_ledger_entry_sha256());
+        assert!(matches!(PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), mk_v()).expect("r").run_replay(spy.as_ref(), &rich, None, &PaperVenueMetering { trial_id: Some("pv-t1"), input_receipts: &ins_ac, ..m0.clone() }).await, Err(SimError::IdempotencyConflict(_))));
+        // Isolated family verifies TrialJudge counts multi-receipt Paper-Venue run as 1 trial (never 3).
+        let fam53 = "fam-m41e-pv53";
+        let mut g53 = AccessRequestContext::new("quant-researcher", WS, fam53);
+        g53.as_of_cutoff_us = Some(now);
+        let ((r53_a, _), (r53_b, _)) = (gw.export_attested_input_rows(&g53, &b_sql, None).await.expect("a"), gw.export_attested_input_rows(&g53, &b_sql, None).await.expect("b"));
+        let mut tc53 = r_t.claim.clone();
+        tc53.family_id = fam53.into();
+        let tv53 = serde_json::to_value(&tc53).expect("tv");
+        let te53 = tl.append((WS, fam53, "read_receipt"), tv53.clone(), vec![sha256_hex(canonical_json_string(&tv53).expect("c").as_bytes()), tc53.public_claim_sha256().expect("pc")], Some(TimestampUs(now - 1_000))).await.expect("te");
+        let r53_t = ReadReceiptV2::sign(tc53, te53.seq, Some(te53.entry_sha256), &gate_sk).expect("rt53");
+        let (rt53_e, ins53) = (ReceiptEnvelope { receipt: r53_t.clone(), allow_holdout_ceremony: false }, StrategyInputReceipts { primary_bars: Some(ReceiptEnvelope { receipt: r53_a.clone(), allow_holdout_ceremony: false }), auxiliary_bars: Some(ReceiptEnvelope { receipt: r53_b.clone(), allow_holdout_ceremony: false }), indicators: None });
+        let _ = PaperVenueRunner::new(pv_cfg(inst, venue_rules(), 100_000.0, 2), mk_v()).expect("r").run_replay(spy.as_ref(), &rich, None, &PaperVenueMetering { workspace_id: WS, family_id: fam53, candidate_id: "pv53-c", trial_id: Some("pv53-1"), gate_vk: &vk, receipt: &rt53_e, input_receipts: &ins53, ledger: &tl, clock: Arc::new(FixedClock(now)), at: Some(TimestampUs(now)) }).await.expect("pv53 ok");
+        let (r53_bt_p, _) = gw.export_attested_input_rows(&g53, &b_sql, None).await.expect("bt p");
+        let te53_2 = tl.append((WS, fam53, "read_receipt"), tv53.clone(), vec![sha256_hex(canonical_json_string(&tv53).expect("c").as_bytes()), r53_t.claim.public_claim_sha256().expect("pc")], Some(TimestampUs(now - 900))).await.expect("te2");
+        let r53_t2 = ReadReceiptV2::sign(r53_t.claim.clone(), te53_2.seq, Some(te53_2.entry_sha256), &gate_sk).expect("rt2");
+        let bt53_out = eng.run_dyn_strategy(strat.as_ref(), &StrategyBacktestRequest { config: BacktestConfig { workspace_id: WS, family_id: fam53.into(), candidate_id: "bt53-c".into(), trial_id: Some("bt53-1".into()), initial_cash: 100_000.0, collateral: None, periods_per_year: 252.0 }, instrument_id: inst, instrument: spec.clone(), receipt: ReceiptEnvelope { receipt: r53_t2.clone(), allow_holdout_ceremony: false }, input_receipts: StrategyInputReceipts { primary_bars: Some(ReceiptEnvelope { receipt: r53_bt_p.clone(), allow_holdout_ceremony: false }), auxiliary_bars: Some(ReceiptEnvelope { receipt: r53_bt_p.clone(), allow_holdout_ceremony: false }), indicators: None }, frames: rich.clone(), cash_flows: vec![] }, &tl, Some(TimestampUs(now))).await.expect("bt53");
+        let mut judge = TrialJudge::new(tl.clone(), vk, SigningKey::from_bytes(&[84u8; 32]), JudgeConfig::default(), LordPlusPlus::new(0.025, 0.05).expect("lord"));
+        let jv = judge.judge_candidate(CandidateEvaluationInput { workspace_id: WS, family_id: fam53.into(), candidate_id: "bt53-c".into(), trial_id: Some("bt53-1".into()), candidate_returns: bt53_out.report.returns.clone(), family_returns: vec![bt53_out.report.returns.clone()], incumbent_returns: vec![], crisis_mask: None, receipts: vec![ReceiptAttestation::from(r53_t2), ReceiptAttestation::from(r53_bt_p)], allow_holdout_ceremony: false, recorded_at: Some(TimestampUs(now + 10)) }).await.expect("judge pv");
+        // 5 read_receipts across 1 Paper-Venue trial (3 receipts) + 1 Backtest trial (2 receipts) => exactly 2 trials, 0 stray unconsumed receipts!
+        assert_eq!(jv.stats.trials_in_family, 2);
+
+        // (4) Codex #54 (P2): Flat strategy, unchanged prices, cash=1000, collateral=1000, yield 0.0 -> 0.365 => L1=0, L2=0, L3=0.0005, L4=0!
+        struct FlatS(StrategySpec);
+        impl Strategy for FlatS {
+            type State = ();
+            fn spec(&self) -> &StrategySpec { &self.0 }
+            fn init_state(&self) {}
+            fn on_bar(&self, _: &mut (), ctx: &dyn DecisionCtx) -> TargetPortfolio { TargetPortfolio::new(ctx.decision_time()) }
+        }
+        let flat_s = erase_strategy(FlatS(StrategySpec::new("flat-54", 1, vec![inst], vec![], BTreeMap::new())));
+        let (mut c_fs, h8) = (build_frames(inst, 3), 8 * 3_600_000_000i64);
+        for (i, f) in c_fs.iter_mut().enumerate() {
+            let ct = BASE_TS + ((i as i64) + 1) * h8;
+            f.bar = ClosedBar::try_new_with_domain(ClosedBarInput { open_time: TimestampUs(ct - h8), close_time: TimestampUs(ct), available_at: TimestampUs(ct), open: 100.0, high: 100.0, low: 100.0, close: 100.0, volume: 10.0, turnover: Some(1000.0), mark_close: Some(100.0), funding_rate: Some(0.0), ..*f.bar }, PriceDomain::PositiveOnly).expect("cb");
+            f.tick = MarketTick { timestamp_us: ct, trade_price: 100.0, trade_high: 100.0, trade_low: 100.0, mark_price: 100.0, mark_high: 100.0, mark_low: 100.0, funding_rate: 0.0 };
+        }
+        let c_now = c_fs[2].tick.timestamp_us + 1000;
+        let (c_rcpt, c_ins) = (issue_receipt(&tl, &gate_sk, &spec.symbol, &c_fs, c_now).await, issue_inputs(&tl, &gate_sk, &spec.symbol, &c_fs, c_now).await);
+        let bl_col = YieldCollateral { asset: "TBILL".into(), balance: 1_000.0, annual_yield_rate: 0.0, haircut: 0.05 };
+        let live_col = YieldCollateral { annual_yield_rate: 0.365, ..bl_col.clone() };
+        let mut c_req = bt_req("carry-54", inst, spec.clone(), c_rcpt.clone(), c_ins.clone(), c_fs.clone());
+        (c_req.config.initial_cash, c_req.config.collateral) = (1_000.0, Some(bl_col.clone()));
+        let c_bl = BacktestEngine::with_clock(vk, Arc::new(FixedClock(c_now))).run_dyn_strategy(flat_s.as_ref(), &c_req, &tl, Some(TimestampUs(c_now))).await.expect("bt54").freeze_baseline().expect("bl54");
+        assert_eq!(c_bl.collateral(), Some(&bl_col));
+        let mut bad_v = serde_json::to_value(&c_bl).expect("ser");
+        bad_v["body"]["collateral"]["annual_yield_rate"] = json!(0.365);
+        assert!(serde_json::from_value::<FrozenBacktestBaseline>(bad_v).is_err());
+        let mut sim = PaperSimEngine::with_clock(PaperSimConfig { workspace_id: WS, family_id: FAM.into(), arena_id: "carry-54".into(), instrument_id: inst, instrument: spec, initial_cash: 1_000.0, collateral: Some(live_col), lot_size: None }, vk, Arc::new(FixedClock(c_now))).expect("sim54");
+        sim.register_candidate("carry-54", flat_s).expect("reg");
+        sim.bind_candidate_baseline("carry-54", c_bl, &tl).await.expect("bind");
+        sim.authorize_batch_with_inputs(&c_fs, &[], None, &c_ins, &ReceiptEnvelope { receipt: c_rcpt, allow_holdout_ceremony: false }, &tl, Some(TimestampUs(c_now))).await.expect("auth54");
+        for f in &c_fs { sim.on_closed_bar(f, 0.0).expect("step54"); }
+        let DriftAttribution::Bound { attr, .. } = &sim.query_candidate_report("carry-54").expect("rep54").drift_series[2].attribution else { panic!("expected Bound") };
+        assert!(attr.l1_signal_logic.abs() < 1e-12 && attr.l2_execution_slippage.abs() < 1e-12 && attr.l4_data_revision.abs() < 1e-12);
+        assert!((attr.l3_funding_and_carry - 0.0005).abs() < 1e-12, "expected L3=0.0005, got {attr:?}");
     })
     .await;
 }

@@ -20,13 +20,13 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::engine::{
-    QTY_EPS, US_PER_HOUR, aggregate_holdout_rows_exposed, verify_receipt_core,
-    verify_slice_on_chain,
+    QTY_EPS, US_PER_HOUR, accounting_config_digest_sha256, aggregate_holdout_rows_exposed,
+    validate_instrument_and_cash, verify_receipt_core, verify_slice_on_chain,
 };
 use crate::{
     AccountingStepper, AssetMode, BacktestConfig, BacktestEngine, BacktestError as BE,
     BacktestReport, CashFlowEvent, InstrumentSpec, MarketTick, ProtectiveStop, ReceiptEnvelope,
-    SleeveTarget,
+    SleeveTarget, YieldCollateral,
 };
 
 fn bad(ok: bool, m: &str) -> Result<(), BE> {
@@ -124,6 +124,10 @@ pub struct StrategyBacktestOutput {
     pub report: BacktestReport,
     pub instrument_id: InstrumentId,
     pub instrument: InstrumentSpec,
+    #[serde(default)]
+    pub initial_cash: Option<f64>,
+    #[serde(default)]
+    pub collateral: Option<YieldCollateral>,
     pub strategy_spec_hash: String,
     pub step_funding_rates: Vec<f64>,
     pub targets: Vec<TargetPortfolio>,
@@ -140,6 +144,10 @@ struct BaselineBody {
     trial_id: String,
     instrument_id: InstrumentId,
     instrument: InstrumentSpec,
+    #[serde(default)]
+    initial_cash: Option<f64>,
+    #[serde(default)]
+    collateral: Option<YieldCollateral>,
     strategy_spec_hash: String,
     receipt_sha256: String,
     attempt_ledger_entry_sha256: String,
@@ -173,11 +181,15 @@ pub fn target_trace_sha256(digests: &[String]) -> Result<String, BE> {
 }
 
 fn baseline_hash(b: &BaselineBody) -> Result<String, BE> {
+    let cb = b
+        .initial_cash
+        .map(|x| if x == 0.0 { 0.0 } else { x }.to_bits());
     let pre = json!({
         "domain": "qdp.frozen_backtest_baseline.v1",
         "source": b.source, "workspace_id": b.workspace_id, "family_id": b.family_id,
         "candidate_id": b.candidate_id, "trial_id": b.trial_id, "instrument_id": b.instrument_id,
-        "instrument": b.instrument, "strategy_spec_hash": b.strategy_spec_hash,
+        "instrument": b.instrument, "initial_cash_bits": cb, "collateral": b.collateral,
+        "strategy_spec_hash": b.strategy_spec_hash,
         "receipt_sha256": b.receipt_sha256, "attempt_ledger_entry_sha256": b.attempt_ledger_entry_sha256,
         "result_ledger_entry_sha256": b.result_ledger_entry_sha256, "returns_sha256": b.returns_sha256,
         "step_timestamps": b.step_timestamps, "step_funding_rates": b.step_funding_rates,
@@ -213,6 +225,11 @@ impl TryFrom<RawFrozenBacktestBaseline> for FrozenBacktestBaseline {
                 "baseline target digest mismatch",
             )?;
         }
+        validate_instrument_and_cash(
+            &b.instrument,
+            b.initial_cash.unwrap_or(1.0),
+            b.collateral.as_ref(),
+        )?;
         bad(
             raw.baseline_sha256 == baseline_hash(&b)?,
             "baseline_sha256 mismatch",
@@ -238,6 +255,8 @@ impl FrozenBacktestBaseline {
         trial_id: &str => &self.b.trial_id,
         instrument_id: InstrumentId => self.b.instrument_id,
         instrument: &InstrumentSpec => &self.b.instrument,
+        initial_cash: Option<f64> => self.b.initial_cash,
+        collateral: Option<&YieldCollateral> => self.b.collateral.as_ref(),
         strategy_spec_hash: &str => &self.b.strategy_spec_hash,
         receipt_sha256: &str => &self.b.receipt_sha256,
         attempt_ledger_entry_sha256: &str => &self.b.attempt_ledger_entry_sha256,
@@ -292,7 +311,25 @@ impl FrozenBacktestBaseline {
         let out: StrategyBacktestOutput = serde_json::from_value(rp["strategy_output"].clone())?;
         let (n, bf) = (b.step_funding_rates.len(), &b.step_funding_rates);
         let bits = |&x: &f64| if x == 0.0 { 0.0 } else { x }.to_bits();
-        ok &= out.instrument_id == b.instrument_id && out.instrument == b.instrument;
+        let cfg_b = accounting_config_digest_sha256(
+            &b.instrument,
+            b.initial_cash.unwrap_or(1.0),
+            b.collateral.as_ref(),
+        )?;
+        let cfg_o = accounting_config_digest_sha256(
+            &out.instrument,
+            out.initial_cash.unwrap_or(1.0),
+            out.collateral.as_ref(),
+        )?;
+        ok &= out.instrument_id == b.instrument_id
+            && out.instrument == b.instrument
+            && out.initial_cash.as_ref().map(bits) == b.initial_cash.as_ref().map(bits)
+            && out.collateral == b.collateral
+            && cfg_o == cfg_b
+            && ap
+                .get("config_digest_sha256")
+                .and_then(Value::as_str)
+                .is_none_or(|d| d == cfg_b);
         ok &= out
             .step_funding_rates
             .get(..n)
@@ -325,6 +362,8 @@ impl StrategyBacktestOutput {
             trial_id: self.report.trial_id.clone(),
             instrument_id: self.instrument_id,
             instrument: self.instrument.clone(),
+            initial_cash: self.initial_cash,
+            collateral: self.collateral.clone(),
             strategy_spec_hash: self.strategy_spec_hash.clone(),
             receipt_sha256: self.report.receipt_sha256.clone(),
             attempt_ledger_entry_sha256: attempt_sha,
@@ -675,9 +714,15 @@ impl BacktestEngine {
         };
         bad(!tid.trim().is_empty(), "empty trial_id")?;
 
+        let cfg_dig = accounting_config_digest_sha256(
+            &req.instrument,
+            c.initial_cash,
+            c.collateral.as_ref(),
+        )?;
         let mut ap = json!({
             "source": "qdp-bt-strategy", "phase": "bt_attempt", "trial_id": tid,
             "candidate_id": c.candidate_id, "strategy_spec_hash": spec_hash,
+            "config_digest_sha256": cfg_dig,
             "receipt_entry_sha256": r_sha, "receipt_public_sha256": r_pub,
             "input_receipt_entry_sha256s": canon_in,
             "bars_sha256": b_sha, "request_sha256": req_sha, "steps": ticks.len(),
@@ -806,6 +851,8 @@ impl BacktestEngine {
             report: report.clone(),
             instrument_id: req.instrument_id,
             instrument: req.instrument.clone(),
+            initial_cash: Some(c.initial_cash),
+            collateral: c.collateral.clone(),
             strategy_spec_hash: spec_hash.clone(),
             step_funding_rates: ticks
                 .iter()
