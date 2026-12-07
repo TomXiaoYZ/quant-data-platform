@@ -103,6 +103,16 @@ pub fn sign_promotion_package(
     })
 }
 
+fn parse_sha256(s: &str, name: &str) -> Result<(), ExecError> {
+    if is_sha256_hex(s) {
+        Ok(())
+    } else {
+        Err(ExecError::InvalidInput(format!(
+            "{name} must be 64-char hex SHA-256"
+        )))
+    }
+}
+
 /// Verifies a [`PromotionPackage`] against the offline Ed25519 root public key and validates all
 /// mandatory promotion invariants.
 pub fn verify_promotion_package(
@@ -116,25 +126,21 @@ pub fn verify_promotion_package(
         || p.image_digest.trim().is_empty()
     {
         return Err(ExecError::InvalidInput(
-            "promotion package_id, strategy_id, and image_digest must be non-empty".into(),
+            "package_id/strategy_id/image_digest empty".into(),
         ));
     }
-    if !is_sha256_hex(&p.strategy_code_sha256)
-        || !is_sha256_hex(&p.survivor_verdict_hash)
-        || !is_sha256_hex(&p.holdout_zero_read_proof_hash)
-    {
-        return Err(ExecError::InvalidInput(
-            "promotion cryptographic hashes must be 64-char lowercase hex SHA-256".into(),
-        ));
-    }
+    parse_sha256(&p.strategy_code_sha256, "strategy_code_sha256")?;
+    parse_sha256(&p.survivor_verdict_hash, "survivor_verdict_hash")?;
+    parse_sha256(
+        &p.holdout_zero_read_proof_hash,
+        "holdout_zero_read_proof_hash",
+    )?;
     if p.indicator_hashes.is_empty() || !p.indicator_hashes.iter().all(|h| is_sha256_hex(h)) {
-        return Err(ExecError::InvalidInput(
-            "promotion indicator_hashes must be non-empty valid SHA-256 hex digests".into(),
-        ));
+        return Err(ExecError::InvalidInput("indicator_hashes invalid".into()));
     }
     if !p.max_leverage.is_finite() || p.max_leverage <= 0.0 {
         return Err(ExecError::InvalidInput(
-            "promotion max_leverage must be finite and > 0".into(),
+            "max_leverage must be finite and > 0".into(),
         ));
     }
     if !p.max_drawdown_limit.is_finite()
@@ -142,15 +148,14 @@ pub fn verify_promotion_package(
         || p.max_drawdown_limit >= 1.0
     {
         return Err(ExecError::InvalidInput(
-            "promotion max_drawdown_limit must be in (0, 1)".into(),
+            "max_drawdown_limit must be in (0, 1)".into(),
         ));
     }
     if p.expires_at_secs < p.issued_at_secs || now_secs > p.expires_at_secs {
         return Err(ExecError::SignatureInvalid(
-            "promotion package expired or invalid validity window".into(),
+            "promotion package expired".into(),
         ));
     }
-
     let sig_bytes: [u8; 64] = hex::decode(pkg.signature_hex.trim())
         .map_err(|_| ExecError::SignatureInvalid("invalid promotion signature hex".into()))?
         .try_into()
@@ -159,9 +164,7 @@ pub fn verify_promotion_package(
     let msg = canonical_promotion_bytes(p)?;
     root_verifying_key
         .verify_strict(&msg, &sig)
-        .map_err(|e| ExecError::SignatureInvalid(format!("ed25519 verify_strict failed: {e}")))?;
-
-    Ok(())
+        .map_err(|e| ExecError::SignatureInvalid(format!("ed25519 verify_strict failed: {e}")))
 }
 
 /// Verifies local Gate 2 dual lock (`LIVE_BUILD=true` + maintenance-window dual-lock file).

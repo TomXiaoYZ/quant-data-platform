@@ -1,6 +1,10 @@
 //! Cash-flow-immune Unit NAV tracker and local tiered circuit breaker (`-25% HALF` with shadow
 //! NAV recovery tracking, `-35% HARD_KILL` local flatten & halt).
 
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::ExecError;
@@ -91,6 +95,38 @@ impl UnitNavCircuitBreaker {
             last_equity: initial_equity,
             state: CircuitBreakerState::Normal,
         })
+    }
+
+    pub fn load_or_init(
+        path: &Path,
+        initial_equity: f64,
+        config: UnitNavConfig,
+    ) -> Result<Self, ExecError> {
+        if path.exists() {
+            let raw = fs::read_to_string(path)?;
+            let mut loaded: Self = serde_json::from_str(&raw)?;
+            loaded.config = config;
+            return Ok(loaded);
+        }
+        Self::new(initial_equity, config)
+    }
+
+    pub fn persist(&self, path: &Path) -> Result<(), ExecError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("nav.tmp");
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp)?;
+            f.write_all(&serde_json::to_vec(self)?)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
     }
 
     pub fn unit_nav(&self) -> f64 {

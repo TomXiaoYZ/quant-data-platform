@@ -3,7 +3,9 @@
 //! 5-step verification.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
 use qdp_core::InstrumentId;
@@ -193,7 +195,15 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
     ) -> Result<Self, ExecError> {
         let wal = IntentWal::open(config.state_dir.join("intent.wal"))?;
         let nonce_store = NonceStore::open(config.state_dir.join("nonce.json"))?;
-        let nav_breaker = UnitNavCircuitBreaker::new(initial_equity, config.unit_nav)?;
+        let nav_path = config.state_dir.join("nav_state.json");
+        let nav_breaker =
+            UnitNavCircuitBreaker::load_or_init(&nav_path, initial_equity, config.unit_nav)?;
+        let runtime_state = match nav_breaker.state() {
+            CircuitBreakerState::HardKill { drawdown, .. } => ExecRuntimeState::HardKilled {
+                drawdown: *drawdown,
+            },
+            _ => ExecRuntimeState::Standby,
+        };
         Ok(Self {
             config,
             venue,
@@ -202,7 +212,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             nonce_store,
             nav_breaker,
             alerts,
-            runtime_state: ExecRuntimeState::Standby,
+            runtime_state,
         })
     }
 
@@ -233,7 +243,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
     /// Records an external deposit (`> 0`) or withdrawal (`< 0`) into the cash-flow-immune Unit
     /// NAV tracker so transfers never trigger false drawdown circuit breakers.
     pub fn record_cash_flow(&mut self, delta_cash: f64) -> Result<(), ExecError> {
-        self.nav_breaker.record_cash_flow(delta_cash)
+        self.nav_breaker.record_cash_flow(delta_cash)?;
+        self.nav_breaker
+            .persist(&self.config.state_dir.join("nav_state.json"))
     }
 
     /// Compacts the durable Intent WAL on disk, keeping only non-terminal intents.
@@ -249,6 +261,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         now_secs: i64,
     ) -> Result<MailboxPollReport, ExecError> {
         let mut report = MailboxPollReport::default();
+
+        // Retry any previously persisted kill acknowledgements whose upload failed transiently.
+        let _ = self.flush_pending_acks().await;
 
         // 1. Risk-reducing KillOrders take strict priority.
         let kill_keys = self
@@ -276,17 +291,16 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 continue;
             }
 
-            // Step 5: execute HALT_NEW / FLATTEN, persist nonce, emit ACKED_BY_EXEC.
+            // Step 5: Latch trading halt BEFORE any venue I/O so partial/failed FLATTEN can never
+            // leave the engine Active; then persist nonce and queue durable ACKED_BY_EXEC receipt.
             let nonce = envelope.payload.nonce;
             let action = envelope.payload.action;
+            self.runtime_state = ExecRuntimeState::HaltedNew {
+                nonce,
+                reason: envelope.payload.reason.clone(),
+            };
             let (flattened_symbols, cancelled_orders) = match action {
-                KillAction::HaltNew => {
-                    self.runtime_state = ExecRuntimeState::HaltedNew {
-                        nonce,
-                        reason: envelope.payload.reason.clone(),
-                    };
-                    (Vec::new(), 0)
-                }
+                KillAction::HaltNew => (Vec::new(), 0),
                 KillAction::Flatten => {
                     let (syms, cancelled) = self
                         .flatten_all_positions(
@@ -313,13 +327,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 flattened_symbols,
                 cancelled_orders,
             };
-            let ack_key = format!(
-                "{}kill-ack-{nonce}.json",
-                self.config.mailbox_prefixes.telemetry_prefix
-            );
-            let ack_bytes = serde_json::to_vec(&ack)?;
-            self.mailbox.put_bytes(&ack_key, ack_bytes).await?;
-            self.mailbox.delete(&key).await?;
+            self.enqueue_pending_ack(&ack)?;
+            self.flush_pending_acks().await?;
+            let _ = self.mailbox.delete(&key).await;
 
             self.emit_alert(
                 AlertSeverity::Critical,
@@ -437,9 +447,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         mark_prices: &BTreeMap<String, f64>,
         spreads_bps: &BTreeMap<String, f64>,
     ) -> Result<RebalanceReport, ExecError> {
-        // Gate 0: must be Active.
-        match &self.runtime_state {
-            ExecRuntimeState::Active { .. } => {}
+        // Gate 0: must be Active; extract signed leverage ceiling.
+        let max_leverage = match &self.runtime_state {
+            ExecRuntimeState::Active { max_leverage, .. } => *max_leverage,
             ExecRuntimeState::Unprotected { symbol, reason } => {
                 return Err(ExecError::UnprotectedPosition {
                     symbol: symbol.clone(),
@@ -451,7 +461,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     reason: format!("engine state is {other:?}"),
                 });
             }
-        }
+        };
 
         // Guard 2: Post-close rebalance time window lock.
         let elapsed_secs = now_secs - bar_close_secs;
@@ -479,6 +489,8 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         let nav_update = self
             .nav_breaker
             .update_equity(snapshot.total_equity, now_secs)?;
+        self.nav_breaker
+            .persist(&self.config.state_dir.join("nav_state.json"))?;
 
         if nav_update.transitioned_to_half {
             self.emit_alert(
@@ -577,9 +589,23 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             }
         }
 
-        // Apply Unit NAV exposure scaling (1.0 in Normal, 0.5 in Half).
-        for target in netted.values_mut() {
+        // Apply Unit NAV exposure scaling (1.0 in Normal, 0.5 in Half) and enforce signed
+        // PromotionPackage max_leverage ceiling before submitting risk-increasing orders.
+        let mut gross_target_notional = 0.0_f64;
+        for (symbol, target) in &mut netted {
             target.target_qty *= position_scale;
+            let mp = mark_prices.get(symbol).copied().unwrap_or(0.0);
+            gross_target_notional += target.target_qty.abs() * mp * target.mapping.contract_size;
+        }
+        if snapshot.total_equity > 0.0 {
+            let target_leverage = gross_target_notional / snapshot.total_equity;
+            if target_leverage > max_leverage + 1e-9 {
+                return Err(ExecError::TradingHalted {
+                    reason: format!(
+                        "target gross leverage {target_leverage:.3}x exceeds signed max_leverage {max_leverage:.3}x"
+                    ),
+                });
+            }
         }
 
         let mut executed_orders = Vec::new();
@@ -666,6 +692,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         reduce_only,
                     ));
                 }
+                let mut pending_resting_order = false;
                 for (leg_kind, side, lots, quantity, reduce_only) in legs {
                     if let Some(ack) = self
                         .submit_leg_with_wal(LegSpec {
@@ -682,13 +709,24 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         })
                         .await?
                     {
+                        let status = ack.status;
+                        let filled = ack.filled_qty;
                         executed_orders.push(ack);
+                        if status == OrderStatus::Filled {
+                            final_qty += if side == OrderSide::Buy {
+                                filled
+                            } else {
+                                -filled
+                            };
+                        } else {
+                            // Do not advance flip legs or cancel resting maker orders until filled.
+                            pending_resting_order = true;
+                            break;
+                        }
                     }
-                    final_qty += if side == OrderSide::Buy {
-                        quantity
-                    } else {
-                        -quantity
-                    };
+                }
+                if pending_resting_order {
+                    continue;
                 }
             }
 
@@ -900,8 +938,6 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
     ) -> Result<(), ExecError> {
         let stop_side = side_for_delta(-signed_position_qty);
         let qty = signed_position_qty.abs();
-        let _ = self.venue.cancel_all_open_orders(Some(symbol)).await?;
-
         let sl_req = StopLossOrderRequest {
             client_order_id: format!("sl-{rebalance_id}-{symbol}"),
             symbol: symbol.to_string(),
@@ -911,10 +947,32 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             trigger_type: StopTriggerType::MarkPrice,
             reduce_only: true,
         };
-        let _ = self.venue.place_stop_loss(&sl_req).await?;
 
-        // Mandatory readback verification.
-        let open_stops = self.venue.fetch_open_stop_losses(symbol).await?;
+        let open_stops = match self.venue.cancel_all_open_orders(Some(symbol)).await {
+            Err(e) => {
+                return Err(self.mark_unprotected(symbol, format!("cancel stops: {e}"), now_secs));
+            }
+            Ok(_) => match self.venue.place_stop_loss(&sl_req).await {
+                Err(e) => {
+                    return Err(self.mark_unprotected(
+                        symbol,
+                        format!("place stop: {e}"),
+                        now_secs,
+                    ));
+                }
+                Ok(_) => match self.venue.fetch_open_stop_losses(symbol).await {
+                    Err(e) => {
+                        return Err(self.mark_unprotected(
+                            symbol,
+                            format!("readback: {e}"),
+                            now_secs,
+                        ));
+                    }
+                    Ok(stops) => stops,
+                },
+            },
+        };
+
         let verified = open_stops.iter().any(|sl| {
             let price_diff_bps = ((sl.trigger_price - hint.trigger_mark_price).abs()
                 / hint.trigger_mark_price)
@@ -933,22 +991,72 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 qty,
                 open_stops.len()
             );
-            self.runtime_state = ExecRuntimeState::Unprotected {
-                symbol: symbol.to_string(),
-                reason: reason.clone(),
-            };
-            self.emit_alert(
-                AlertSeverity::Critical,
-                "UNPROTECTED_POSITION",
-                format!("{symbol}: {reason}"),
-                now_secs,
-            );
-            return Err(ExecError::UnprotectedPosition {
-                symbol: symbol.to_string(),
-                reason,
-            });
+            return Err(self.mark_unprotected(symbol, reason, now_secs));
         }
         Ok(())
+    }
+
+    fn mark_unprotected(&mut self, symbol: &str, reason: String, now_secs: i64) -> ExecError {
+        self.runtime_state = ExecRuntimeState::Unprotected {
+            symbol: symbol.to_string(),
+            reason: reason.clone(),
+        };
+        self.emit_alert(
+            AlertSeverity::Critical,
+            "UNPROTECTED_POSITION",
+            format!("{symbol}: {reason}"),
+            now_secs,
+        );
+        ExecError::UnprotectedPosition {
+            symbol: symbol.to_string(),
+            reason,
+        }
+    }
+
+    fn pending_acks_path(&self) -> PathBuf {
+        self.config.state_dir.join("pending_acks.json")
+    }
+
+    fn enqueue_pending_ack(&self, ack: &KillOrderAck) -> Result<(), ExecError> {
+        let path = self.pending_acks_path();
+        let mut list = load_pending_acks(&path)?;
+        if !list.iter().any(|a| a.nonce == ack.nonce) {
+            list.push(ack.clone());
+            save_pending_acks(&path, &list)?;
+        }
+        Ok(())
+    }
+
+    /// Retries publishing any durable pending `ACKED_BY_EXEC` receipts to object storage.
+    pub async fn flush_pending_acks(&self) -> Result<usize, ExecError> {
+        let path = self.pending_acks_path();
+        let list = load_pending_acks(&path)?;
+        if list.is_empty() {
+            return Ok(0);
+        }
+        let (mut remaining, mut published, mut first_err) = (Vec::new(), 0usize, None);
+        for ack in list {
+            let key = format!(
+                "{}kill-ack-{}.json",
+                self.config.mailbox_prefixes.telemetry_prefix, ack.nonce
+            );
+            match self
+                .mailbox
+                .put_bytes(&key, serde_json::to_vec(&ack)?)
+                .await
+            {
+                Ok(()) => published += 1,
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                    remaining.push(ack);
+                }
+            }
+        }
+        save_pending_acks(&path, &remaining)?;
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(published)
     }
 
     async fn flatten_all_positions(
@@ -985,6 +1093,31 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         }
         Ok((flattened, cancelled))
     }
+}
+
+fn load_pending_acks(path: &Path) -> Result<Vec<KillOrderAck>, ExecError> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
+}
+
+fn save_pending_acks(path: &Path, acks: &[KillOrderAck]) -> Result<(), ExecError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("acks.tmp");
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)?;
+        f.write_all(&serde_json::to_vec(acks)?)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 fn side_for_delta(delta: f64) -> OrderSide {

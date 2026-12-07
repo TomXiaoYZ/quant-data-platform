@@ -1436,3 +1436,117 @@ async fn stop_price_tamper_challenge_tamper_and_idle_margin_redeem() {
         ExecRuntimeState::Unprotected { symbol, .. } if symbol == "BTCUSDT-PERP"
     ));
 }
+
+#[tokio::test]
+async fn codex_review_hardening_regression() {
+    let tmp = TempDir::new().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let lock_file = tmp.path().join("gate2.lock.json");
+    write_dual_lock(&lock_file, "pkg-hard", BASE_NOW - 60, BASE_NOW + 3600);
+
+    let root_key = EdSigningKey::from_bytes(&[51u8; 32]);
+    let p256_key = P256SigningKey::from_slice(&[52u8; 32]).expect("p256");
+    let ed_hw_key = EdSigningKey::from_bytes(&[53u8; 32]);
+
+    let mailbox = InMemoryMailboxStore::new();
+    let venue = SimulatedVenueAdapter::new("sim-hard", 100_000.0);
+    venue
+        .set_mark_price("BTCUSDT-PERP", 50_000.0)
+        .expect("mark");
+    let cfg = build_config(
+        &state_dir, &lock_file, true, &root_key, &p256_key, &ed_hw_key,
+    );
+    let mut engine = ExecutionEngine::new(
+        cfg.clone(),
+        venue.clone(),
+        mailbox.clone(),
+        100_000.0,
+        BypassAlertDispatcher::new(Arc::new(NoopAlertSink)),
+    )
+    .expect("engine");
+
+    // Signed package with max_leverage = 1.0
+    let mut payload = sample_promotion_payload("pkg-hard", BASE_NOW);
+    payload.max_leverage = 1.0;
+    let pkg = sign_promotion_package(payload, &root_key).expect("sign");
+    mailbox
+        .put_bytes(
+            "inbox/promotions/hard.json",
+            serde_json::to_vec(&pkg).expect("json"),
+        )
+        .await
+        .expect("put");
+    let _ = engine.poll_mailbox_once(BASE_NOW).await.expect("activate");
+
+    let mut mark_prices = BTreeMap::new();
+    mark_prices.insert("BTCUSDT-PERP".to_string(), 50_000.0);
+
+    // 1. Over-leverage (> 1.0x) rejected fail-closed.
+    let mut over_lev = TargetPortfolio::new(TimestampUs::from_micros(BASE_NOW * 1_000_000));
+    over_lev
+        .set_sleeve_weight(
+            InstrumentId::from_canonical_key("BTCUSDT-PERP"),
+            "s1",
+            3.0,
+            ExecutionPreference::Taker,
+        )
+        .expect("w");
+    let err_lev = engine
+        .execute_rebalance(
+            "reb-lev",
+            &over_lev,
+            BASE_NOW,
+            BASE_NOW + 5,
+            &mark_prices,
+            &BTreeMap::new(),
+        )
+        .await
+        .expect_err("over-leverage must be rejected");
+    assert!(matches!(err_lev, ExecError::TradingHalted { .. }));
+
+    // 2. Unit NAV HALF state survives restart & torn WAL tail is cleanly recovered.
+    venue.set_equity(74_000.0, 74_000.0).expect("dd -26%");
+    let mut ok_p = TargetPortfolio::new(TimestampUs::from_micros(BASE_NOW * 1_000_000));
+    ok_p.set_sleeve_qty(
+        InstrumentId::from_canonical_key("BTCUSDT-PERP"),
+        "s1",
+        0.20,
+        ExecutionPreference::Taker,
+    )
+    .expect("q");
+    let _ = engine
+        .execute_rebalance(
+            "reb-half-persist",
+            &ok_p,
+            BASE_NOW,
+            BASE_NOW + 10,
+            &mark_prices,
+            &BTreeMap::new(),
+        )
+        .await
+        .expect("half");
+    assert!(matches!(
+        engine.nav_breaker().state(),
+        CircuitBreakerState::Half { .. }
+    ));
+
+    // Simulate a mid-write crash leaving an unterminated torn JSON tail in intent.wal.
+    let wal_path = state_dir.join("intent.wal");
+    let mut wal_bytes = fs::read(&wal_path).expect("read wal");
+    wal_bytes.extend_from_slice(b"{\"client_order_id\":\"torn-tail-no-newline");
+    fs::write(&wal_path, wal_bytes).expect("write torn wal");
+
+    let restarted = ExecutionEngine::new(
+        cfg,
+        venue,
+        mailbox,
+        100_000.0,
+        BypassAlertDispatcher::new(Arc::new(NoopAlertSink)),
+    )
+    .expect("restarted engine must recover torn WAL tail and reload NAV state");
+    assert!(matches!(
+        restarted.nav_breaker().state(),
+        CircuitBreakerState::Half { .. }
+    ));
+    assert!((restarted.nav_breaker().position_scale() - 0.5).abs() < 1e-9);
+}

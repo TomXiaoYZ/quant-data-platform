@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -90,18 +90,54 @@ impl IntentWal {
         }
         let mut records = BTreeMap::new();
         if path.exists() {
-            let file = File::open(&path)?;
-            let reader = BufReader::new(file);
-            for (line_idx, line) in reader.lines().enumerate() {
-                let line = line?;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
+            let mut raw = Vec::new();
+            File::open(&path)?.read_to_end(&mut raw)?;
+            let mut valid_end = 0usize;
+            let mut offset = 0usize;
+            let mut line_no = 0usize;
+            let mut truncated_tail = false;
+
+            while offset < raw.len() {
+                line_no += 1;
+                let rel_nl = raw[offset..].iter().position(|&b| b == b'\n');
+                let (slice, next_offset, has_newline) = match rel_nl {
+                    Some(pos) => (&raw[offset..offset + pos], offset + pos + 1, true),
+                    None => (&raw[offset..], raw.len(), false),
+                };
+                let is_last = next_offset == raw.len();
+                let line_str = std::str::from_utf8(slice);
+                let trimmed = line_str.map(str::trim);
+                if matches!(trimmed, Ok("")) {
+                    offset = next_offset;
+                    valid_end = offset;
                     continue;
                 }
-                let rec: OrderIntentRecord = serde_json::from_str(trimmed).map_err(|e| {
-                    ExecError::Wal(format!("corrupt WAL record at line {}: {e}", line_idx + 1))
-                })?;
-                records.insert(rec.client_order_id.clone(), rec);
+                match trimmed
+                    .ok()
+                    .filter(|_| has_newline)
+                    .and_then(|s| serde_json::from_str::<OrderIntentRecord>(s).ok())
+                {
+                    Some(rec) => {
+                        records.insert(rec.client_order_id.clone(), rec);
+                        offset = next_offset;
+                        valid_end = offset;
+                    }
+                    None if is_last => {
+                        // Torn trailing append from a mid-write crash: recover durable prefix.
+                        truncated_tail = true;
+                        break;
+                    }
+                    None => {
+                        return Err(ExecError::Wal(format!(
+                            "corrupt committed WAL record at line {line_no}"
+                        )));
+                    }
+                }
+            }
+            if truncated_tail {
+                let file = OpenOptions::new().write(true).open(&path)?;
+                file.set_len(valid_end as u64)?;
+                file.sync_all()?;
             }
         } else {
             let file = OpenOptions::new().create(true).append(true).open(&path)?;
