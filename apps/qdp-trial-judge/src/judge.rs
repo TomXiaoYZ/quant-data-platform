@@ -144,6 +144,7 @@ struct CommittedTrial {
     returns_len: usize,
     returns_sha: String,
     timeline_sha: Option<String>,
+    holdout_rows_exposed: u64,
 }
 type Core = (
     String,
@@ -285,6 +286,8 @@ impl TrialJudge {
             }
             pub_receipts.push(pr);
         }
+        let has_u = pub_receipts.iter().any(|r| r.holdout_unlocked);
+        rej(!input.allow_holdout_ceremony || has_u, "holdout policy")?;
         let (clen, csha) = (
             input.candidate_returns.len(),
             returns_series_sha256(&input.candidate_returns),
@@ -410,6 +413,8 @@ fn adjudicate_tx(
         .iter()
         .any(|r| r.ledger_entry_sha256.as_deref() == Some(m.receipt_sha.as_str()));
     rej(own, "candidate must supply its own committed read_receipt")?;
+    let ho_ok = inp.allow_holdout_ceremony || m.holdout_rows_exposed == 0;
+    rej(ho_ok, "holdout policy")?;
     let (fam_aligned, other_pen) = partition_family_pool(&inp.family_returns, &done, m)?;
     let stats = compute_psr_dsr_with_penalty(
         &inp.candidate_returns,
@@ -500,7 +505,7 @@ fn reconstruct_lord(ctrl: &[LedgerEntry], w0_def: f64, alpha_def: f64) -> Result
 fn parse_family_trials(ch: &[LedgerEntry]) -> Result<(Vec<CommittedTrial>, usize), JE> {
     let (mut reads, mut ref_r, mut done_bt) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let (mut legacy_reads, mut legacy_evals) = (BTreeSet::new(), 0usize);
-    let mut bt_att: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut bt_att: BTreeMap<String, (String, String, u64)> = BTreeMap::new();
     let mut done = Vec::new();
     for e in ch {
         if e.kind == "read_receipt" {
@@ -526,17 +531,33 @@ fn parse_family_trials(ch: &[LedgerEntry]) -> Result<(Vec<CommittedTrial>, usize
             );
             rej(reads.contains(&r_sha), "unknown read_receipt")?;
             ref_r.insert(r_sha.clone());
+            let p = &e.payload;
+            let ho_p = p
+                .get("holdout_rows_exposed")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             match phase {
                 "bt_attempt" => {
-                    bt_att.insert(tid, (cid, r_sha));
+                    let xs = p
+                        .get("input_receipt_entry_sha256s")
+                        .and_then(Value::as_array);
+                    for v in xs.into_iter().flatten() {
+                        if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
+                            rej(is_sha256_hex(s) && reads.contains(s), "bad input receipt")?;
+                            ref_r.insert(s.to_owned());
+                        }
+                    }
+                    bt_att.insert(tid, (cid, r_sha, ho_p));
                 }
                 "bt_result" | "external_eval" => {
+                    let mut ho = ho_p;
                     if phase == "bt_result" {
-                        let (ac, ar) = bt_att
+                        let (ac, ar, aho) = bt_att
                             .get(&tid)
                             .ok_or_else(|| JE::InvalidInput("bt_result lacks bt_attempt".into()))?;
                         bad(ac == &cid && ar == &r_sha, "bt_result mismatch")?;
                         done_bt.insert(tid.clone());
+                        ho = *aho;
                     }
                     done.push(CommittedTrial {
                         entry_sha: e.entry_sha256.clone(),
@@ -551,6 +572,7 @@ fn parse_family_trials(ch: &[LedgerEntry]) -> Result<(Vec<CommittedTrial>, usize
                             .get("timeline_sha256")
                             .and_then(Value::as_str)
                             .map(str::to_owned),
+                        holdout_rows_exposed: ho,
                     });
                 }
                 _ => return Err(JE::InvalidInput("unsupported evaluation phase".into())),
@@ -651,7 +673,7 @@ fn validate_public_receipt(
     )?;
     rej(
         if cer {
-            pr.holdout_unlocked
+            pr.holdout_unlocked || pr.holdout_rows_exposed == 0
         } else {
             pr.holdout_rows_exposed == 0 && !pr.holdout_unlocked
         },
@@ -801,6 +823,8 @@ pub fn verify_proof_bundle(
         });
     }
     bver(linked, "evaluation unlinked to verified receipt")?;
+    let has_u = b.receipts.iter().any(|r| r.holdout_unlocked);
+    bver(!b.allow_holdout_ceremony || has_u, "holdout policy")?;
     let (s, l) = (&b.stats_summary, &b.lord_summary);
     let fin = [
         s.n_eff,
