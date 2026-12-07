@@ -39,6 +39,8 @@ pub enum CircuitBreakerState {
         triggered_at_secs: i64,
         shadow_nav: f64,
         shadow_peak_nav: f64,
+        #[serde(default)]
+        exposure_halved: bool,
     },
     HardKill {
         triggered_at_secs: i64,
@@ -69,6 +71,8 @@ pub struct UnitNavCircuitBreaker {
     unit_nav: f64,
     peak_unit_nav: f64,
     last_equity: f64,
+    #[serde(default)]
+    signed_max_drawdown: Option<f64>,
     state: CircuitBreakerState,
 }
 
@@ -93,8 +97,35 @@ impl UnitNavCircuitBreaker {
             unit_nav: 1.0,
             peak_unit_nav: 1.0,
             last_equity: initial_equity,
+            signed_max_drawdown: None,
             state: CircuitBreakerState::Normal,
         })
+    }
+
+    /// Persists the stricter signed `PromotionPackage.max_drawdown_limit` (positive fraction,
+    /// e.g. `0.10` for `-10%`) so it remains enforced across `HALT_NEW`, `UNPROTECTED`, and restarts.
+    pub fn set_signed_max_drawdown(&mut self, limit: f64) {
+        if limit.is_finite() && limit > 0.0 && limit < 1.0 {
+            self.signed_max_drawdown = Some(limit);
+        }
+    }
+
+    /// Marks that the live portfolio has actually completed the 0.5x exposure reduction in `Half`
+    /// mode, enabling 2x shadow-NAV return scaling for recovery tracking.
+    pub fn confirm_half_exposure_applied(&mut self) {
+        if let CircuitBreakerState::Half {
+            exposure_halved, ..
+        } = &mut self.state
+        {
+            *exposure_halved = true;
+        }
+    }
+
+    fn effective_hard_kill_threshold(&self) -> f64 {
+        match self.signed_max_drawdown {
+            Some(lim) => self.config.hard_kill_drawdown_threshold.max(-lim),
+            None => self.config.hard_kill_drawdown_threshold,
+        }
     }
 
     pub fn load_or_init(
@@ -207,12 +238,14 @@ impl UnitNavCircuitBreaker {
         let mut transitioned_to_hard_kill = false;
         let mut recovered_to_normal = false;
 
+        let effective_hard_kill = self.effective_hard_kill_threshold();
+
         match &mut self.state {
             CircuitBreakerState::HardKill { .. } => {
                 // Terminal state: requires explicit operator intervention outside live loop.
             }
             CircuitBreakerState::Normal => {
-                if dd <= self.config.hard_kill_drawdown_threshold {
+                if dd <= effective_hard_kill {
                     self.state = CircuitBreakerState::HardKill {
                         triggered_at_secs: now_secs,
                         drawdown: dd,
@@ -223,6 +256,7 @@ impl UnitNavCircuitBreaker {
                         triggered_at_secs: now_secs,
                         shadow_nav: self.unit_nav,
                         shadow_peak_nav: self.peak_unit_nav,
+                        exposure_halved: false,
                     };
                     transitioned_to_half = true;
                 }
@@ -230,18 +264,20 @@ impl UnitNavCircuitBreaker {
             CircuitBreakerState::Half {
                 shadow_nav,
                 shadow_peak_nav,
+                exposure_halved,
                 ..
             } => {
-                if dd <= self.config.hard_kill_drawdown_threshold {
+                if dd <= effective_hard_kill {
                     self.state = CircuitBreakerState::HardKill {
                         triggered_at_secs: now_secs,
                         drawdown: dd,
                     };
                     transitioned_to_hard_kill = true;
                 } else {
-                    // Since live exposure is halved (0.5x), the unhalved shadow portfolio experiences
-                    // 2x the realized return step.
-                    let shadow_step = (1.0 + 2.0 * period_return).max(0.0);
+                    // Only double realized returns after live exposure has actually been halved;
+                    // before that rebalance completes, track shadow NAV at 1x live returns.
+                    let mult = if *exposure_halved { 2.0 } else { 1.0 };
+                    let shadow_step = (1.0 + mult * period_return).max(0.0);
                     *shadow_nav *= shadow_step;
                     if *shadow_nav > *shadow_peak_nav {
                         *shadow_peak_nav = *shadow_nav;

@@ -285,19 +285,15 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         // If an earlier local HARD_KILL or accepted FLATTEN failed transiently, keep trading halted
         // and automatically retry flattening residual positions independently of message TTL.
         match self.runtime_state.clone() {
-            ExecRuntimeState::Active {
-                max_drawdown_limit, ..
-            } => {
+            ExecRuntimeState::Active { .. } => {
                 if !self.wal.pending_intents().is_empty() {
                     let _ = self.reconcile_pending_wal(now_secs).await;
                 }
-                let _ = self
-                    .check_local_hard_kill_only(Some(max_drawdown_limit), now_secs)
-                    .await;
+                let _ = self.check_local_hard_kill_only(now_secs).await;
             }
-            ExecRuntimeState::HaltedNew { .. } => {
-                // Keep monitoring local Unit NAV drawdown even while new orders are halted.
-                let _ = self.check_local_hard_kill_only(None, now_secs).await;
+            ExecRuntimeState::HaltedNew { .. } | ExecRuntimeState::Unprotected { .. } => {
+                // Keep monitoring local & signed drawdown limits even while new orders are blocked.
+                let _ = self.check_local_hard_kill_only(now_secs).await;
             }
             ExecRuntimeState::HardKilled { .. } => {
                 let _ = self.retry_emergency_flatten(now_secs).await;
@@ -474,6 +470,10 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             }
 
             let pkg_id = pkg.payload.package_id.clone();
+            self.nav_breaker
+                .set_signed_max_drawdown(pkg.payload.max_drawdown_limit);
+            self.nav_breaker
+                .persist(&self.config.state_dir.join("nav_state.json"))?;
             self.runtime_state = ExecRuntimeState::Active {
                 package_id: pkg_id.clone(),
                 strategy_id: pkg.payload.strategy_id.clone(),
@@ -600,24 +600,22 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         mark_prices: &BTreeMap<String, f64>,
         spreads_bps: &BTreeMap<String, f64>,
     ) -> Result<RebalanceReport, ExecError> {
-        // Gate 0: must be Active; extract signed leverage and drawdown ceilings.
-        // Even in HaltedNew, still evaluate local Unit NAV hard-kill before rejecting new orders.
-        let (max_leverage, max_drawdown_limit) = match &self.runtime_state {
-            ExecRuntimeState::Active {
-                max_leverage,
-                max_drawdown_limit,
-                ..
-            } => (*max_leverage, *max_drawdown_limit),
+        // Gate 0: must be Active; extract signed leverage ceiling.
+        // Even in HaltedNew or Unprotected, still evaluate local/signed hard-kill before rejecting.
+        let max_leverage = match &self.runtime_state {
+            ExecRuntimeState::Active { max_leverage, .. } => *max_leverage,
             ExecRuntimeState::HaltedNew { .. } => {
-                let _ = self.check_local_hard_kill_only(None, now_secs).await;
+                let _ = self.check_local_hard_kill_only(now_secs).await;
                 return Err(ExecError::TradingHalted {
                     reason: format!("engine state is {:?}", self.runtime_state),
                 });
             }
             ExecRuntimeState::Unprotected { symbol, reason } => {
+                let (sym, rsn) = (symbol.clone(), reason.clone());
+                let _ = self.check_local_hard_kill_only(now_secs).await;
                 return Err(ExecError::UnprotectedPosition {
-                    symbol: symbol.clone(),
-                    reason: reason.clone(),
+                    symbol: sym,
+                    reason: rsn,
                 });
             }
             other => {
@@ -671,10 +669,8 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             );
         }
 
-        let signed_dd_breached = nav_update.drawdown <= -max_drawdown_limit;
         if nav_update.transitioned_to_hard_kill
             || matches!(nav_update.state, CircuitBreakerState::HardKill { .. })
-            || signed_dd_breached
         {
             self.set_and_persist_runtime_state(ExecRuntimeState::HardKilled {
                 drawdown: nav_update.drawdown,
@@ -1029,6 +1025,16 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             }
         }
 
+        // If operating in HALF mode and all reduction orders settled (no pending intents), confirm
+        // that live exposure is actually halved so shadow-NAV recovery tracks 2x returns accurately.
+        if matches!(self.nav_breaker.state(), CircuitBreakerState::Half { .. })
+            && self.wal.pending_intents().is_empty()
+        {
+            self.nav_breaker.confirm_half_exposure_applied();
+            self.nav_breaker
+                .persist(&self.config.state_dir.join("nav_state.json"))?;
+        }
+
         // Guard 7: Idle margin yield conversion gate (blocked in any restricted state).
         let idle_margin_action = self.evaluate_idle_margin_gate().await?;
 
@@ -1276,21 +1282,15 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         Ok(())
     }
 
-    async fn check_local_hard_kill_only(
-        &mut self,
-        signed_max_dd: Option<f64>,
-        now_secs: i64,
-    ) -> Result<bool, ExecError> {
+    async fn check_local_hard_kill_only(&mut self, now_secs: i64) -> Result<bool, ExecError> {
         let snap = self.venue.fetch_account_snapshot().await?;
         let nav_update = self
             .nav_breaker
             .update_equity(snap.total_equity, now_secs)?;
         self.nav_breaker
             .persist(&self.config.state_dir.join("nav_state.json"))?;
-        let signed_breached = signed_max_dd.is_some_and(|lim| nav_update.drawdown <= -lim);
         if nav_update.transitioned_to_hard_kill
             || matches!(nav_update.state, CircuitBreakerState::HardKill { .. })
-            || signed_breached
         {
             self.set_and_persist_runtime_state(ExecRuntimeState::HardKilled {
                 drawdown: nav_update.drawdown,
