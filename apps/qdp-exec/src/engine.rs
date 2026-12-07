@@ -1440,7 +1440,9 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
     ) -> Result<(), ExecError> {
         let path = self.config.state_dir.join("pending_stop_cancels.json");
         let mut queue = load_pending_stop_cancels(&path)?;
-        let mut changed = false;
+        let before = queue.len();
+        queue.retain(|(s, vid)| !(s == symbol && vid == active_venue_order_id));
+        let mut changed = queue.len() != before;
         for old in open_stops {
             if old.venue_order_id == active_venue_order_id {
                 continue;
