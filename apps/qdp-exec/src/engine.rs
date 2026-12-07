@@ -620,7 +620,10 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             )
                             .await?;
                             protected_symbols.push(intent.symbol.clone());
-                        } else if !self.wal.has_subsequent_full_close(&intent.client_order_id) {
+                        } else if !self
+                            .wal
+                            .has_subsequent_full_close(&intent.client_order_id, ack.filled_qty)
+                        {
                             // Fill confirmed on venue but position not yet visible in account
                             // snapshot (and no subsequent full close recorded): retain Pending
                             // protection obligation until position appears and stop is verified.

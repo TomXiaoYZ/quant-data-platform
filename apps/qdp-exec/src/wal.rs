@@ -208,14 +208,23 @@ impl IntentWal {
     }
 
     /// Returns true only when subsequent (strictly higher WAL append sequence) opposite-side
-    /// `reduce_only` `Filled` intents for the same symbol sum to at least `intent.quantity`,
-    /// proving that this specific opening's exposure was causally extinguished.
-    pub fn has_subsequent_full_close(&self, opening_client_order_id: &str) -> bool {
+    /// `reduce_only` `Filled` intents for the same symbol sum to at least `required_qty`
+    /// (the confirmed executed quantity of the opening), proving its exposure was extinguished.
+    pub fn has_subsequent_full_close(
+        &self,
+        opening_client_order_id: &str,
+        required_qty: f64,
+    ) -> bool {
         let (Some(opening), Some(&open_seq)) = (
             self.records.get(opening_client_order_id),
             self.order_seq.get(opening_client_order_id),
         ) else {
             return false;
+        };
+        let target_qty = if required_qty > 0.0 && required_qty.is_finite() {
+            required_qty
+        } else {
+            opening.quantity
         };
         let closed_qty: f64 = self
             .records
@@ -229,7 +238,7 @@ impl IntentWal {
             })
             .map(|(_, rec)| rec.quantity)
             .sum();
-        closed_qty + 1e-9 >= opening.quantity
+        closed_qty + 1e-9 >= target_qty
     }
 
     /// Returns all intents still in `Pending` state (e.g. after timeout or process crash).
