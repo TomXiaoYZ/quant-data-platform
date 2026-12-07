@@ -636,6 +636,12 @@ async fn maintenance_io_fault_surfaces_degraded_health_and_recovers_backlog() {
     std::fs::create_dir(&fault_dir).expect("create fault dir");
     let _perm_guard = RestorePerm(fault_dir.clone());
     std::fs::set_permissions(&fault_dir, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    if std::fs::read_dir(&fault_dir).is_ok() {
+        let _ = std::fs::set_permissions(&fault_dir, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir(&fault_dir);
+        rt.shutdown().await;
+        return;
+    }
 
     wait_stream_ticks(&rt, rt.lakehouse.ticks_emitted() + 4).await;
     let ingest = &rt.lakehouse.health.snapshot()["ingest"];
