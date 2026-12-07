@@ -596,8 +596,13 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             && let Some(sl_hint) = intent.stop_loss
                         {
                             let snap = self.venue.fetch_account_snapshot().await?;
+                            let expected_sign = match intent.side {
+                                OrderSide::Buy => 1.0_f64,
+                                OrderSide::Sell => -1.0_f64,
+                            };
                             if let Some(pos) = snap.positions.get(&intent.symbol)
                                 && pos.quantity.abs() > QTY_EPS
+                                && pos.quantity.signum() == expected_sign
                             {
                                 self.place_and_verify_stop_loss(
                                     &intent.rebalance_id,
