@@ -410,9 +410,18 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     | ExecRuntimeState::Flattened { .. }
                     | ExecRuntimeState::HardKilled { .. }
             );
-            // Never advance nonce via HaltNew while an unreadable mailbox object might hold a
-            // lower-nonce FLATTEN; once already liquidating/flattened, advancing is safe.
+            // When an unreadable mailbox object exists in this batch and we are not yet
+            // liquidating, immediately persist local HaltedNew (blocking new openings across
+            // restarts and TTL expiry) WITHOUT advancing last_executed_nonce or deleting the
+            // inbox object, so any lower-nonce FLATTEN behind the read error can still execute.
             if kill_read_err.is_some() && action == KillAction::HaltNew && !already_liquidating {
+                if !matches!(self.runtime_state, ExecRuntimeState::HaltedNew { .. }) {
+                    let wm = self.nonce_store.last_executed_nonce();
+                    self.set_and_persist_runtime_state(ExecRuntimeState::HaltedNew {
+                        nonce: wm,
+                        reason: format!("provisional_halt_new(nonce={nonce}): {reason}"),
+                    })?;
+                }
                 continue;
             }
             let acks = match action {
@@ -1282,15 +1291,10 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         Some(acc + q * px * cs)
                     })
                 });
-            let confirmed_halved = if !baseline_prices_ok {
-                false
-            } else if baseline_at_current_px > 1e-6 {
-                post_gross <= baseline_at_current_px * 0.5 + 1e-6
-                    && reduced_at_current_px
-                        .is_some_and(|r| r + 1e-6 >= baseline_at_current_px * 0.5)
-            } else {
-                (!executed_orders.is_empty() || !recovered_orders.is_empty()) && post_gross > 1e-6
-            };
+            let confirmed_halved = baseline_prices_ok
+                && baseline_at_current_px > 1e-6
+                && post_gross <= baseline_at_current_px * 0.5 + 1e-6
+                && reduced_at_current_px.is_some_and(|r| r + 1e-6 >= baseline_at_current_px * 0.5);
             if confirmed_halved {
                 self.nav_breaker.confirm_half_exposure_applied();
                 self.nav_breaker
@@ -1466,26 +1470,8 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         .venue
                         .query_order_by_client_id(&client_order_id)
                         .await?
-                        && ack.status == OrderStatus::Filled
                     {
-                        let defer = !leg.reduce_only && leg.stop_loss.is_some();
-                        if !defer {
-                            self.record_half_fill(
-                                &client_order_id,
-                                leg.symbol,
-                                leg.reduce_only,
-                                leg.pre_order_qty,
-                                leg.side,
-                                ack.filled_qty,
-                            )?;
-                            self.wal.mark_terminal(
-                                &client_order_id,
-                                IntentStatus::Filled,
-                                Some(ack.venue_order_id.clone()),
-                                leg.now_secs,
-                            )?;
-                        }
-                        return Ok(Some(ack));
+                        return self.finalize_queried_ack(&leg, &client_order_id, ack);
                     }
                 }
                 IntentStatus::Rejected | IntentStatus::Cancelled => {
@@ -1550,18 +1536,70 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 Ok(Some(ack))
             }
             Err(VenueError::Rejected(msg)) => {
-                self.wal.mark_terminal(
-                    &client_order_id,
-                    IntentStatus::Rejected,
-                    None,
-                    leg.now_secs,
-                )?;
+                // Distinguish duplicate-ID rejection (original order still live/filled on venue)
+                // from a genuine rejection of the order itself before retiring WAL tracking.
+                match self.venue.query_order_by_client_id(&client_order_id).await {
+                    Ok(Some(existing_ack))
+                        if matches!(
+                            existing_ack.status,
+                            OrderStatus::Accepted | OrderStatus::Filled
+                        ) || (existing_ack.status == OrderStatus::Cancelled
+                            && existing_ack.filled_qty > QTY_EPS) =>
+                    {
+                        return self.finalize_queried_ack(&leg, &client_order_id, existing_ack);
+                    }
+                    Ok(_) => {
+                        self.wal.mark_terminal(
+                            &client_order_id,
+                            IntentStatus::Rejected,
+                            None,
+                            leg.now_secs,
+                        )?;
+                    }
+                    Err(_) => {}
+                }
                 Err(ExecError::Venue(VenueError::Rejected(msg)))
             }
             Err(err @ (VenueError::Timeout(_) | VenueError::Transport(_))) => {
                 Err(ExecError::Venue(err))
             }
         }
+    }
+
+    fn finalize_queried_ack(
+        &mut self,
+        leg: &LegSpec<'_>,
+        client_order_id: &str,
+        ack: OrderAck,
+    ) -> Result<Option<OrderAck>, ExecError> {
+        let status = match ack.status {
+            OrderStatus::Accepted => return Ok(Some(ack)),
+            OrderStatus::Filled => IntentStatus::Filled,
+            OrderStatus::Cancelled => IntentStatus::Cancelled,
+            OrderStatus::Rejected => IntentStatus::Rejected,
+        };
+        let defer = !leg.reduce_only
+            && leg.stop_loss.is_some()
+            && (status == IntentStatus::Filled
+                || (status == IntentStatus::Cancelled && ack.filled_qty > QTY_EPS));
+        if !defer {
+            self.record_half_fill(
+                client_order_id,
+                leg.symbol,
+                leg.reduce_only,
+                leg.pre_order_qty,
+                leg.side,
+                ack.filled_qty,
+            )?;
+            self.wal.mark_terminal_with_filled(
+                client_order_id,
+                status,
+                Some(ack.venue_order_id.clone()),
+                (ack.filled_qty > QTY_EPS).then_some(ack.filled_qty),
+                leg.now_secs,
+            )?;
+        }
+        Ok(Some(ack))
     }
 
     async fn place_and_verify_stop_loss(

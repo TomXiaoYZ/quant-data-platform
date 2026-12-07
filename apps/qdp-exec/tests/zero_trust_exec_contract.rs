@@ -40,6 +40,9 @@ const ORIGIN: &str = "https://exec.qdp.local";
 struct FaultConfig {
     timeout_before_accept_remaining: usize,
     timeout_after_fill_remaining: usize,
+    accept_and_timeout_remaining: usize,
+    hide_first_n_queries: usize,
+    reject_duplicate_client_id: bool,
     drop_stop_readback: bool,
     tamper_stop_readback_price_factor: Option<f64>,
     override_stop_readback_symbol: Option<String>,
@@ -159,6 +162,29 @@ impl VenueAdapter for SimulatedVenueAdapter {
                 "simulated timeout before accept".into(),
             ));
         }
+        if st.faults.reject_duplicate_client_id
+            && st.orders_by_client_id.contains_key(&req.client_order_id)
+        {
+            return Err(VenueError::Rejected("duplicate client_order_id".into()));
+        }
+        if st.faults.accept_and_timeout_remaining > 0 {
+            st.faults.accept_and_timeout_remaining -= 1;
+            let seq = st.next_order_seq;
+            st.next_order_seq += 1;
+            let ack = OrderAck {
+                client_order_id: req.client_order_id.clone(),
+                venue_order_id: format!("sim-ord-{seq}"),
+                symbol: req.symbol.clone(),
+                side: req.side,
+                status: OrderStatus::Accepted,
+                filled_qty: 0.0,
+                avg_fill_price: 0.0,
+            };
+            st.submitted_order_log.push(req.clone());
+            st.orders_by_client_id
+                .insert(req.client_order_id.clone(), ack);
+            return Err(VenueError::Timeout("timeout after accept".into()));
+        }
         let price = st
             .mark_prices
             .get(&req.symbol)
@@ -214,11 +240,12 @@ impl VenueAdapter for SimulatedVenueAdapter {
         &self,
         client_order_id: &str,
     ) -> Result<Option<OrderAck>, VenueError> {
-        Ok(self
-            .lock_state()?
-            .orders_by_client_id
-            .get(client_order_id)
-            .cloned())
+        let mut st = self.lock_state()?;
+        if st.faults.hide_first_n_queries > 0 {
+            st.faults.hide_first_n_queries -= 1;
+            return Ok(None);
+        }
+        Ok(st.orders_by_client_id.get(client_order_id).cloned())
     }
 
     async fn place_stop_loss(
@@ -2708,5 +2735,164 @@ async fn m4_2c_r3_verdict_closure_regressions() {
                 && v.submitted_orders().expect("o").len() == 2
                 && r2.wal().pending_intents().is_empty()
         );
+    }
+}
+
+#[tokio::test]
+async fn m4_2d_r4_verdict_three_high_regressions() {
+    let rk = EdSigningKey::from_bytes(&[91u8; 32]);
+    let pk = P256SigningKey::from_slice(&[92u8; 32]).expect("p256");
+    let ek = EdSigningKey::from_bytes(&[93u8; 32]);
+    let btc = InstrumentId::from_canonical_key("BTCUSDT-PERP");
+    let b = BASE_NOW;
+    let m50 = BTreeMap::from([("BTCUSDT-PERP".to_string(), 50_000.0)]);
+    let mk_t = |ts: i64, qty: f64, stop: f64| {
+        let mut p = TargetPortfolio::new(TimestampUs::from_micros(ts * 1_000_000));
+        p.set_sleeve_qty(btc, "s", qty, ExecutionPreference::Taker)
+            .expect("q");
+        p.set_stop_loss(btc, StopLossHint::new(stop, true, true).expect("sl"))
+            .expect("sl");
+        p
+    };
+    let mk_env = |tmp: &TempDir, pkg: &str| {
+        let lock = tmp.path().join("gate2.lock.json");
+        write_dual_lock(&lock, pkg, b - 60, b + 3600, &rk);
+        let v = SimulatedVenueAdapter::new(pkg, 100_000.0);
+        v.set_mark_price("BTCUSDT-PERP", 50_000.0).expect("px");
+        let c = build_config(&tmp.path().join("state"), &lock, true, &rk, &pk, &ek);
+        (c, InMemoryMailboxStore::new(), v)
+    };
+
+    // 1. HIGH 1: Accepted resting order is NEVER resubmitted on None->Accepted query transition,
+    //    and duplicate-ID Rejected while original is Accepted NEVER drops WAL pending tracking.
+    {
+        let tmp = TempDir::new().expect("d-h1");
+        let (cfg, mb, v) = mk_env(&tmp, "pkg-2d-h1");
+        let mut eng = new_eng(cfg, v.clone(), mb.clone());
+        activate_signed_package(&mut eng, &mb, "pkg-2d-h1", &rk, b).await;
+        let t1 = mk_t(b, 1.0, 45e3);
+        let f_acc = FaultConfig {
+            accept_and_timeout_remaining: 1,
+            ..Default::default()
+        };
+        v.set_faults(f_acc).expect("f");
+        assert!(reb(&mut eng, "d1-acc", &t1, b + 5, &m50).await.is_err());
+        assert!(
+            v.submitted_orders().expect("o").len() == 1 && eng.wal().pending_intents().len() == 1
+        );
+        // 1st query (reconcile) returns None, 2nd query (submit_leg) returns Accepted -> no resubmit!
+        let f_hide1 = FaultConfig {
+            hide_first_n_queries: 1,
+            ..Default::default()
+        };
+        v.set_faults(f_hide1).expect("f");
+        assert!(reb(&mut eng, "d1-acc", &t1, b + 10, &m50).await.is_ok());
+        assert!(
+            v.submitted_orders().expect("o").len() == 1 && eng.wal().pending_intents().len() == 1
+        );
+        // Both pre-queries return None, duplicate submit returns Rejected, post-query sees Accepted -> WAL stays Pending!
+        let f_dup = FaultConfig {
+            hide_first_n_queries: 2,
+            reject_duplicate_client_id: true,
+            ..Default::default()
+        };
+        v.set_faults(f_dup).expect("f");
+        assert!(reb(&mut eng, "d1-acc", &t1, b + 15, &m50).await.is_ok());
+        assert!(
+            v.submitted_orders().expect("o").len() == 1 && eng.wal().pending_intents().len() == 1
+        );
+    }
+
+    // 2. HIGH 2: Unreadable lower-nonce FLATTEN + readable HALT_NEW -> immediately persists
+    //    HaltedNew (survives restart & TTL) without advancing nonce; later FLATTEN still runs.
+    {
+        let tmp = TempDir::new().expect("d-h2");
+        let (cfg, inner, v) = mk_env(&tmp, "pkg-2d-h2");
+        let mb = FaultyMailbox {
+            inner: inner.clone(),
+            fail_key: "inbox/kill_orders/kill-9.json".into(),
+        };
+        let mut eng = new_eng(cfg.clone(), v.clone(), mb);
+        let fl = WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV;
+        let mk_k = |n: u64, action: KillAction| {
+            let p = KillOrderPayload {
+                nonce: n,
+                issued_at_secs: b,
+                expires_at_secs: b + 300,
+                action,
+                reason: format!("k-{n}"),
+            };
+            serde_json::to_vec(
+                &sign_kill_order_p256(p, "yubikey-p256-1", RP_ID, ORIGIN, fl, n as u32, &pk)
+                    .expect("s"),
+            )
+            .expect("j")
+        };
+        inner
+            .put_bytes(
+                "inbox/kill_orders/kill-9.json",
+                mk_k(9, KillAction::Flatten),
+            )
+            .await
+            .expect("9");
+        inner
+            .put_bytes(
+                "inbox/kill_orders/kill-10.json",
+                mk_k(10, KillAction::HaltNew),
+            )
+            .await
+            .expect("10");
+        assert!(eng.poll_mailbox_once(b + 10).await.is_err());
+        assert!(matches!(
+            eng.runtime_state(),
+            ExecRuntimeState::HaltedNew { .. }
+        ));
+        assert_eq!(eng.nonce_store().last_executed_nonce(), 0);
+        // Restart persists HaltedNew without advancing nonce; new opening rejected even after TTL!
+        let mut re = new_eng(cfg, v, inner.clone());
+        assert!(matches!(
+            re.runtime_state(),
+            ExecRuntimeState::HaltedNew { .. }
+        ));
+        assert_eq!(re.nonce_store().last_executed_nonce(), 0);
+        assert!(
+            reb(&mut re, "d2-blk", &mk_t(b + 500, 1.0, 45e3), b + 500, &m50)
+                .await
+                .is_err()
+        );
+        // Once kill-9 becomes readable, both FLATTEN (9) and HALT_NEW (10) execute and publish ACKs!
+        assert!(re.poll_mailbox_once(b + 20).await.is_ok());
+        assert_eq!(re.nonce_store().last_executed_nonce(), 10);
+        assert!(matches!(
+            re.runtime_state(),
+            ExecRuntimeState::Flattened { nonce: 9, .. }
+        ));
+        for a in [
+            "telemetry/acks/kill-ack-9.json",
+            "telemetry/acks/kill-ack-10.json",
+        ] {
+            assert!(inner.get_bytes(a).await.is_ok());
+        }
+    }
+
+    // 3. HIGH 3: Zero starting positions + equity drop to HALF + first buy 1.1 -> exposure_halved == false.
+    {
+        let tmp = TempDir::new().expect("d-h3");
+        let (cfg, mb, v) = mk_env(&tmp, "pkg-2d-h3");
+        let mut eng = new_eng(cfg, v.clone(), mb.clone());
+        activate_signed_package(&mut eng, &mb, "pkg-2d-h3", &rk, b).await;
+        v.set_equity(74_000.0, 74_000.0).expect("dd");
+        assert!(
+            reb(&mut eng, "d3-open", &mk_t(b + 5, 2.2, 45e3), b + 5, &m50)
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            eng.nav_breaker().state(),
+            CircuitBreakerState::Half {
+                exposure_halved: false,
+                ..
+            }
+        ));
     }
 }
