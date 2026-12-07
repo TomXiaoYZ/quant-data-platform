@@ -1216,6 +1216,8 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             // timeout/crash recovery where delta == 0).
             if final_qty.abs() > QTY_EPS
                 && let Some(sl_hint) = target.stop_loss
+                && ((final_qty > QTY_EPS && sl_hint.is_long_stop_below)
+                    || (final_qty < -QTY_EPS && !sl_hint.is_long_stop_below))
             {
                 self.place_and_verify_stop_loss(
                     rebalance_id,
