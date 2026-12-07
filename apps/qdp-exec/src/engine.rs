@@ -1224,13 +1224,16 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         .await?
                         && ack.status == OrderStatus::Filled
                     {
-                        self.wal.mark_terminal(
-                            &client_order_id,
-                            IntentStatus::Filled,
-                            Some(ack.venue_order_id.clone()),
-                            leg.now_secs,
-                        )?;
-                        return Ok(None);
+                        let defer = !leg.reduce_only && leg.stop_loss.is_some();
+                        if !defer {
+                            self.wal.mark_terminal(
+                                &client_order_id,
+                                IntentStatus::Filled,
+                                Some(ack.venue_order_id.clone()),
+                                leg.now_secs,
+                            )?;
+                        }
+                        return Ok(Some(ack));
                     }
                 }
                 IntentStatus::Rejected | IntentStatus::Cancelled => {
