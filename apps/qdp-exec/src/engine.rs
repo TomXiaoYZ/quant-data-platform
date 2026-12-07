@@ -285,14 +285,15 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         // If an earlier local HARD_KILL or accepted FLATTEN failed transiently, keep trading halted
         // and automatically retry flattening residual positions independently of message TTL.
         match self.runtime_state.clone() {
-            ExecRuntimeState::Standby | ExecRuntimeState::Active { .. } => {
+            ExecRuntimeState::Standby
+            | ExecRuntimeState::Active { .. }
+            | ExecRuntimeState::HaltedNew { .. }
+            | ExecRuntimeState::Unprotected { .. } => {
+                // Keep reconciling pending opening fills (and protecting them) plus monitoring
+                // local & signed drawdown limits across all non-liquidated states.
                 if !self.wal.pending_intents().is_empty() {
                     let _ = self.reconcile_pending_wal(now_secs).await;
                 }
-                let _ = self.check_local_hard_kill_only(now_secs).await;
-            }
-            ExecRuntimeState::HaltedNew { .. } | ExecRuntimeState::Unprotected { .. } => {
-                // Keep monitoring local & signed drawdown limits even while new orders are blocked.
                 let _ = self.check_local_hard_kill_only(now_secs).await;
             }
             ExecRuntimeState::HardKilled { .. } => {
@@ -1405,10 +1406,18 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
     }
 
     fn mark_unprotected(&mut self, symbol: &str, reason: String, now_secs: i64) -> ExecError {
-        let _ = self.set_and_persist_runtime_state(ExecRuntimeState::Unprotected {
-            symbol: symbol.to_string(),
-            reason: reason.clone(),
-        });
+        if !matches!(
+            self.runtime_state,
+            ExecRuntimeState::HaltedNew { .. }
+                | ExecRuntimeState::Flattening { .. }
+                | ExecRuntimeState::Flattened { .. }
+                | ExecRuntimeState::HardKilled { .. }
+        ) {
+            let _ = self.set_and_persist_runtime_state(ExecRuntimeState::Unprotected {
+                symbol: symbol.to_string(),
+                reason: reason.clone(),
+            });
+        }
         self.emit_alert(
             AlertSeverity::Critical,
             "UNPROTECTED_POSITION",
