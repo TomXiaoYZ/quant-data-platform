@@ -649,7 +649,8 @@ async fn zero_trust_mailbox_wal_and_unit_nav_guards_end_to_end() {
         1,
         "WAL must guarantee zero duplicate orders across timeout & restart"
     );
-    assert_eq!(reb1.recovered_orders.len(), 1);
+    assert!(restarted.wal().pending_intents().is_empty());
+    assert!(reb1.executed_orders.is_empty());
     assert_eq!(reb1.sub_lot_skipped.len(), 1);
     assert_eq!(reb1.sub_lot_skipped[0].symbol, "ETHUSDT-PERP");
     assert_eq!(reb1.verified_stop_symbols, vec!["BTCUSDT-PERP".to_string()]);

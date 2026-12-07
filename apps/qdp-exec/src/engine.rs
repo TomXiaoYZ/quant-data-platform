@@ -285,7 +285,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         // If an earlier local HARD_KILL or accepted FLATTEN failed transiently, keep trading halted
         // and automatically retry flattening residual positions independently of message TTL.
         match self.runtime_state.clone() {
-            ExecRuntimeState::Active { .. } => {
+            ExecRuntimeState::Standby | ExecRuntimeState::Active { .. } => {
                 if !self.wal.pending_intents().is_empty() {
                     let _ = self.reconcile_pending_wal(now_secs).await;
                 }
@@ -307,10 +307,6 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     )
                     .await
                 {
-                    self.set_and_persist_runtime_state(ExecRuntimeState::Flattened {
-                        nonce,
-                        reason,
-                    })?;
                     let ack = KillOrderAck {
                         status: KillOrderAck::STATUS_ACKED_BY_EXEC.to_string(),
                         nonce,
@@ -319,12 +315,18 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         flattened_symbols: syms,
                         cancelled_orders: cancelled,
                     };
+                    // Durably queue ACK BEFORE transitioning out of Flattening so a crash cannot
+                    // lose the receipt.
                     self.enqueue_pending_ack(&ack)?;
+                    self.set_and_persist_runtime_state(ExecRuntimeState::Flattened {
+                        nonce,
+                        reason,
+                    })?;
                     let _ = self.flush_pending_acks().await;
                     report.executed_kill_orders.push(ack);
                 }
             }
-            _ => {}
+            ExecRuntimeState::Flattened { .. } => {}
         }
 
         // 1. Risk-reducing KillOrders take strict priority.
@@ -365,29 +367,35 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     | ExecRuntimeState::Flattened { .. }
                     | ExecRuntimeState::HardKilled { .. }
             );
-            match action {
-                KillAction::HaltNew if already_liquidating => {
-                    // Never downgrade an active/completed liquidation to plain HaltedNew.
-                }
+            let ack = match action {
                 KillAction::HaltNew => {
-                    self.set_and_persist_runtime_state(ExecRuntimeState::HaltedNew {
+                    if !already_liquidating {
+                        self.set_and_persist_runtime_state(ExecRuntimeState::HaltedNew {
+                            nonce,
+                            reason: reason.clone(),
+                        })?;
+                    }
+                    let ack = KillOrderAck {
+                        status: KillOrderAck::STATUS_ACKED_BY_EXEC.to_string(),
                         nonce,
-                        reason: reason.clone(),
-                    })?;
+                        action,
+                        acked_at_secs: now_secs,
+                        flattened_symbols: Vec::new(),
+                        cancelled_orders: 0,
+                    };
+                    // Durably queue ACK BEFORE advancing nonce or deleting the inbox command.
+                    self.enqueue_pending_ack(&ack)?;
+                    self.nonce_store.advance(nonce)?;
+                    let _ = self.mailbox.delete(&key).await;
+                    ack
                 }
                 KillAction::Flatten => {
                     self.set_and_persist_runtime_state(ExecRuntimeState::Flattening {
                         nonce,
                         reason: reason.clone(),
                     })?;
-                }
-            }
-            self.nonce_store.advance(nonce)?;
-            let _ = self.mailbox.delete(&key).await;
-
-            let (flattened_symbols, cancelled_orders) = match action {
-                KillAction::HaltNew => (Vec::new(), 0),
-                KillAction::Flatten => {
+                    self.nonce_store.advance(nonce)?;
+                    let _ = self.mailbox.delete(&key).await;
                     let (syms, cancelled) = self
                         .flatten_all_positions(
                             &format!("kill-order-{nonce}"),
@@ -395,23 +403,23 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             now_secs,
                         )
                         .await?;
+                    let ack = KillOrderAck {
+                        status: KillOrderAck::STATUS_ACKED_BY_EXEC.to_string(),
+                        nonce,
+                        action,
+                        acked_at_secs: now_secs,
+                        flattened_symbols: syms,
+                        cancelled_orders: cancelled,
+                    };
+                    // Durably queue ACK BEFORE transitioning out of Flattening.
+                    self.enqueue_pending_ack(&ack)?;
                     self.set_and_persist_runtime_state(ExecRuntimeState::Flattened {
                         nonce,
                         reason,
                     })?;
-                    (syms, cancelled)
+                    ack
                 }
             };
-
-            let ack = KillOrderAck {
-                status: KillOrderAck::STATUS_ACKED_BY_EXEC.to_string(),
-                nonce,
-                action,
-                acked_at_secs: now_secs,
-                flattened_symbols,
-                cancelled_orders,
-            };
-            self.enqueue_pending_ack(&ack)?;
             self.flush_pending_acks().await?;
 
             self.emit_alert(
@@ -631,7 +639,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         // Even in HaltedNew or Unprotected, still evaluate local/signed hard-kill before rejecting.
         let max_leverage = match &self.runtime_state {
             ExecRuntimeState::Active { max_leverage, .. } => *max_leverage,
-            ExecRuntimeState::HaltedNew { .. } => {
+            ExecRuntimeState::Standby | ExecRuntimeState::HaltedNew { .. } => {
                 let _ = self.check_local_hard_kill_only(now_secs).await;
                 return Err(ExecError::TradingHalted {
                     reason: format!("engine state is {:?}", self.runtime_state),
