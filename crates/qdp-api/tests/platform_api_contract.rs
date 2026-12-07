@@ -7,8 +7,8 @@ use axum::{Json, Router};
 use ed25519_dalek::SigningKey;
 use qdp_access::{AccessGateway, GatewayConfig};
 use qdp_api::{
-    ApiError, ExtensionHealth, PlatformApiBuilder, PlatformApiConfig, RouteExtension,
-    spawn_platform_server,
+    ApiError, ExtensionHealth, McpToolError, McpToolExtension, McpToolSpec, PlatformApiBuilder,
+    PlatformApiConfig, RouteExtension, spawn_platform_server,
 };
 use qdp_catalog::iceberg::spec::{
     NestedField, PrimitiveType, Schema as IceSchema, SortOrder, Type,
@@ -532,6 +532,59 @@ async fn mcp_tools_enforce_access_gateway_clipping_and_record_trial_ledger() {
     .await;
 }
 
+#[tokio::test]
+async fn mcp_preview_query_enforces_research_holdout_cutoff_and_blocks_metered_analytics() {
+    on_every_backend("mcp_guard", async |store| {
+        let tmp = TempDir::new().expect("tmp");
+        let wh = format!("file://{}/wh", tmp.path().display());
+        let comm = SqlLakeCommitter::from_pool(store.pool().clone(), "qdp", &wh);
+        let rows = [(1, "BTC", T0 + DAY, 10.0), (2, "BTC", T0 + 2 * DAY, 20.0), (3, "BTC", T0 + 3 * DAY, 9999.0)];
+        seed_table(store, &comm, "silver.open_bars", Some(AccessClass::Open), &rows).await;
+        seed_table(store, &comm, "silver.metered_bars", Some(AccessClass::Metered), &rows).await;
+        // Gateway has NO holdout cutoff, but PlatformApiConfig enforces research_holdout_cutoff_us
+        let (res, gw) = make_gateway(store, &tmp.path().join("spill"), None);
+        let mut cfg = PlatformApiConfig::new("qdp", &wh, "grpc://127.0.0.1:8815")
+            .with_research_holdout_cutoff_us(HOLDOUT);
+        cfg.default_workspace_id = WS;
+        let router = PlatformApiBuilder::new(store.clone(), res, gw, cfg).build().expect("build");
+        let srv = spawn_platform_server(router, ([127, 0, 0, 1], 0).into(), CancellationToken::new()).await.expect("spawn");
+        let (mcp_url, http, auth) = (format!("{}/mcp", srv.base_url()), Client::new(), format!("Bearer {TOKEN}"));
+        let call = |id: u64, sql: &str, cut: Option<i64>| {
+            let mut args = json!({ "sql": sql, "family_id": "mcp-guard" });
+            if let Some(c) = cut { args["as_of_cutoff_us"] = json!(c); }
+            let req = http.post(&mcp_url).header("Authorization", &auth).json(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"preview_query","arguments":args}}));
+            async move { req.send().await.expect("s").json::<Value>().await.expect("j") }
+        };
+
+        // 1. Metered raw row sampling clipped to HOLDOUT even when request asks for a later cutoff
+        let raw = call(1, "SELECT id, close FROM qdp.silver.metered_bars ORDER BY id", Some(HOLDOUT + 10 * DAY)).await;
+        assert_eq!(raw["result"]["isError"], false, "{raw}");
+        assert_eq!(raw["result"]["structuredContent"]["row_count"], 2);
+        assert_eq!(raw["result"]["structuredContent"]["receipt"]["effective_cutoff_us"], HOLDOUT);
+        assert!(!raw.to_string().contains("9999"));
+
+        // 2. Metered analytics / window / GROUP BY / subquery / self-join MUST be blocked (HIGH 8)
+        for (i, bad_sql) in [
+            "SELECT AVG(close) FROM qdp.silver.metered_bars",
+            "SELECT SUM(close) FROM qdp.silver.metered_bars GROUP BY symbol",
+            "SELECT LAG(close) OVER (ORDER BY id) FROM qdp.silver.metered_bars",
+            "SELECT * FROM (SELECT close FROM qdp.silver.metered_bars) t",
+            "SELECT a.close FROM qdp.silver.metered_bars a JOIN qdp.silver.metered_bars b ON a.id = b.id",
+        ].into_iter().enumerate() {
+            let r = call(10 + i as u64, bad_sql, None).await;
+            assert_eq!(r["result"]["isError"], true, "must block `{bad_sql}`: {r}");
+        }
+
+        // 3. Open table aggregates allowed AND clipped by research_holdout_cutoff_us (AVG(10, 20) == 15.0)
+        let open_agg = call(20, "SELECT AVG(close) AS avg_c FROM qdp.silver.open_bars", None).await;
+        assert_eq!(open_agg["result"]["isError"], false, "{open_agg}");
+        assert_eq!(open_agg["result"]["structuredContent"]["rows"][0]["avg_c"], "15.0");
+
+        srv.shutdown().await;
+    })
+    .await;
+}
+
 struct MockExt {
     name: String,
     prefix: String,
@@ -690,6 +743,119 @@ async fn route_extension_mounts_cleanly_and_rejects_reserved_prefix_collision() 
     assert_eq!(body2["status"], "not_ready");
     assert_eq!(body2["extensions"]["custom"]["healthy"], false);
 
+    srv.shutdown().await;
+    store.close().await;
+}
+
+struct MockMcpExt {
+    name: String,
+    tool_name: String,
+}
+
+#[async_trait::async_trait]
+impl McpToolExtension for MockMcpExt {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn tools(&self) -> Vec<McpToolSpec> {
+        vec![McpToolSpec {
+            name: self.tool_name.clone(),
+            description: "echo test tool".into(),
+            input_schema: json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+        }]
+    }
+    async fn call_tool(
+        &self,
+        tool_name: &str,
+        principal: Option<&str>,
+        arguments: Value,
+    ) -> Option<Result<Value, McpToolError>> {
+        if tool_name != self.tool_name {
+            return None;
+        }
+        if arguments.get("fail").and_then(Value::as_bool) == Some(true) {
+            return Some(Err(McpToolError::ToolError(
+                "simulated tool failure".into(),
+            )));
+        }
+        Some(Ok(json!({ "echo": arguments, "principal": principal })))
+    }
+}
+
+#[tokio::test]
+async fn mcp_tool_extension_merges_tools_dispatches_calls_and_rejects_collisions() {
+    let dir = TempDir::new().expect("tmp");
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("mcp.db").display());
+    let store = CatalogStore::connect(&url).await.expect("sqlite");
+    store.run_migrations().await.expect("mig");
+    let res = ObjectStoreResolver::new();
+    let eng = QueryEngine::try_new(QueryEngineConfig::with_spill_dir(dir.path()), res.clone())
+        .expect("eng");
+    let gw = AccessGateway::new(
+        store.clone(),
+        eng,
+        GatewayConfig::new("qdp", SigningKey::from_bytes(&[8u8; 32]), [4u8; 32]),
+    );
+    let cfg = PlatformApiConfig::new("qdp", "file:///tmp/wh", "grpc://127.0.0.1:50051");
+
+    let clash = PlatformApiBuilder::new(store.clone(), res.clone(), gw.clone(), cfg.clone())
+        .with_mcp_extension(Arc::new(MockMcpExt {
+            name: "bad".into(),
+            tool_name: "list_tables".into(),
+        }))
+        .build()
+        .expect_err("must reject builtin MCP tool collision");
+    assert!(matches!(clash, ApiError::ExtensionConflict(_)));
+
+    let router = PlatformApiBuilder::new(store.clone(), res, gw, cfg)
+        .with_mcp_extension(Arc::new(MockMcpExt {
+            name: "ext-echo".into(),
+            tool_name: "custom.echo".into(),
+        }))
+        .build()
+        .expect("build");
+    let srv = spawn_platform_server(router, ([127, 0, 0, 1], 0).into(), CancellationToken::new())
+        .await
+        .expect("spawn");
+    let cli = Client::new();
+    let list: Value = cli
+        .post(format!("{}/mcp", srv.base_url()))
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .send()
+        .await
+        .expect("list")
+        .json()
+        .await
+        .expect("json");
+    let tools = list["result"]["tools"].as_array().expect("tools");
+    assert!(tools.iter().any(|t| t["name"] == "custom.echo"));
+    assert!(tools.iter().any(|t| t["name"] == "preview_query"));
+
+    let ok: Value = cli
+        .post(format!("{}/mcp", srv.base_url()))
+        .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "custom.echo", "arguments": {"query": "preserved"}}}))
+        .send()
+        .await
+        .expect("call")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(ok["result"]["isError"], false);
+    assert_eq!(
+        ok["result"]["structuredContent"]["echo"]["query"],
+        "preserved"
+    );
+
+    let err_r: Value = cli
+        .post(format!("{}/mcp", srv.base_url()))
+        .json(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "custom.echo", "arguments": {"fail": true}}}))
+        .send()
+        .await
+        .expect("err")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(err_r["result"]["isError"], true);
     srv.shutdown().await;
     store.close().await;
 }

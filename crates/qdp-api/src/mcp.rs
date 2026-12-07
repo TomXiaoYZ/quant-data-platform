@@ -1,5 +1,5 @@
 //! Native MCP JSON-RPC 2.0 governance tool service (`POST /mcp`).
-//! Security invariant: `preview_query` ALWAYS executes through `AccessGateway::query_stream`.
+//! Security invariant: `preview_query` ALWAYS executes through `AccessGateway::query_preview_stream`.
 
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use axum::Json;
@@ -11,11 +11,12 @@ use futures::TryStreamExt;
 use qdp_access::{AccessError, AccessRequestContext, HoldoutUnlockToken};
 use qdp_core::LicenseClass;
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::str::FromStr;
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
+use crate::extension::McpToolError;
 use crate::routes::{
     Qp, query_commits, query_lineage, query_streams, query_table_detail, query_visible_tables,
 };
@@ -131,7 +132,14 @@ pub(crate) async fn mcp_handler(
         ),
         "ping" => rpc_ok(id, json!({})),
         "tools/list" => {
-            let tools: Value = serde_json::from_str(TOOLS_JSON).unwrap_or(Value::Array(Vec::new()));
+            let mut tools: Vec<Value> = serde_json::from_str(TOOLS_JSON).unwrap_or_default();
+            for ext in st.mcp_extensions.iter() {
+                for spec in ext.tools() {
+                    if let Ok(v) = serde_json::to_value(spec) {
+                        tools.push(v);
+                    }
+                }
+            }
             rpc_ok(id, json!({ "tools": tools }))
         }
         "tools/call" => {
@@ -166,15 +174,15 @@ async fn dispatch(
     st: &PlatformState,
     who: Option<&str>,
     name: &str,
-    mut raw: Value,
+    raw: Value,
 ) -> Result<Value, McpErr> {
     let auth = who.is_some();
-    if let Some(m) = raw.as_object_mut()
-        && let Some(q) = m.remove("query")
-    {
-        m.entry("q").or_insert(q);
-    }
-    let to_qp = |v: Value| {
+    let to_qp = |mut v: Value| {
+        if let Some(m) = v.as_object_mut()
+            && let Some(q) = m.remove("query")
+        {
+            m.entry("q").or_insert(q);
+        }
         serde_json::from_value::<Qp>(v).map_err(|_| McpErr::Params("invalid arguments".into()))
     };
     match name {
@@ -207,7 +215,19 @@ async fn dispatch(
                 .map_err(|_| McpErr::Params("invalid arguments".into()))?;
             run_preview(st, who, a).await
         }
-        other => Err(McpErr::Unknown(other.to_owned())),
+        other => {
+            for ext in st.mcp_extensions.iter() {
+                if let Some(res) = ext.call_tool(other, who, raw.clone()).await {
+                    return match res {
+                        Ok(v) => Ok(tool_ok(v)),
+                        Err(McpToolError::ToolError(m)) => Ok(tool_err(m)),
+                        Err(McpToolError::InvalidParams(m)) => Err(McpErr::Params(m)),
+                        Err(McpToolError::Internal) => Err(McpErr::Internal),
+                    };
+                }
+            }
+            Err(McpErr::Unknown(other.to_owned()))
+        }
     }
 }
 
@@ -227,7 +247,8 @@ async fn run_preview(
     };
     let fam = ot("family_id", &a.family_id)?.unwrap_or("mcp-preview");
     let mut req = AccessRequestContext::new(principal, ws, fam);
-    req.as_of_cutoff_us = a.as_of_cutoff_us;
+    req.as_of_cutoff_us =
+        crate::merge_holdout_cutoff(st.config.research_holdout_cutoff_us, a.as_of_cutoff_us);
     if let Some(tok) = ot("unlock_token", &a.unlock_token)? {
         match HoldoutUnlockToken::from_b64(tok) {
             Ok(t) => req.unlock_token = Some(t),
@@ -246,40 +267,63 @@ async fn run_preview(
         }
         req.allowed_licenses = Some(lics);
     }
-    let (receipt, mut stream) = match st.gateway.query_stream(&req, sql).await {
+    let (receipt, stream) = match st.gateway.query_preview_stream(&req, sql).await {
         Ok(r) => r,
         Err(e) => return Ok(tool_err(e.to_grpc_status().message())),
     };
-    let sc = stream.schema();
-    let cols: Vec<String> = sc.fields().iter().map(|f| f.name().clone()).collect();
+    let cols: Vec<String> = stream
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.name().clone())
+        .collect();
+    let (rows, trunc) = match collect_preview_rows(&cols, stream, lim).await {
+        Ok(v) => v,
+        Err(Ok(e)) => return Ok(tool_err(AccessError::from_df(e).to_grpc_status().message())),
+        Err(Err(_)) => return Err(McpErr::Internal),
+    };
+    let rcpt = json!({ "ledger_seq": receipt.seq, "ledger_entry_sha256": receipt.ledger_entry_sha256, "effective_cutoff_us": receipt.claim.effective_cutoff_us, "holdout_unlocked": receipt.claim.holdout_unlocked, "files_digest": receipt.claim.files_digest, "table_fqns": receipt.claim.table_fqns, "signature_hex": receipt.signature_hex });
+    let out = json!({ "columns": cols, "row_count": rows.len(), "rows": rows, "truncated": trunc, "receipt": rcpt });
+    Ok(tool_ok(out))
+}
+
+/// Shared bounded Arrow batch-to-JSON row materializer for `/mcp` `preview_query` and `/ext/quant-lab/sql/execute`.
+pub async fn collect_preview_rows<E>(
+    cols: &[String],
+    mut stream: impl futures::Stream<Item = Result<arrow::record_batch::RecordBatch, E>> + Unpin,
+    lim: usize,
+) -> Result<(Vec<Value>, bool), Result<E, arrow::error::ArrowError>> {
     let (mut rows, mut trunc, opts) = (Vec::new(), false, FormatOptions::default());
     while let Some(res) = stream.try_next().await.transpose() {
-        let b = match res {
-            Ok(b) => b,
-            Err(e) => return Ok(tool_err(AccessError::from_df(e).to_grpc_status().message())),
-        };
-        let mut fmts = Vec::with_capacity(cols.len());
-        for c in b.columns() {
-            fmts.push(ArrayFormatter::try_new(c.as_ref(), &opts).map_err(|_| McpErr::Internal)?);
-        }
+        let b = res.map_err(Ok)?;
+        let fmts: Vec<_> = b
+            .columns()
+            .iter()
+            .map(|c| ArrayFormatter::try_new(c.as_ref(), &opts))
+            .collect::<Result<_, _>>()
+            .map_err(Err)?;
         for r in 0..b.num_rows() {
             if rows.len() >= lim {
                 trunc = true;
                 break;
             }
-            let mut obj = Map::with_capacity(cols.len());
-            for (c, name) in cols.iter().enumerate() {
-                let v =
-                    (!b.column(c).is_null(r)).then(|| Value::String(fmts[c].value(r).to_string()));
-                obj.insert(name.clone(), v.unwrap_or(Value::Null));
-            }
+            let obj = cols
+                .iter()
+                .enumerate()
+                .map(|(c, n)| {
+                    let v = if b.column(c).is_null(r) {
+                        Value::Null
+                    } else {
+                        Value::String(fmts[c].value(r).to_string())
+                    };
+                    (n.clone(), v)
+                })
+                .collect();
             rows.push(Value::Object(obj));
         }
         if trunc {
             break;
         }
     }
-    let rcpt = json!({ "ledger_seq": receipt.seq, "ledger_entry_sha256": receipt.ledger_entry_sha256, "effective_cutoff_us": receipt.claim.effective_cutoff_us, "holdout_unlocked": receipt.claim.holdout_unlocked, "files_digest": receipt.claim.files_digest, "table_fqns": receipt.claim.table_fqns, "signature_hex": receipt.signature_hex });
-    let out = json!({ "columns": cols, "row_count": rows.len(), "rows": rows, "truncated": trunc, "receipt": rcpt });
-    Ok(tool_ok(out))
+    Ok((rows, trunc))
 }

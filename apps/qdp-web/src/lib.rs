@@ -3,6 +3,10 @@
 
 mod ops;
 mod quality;
+#[cfg(feature = "quant-suite")]
+mod quant_lab;
+#[cfg(feature = "quant-suite")]
+mod quant_mcp;
 
 use async_trait::async_trait;
 use axum::Router;
@@ -20,6 +24,13 @@ use std::sync::Arc;
 pub use ops::{
     DEFAULT_PARTITION_LIMIT, DEFAULT_SMALL_FILE_THRESHOLD_BYTES, MAX_PARTITION_LIMIT, OpsError,
 };
+#[cfg(feature = "quant-suite")]
+pub use quant_lab::{
+    LabError, QUANT_APPS_MIGRATIONS, QUANT_LAB_EXTENSION_NAME, QUANT_LAB_PREFIX, QuantLabConfig,
+    QuantLabExtension, QuantLabState,
+};
+#[cfg(feature = "quant-suite")]
+pub use quant_mcp::{QUANT_MCP_EXTENSION_NAME, QuantMcpExtension};
 
 pub const WEB_OPS_EXTENSION_NAME: &str = "qdp-web-ops";
 pub const WEB_OPS_PREFIX: &str = "/ext/web-ops";
@@ -141,6 +152,43 @@ pub fn build_web_app(
     ));
     let api = PlatformApiBuilder::new(store, resolver, gateway, api_config)
         .with_extension(ext)
+        .build()?;
+    Ok(api.merge(web_shell_router()))
+}
+
+#[cfg(feature = "quant-suite")]
+pub fn build_quant_web_app(
+    store: CatalogStore,
+    resolver: ObjectStoreResolver,
+    gateway: AccessGateway,
+    mut api_config: PlatformApiConfig,
+    web_config: WebOpsConfig,
+    mut quant_config: QuantLabConfig,
+) -> Result<Router, ApiError> {
+    let eff_cut = qdp_api::merge_holdout_cutoff(
+        api_config.research_holdout_cutoff_us,
+        quant_config.holdout_cutoff_us,
+    );
+    api_config.research_holdout_cutoff_us = eff_cut;
+    quant_config.holdout_cutoff_us = eff_cut;
+    let ops_ext = Arc::new(WebOpsExtension::new(
+        store.clone(),
+        resolver.clone(),
+        gateway.clone(),
+        web_config,
+    ));
+    let quant_state = QuantLabState::new(
+        store.clone(),
+        resolver.clone(),
+        gateway.clone(),
+        quant_config,
+    );
+    let quant_ext = Arc::new(QuantLabExtension::new(quant_state.clone()));
+    let mcp_ext = Arc::new(QuantMcpExtension::new(quant_state));
+    let api = PlatformApiBuilder::new(store, resolver, gateway, api_config)
+        .with_extension(ops_ext)
+        .with_extension(quant_ext)
+        .with_mcp_extension(mcp_ext)
         .build()?;
     Ok(api.merge(web_shell_router()))
 }

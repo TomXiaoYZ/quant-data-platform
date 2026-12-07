@@ -15,7 +15,7 @@ use datafusion::common::{
 use datafusion::datasource::TableType;
 use datafusion::execution::{SendableRecordBatchStream as BatchStream, TaskContext};
 use datafusion::logical_expr::{
-    Expr, Operator as Op, TableProviderFilterPushDown, Volatility, col, lit,
+    Expr, LogicalPlan, Operator as Op, TableProviderFilterPushDown, Volatility, col, lit,
 };
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, IsNotNullExpr, Literal};
 use datafusion::physical_plan::{
@@ -49,6 +49,10 @@ type CatProv = Arc<dyn CatalogProvider>;
 type ExtraMap = Arc<RwLock<HashMap<String, (u64, TProv)>>>;
 static EXTRA_GEN: AtomicU64 = AtomicU64::new(1);
 type AuditRef = Arc<Mutex<AuditLog>>;
+type SeenMap = BTreeMap<String, AccessClass>;
+type PvAcc = (Vec<String>, bool, Option<String>);
+type Pv<'a> = Option<&'a AuditRef>;
+type QueryStream = (ReadReceiptV2, BatchStream);
 type PinMap = BTreeMap<String, (Option<String>, Option<i64>)>;
 type Req = AccessRequestContext;
 /// Pin suffix binding a stream table's replay to the exact WAL tail (`seq <= N`) it was planned on.
@@ -232,6 +236,10 @@ pub fn rendezvous_owner(key: &str, replicas: &[String]) -> usize {
         .max_by_key(|&i| (w(&replicas[i]), std::cmp::Reverse(i)))
         .unwrap_or(0)
 }
+pub type OhlcvExport = (ReadReceiptV2, Vec<AttestedOhlcvBar>);
+pub type BarFields = [Option<f64>; 7];
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttestedOhlcvBar(pub AttestedBar, pub i64, pub Option<i64>, pub BarFields);
 struct ScanPlan(SchemaRef, ReadReceiptV2, ShardScan);
 #[derive(Debug, Clone, Default)]
 struct AuditLog {
@@ -244,6 +252,8 @@ struct AuditLog {
     met: bool,
     pit_cols: BTreeSet<String>,
     req_cols: BTreeSet<String>,
+    non_null: Option<Vec<String>>,
+    preview: Option<BTreeMap<String, AccessClass>>,
 }
 const BAR_COLS: &str = "timestamp_us close_time_us trade_price trade_high trade_low high low mark_price mark_close mark_high mark_low funding_rate";
 #[derive(Debug, Clone)]
@@ -302,12 +312,35 @@ impl AccessGateway {
             .await
             .map_err(|_| AE::Query(qdp_query::QueryError::Timeout))?
     }
-    async fn plan_sql(&self, ctx: &SessionContext, sql: &str, q_now: i64) -> Res<Plan> {
+    async fn plan_sql(&self, c: &SessionContext, sql: &str, t: i64, pv: Pv<'_>) -> Res<Plan> {
         self.timed(async {
-            let mut st = ctx.state();
-            st.execution_props_mut().query_execution_start_time =
-                TimestampUs::from_micros(q_now).to_datetime_utc();
-            let lp = st.create_logical_plan(sql).await.map_err(AE::from_df)?;
+            let mut st = c.state();
+            let dt = TimestampUs::from_micros(t).to_datetime_utc();
+            st.execution_props_mut().query_execution_start_time = dt;
+            let lp = match st.create_logical_plan(sql).await.map_err(AE::from_df) {
+                Ok(p) => p,
+                Err(AE::DataFusion(e)) if pv.is_some() => {
+                    let m = e.to_string();
+                    let g = pv.map(|x| x.lock().unwrap_or_else(PoisonError::into_inner));
+                    let s = g.as_ref().and_then(|x| x.preview.as_ref());
+                    let h = s.is_some_and(|x| x.values().any(|k| *k != AccessClass::Open));
+                    if h && m.contains("Invalid function") {
+                        return Err(AE::PermissionDenied(format!("Preview SQL: {m}")));
+                    }
+                    return Err(AE::InvalidArgument(m));
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(a) = pv
+                && let Some(seen) = &a.lock().unwrap_or_else(PoisonError::into_inner).preview
+            {
+                let mut acc = (Vec::new(), false, None);
+                walk_preview_plan(&lp, (&self.2.catalog_name, seen), &mut acc)?;
+                if acc.1 && (acc.0.len() > 1 || acc.2.is_some()) {
+                    let w = acc.2.as_deref().unwrap_or("multi-table");
+                    return Err(AE::PermissionDenied(format!("Preview SQL blocked: {w}")));
+                }
+            }
             st.create_physical_plan(&lp).await.map_err(AE::from_df)
         })
         .await
@@ -322,7 +355,7 @@ impl AccessGateway {
         };
         let audit = Arc::new(Mutex::new(log));
         let ctx = self.guarded(req, now, BTreeMap::new(), Arc::clone(&audit));
-        let schema = self.plan_sql(&ctx, sql, now).await?.schema();
+        let schema = self.plan_sql(&ctx, sql, now, None).await?.schema();
         log = audit.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let (mut pins, met) = (log.pins.clone(), log.met);
         let receipt = self
@@ -525,7 +558,7 @@ impl AccessGateway {
                     ..AuditLog::default()
                 }));
                 let ctx = self.guarded(&req, now, pins.clone(), Arc::clone(&audit));
-                let plan = self.plan_sql(&ctx, &sql, q_now).await?;
+                let plan = self.plan_sql(&ctx, &sql, q_now, None).await?;
                 let log = audit.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 let fdig = files_digest(&log.files)?;
                 let exp_f = replay.as_ref().and_then(|(d, _)| d.as_deref());
@@ -617,6 +650,11 @@ impl AccessGateway {
         req: &Req,
         sql: &str,
     ) -> Res<(ReadReceiptV2, Vec<AttestedBar>)> {
+        let (r, rows) = self.export_market_ohlcv_bars(req, sql).await?;
+        Ok((r, rows.into_iter().map(|x| x.0).collect()))
+    }
+    /// Single guarded scan exporting [`AttestedBar`], OHLCV fields, and ledger `non_null_bar_fields`.
+    pub async fn export_market_ohlcv_bars(&self, req: &Req, sql: &str) -> Res<OhlcvExport> {
         use futures::TryStreamExt as _;
         validate_sql(sql)?;
         validate_attested_bar_sql(sql)?;
@@ -626,7 +664,7 @@ impl AccessGateway {
             ..Default::default()
         }));
         let ctx = self.guarded(req, now, BTreeMap::new(), Arc::clone(&audit));
-        let plan = self.plan_sql(&ctx, sql, now).await?;
+        let plan = self.plan_sql(&ctx, sql, now, None).await?;
         let st = self.1.execute_plan(&ctx, plan, None)?;
         let batches: Vec<RecordBatch> = self
             .timed(async { st.try_collect().await.map_err(AE::from_df) })
@@ -646,11 +684,25 @@ impl AccessGateway {
                 AE::InvalidArgument("export must project all authoritative bar/PIT columns".into())
             })?;
         log.met = true;
-        let (bars, cov, exposed) =
+        let (bars, cov, exposed, nn) =
             extract_attested_bars(&batches, &pit_col, &log.req_cols, self.2.holdout_cutoff_us)?;
+        log.non_null = Some(nn);
         let pred = normalize_predicate_sha256(sql);
         let receipt = self.record(req, log, pred, now, exposed, Some(cov)).await?;
         Ok((receipt, bars))
+    }
+    /// Atomic guarded preview: audits the live `LogicalPlan` + `access_class` before physical execution.
+    pub async fn query_preview_stream(&self, req: &Req, sql: &str) -> Res<QueryStream> {
+        validate_sql(sql)?;
+        let (now, mut a) = (self.5.now_us(), AuditLog::default());
+        (a.cut, a.preview) = (req.as_of_cutoff_us, Some(BTreeMap::new()));
+        let aud = Arc::new(Mutex::new(a));
+        let ctx = self.guarded(req, now, BTreeMap::new(), Arc::clone(&aud));
+        let plan = self.plan_sql(&ctx, sql, now, Some(&aud)).await?;
+        let log = aud.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let pred = normalize_predicate_sha256(sql);
+        let rcpt = self.record(req, log, pred, now, 0, None).await?;
+        Ok((rcpt, self.1.execute_plan(&ctx, plan, None)?))
     }
     pub(crate) async fn build_meta_batch(&self, kind: &MetaKind) -> Res<RecordBatch> {
         let cat = &self.2.catalog_name;
@@ -728,7 +780,10 @@ impl AccessGateway {
             coverage,
         };
         let (seq, sha) = if log.met {
-            let v = serde_json::to_value(&claim)?;
+            let mut v = serde_json::to_value(&claim)?;
+            if let Some(nn) = log.non_null {
+                v["non_null_bar_fields"] = serde_json::json!(nn);
+            }
             let dg = vec![
                 sha256_hex(canonical_json_string(&v)?.as_bytes()),
                 claim.public_claim_sha256()?,
@@ -967,12 +1022,21 @@ impl SchemaProvider for GuardedSchema {
                 g.get(&fqn).or_else(|| g.get(&short)).cloned()
             };
             let Some((ver, p)) = extra else {
-                return Ok(None);
+                let g = ctx.4.lock().unwrap_or_else(PoisonError::into_inner);
+                let deny = || ext(AE::PermissionDenied(format!("Table `{fqn}` denied")));
+                return if g.preview.is_some() {
+                    Err(deny())
+                } else {
+                    Ok(None)
+                };
             };
             let mo = gw.resolve_owner((cat, ns, name)).await.map_err(ext)?;
             let own = mo.ok_or_else(|| ext(AE::UnownedTable(fqn.clone())))?;
             (None, Some(format!("registered://{fqn}@{ver}")), p, own)
         };
+        if let Some(seen) = &mut ctx.4.lock().unwrap_or_else(PoisonError::into_inner).preview {
+            seen.insert(fqn.clone(), own.access_class);
+        }
         let sc = inner.schema();
         let pol =
             gw.2.eval_policy(&ctx.1, &own, &fqn, &sc, ctx.2)
@@ -1419,10 +1483,12 @@ fn extract_attested_bars(
     pit_col: &str,
     req_cols: &BTreeSet<String>,
     holdout_cutoff_us: Option<i64>,
-) -> Res<(Vec<AttestedBar>, MarketSliceCoverage, u64)> {
-    let (mut bars, mut syms, mut exp, mut delayed) = (Vec::new(), BTreeSet::new(), 0u64, 0u64);
-    let (mut min_ev, mut max_ev, mut max_av, mut fund_ok) = (i64::MAX, i64::MIN, i64::MIN, true);
-    let mut mark_ok = true;
+) -> Res<(Vec<AttestedOhlcvBar>, MarketSliceCoverage, u64, Vec<String>)> {
+    let (mut rows, mut bars, mut syms) = (Vec::new(), Vec::new(), BTreeSet::new());
+    let (mut exp, mut delayed, mut min_ev, mut max_ev, mut max_av) =
+        (0u64, 0u64, i64::MAX, i64::MIN, i64::MIN);
+    let (mut fund_ok, mut mark_ok, mut hl_ok, mut op_ok, mut vol_ok, mut ot_ok) =
+        (true, true, true, true, true, true);
     for b in batches {
         let sc = b.schema();
         for rc in req_cols {
@@ -1440,6 +1506,9 @@ fn extract_attested_bars(
             .into_iter()
             .find(|c| sc.index_of(c).is_ok())
             .unwrap_or(pit_col);
+        let ot_c = ["open_time_us", "open_time", "event_time_us"]
+            .into_iter()
+            .find(|c| sc.index_of(c).is_ok());
         for r in 0..b.num_rows() {
             let (sym, ev, av) = (
                 col_str(b, "symbol", r)?,
@@ -1449,6 +1518,12 @@ fn extract_attested_bars(
             let f2 = |c1, c2| -> Res<Option<f64>> { Ok(col_f64(b, c1, r)?.or(col_f64(b, c2, r)?)) };
             let tp = f2("trade_price", "close")?
                 .ok_or_else(|| AE::InvalidArgument("missing trade_price/close".into()))?;
+            let op = col_f64(b, "open", r)?;
+            let (hi, lo) = (f2("trade_high", "high")?, f2("trade_low", "low")?);
+            let vol = col_f64(b, "volume", r)?.filter(|v| *v >= 0.0);
+            let get_ot =
+                |c| (!b.column(sc.index_of(c).ok()?).is_null(r)).then(|| col_ts_us(b, c, r));
+            let ot = ot_c.and_then(get_ot).transpose()?;
             let mc = f2("mark_price", "mark_close")?;
             let (mh, ml) = (col_f64(b, "mark_high", r)?, col_f64(b, "mark_low", r)?);
             // Mark is attested only from independent, non-null, ordered mark columns (never trade close).
@@ -1456,21 +1531,27 @@ fn extract_attested_bars(
             let mp = mc.unwrap_or(tp);
             let fr = col_f64(b, "funding_rate", r)?;
             fund_ok &= fr.is_some();
+            hl_ok &= matches!((hi, lo), (Some(h), Some(l)) if l <= tp && tp <= h && op.is_none_or(|o| l <= o && o <= h));
+            op_ok &= op.is_some_and(|o| hi.is_none_or(|h| o <= h) && lo.is_none_or(|l| l <= o));
+            (vol_ok, ot_ok) = (vol_ok && vol.is_some(), ot_ok && ot.is_some_and(|o| o < ev));
             syms.insert(sym.clone());
             (min_ev, max_ev, max_av) = (min_ev.min(ev), max_ev.max(ev), max_av.max(av));
             exp += u64::from(holdout_cutoff_us.is_some_and(|c| av > c));
             delayed += u64::from(av > ev);
-            bars.push(AttestedBar {
+            let bar = AttestedBar {
                 symbol: sym,
                 timestamp_us: ev,
                 trade_price: tp,
-                trade_high: f2("trade_high", "high")?.unwrap_or(tp),
-                trade_low: f2("trade_low", "low")?.unwrap_or(tp),
+                trade_high: hi.unwrap_or(tp),
+                trade_low: lo.unwrap_or(tp),
                 mark_price: mp,
                 mark_high: mh.unwrap_or(mp),
                 mark_low: ml.unwrap_or(mp),
                 funding_rate: fr.unwrap_or(0.0),
-            });
+            };
+            bars.push(bar.clone());
+            let f = [op, hi, lo, Some(tp), vol, mc, fr];
+            rows.push(AttestedOhlcvBar(bar, av, ot, f));
         }
     }
     if bars.is_empty() {
@@ -1489,5 +1570,70 @@ fn extract_attested_bars(
         bars_sha256: attested_bars_sha256(&bars),
         timeline_sha256: Some(timeline_sha256(&ts_list)),
     };
-    Ok((bars, cov, exp))
+    let fs = [true, op_ok, hl_ok, hl_ok, vol_ok, mark_ok, fund_ok, ot_ok];
+    let ns = "close open high low volume mark_close funding_rate open_time".split(' ');
+    let it = fs.into_iter().zip(ns);
+    let nn = it.filter(|&(k, _)| k).map(|(_, n)| n.into()).collect();
+    Ok((rows, cov, exp, nn))
+}
+const SCALARS: &str = "abs round floor ceil ceiling coalesce nullif lower upper trim btrim ltrim rtrim length char_length character_length substr substring date_part extract date_trunc to_timestamp to_timestamp_micros to_timestamp_millis to_timestamp_seconds arrow_cast";
+fn walk_preview_plan(plan: &LogicalPlan, ctx: (&str, &SeenMap), acc: &mut PvAcc) -> Res<()> {
+    use {Expr as E, LogicalPlan as LP};
+    let (cat, seen) = ctx;
+    if let LP::TableScan(ts) = plan {
+        let r = &ts.table_name;
+        let (c, s) = (r.catalog().unwrap_or(cat), r.schema().unwrap_or("public"));
+        let fqn = format!("{c}.{s}.{}", r.table());
+        let deny = || AE::PermissionDenied(format!("Table `{fqn}` denied"));
+        let &ac = seen.get(&fqn).ok_or_else(deny)?;
+        acc.1 |= ac != AccessClass::Open;
+        acc.0.push(fqn);
+    }
+    let ok = match plan {
+        LP::TableScan(_) | LP::Filter(_) | LP::Projection(_) | LP::Sort(_) | LP::Limit(_) => true,
+        LP::SubqueryAlias(sa) => matches!(*sa.input, LP::TableScan(_)),
+        _ => false,
+    };
+    if !ok && acc.2.is_none() {
+        acc.2 = Some(format!("node `{}`", plan.display()));
+    }
+    let ok_fn = |s: &str| SCALARS.split(' ').any(|w| w.eq_ignore_ascii_case(s));
+    let mut err: Option<AE> = None;
+    for e in plan.expressions() {
+        let _ = e.apply(|n| {
+            let sub = match n {
+                E::ScalarSubquery(s) => Some(&s.subquery),
+                E::InSubquery(s) => Some(&s.subquery.subquery),
+                E::Exists(s) => Some(&s.subquery.subquery),
+                _ => None,
+            };
+            if let Some(sp) = sub {
+                acc.2.get_or_insert_with(|| "subquery".into());
+                if let Err(e) = walk_preview_plan(sp, ctx, acc) {
+                    err = Some(e);
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+            } else if acc.2.is_none() {
+                acc.2 = match n {
+                    E::AggregateFunction(f) => Some(format!("agg `{}`", f.func.name())),
+                    E::WindowFunction(f) => Some(format!("win `{}`", f.fun.name())),
+                    E::OuterReferenceColumn(..) | E::GroupingSet(_) | E::Unnest(_) => {
+                        Some("expr".into())
+                    }
+                    E::ScalarFunction(sf) if !ok_fn(sf.name()) => {
+                        Some(format!("fn `{}`", sf.name()))
+                    }
+                    _ => None,
+                };
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        if let Some(e) = err.take() {
+            return Err(e);
+        }
+    }
+    for ch in plan.inputs() {
+        walk_preview_plan(ch, ctx, acc)?;
+    }
+    Ok(())
 }

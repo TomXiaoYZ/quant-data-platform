@@ -27,8 +27,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub use extension::{
-    ExtensionHealth, RESERVED_PREFIXES, RouteExtension, prefixes_overlap, validate_prefix,
+    BUILTIN_MCP_TOOLS, ExtensionHealth, McpToolError, McpToolExtension, McpToolSpec,
+    RESERVED_PREFIXES, RouteExtension, prefixes_overlap, validate_prefix,
 };
+pub use mcp::collect_preview_rows;
 
 pub const MAX_PAGE_LIMIT: usize = 1_000;
 pub const DEFAULT_PAGE_LIMIT: usize = 100;
@@ -133,6 +135,7 @@ pub struct PlatformApiConfig {
     pub warehouse: String,
     pub flight_sql_endpoint: String,
     pub default_workspace_id: Uuid,
+    pub research_holdout_cutoff_us: Option<i64>,
 }
 
 impl PlatformApiConfig {
@@ -142,8 +145,18 @@ impl PlatformApiConfig {
             warehouse: wh.into(),
             flight_sql_endpoint: ep.into(),
             default_workspace_id: Uuid::nil(),
+            research_holdout_cutoff_us: None,
         }
     }
+    pub fn with_research_holdout_cutoff_us(mut self, cutoff_us: i64) -> Self {
+        self.research_holdout_cutoff_us = Some(cutoff_us);
+        self
+    }
+}
+
+/// Computes the effective research holdout cutoff as `min(server_cutoff, request_cutoff)`.
+pub fn merge_holdout_cutoff(server_cutoff: Option<i64>, req_cutoff: Option<i64>) -> Option<i64> {
+    server_cutoff.map_or(req_cutoff, |h| Some(req_cutoff.map_or(h, |x| h.min(x))))
 }
 
 #[derive(Clone)]
@@ -154,6 +167,7 @@ pub(crate) struct PlatformState {
     pub(crate) config: PlatformApiConfig,
     pub(crate) health: RuntimeHealth,
     pub(crate) extensions: Arc<Vec<Arc<dyn RouteExtension>>>,
+    pub(crate) mcp_extensions: Arc<Vec<Arc<dyn McpToolExtension>>>,
     pub(crate) mcp_calls: Arc<AtomicU64>,
 }
 
@@ -269,6 +283,7 @@ pub(crate) fn validate_limit(
 pub struct PlatformApiBuilder {
     st: PlatformState,
     exts: Vec<Arc<dyn RouteExtension>>,
+    mcp_exts: Vec<Arc<dyn McpToolExtension>>,
 }
 
 impl PlatformApiBuilder {
@@ -287,11 +302,13 @@ impl PlatformApiBuilder {
             config,
             health,
             extensions: Arc::new(Vec::new()),
+            mcp_extensions: Arc::new(Vec::new()),
             mcp_calls: Arc::new(AtomicU64::new(0)),
         };
         Self {
             st,
             exts: Vec::new(),
+            mcp_exts: Vec::new(),
         }
     }
     pub fn with_health(mut self, h: RuntimeHealth) -> Self {
@@ -302,9 +319,15 @@ impl PlatformApiBuilder {
         self.exts.push(ext);
         self
     }
+    pub fn with_mcp_extension(mut self, ext: Arc<dyn McpToolExtension>) -> Self {
+        self.mcp_exts.push(ext);
+        self
+    }
     pub fn build(mut self) -> Result<Router, ApiError> {
         let prefixes = extension::validate_extensions(&self.exts)?;
+        extension::validate_mcp_extensions(&self.mcp_exts)?;
         self.st.extensions = Arc::new(self.exts);
+        self.st.mcp_extensions = Arc::new(self.mcp_exts);
         use routes as r;
         let c = &self.st.config;
         let ice = IcebergSqlCatalog::new(
