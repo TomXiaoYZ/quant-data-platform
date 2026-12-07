@@ -761,20 +761,21 @@ async fn reconstruct_benchmark_from_ledger(
         return Ok(None);
     };
 
+    let parse_field = |entry: &qdp_access::LedgerEntry, key: &str| {
+        entry
+            .payload
+            .get(key)
+            .cloned()
+            .unwrap_or(serde_json::Value::Null)
+    };
     let mut decoys_rejected = 0usize;
     let mut false_positives = 0usize;
     for decoy in &benchmark.decoy_signals {
         let Some(entry) = by_cand.get(decoy.signal_id.as_str()).copied() else {
             return Ok(None);
         };
-        let v: TrialVerdict = serde_json::from_value(
-            entry
-                .payload
-                .get("verdict")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null),
-        )
-        .map_err(|e| FullDemoError::InvalidCli(format!("corrupt ledger verdict: {e}")))?;
+        let v: TrialVerdict = serde_json::from_value(parse_field(entry, "verdict"))
+            .map_err(|e| FullDemoError::InvalidCli(format!("corrupt ledger verdict: {e}")))?;
         if v == TrialVerdict::Rejected {
             decoys_rejected += 1;
         } else {
@@ -782,30 +783,12 @@ async fn reconstruct_benchmark_from_ledger(
         }
     }
 
-    let true_verdict: TrialVerdict = serde_json::from_value(
-        true_entry
-            .payload
-            .get("verdict")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-    )
-    .map_err(|e| FullDemoError::InvalidCli(format!("corrupt true verdict: {e}")))?;
-    let stats: DsrMetrics = serde_json::from_value(
-        true_entry
-            .payload
-            .get("stats")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-    )
-    .map_err(|e| FullDemoError::InvalidCli(format!("corrupt ledger stats: {e}")))?;
-    let lord: LordSummary = serde_json::from_value(
-        true_entry
-            .payload
-            .get("lord")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-    )
-    .map_err(|e| FullDemoError::InvalidCli(format!("corrupt ledger lord: {e}")))?;
+    let true_verdict: TrialVerdict = serde_json::from_value(parse_field(true_entry, "verdict"))
+        .map_err(|e| FullDemoError::InvalidCli(format!("corrupt true verdict: {e}")))?;
+    let stats: DsrMetrics = serde_json::from_value(parse_field(true_entry, "stats"))
+        .map_err(|e| FullDemoError::InvalidCli(format!("corrupt ledger stats: {e}")))?;
+    let lord: LordSummary = serde_json::from_value(parse_field(true_entry, "lord"))
+        .map_err(|e| FullDemoError::InvalidCli(format!("corrupt ledger lord: {e}")))?;
     let observations = true_entry
         .payload
         .get("candidate_returns_len")
@@ -866,38 +849,47 @@ async fn run_planted_signal_benchmark_parts(
         LordPlusPlus::default(),
     );
 
-    let existing_verdicts: std::collections::HashMap<String, TrialVerdict> = gateway
+    let existing_chain = gateway
         .ledger()
         .verify_ledger_chain(DEMO_WORKSPACE_ID, BENCHMARK_FAMILY_ID)
         .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|e| e.kind == "verdict")
-        .filter_map(|e| {
-            let cid = e.candidate_id?;
-            let v: TrialVerdict = serde_json::from_value(e.payload.get("verdict")?.clone()).ok()?;
-            Some((cid, v))
-        })
-        .collect();
+        .unwrap_or_default();
+    let mut existing_verdicts = std::collections::HashMap::new();
+    let mut eval_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for e in existing_chain {
+        let Some(cid) = e.candidate_id else { continue };
+        if e.kind == "evaluation" {
+            *eval_counts.entry(cid).or_insert(0) += 1;
+        } else if e.kind == "verdict"
+            && let Some(v) = e
+                .payload
+                .get("verdict")
+                .and_then(|v| serde_json::from_value::<TrialVerdict>(v.clone()).ok())
+        {
+            existing_verdicts.insert(cid, v);
+        }
+    }
 
     let mut family_pool: Vec<Vec<f64>> = Vec::with_capacity(benchmark.decoy_signals.len() + 1);
     let mut decoys_rejected = 0usize;
     let mut false_positives = 0usize;
 
     for decoy in &benchmark.decoy_signals {
+        let rets = &decoy.returns[..obs_len];
+        let prev_evals = eval_counts.get(&decoy.signal_id).copied().unwrap_or(0);
         let verdict = if let Some(&v) = existing_verdicts.get(&decoy.signal_id) {
-            family_pool.push(decoy.returns[..obs_len].to_vec());
+            for _ in 0..prev_evals.max(1) {
+                family_pool.push(rets.to_vec());
+            }
             v
         } else {
-            evaluate_one_signal(
-                &mut judge,
-                &mut family_pool,
-                &att,
-                &decoy.signal_id,
-                &decoy.returns[..obs_len],
-            )
-            .await?
-            .verdict
+            for _ in 0..prev_evals {
+                family_pool.push(rets.to_vec());
+            }
+            evaluate_one_signal(&mut judge, &mut family_pool, &att, &decoy.signal_id, rets)
+                .await?
+                .verdict
         };
         if verdict == TrialVerdict::Rejected {
             decoys_rejected += 1;
@@ -911,6 +903,10 @@ async fn run_planted_signal_benchmark_parts(
     // and settling the full 8h funding rate per bar.
     let true_sig = &benchmark.true_signal;
     let folded_true_rets = fold_planted_true_signal_via_indicators(&bars[..obs_len])?;
+    let prev_true_evals = eval_counts.get(&true_sig.signal_id).copied().unwrap_or(0);
+    for _ in 0..prev_true_evals {
+        family_pool.push(folded_true_rets.clone());
+    }
     let true_outcome = evaluate_one_signal(
         &mut judge,
         &mut family_pool,
@@ -1013,7 +1009,7 @@ async fn evaluate_one_signal(
     returns: &[f64],
 ) -> Result<qdp_trial_judge::JudgeOutcome, FullDemoError> {
     let rets = returns.to_vec();
-    judge
+    let eval_entry = judge
         .record_external_evaluation(
             (DEMO_WORKSPACE_ID, BENCHMARK_FAMILY_ID, signal_id),
             &rets,
@@ -1022,13 +1018,18 @@ async fn evaluate_one_signal(
             None,
         )
         .await?;
+    let trial_id = eval_entry
+        .payload
+        .get("trial_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
     family_pool.push(rets.clone());
     Ok(judge
         .judge_candidate(CandidateEvaluationInput {
             workspace_id: DEMO_WORKSPACE_ID,
             family_id: BENCHMARK_FAMILY_ID.into(),
             candidate_id: signal_id.into(),
-            trial_id: None,
+            trial_id,
             candidate_returns: rets,
             family_returns: family_pool.clone(),
             incumbent_returns: Vec::new(),
