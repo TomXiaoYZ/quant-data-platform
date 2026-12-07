@@ -285,12 +285,19 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         // If an earlier local HARD_KILL or accepted FLATTEN failed transiently, keep trading halted
         // and automatically retry flattening residual positions independently of message TTL.
         match self.runtime_state.clone() {
-            ExecRuntimeState::Active { .. } if !self.wal.pending_intents().is_empty() => {
-                let _ = self.reconcile_pending_wal(now_secs).await;
+            ExecRuntimeState::Active {
+                max_drawdown_limit, ..
+            } => {
+                if !self.wal.pending_intents().is_empty() {
+                    let _ = self.reconcile_pending_wal(now_secs).await;
+                }
+                let _ = self
+                    .check_local_hard_kill_only(Some(max_drawdown_limit), now_secs)
+                    .await;
             }
             ExecRuntimeState::HaltedNew { .. } => {
                 // Keep monitoring local Unit NAV drawdown even while new orders are halted.
-                let _ = self.check_local_hard_kill_only(now_secs).await;
+                let _ = self.check_local_hard_kill_only(None, now_secs).await;
             }
             ExecRuntimeState::HardKilled { .. } => {
                 let _ = self.retry_emergency_flatten(now_secs).await;
@@ -602,7 +609,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 ..
             } => (*max_leverage, *max_drawdown_limit),
             ExecRuntimeState::HaltedNew { .. } => {
-                let _ = self.check_local_hard_kill_only(now_secs).await;
+                let _ = self.check_local_hard_kill_only(None, now_secs).await;
                 return Err(ExecError::TradingHalted {
                     reason: format!("engine state is {:?}", self.runtime_state),
                 });
@@ -1269,15 +1276,21 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         Ok(())
     }
 
-    async fn check_local_hard_kill_only(&mut self, now_secs: i64) -> Result<bool, ExecError> {
+    async fn check_local_hard_kill_only(
+        &mut self,
+        signed_max_dd: Option<f64>,
+        now_secs: i64,
+    ) -> Result<bool, ExecError> {
         let snap = self.venue.fetch_account_snapshot().await?;
         let nav_update = self
             .nav_breaker
             .update_equity(snap.total_equity, now_secs)?;
         self.nav_breaker
             .persist(&self.config.state_dir.join("nav_state.json"))?;
+        let signed_breached = signed_max_dd.is_some_and(|lim| nav_update.drawdown <= -lim);
         if nav_update.transitioned_to_hard_kill
             || matches!(nav_update.state, CircuitBreakerState::HardKill { .. })
+            || signed_breached
         {
             self.set_and_persist_runtime_state(ExecRuntimeState::HardKilled {
                 drawdown: nav_update.drawdown,
