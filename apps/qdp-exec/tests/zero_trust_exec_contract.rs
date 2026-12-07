@@ -839,6 +839,12 @@ async fn zero_trust_mailbox_wal_and_unit_nav_guards_end_to_end() {
             ExecutionPreference::Taker,
         )
         .expect("s1");
+    p_nav
+        .set_stop_loss(
+            InstrumentId::from_canonical_key("BTCUSDT-PERP"),
+            StopLossHint::new(47_500.0, true, true).expect("sl"),
+        )
+        .expect("set sl");
     let r_cf = nav_engine
         .execute_rebalance(
             "nav-cf",
@@ -1491,6 +1497,12 @@ async fn codex_review_hardening_regression() {
             ExecutionPreference::Taker,
         )
         .expect("w");
+    over_lev
+        .set_stop_loss(
+            InstrumentId::from_canonical_key("BTCUSDT-PERP"),
+            StopLossHint::new(47_500.0, true, true).expect("sl"),
+        )
+        .expect("sl");
     let err_lev = engine
         .execute_rebalance(
             "reb-lev",
@@ -1504,6 +1516,29 @@ async fn codex_review_hardening_regression() {
         .expect_err("over-leverage must be rejected");
     assert!(matches!(err_lev, ExecError::TradingHalted { .. }));
 
+    // 1b. Missing StopLossHint on risk-increasing order rejected fail-closed.
+    let mut no_sl = TargetPortfolio::new(TimestampUs::from_micros(BASE_NOW * 1_000_000));
+    no_sl
+        .set_sleeve_qty(
+            InstrumentId::from_canonical_key("BTCUSDT-PERP"),
+            "s1",
+            0.20,
+            ExecutionPreference::Taker,
+        )
+        .expect("q");
+    let err_no_sl = engine
+        .execute_rebalance(
+            "reb-no-sl",
+            &no_sl,
+            BASE_NOW,
+            BASE_NOW + 6,
+            &mark_prices,
+            &BTreeMap::new(),
+        )
+        .await
+        .expect_err("missing StopLossHint must be rejected");
+    assert!(matches!(err_no_sl, ExecError::UnprotectedPosition { .. }));
+
     // 2. Unit NAV HALF state survives restart & torn WAL tail is cleanly recovered.
     venue.set_equity(74_000.0, 74_000.0).expect("dd -26%");
     let mut ok_p = TargetPortfolio::new(TimestampUs::from_micros(BASE_NOW * 1_000_000));
@@ -1514,6 +1549,11 @@ async fn codex_review_hardening_regression() {
         ExecutionPreference::Taker,
     )
     .expect("q");
+    ok_p.set_stop_loss(
+        InstrumentId::from_canonical_key("BTCUSDT-PERP"),
+        StopLossHint::new(47_500.0, true, true).expect("sl"),
+    )
+    .expect("sl");
     let _ = engine
         .execute_rebalance(
             "reb-half-persist",
@@ -1536,10 +1576,10 @@ async fn codex_review_hardening_regression() {
     wal_bytes.extend_from_slice(b"{\"client_order_id\":\"torn-tail-no-newline");
     fs::write(&wal_path, wal_bytes).expect("write torn wal");
 
-    let restarted = ExecutionEngine::new(
-        cfg,
-        venue,
-        mailbox,
+    let mut restarted = ExecutionEngine::new(
+        cfg.clone(),
+        venue.clone(),
+        mailbox.clone(),
         100_000.0,
         BypassAlertDispatcher::new(Arc::new(NoopAlertSink)),
     )
@@ -1549,4 +1589,50 @@ async fn codex_review_hardening_regression() {
         CircuitBreakerState::Half { .. }
     ));
     assert!((restarted.nav_breaker().position_scale() - 0.5).abs() < 1e-9);
+
+    // 3. Executed HALT_NEW persists across restart and blocks reactivation.
+    let halt_cmd = sign_kill_order_p256(
+        KillOrderPayload {
+            nonce: 1,
+            issued_at_secs: BASE_NOW,
+            expires_at_secs: BASE_NOW + 300,
+            action: KillAction::HaltNew,
+            reason: "persist halt".into(),
+        },
+        "yubikey-p256-1",
+        RP_ID,
+        ORIGIN,
+        WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV,
+        1,
+        &p256_key,
+    )
+    .expect("sign halt");
+    mailbox
+        .put_bytes(
+            "inbox/kill_orders/halt-persist.json",
+            serde_json::to_vec(&halt_cmd).expect("json"),
+        )
+        .await
+        .expect("put");
+    let _ = restarted
+        .poll_mailbox_once(BASE_NOW + 15)
+        .await
+        .expect("poll");
+    assert!(matches!(
+        restarted.runtime_state(),
+        ExecRuntimeState::HaltedNew { nonce: 1, .. }
+    ));
+
+    let after_restart = ExecutionEngine::new(
+        cfg,
+        venue,
+        mailbox.clone(),
+        100_000.0,
+        BypassAlertDispatcher::new(Arc::new(NoopAlertSink)),
+    )
+    .expect("restart after halt");
+    assert!(matches!(
+        after_restart.runtime_state(),
+        ExecRuntimeState::HaltedNew { nonce: 1, .. }
+    ));
 }

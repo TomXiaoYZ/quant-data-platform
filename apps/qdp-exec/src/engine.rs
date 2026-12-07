@@ -198,10 +198,21 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         let nav_path = config.state_dir.join("nav_state.json");
         let nav_breaker =
             UnitNavCircuitBreaker::load_or_init(&nav_path, initial_equity, config.unit_nav)?;
-        let runtime_state = match nav_breaker.state() {
-            CircuitBreakerState::HardKill { drawdown, .. } => ExecRuntimeState::HardKilled {
+        let state_path = config.state_dir.join("runtime_state.json");
+        let persisted_state = load_runtime_state(&state_path)?;
+        let runtime_state = match (nav_breaker.state(), persisted_state) {
+            (CircuitBreakerState::HardKill { drawdown, .. }, _) => ExecRuntimeState::HardKilled {
                 drawdown: *drawdown,
             },
+            (
+                _,
+                Some(
+                    st @ (ExecRuntimeState::HaltedNew { .. }
+                    | ExecRuntimeState::Flattened { .. }
+                    | ExecRuntimeState::HardKilled { .. }
+                    | ExecRuntimeState::Unprotected { .. }),
+                ),
+            ) => st,
             _ => ExecRuntimeState::Standby,
         };
         Ok(Self {
@@ -295,10 +306,10 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             // leave the engine Active; then persist nonce and queue durable ACKED_BY_EXEC receipt.
             let nonce = envelope.payload.nonce;
             let action = envelope.payload.action;
-            self.runtime_state = ExecRuntimeState::HaltedNew {
+            self.set_and_persist_runtime_state(ExecRuntimeState::HaltedNew {
                 nonce,
                 reason: envelope.payload.reason.clone(),
-            };
+            })?;
             let (flattened_symbols, cancelled_orders) = match action {
                 KillAction::HaltNew => (Vec::new(), 0),
                 KillAction::Flatten => {
@@ -309,10 +320,10 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                             now_secs,
                         )
                         .await?;
-                    self.runtime_state = ExecRuntimeState::Flattened {
+                    self.set_and_persist_runtime_state(ExecRuntimeState::Flattened {
                         nonce,
                         reason: envelope.payload.reason.clone(),
-                    };
+                    })?;
                     (syms, cancelled)
                 }
             };
@@ -348,7 +359,8 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         for key in promo_keys {
             if matches!(
                 self.runtime_state,
-                ExecRuntimeState::HaltedNew { .. }
+                ExecRuntimeState::Unprotected { .. }
+                    | ExecRuntimeState::HaltedNew { .. }
                     | ExecRuntimeState::Flattened { .. }
                     | ExecRuntimeState::HardKilled { .. }
             ) {
@@ -447,9 +459,13 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
         mark_prices: &BTreeMap<String, f64>,
         spreads_bps: &BTreeMap<String, f64>,
     ) -> Result<RebalanceReport, ExecError> {
-        // Gate 0: must be Active; extract signed leverage ceiling.
-        let max_leverage = match &self.runtime_state {
-            ExecRuntimeState::Active { max_leverage, .. } => *max_leverage,
+        // Gate 0: must be Active; extract signed leverage and drawdown ceilings.
+        let (max_leverage, max_drawdown_limit) = match &self.runtime_state {
+            ExecRuntimeState::Active {
+                max_leverage,
+                max_drawdown_limit,
+                ..
+            } => (*max_leverage, *max_drawdown_limit),
             ExecRuntimeState::Unprotected { symbol, reason } => {
                 return Err(ExecError::UnprotectedPosition {
                     symbol: symbol.clone(),
@@ -481,8 +497,23 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             });
         }
 
-        // Guard 4 (recovery): Reconcile any pending WAL intents before computing deltas.
+        // Guard 4 (recovery): Reconcile pending WAL intents; block new rebalance_ids while older
+        // intents remain unsettled so outstanding resting orders cannot double-stack exposure.
         let recovered_orders = self.reconcile_pending_wal(now_secs).await?;
+        let foreign_pending: Vec<String> = self
+            .wal
+            .pending_intents()
+            .into_iter()
+            .filter(|i| i.rebalance_id != rebalance_id)
+            .map(|i| i.client_order_id)
+            .collect();
+        if !foreign_pending.is_empty() {
+            return Err(ExecError::TradingHalted {
+                reason: format!(
+                    "outstanding pending WAL intents must settle before rebalance `{rebalance_id}`: {foreign_pending:?}"
+                ),
+            });
+        }
 
         // Fetch fresh venue snapshot & evaluate Guard 6: local cash-flow-immune Unit NAV breaker.
         let snapshot = self.venue.fetch_account_snapshot().await?;
@@ -504,9 +535,14 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             );
         }
 
+        let signed_dd_breached = nav_update.drawdown <= -max_drawdown_limit;
         if nav_update.transitioned_to_hard_kill
             || matches!(nav_update.state, CircuitBreakerState::HardKill { .. })
+            || signed_dd_breached
         {
+            self.set_and_persist_runtime_state(ExecRuntimeState::HardKilled {
+                drawdown: nav_update.drawdown,
+            })?;
             let _ = self
                 .flatten_all_positions(
                     &format!("hard-kill-{rebalance_id}"),
@@ -514,9 +550,6 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     now_secs,
                 )
                 .await?;
-            self.runtime_state = ExecRuntimeState::HardKilled {
-                drawdown: nav_update.drawdown,
-            };
             self.emit_alert(
                 AlertSeverity::Critical,
                 "UNIT_NAV_HARD_KILL",
@@ -650,6 +683,14 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                 };
                 let is_flip = (cur_qty > QTY_EPS && target.target_qty < -QTY_EPS)
                     || (cur_qty < -QTY_EPS && target.target_qty > QTY_EPS);
+                let increases_risk = is_flip || target.target_qty.abs() > cur_qty.abs() + QTY_EPS;
+                if increases_risk && target.stop_loss.is_none() {
+                    return Err(ExecError::UnprotectedPosition {
+                        symbol: symbol.clone(),
+                        reason: "risk-increasing order rejected: missing required StopLossHint"
+                            .into(),
+                    });
+                }
                 let mut legs = Vec::new();
                 if is_flip {
                     let close_lots = quantize_lots(cur_qty.abs(), target.mapping.lot_size);
@@ -997,10 +1038,10 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
     }
 
     fn mark_unprotected(&mut self, symbol: &str, reason: String, now_secs: i64) -> ExecError {
-        self.runtime_state = ExecRuntimeState::Unprotected {
+        let _ = self.set_and_persist_runtime_state(ExecRuntimeState::Unprotected {
             symbol: symbol.to_string(),
             reason: reason.clone(),
-        };
+        });
         self.emit_alert(
             AlertSeverity::Critical,
             "UNPROTECTED_POSITION",
@@ -1011,6 +1052,14 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             symbol: symbol.to_string(),
             reason,
         }
+    }
+
+    fn set_and_persist_runtime_state(&mut self, state: ExecRuntimeState) -> Result<(), ExecError> {
+        self.runtime_state = state;
+        save_runtime_state(
+            &self.config.state_dir.join("runtime_state.json"),
+            &self.runtime_state,
+        )
     }
 
     fn pending_acks_path(&self) -> PathBuf {
@@ -1075,7 +1124,7 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
             }
             let side = side_for_delta(-pos.quantity);
             let lots = ((pos.quantity.abs() * 1_000_000.0).round() as u64).max(1);
-            let _ = self
+            if let Some(ack) = self
                 .submit_leg_with_wal(LegSpec {
                     rebalance_id,
                     symbol: &symbol,
@@ -1088,11 +1137,55 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     limit_price: Some(pos.mark_price),
                     now_secs,
                 })
-                .await?;
+                .await?
+                && ack.status != OrderStatus::Filled
+            {
+                return Err(ExecError::Venue(VenueError::Transport(format!(
+                    "flatten order for {symbol} not confirmed filled: {:?}",
+                    ack.status
+                ))));
+            }
             flattened.push(symbol);
+        }
+        let post = self.venue.fetch_account_snapshot().await?;
+        let residual: Vec<String> = post
+            .positions
+            .into_iter()
+            .filter(|(_, p)| p.quantity.abs() > QTY_EPS)
+            .map(|(s, _)| s)
+            .collect();
+        if !residual.is_empty() {
+            return Err(ExecError::Venue(VenueError::Transport(format!(
+                "flatten incomplete; residual open positions: {residual:?}"
+            ))));
         }
         Ok((flattened, cancelled))
     }
+}
+
+fn load_runtime_state(path: &Path) -> Result<Option<ExecRuntimeState>, ExecError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_str(&fs::read_to_string(path)?)?))
+}
+
+fn save_runtime_state(path: &Path, state: &ExecRuntimeState) -> Result<(), ExecError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("state.tmp");
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)?;
+        f.write_all(&serde_json::to_vec(state)?)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 fn load_pending_acks(path: &Path) -> Result<Vec<KillOrderAck>, ExecError> {
