@@ -548,9 +548,12 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                         continue;
                     }
                 };
-                if next_status == IntentStatus::Filled {
+                let has_opening_fill = next_status == IntentStatus::Filled
+                    || (next_status == IntentStatus::Cancelled && ack.filled_qty > QTY_EPS);
+                if has_opening_fill {
                     // Verify protective stop BEFORE marking the WAL intent terminal so a crash or
-                    // transient snapshot error never retires the protection obligation.
+                    // transient snapshot error never retires the protection obligation (including
+                    // partially-filled orders that were subsequently cancelled).
                     if !intent.reduce_only
                         && let Some(sl_hint) = intent.stop_loss
                     {
@@ -572,11 +575,13 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     }
                     self.wal.mark_terminal(
                         &intent.client_order_id,
-                        IntentStatus::Filled,
+                        next_status,
                         Some(ack.venue_order_id.clone()),
                         now_secs,
                     )?;
-                    recovered.push(ack);
+                    if next_status == IntentStatus::Filled {
+                        recovered.push(ack);
+                    }
                 } else {
                     self.wal.mark_terminal(
                         &intent.client_order_id,
