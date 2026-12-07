@@ -754,7 +754,10 @@ impl<V: VenueAdapter, M: MailboxStore> ExecutionEngine<V, M> {
                     let mapping = self.config.instrument_mappings.get(&inst_id)?;
                     let sl_hint = inst_target.stop_loss?;
                     let pos = snapshot.positions.get(&mapping.venue_symbol)?;
-                    (pos.quantity.abs() > QTY_EPS)
+                    let hint_matches_direction = (pos.quantity > QTY_EPS
+                        && sl_hint.is_long_stop_below)
+                        || (pos.quantity < -QTY_EPS && !sl_hint.is_long_stop_below);
+                    hint_matches_direction
                         .then(|| (mapping.venue_symbol.clone(), pos.quantity, sl_hint))
                 })
                 .collect();
