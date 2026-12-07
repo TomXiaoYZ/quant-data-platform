@@ -866,20 +866,40 @@ async fn run_planted_signal_benchmark_parts(
         LordPlusPlus::default(),
     );
 
+    let existing_verdicts: std::collections::HashMap<String, TrialVerdict> = gateway
+        .ledger()
+        .verify_ledger_chain(DEMO_WORKSPACE_ID, BENCHMARK_FAMILY_ID)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.kind == "verdict")
+        .filter_map(|e| {
+            let cid = e.candidate_id?;
+            let v: TrialVerdict = serde_json::from_value(e.payload.get("verdict")?.clone()).ok()?;
+            Some((cid, v))
+        })
+        .collect();
+
     let mut family_pool: Vec<Vec<f64>> = Vec::with_capacity(benchmark.decoy_signals.len() + 1);
     let mut decoys_rejected = 0usize;
     let mut false_positives = 0usize;
 
     for decoy in &benchmark.decoy_signals {
-        let outcome = evaluate_one_signal(
-            &mut judge,
-            &mut family_pool,
-            &att,
-            &decoy.signal_id,
-            &decoy.returns[..obs_len],
-        )
-        .await?;
-        if outcome.verdict == TrialVerdict::Rejected {
+        let verdict = if let Some(&v) = existing_verdicts.get(&decoy.signal_id) {
+            family_pool.push(decoy.returns[..obs_len].to_vec());
+            v
+        } else {
+            evaluate_one_signal(
+                &mut judge,
+                &mut family_pool,
+                &att,
+                &decoy.signal_id,
+                &decoy.returns[..obs_len],
+            )
+            .await?
+            .verdict
+        };
+        if verdict == TrialVerdict::Rejected {
             decoys_rejected += 1;
         } else {
             false_positives += 1;

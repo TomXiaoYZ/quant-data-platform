@@ -553,7 +553,7 @@ fn prepare_data_dir(cfg: &DemoConfig) -> Result<(PathBuf, Option<TempDir>), Runt
         std::fs::create_dir_all(root)?;
         let owned = root.join(DEMO_SUBDIR);
         let owner_marker = owned.join(DEMO_OWNER_FILE);
-        if cfg.reset && owned.exists() {
+        if owned.exists() {
             let valid_owner = std::fs::read_to_string(&owner_marker)
                 .ok()
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
@@ -561,18 +561,20 @@ fn prepare_data_dir(cfg: &DemoConfig) -> Result<(PathBuf, Option<TempDir>), Runt
                 .is_some_and(|tag| tag == DEMO_OWNER_TAG);
             if !valid_owner {
                 return Err(RuntimeError::InvalidCli(format!(
-                    "refusing to --reset `{}` without valid `{DEMO_OWNER_FILE}` ownership marker",
+                    "refusing to adopt or reset existing `{}` without valid `{DEMO_OWNER_FILE}` ownership marker",
                     owned.display()
                 )));
             }
-            std::fs::remove_dir_all(&owned)?;
+            if cfg.reset {
+                std::fs::remove_dir_all(&owned)?;
+            }
         }
+        let created_fresh = !owned.exists();
         std::fs::create_dir_all(&owned)?;
-        // Verify owned directory is writable before creating catalog artifacts.
         let probe = owned.join(".qdp-write-probe");
         std::fs::write(&probe, b"ok")?;
         let _ = std::fs::remove_file(&probe);
-        if !owner_marker.exists() {
+        if created_fresh {
             std::fs::write(
                 &owner_marker,
                 serde_json::to_vec(&json!({ "owner": DEMO_OWNER_TAG, "seed": cfg.seed }))
