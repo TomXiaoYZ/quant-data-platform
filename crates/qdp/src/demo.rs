@@ -88,6 +88,9 @@ pub struct DemoConfig {
     pub reset: bool,
     pub stream_interval: Duration,
     pub max_stream_ticks: u64,
+    /// Grace period before expiring superseded snapshots and deleting unreferenced files
+    /// (defaults to 300s to protect unexpired `AccessGateway` Flight SQL query tickets).
+    pub orphan_grace: Duration,
 }
 
 impl Default for DemoConfig {
@@ -100,6 +103,7 @@ impl Default for DemoConfig {
             reset: false,
             stream_interval: Duration::from_secs(1),
             max_stream_ticks: 240,
+            orphan_grace: Duration::from_secs(300),
         }
     }
 }
@@ -344,6 +348,7 @@ impl DemoLakehouse {
         let ticks_emitted = self.ticks_emitted.clone();
         let interval = self.config.stream_interval;
         let max_ticks = self.config.max_stream_ticks;
+        let orphan_grace = self.config.orphan_grace;
         let mut cursor = self.stream_cursor.clone();
         let mut wal_seq = self.next_wal_seq;
 
@@ -373,14 +378,15 @@ impl DemoLakehouse {
                         )
                         .await;
                         if res.is_ok() {
-                            ticks_emitted.fetch_add(1, Ordering::Relaxed);
                             let _ = prune_stream_window(
                                 &store,
                                 &resolver,
                                 &wh,
                                 max_ticks.max(1) as usize,
+                                orphan_grace,
                             )
                             .await;
+                            ticks_emitted.fetch_add(1, Ordering::Relaxed);
                             health.set_role("ingest", true, true);
                         } else {
                             health.set_role("ingest", true, false);
@@ -606,6 +612,7 @@ async fn prune_stream_window(
     resolver: &ObjectStoreResolver,
     warehouse_uri: &str,
     max_window: usize,
+    orphan_grace: Duration,
 ) -> Result<usize, RuntimeError> {
     // 1. Prune compacted WAL objects and SQLite index rows beyond `max_window`.
     let cands = store
@@ -670,7 +677,8 @@ async fn prune_stream_window(
         }
     }
 
-    // 3. Compact manifests, expire superseded snapshots/metadata, and physically GC orphan files.
+    // 3. Compact manifests, expire superseded snapshots/metadata past `orphan_grace`, and GC
+    //    unreferenced orphan files older than `orphan_grace` (protecting unexpired query tickets).
     let maint = LakeMaintainer::new(committer);
     let _ = maint
         .rewrite_manifests(
@@ -682,29 +690,33 @@ async fn prune_stream_window(
             },
         )
         .await;
+    let expire_now_ms = orphan_grace.is_zero().then_some(i64::MAX);
     maint
         .expire_snapshots(
             WriterRole::Ingest,
             TABLE_RAW_PERP_TICKS,
             &ExpireSnapshotsOptions {
-                max_snapshot_age_ms: 0,
+                max_snapshot_age_ms: orphan_grace.as_millis() as i64,
                 min_snapshots_to_keep: 1,
                 previous_versions_max: Some(1),
-                now_ms: Some(i64::MAX),
+                now_ms: expire_now_ms,
                 ..Default::default()
             },
         )
         .await
         .map_err(lake_err)?;
+    let gc_now = orphan_grace
+        .is_zero()
+        .then(|| Utc::now() + chrono::Duration::seconds(60));
     maint
         .remove_orphan_files(
             WriterRole::Ingest,
             TABLE_RAW_PERP_TICKS,
             &RemoveOrphanFilesOptions {
-                older_than: Duration::ZERO,
+                older_than: orphan_grace,
                 dry_run: false,
                 allow_short_retention: true,
-                now: Some(Utc::now() + chrono::Duration::seconds(60)),
+                now: gc_now,
             },
         )
         .await

@@ -123,6 +123,7 @@ impl FullDemoConfig {
             reset: self.reset,
             stream_interval: self.stream_interval,
             max_stream_ticks: self.max_stream_ticks,
+            orphan_grace: DemoConfig::default().orphan_grace,
         }
     }
 

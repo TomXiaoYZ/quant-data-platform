@@ -53,6 +53,7 @@ async fn zero_docker_demo_starts_under_3s_and_filters_planted_signals() {
         reset: false,
         stream_interval: Duration::from_millis(120),
         max_stream_ticks: 10,
+        ..DemoConfig::default()
     };
     let t_lake = Instant::now();
     let lake_cancel = CancellationToken::new();
@@ -114,6 +115,7 @@ async fn zero_docker_demo_starts_under_3s_and_filters_planted_signals() {
         reset: false,
         stream_interval: Duration::from_secs(60),
         max_stream_ticks: 10,
+        ..DemoConfig::default()
     };
     let rt1 = DemoRuntime::start(persist_cfg.clone(), Vec::new(), CancellationToken::new())
         .await
@@ -402,6 +404,7 @@ async fn reset_preserves_user_sentinel_files_and_rebuilds_owned_subdir() {
         reset: false,
         stream_interval: Duration::from_secs(60),
         max_stream_ticks: 10,
+        ..DemoConfig::default()
     };
     let rt1 = DemoRuntime::start(cfg1.clone(), Vec::new(), CancellationToken::new())
         .await
@@ -523,17 +526,19 @@ async fn live_stream_rotates_sliding_window_without_stalling() {
         reset: false,
         stream_interval: Duration::from_millis(90),
         max_stream_ticks: 4,
+        orphan_grace: Duration::ZERO,
     };
-    let rt = DemoRuntime::start(cfg, Vec::new(), CancellationToken::new())
+    let cancel = CancellationToken::new();
+    let rt = DemoRuntime::start(cfg, Vec::new(), cancel.clone())
         .await
         .expect("start");
     let wh_dir = rt.lakehouse.data_dir.join("warehouse");
     let raw_dir = wh_dir.join("raw/synthetic_perp_ticks");
     let wal_dir = wh_dir.join("wal/raw_synthetic_perp_ticks");
 
-    let deadline1 = Instant::now() + Duration::from_secs(6);
+    let deadline1 = Instant::now() + Duration::from_secs(8);
     while rt.lakehouse.ticks_emitted() < 8 && Instant::now() < deadline1 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
     }
     assert!(
         rt.lakehouse.ticks_emitted() >= 8,
@@ -542,40 +547,16 @@ async fn live_stream_rotates_sliding_window_without_stalling() {
     );
     let files_at_8 = count_files_recursive(&wh_dir, None);
 
-    let deadline2 = Instant::now() + Duration::from_secs(6);
+    let deadline2 = Instant::now() + Duration::from_secs(8);
     while rt.lakehouse.ticks_emitted() < 12 && Instant::now() < deadline2 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
     }
     let ticks = rt.lakehouse.ticks_emitted();
     assert!(
         ticks >= 12,
         "stream must keep emitting past 3x window limit (got {ticks})"
     );
-    // Allow any in-flight tick compaction + GC to settle before counting files.
-    tokio::time::sleep(Duration::from_millis(120)).await;
-
-    let wal_files = count_files_recursive(&wal_dir, None);
-    let raw_parquet = count_files_recursive(&raw_dir, Some("parquet"));
-    let files_at_12 = count_files_recursive(&wh_dir, None);
-    eprintln!(
-        "[M4-3b Window] ticks={ticks} wal_files={wal_files} raw_parquet={raw_parquet} \
-         warehouse_files@8={files_at_8} warehouse_files@12={files_at_12}"
-    );
-    assert!(
-        wal_files <= 5,
-        "retained WAL files must be bounded by sliding window 4 (+1 in-flight, got {wal_files})"
-    );
-    assert!(
-        raw_parquet <= 5,
-        "raw Parquet files must be bounded by sliding window 4 (+1 in-flight, got {raw_parquet})"
-    );
-    assert!(
-        files_at_12 <= files_at_8 + 6,
-        "warehouse total file count must stay bounded across windows (at 8: {files_at_8}, at 12: {files_at_12})"
-    );
-
-    // Verify latest raw stream window via live Iceberg REST Catalog metadata:
-    // single active snapshot, bounded total-data-files, and live readable rows.
+    // Verify latest raw stream window via live Iceberg REST Catalog BEFORE stopping server.
     let client = Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
@@ -610,6 +591,30 @@ async fn live_stream_rotates_sliding_window_without_stalling() {
     assert!(
         (6..=30).contains(&total_records) && (1..=5).contains(&total_data_files),
         "raw.synthetic_perp_ticks must keep bounded live window (records={total_records}, files={total_data_files})"
+    );
+
+    // Cancel background stream and wait briefly so no mid-flight tick skews the final file count.
+    cancel.cancel();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let wal_files = count_files_recursive(&wal_dir, None);
+    let raw_parquet = count_files_recursive(&raw_dir, Some("parquet"));
+    let files_at_12 = count_files_recursive(&wh_dir, None);
+    eprintln!(
+        "[M4-3b Window] ticks={ticks} wal_files={wal_files} raw_parquet={raw_parquet} \
+         warehouse_files@8={files_at_8} warehouse_files@12={files_at_12}"
+    );
+    assert!(
+        wal_files <= 4,
+        "retained WAL files must be bounded by sliding window 4 (got {wal_files})"
+    );
+    assert!(
+        raw_parquet <= 4,
+        "raw Parquet files must be bounded by sliding window 4 (got {raw_parquet})"
+    );
+    assert!(
+        files_at_12 <= files_at_8 + 4,
+        "warehouse total file count must stay bounded across windows (at 8: {files_at_8}, at 12: {files_at_12})"
     );
     rt.shutdown().await;
 }
