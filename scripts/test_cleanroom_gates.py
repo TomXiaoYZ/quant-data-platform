@@ -45,6 +45,7 @@ def ensure(cond: bool, msg: str) -> None:
 
 def tool_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in LOCAL_GIT_ENV_VARS and k != "QDP_AUDIT_BINARY"}
+    env.update({"CARGO_TERM_COLOR": "never", "NO_COLOR": "1"})
     extra = [
         str(pathlib.Path.home() / ".cargo" / "bin"),
         str(pathlib.Path.home() / ".local" / "bin"),
