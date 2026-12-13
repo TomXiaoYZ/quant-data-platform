@@ -429,6 +429,26 @@ def probe_empty_secret_env_assignments() -> None:
     ensure(not tmp_path.exists(), "temp dir leaked")
 
 
+def test_utf16le_unaligned_and_window_boundary_leaks_detected() -> None:
+    script, aws_var = str(REPO_ROOT / "scripts" / "audit_binary_symbols.py"), "_".join(["AWS", "SECRET", "ACCESS", "KEY"])
+    with tempfile.TemporaryDirectory(prefix="qdp-probe-utf16le-") as tmp:
+        tmp_path = pathlib.Path(tmp)
+        unaligned = "label".encode("utf-16le") + b"\x00" + aws_var.encode("utf-16le") + b"\x00\x00"
+        window_trunc = ("log" + "\u754c" * 250 + aws_var).encode("utf-16le")
+        unicode_tail = ("log" + "\u754c" * 249 + "/Users/\u5f20\u4f1f/").encode("utf-16le")
+        for idx, (rule, blob) in enumerate((("sensitive_secret_env_var", unaligned), ("sensitive_secret_env_var", window_trunc), ("macos_user_home_path", unicode_tail))):
+            p = tmp_path / f"u16_{idx}.bin"
+            p.write_bytes(b"\x00\x00" + blob + b"\x00\x00")
+            res = run_cmd([sys.executable, script, "--strings-only", "--binary", str(p)])
+            ensure(res.returncode == 1 and rule in res.stderr, f"u16 case {idx}: {res.stderr}")
+        res_file, rs_src, rs_bin = tmp_path / "payload.bin", tmp_path / "embed.rs", tmp_path / "embed_bin"
+        res_file.write_bytes(unaligned)
+        rs_src.write_text('fn main() { let b = std::hint::black_box(include_bytes!("payload.bin")); println!("{}", b.len()); }\n', encoding="utf-8")
+        run_ok(["rustc", "-O", str(rs_src), "-o", str(rs_bin)], cwd=tmp_path)
+        res_native = run_cmd([sys.executable, script, "--binary", str(rs_bin)])
+        ensure(res_native.returncode == 1 and "sensitive_secret_env_var" in res_native.stderr, res_native.stderr)
+    ensure(not tmp_path.exists(), "temp dir leaked")
+
 def test_cleanroom_gates_r1_closure_and_isolated_pre_push_hook() -> None:
     probe_binary_audit_blocks_paths_symbols_and_redacts_secrets()
     probe_isolated_pre_push_hook_e2e()
@@ -444,9 +464,12 @@ class CleanroomGateTest(unittest.TestCase):
         test_cleanroom_gates_r1_closure_and_isolated_pre_push_hook()
     def test_cleanroom_gates_r2_closure_three_regressions(self) -> None:
         test_cleanroom_gates_r2_closure_three_regressions()
+    def test_utf16le_unaligned_and_window_boundary_leaks_detected(self) -> None:
+        test_utf16le_unaligned_and_window_boundary_leaks_detected()
 
 
 if __name__ == "__main__":
     test_cleanroom_gates_block_synthetic_leaks_and_pass_head()
     test_cleanroom_gates_r2_closure_three_regressions()
+    test_utf16le_unaligned_and_window_boundary_leaks_detected()
     print("cleanroom synthetic leak probes & isolated pre-push E2E OK: all gates verified")

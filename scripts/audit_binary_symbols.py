@@ -112,10 +112,13 @@ def _utf16le_step(raw: bytes, idx: int, limit: int, forward: bool) -> int:
 
 def extract_printable_strings(raw: bytes) -> list[tuple[int, str]]:
     extracted = [(m.start(), m.group(0).decode("utf-8")) for m in UTF8_STR_RE.finditer(raw)]
-    n, last_end = len(raw), -1
+    n = len(raw)
+    uncapped_end = [-1, -1]
+    seen_spans: set[tuple[int, int]] = set()
     for m in UTF16LE_ANCHOR_RE.finditer(raw):
         s, e = m.start(), m.end()
-        if s >= last_end:
+        parity = s & 1
+        if e > uncapped_end[parity]:
             lim_l, lim_r = max(0, s - 512), min(n, e + 512)
             while True:
                 step = _utf16le_step(raw, s, lim_l, False)
@@ -127,10 +130,13 @@ def extract_printable_strings(raw: bytes) -> list[tuple[int, str]]:
                 if not step:
                     break
                 e += step
-            last_end = e
-            text = raw[s:e].decode("utf-16le")
-            if len(text) >= 5:
-                extracted.append((s, text))
+            if _utf16le_step(raw, s, 0, False) == 0 and _utf16le_step(raw, e, n, True) == 0:
+                uncapped_end[parity] = e
+            if (s, e) not in seen_spans:
+                seen_spans.add((s, e))
+                text = raw[s:e].decode("utf-16le")
+                if len(text) >= 5:
+                    extracted.append((s, text))
     return extracted
 
 
