@@ -40,18 +40,22 @@ NATIVE_OBJECT_MAGICS = (
 PEM_PRIVATE_HEADER = r"-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?" + r"PRIVATE KEY-----"
 
 DEFAULT_FORBIDDEN_RULES: tuple[tuple[str, str], ...] = (
-    ("macos_user_home_path", r"(?<![A-Za-z0-9_])/Users/[A-Za-z0-9._-]+/"),
-    ("linux_user_home_path", r"(?<![A-Za-z0-9_])/home/[A-Za-z0-9._-]+/"),
-    ("root_home_private_path", r"(?<![A-Za-z0-9_])/root/\.(?:cargo|rustup|ssh|aws|config|gnupg)/"),
-    ("windows_user_home_path", r"(?i)(?<![A-Za-z0-9_])[A-Z]:\\Users\\[A-Za-z0-9._-]+\\"),
+    ("macos_user_home_path", r"/Users/[A-Za-z0-9._][A-Za-z0-9._ -]{0,79}/"),
+    ("linux_user_home_path", r"/home/[A-Za-z0-9._][A-Za-z0-9._ -]{0,79}/"),
+    ("root_home_private_path", r"/root/\.(?:cargo|rustup|ssh|aws|config|gnupg)/"),
+    ("windows_user_home_path", r"(?i)[A-Z]:\\Users\\[A-Za-z0-9._][A-Za-z0-9._ -]{0,79}\\"),
     ("worktree_private_path", r"/\.worktrees/[A-Za-z0-9._-]+"),
     (
         "embedded_secret_assignment",
-        r"\b(?:AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|GH_TOKEN|DATABASE_PASSWORD)=\S+",
+        r"(?<![A-Z0-9_])(?:AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|GH_TOKEN|DATABASE_PASSWORD)=\S+",
+    ),
+    (
+        "sensitive_secret_env_var",
+        r"(?<![A-Z0-9_])(?:AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|GH_TOKEN|DATABASE_PASSWORD)(?![A-Z0-9_=])",
     ),
     (
         "exchange_write_credential_var",
-        r"\b(?:BINANCE_API_SECRET|OKX_PASSPHRASE|BYBIT_API_SECRET|IBKR_TWS_PASSWORD|HYPERLIQUID_PRIVATE_KEY|QDP_EXEC_PRIVATE_KEY|QDP_PRIVATE_STRATEGY_KEY)\b",
+        r"(?<![A-Z0-9_])(?:BINANCE_API_SECRET|OKX_PASSPHRASE|BYBIT_API_SECRET|IBKR_TWS_PASSWORD|HYPERLIQUID_PRIVATE_KEY|QDP_EXEC_PRIVATE_KEY|QDP_PRIVATE_STRATEGY_KEY)(?![A-Z0-9_])",
     ),
     (
         "embedded_private_key_or_token",
@@ -66,6 +70,7 @@ DEFAULT_FORBIDDEN_RULES: tuple[tuple[str, str], ...] = (
 CREDENTIAL_RULE_NAMES = frozenset(
     {
         "embedded_secret_assignment",
+        "sensitive_secret_env_var",
         "exchange_write_credential_var",
         "embedded_private_key_or_token",
     }
@@ -94,16 +99,34 @@ def extract_printable_strings(raw: bytes) -> list[tuple[int, str]]:
     return extracted
 
 
-def extract_symbol_table(binary_path: pathlib.Path, raw: bytes) -> list[tuple[int, str]]:
-    if len(raw) < 4 or raw[:4] not in NATIVE_OBJECT_MAGICS:
+def extract_symbol_table(
+    binary_path: pathlib.Path, raw: bytes, strings_only: bool
+) -> list[tuple[int, str]]:
+    if strings_only:
         return []
-    # Boundary: external `nm` tool exit status handling on ELF/Mach-O binaries.
-    proc = subprocess.run(["nm", str(binary_path)], capture_output=True, check=False)
-    stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
-    if proc.returncode != 0 and "no symbols" not in stderr_text.lower():
-        fail_closed(f"nm failed on {binary_path} (exit {proc.returncode}): {stderr_text}")
-    lines = proc.stdout.decode("utf-8", errors="replace").splitlines()
-    return list(enumerate(lines, start=1))
+    if len(raw) < 4 or raw[:4] not in NATIVE_OBJECT_MAGICS:
+        fail_closed(
+            f"unrecognized native object format on {binary_path.name} "
+            "(pass --strings-only for synthetic byte samples)"
+        )
+    # Boundary: external `nm` tool availability, exit status, and non-empty symbol table.
+    try:
+        proc = subprocess.run(["nm", str(binary_path)], capture_output=True, check=False)
+    except OSError:
+        fail_closed("nm executable is unavailable")
+        return []
+    if proc.returncode != 0:
+        fail_closed(f"nm exited with status {proc.returncode} on {binary_path.name}")
+    lines = [
+        (lineno, line)
+        for lineno, line in enumerate(
+            proc.stdout.decode("utf-8", errors="replace").splitlines(), start=1
+        )
+        if line.strip()
+    ]
+    if not lines:
+        fail_closed(f"symbol table is empty on {binary_path.name}")
+    return lines
 
 
 def format_violation(source_kind: str, loc_value: int, rule_name: str, entry_len: int) -> str:
@@ -113,7 +136,9 @@ def format_violation(source_kind: str, loc_value: int, rule_name: str, entry_len
     return f"[{source_kind}:{rule_name}] {loc} matched forbidden pattern (entry_len={entry_len})"
 
 
-def audit_binary(binary_path: pathlib.Path, extra_patterns: list[str]) -> tuple[int, int, list[str]]:
+def audit_binary(
+    binary_path: pathlib.Path, extra_patterns: list[str], strings_only: bool = False
+) -> tuple[int, int, list[str]]:
     if not binary_path.is_file():
         fail_closed(f"missing binary file: {binary_path}")
     raw = binary_path.read_bytes()
@@ -122,7 +147,7 @@ def audit_binary(binary_path: pathlib.Path, extra_patterns: list[str]) -> tuple[
 
     rules = compile_rules(extra_patterns)
     strings = extract_printable_strings(raw)
-    symbols = extract_symbol_table(binary_path, raw)
+    symbols = extract_symbol_table(binary_path, raw, strings_only)
 
     violations: list[str] = []
     for source_kind, entries in (("string", strings), ("symbol", symbols)):
@@ -146,9 +171,16 @@ def main() -> None:
         default=[],
         help="Additional forbidden regex pattern (repeatable)",
     )
+    ap.add_argument(
+        "--strings-only",
+        action="store_true",
+        help="Audit printable strings only (explicit mode for synthetic non-object byte samples)",
+    )
     args = ap.parse_args()
     binary_path = pathlib.Path(args.binary)
-    str_count, sym_count, violations = audit_binary(binary_path, args.forbid_regex)
+    str_count, sym_count, violations = audit_binary(
+        binary_path, args.forbid_regex, args.strings_only
+    )
     if violations:
         print(f"binary symbol/string audit FAILED on {binary_path}:", file=sys.stderr)
         for violation in violations:

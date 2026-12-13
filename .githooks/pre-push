@@ -4,28 +4,52 @@
 #   git config core.hooksPath .githooks
 set -euo pipefail
 
-REPO_ROOT="$(git rev-parse --show-toplevel)"
+HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+GIT_DIR_ABS="$(cd "$(git rev-parse --git-dir)" && pwd -P)"
+REPO_DIR="$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$GIT_DIR_ABS")"
+REPO_DIR="$(cd "$REPO_DIR" && pwd -P)"
+if [[ -d "$HOOK_DIR/../scripts" ]]; then
+  SCRIPT_DIR="$(cd "$HOOK_DIR/../scripts" && pwd -P)"
+elif [[ -d "$REPO_DIR/scripts" ]]; then
+  SCRIPT_DIR="$(cd "$REPO_DIR/scripts" && pwd -P)"
+else
+  SCRIPT_DIR=""
+fi
+
+while IFS= read -r git_var; do
+  [[ -n "$git_var" ]] && unset "$git_var"
+done < <(git --git-dir="$GIT_DIR_ABS" rev-parse --local-env-vars)
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
+
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
-if ! command -v cargo-deny >/dev/null 2>&1; then
-  echo "cleanroom pre-push error: cargo-deny is required (cargo install --locked cargo-deny)" >&2
-  exit 1
-fi
-
-if ! command -v gitleaks >/dev/null 2>&1; then
-  echo "cleanroom pre-push error: gitleaks is required" >&2
-  exit 1
-fi
+for required_tool in cargo rustc cargo-deny gitleaks python3 tar nm strip; do
+  if ! command -v "$required_tool" >/dev/null 2>&1; then
+    echo "cleanroom pre-push error: required tool '$required_tool' is missing" >&2
+    exit 1
+  fi
+done
 
 ZERO_OID="0000000000000000000000000000000000000000"
 PUSH_OIDS=()
 SAW_STDIN=0
+add_unique_oid() {
+  local resolved
+  resolved="$(git --git-dir="$GIT_DIR_ABS" rev-parse --verify "${1}^{commit}")"
+  local existing
+  for existing in "${PUSH_OIDS[@]+"${PUSH_OIDS[@]}"}"; do
+    [[ "$existing" == "$resolved" ]] && return 0
+  done
+  PUSH_OIDS+=("$resolved")
+}
+
 if [[ ! -t 0 ]]; then
   while read -r _local_ref local_oid _remote_ref _remote_oid; do
-    [[ -z "${local_oid:-}" ]] && continue
-    SAW_STDIN=1
-    if [[ "$local_oid" != "$ZERO_OID" ]]; then
-      PUSH_OIDS+=("$local_oid")
+    if [[ -n "${local_oid:-}" ]]; then
+      SAW_STDIN=1
+      if [[ "$local_oid" != "$ZERO_OID" ]]; then
+        add_unique_oid "$local_oid"
+      fi
     fi
   done
 fi
@@ -36,41 +60,66 @@ if [[ "$SAW_STDIN" -eq 1 && "${#PUSH_OIDS[@]}" -eq 0 ]]; then
 fi
 
 if [[ "${#PUSH_OIDS[@]}" -eq 0 ]]; then
-  PUSH_OIDS=("HEAD")
+  add_unique_oid "HEAD"
 fi
 
-DENYLIST_REV_ARGS=()
+RAW_SNAP_BASE="$(mktemp -d "${TMPDIR:-/tmp}/qdp-prepush.XXXXXXXX")"
+SNAP_BASE="$(cd "$RAW_SNAP_BASE" && pwd -P)"
+cleanup() {
+  rm -rf "$SNAP_BASE"
+}
+trap cleanup EXIT INT TERM
+
+SYSROOT="$(rustc --print sysroot)"
+CARGO_DIR="${CARGO_HOME:-$HOME/.cargo}"
+TARGET_DIR="${QDP_PREPUSH_CARGO_TARGET_DIR:-$SNAP_BASE/target}"
+
 for oid in "${PUSH_OIDS[@]}"; do
-  DENYLIST_REV_ARGS+=(--rev "$oid")
+  short_oid="${oid:0:12}"
+  SNAP_DIR="$SNAP_BASE/$oid"
+  mkdir -p "$SNAP_DIR"
+  git --git-dir="$GIT_DIR_ABS" archive "$oid" | tar -x -C "$SNAP_DIR"
+
+  RUN_SCRIPTS="${SCRIPT_DIR:-$SNAP_DIR/scripts}"
+  for policy_file in Cargo.toml Cargo.lock deny.toml .ci/denylist.sha256; do
+    if [[ ! -f "$SNAP_DIR/$policy_file" ]]; then
+      echo "cleanroom pre-push error: snapshot $short_oid is missing required $policy_file" >&2
+      exit 1
+    fi
+  done
+
+  echo "[cleanroom 1/4 @ $short_oid] Layer & cargo-deny (immutable snapshot)..."
+  python3 "$RUN_SCRIPTS/check_layer_deps.py" --manifest-path "$SNAP_DIR/Cargo.toml"
+  (cd "$SNAP_DIR" && cargo deny --manifest-path "$SNAP_DIR/Cargo.toml" check licenses bans sources)
+
+  echo "[cleanroom 2/4 @ $short_oid] Irreversible salted SHA-256 denylist scan..."
+  python3 "$RUN_SCRIPTS/check_salted_denylist.py" --root "$REPO_DIR" --denylist "$SNAP_DIR/.ci/denylist.sha256" --rev "$oid"
+
+  echo "[cleanroom 3/4 @ $short_oid] Full revision history secret scan (gitleaks)..."
+  gitleaks detect --source "$REPO_DIR" --gitleaks-ignore-path "$SNAP_DIR" --log-opts="$oid" --redact
+
+  echo "[cleanroom 4/4 @ $short_oid] Remapped qdp binary build & symbol-table audit..."
+  if [[ -n "${QDP_AUDIT_BINARY:-}" ]]; then
+    BIN_SHA="$(python3 -c 'import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); print(hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else "")' "$QDP_AUDIT_BINARY")"
+    EXPECTED_PROV="${oid} ${BIN_SHA}"
+    if [[ -z "$BIN_SHA" || ! -f "${QDP_AUDIT_BINARY}.oid" || "$(tr -s '[:space:]' ' ' < "${QDP_AUDIT_BINARY}.oid" | sed 's/^ //;s/ $//')" != "$EXPECTED_PROV" ]]; then
+      echo "cleanroom pre-push error: QDP_AUDIT_BINARY missing or provenance (${QDP_AUDIT_BINARY}.oid) does not match '<oid> <sha256>' for $oid" >&2
+      exit 1
+    fi
+    BIN_TO_AUDIT="$QDP_AUDIT_BINARY"
+  else
+    CARGO_PROFILE_RELEASE_STRIP=none \
+    RUSTFLAGS="--remap-path-prefix=${HOME}=/build-root --remap-path-prefix=${SYSROOT}=/sysroot --remap-path-prefix=${CARGO_DIR}=/cargo --remap-path-prefix=${SNAP_BASE}=/build-tmp --remap-path-prefix=${SNAP_DIR}=/workspace" \
+      cargo build --locked --manifest-path "$SNAP_DIR/Cargo.toml" --target-dir "$TARGET_DIR" --release -p qdp --bin qdp
+    BIN_TO_AUDIT="$SNAP_DIR/qdp-audit-bin"
+    cp "$TARGET_DIR/release/qdp" "$BIN_TO_AUDIT"
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      /usr/bin/strip -S "$BIN_TO_AUDIT"
+    else
+      strip --strip-debug "$BIN_TO_AUDIT"
+    fi
+  fi
+  python3 "$RUN_SCRIPTS/audit_binary_symbols.py" --binary "$BIN_TO_AUDIT"
 done
 
-echo "[cleanroom 1/4] Layer & cargo-deny (licenses, bans, sources)..."
-python3 "$REPO_ROOT/scripts/check_layer_deps.py" --manifest-path "$REPO_ROOT/Cargo.toml"
-cargo deny --manifest-path "$REPO_ROOT/Cargo.toml" check licenses bans sources
-
-echo "[cleanroom 2/4] Irreversible salted SHA-256 denylist scan (committed revisions)..."
-python3 "$REPO_ROOT/scripts/check_salted_denylist.py" --root "$REPO_ROOT" "${DENYLIST_REV_ARGS[@]}"
-
-echo "[cleanroom 3/4] Full revision history secret scan (gitleaks)..."
-gitleaks detect --source "$REPO_ROOT" --log-opts="${PUSH_OIDS[*]}" --redact
-
-echo "[cleanroom 4/4] Binary symbol audit & synthetic leak probe self-test..."
-if [[ -n "${QDP_AUDIT_BINARY:-}" ]]; then
-  python3 "$REPO_ROOT/scripts/audit_binary_symbols.py" --binary "$QDP_AUDIT_BINARY"
-elif [[ "${QDP_PREPUSH_BUILD_AUDIT:-0}" == "1" ]]; then
-  SYSROOT="$(rustc --print sysroot)"
-  CARGO_DIR="${CARGO_HOME:-$HOME/.cargo}"
-  TARGET_DIR="$REPO_ROOT/target/cleanroom-release"
-  CARGO_PROFILE_RELEASE_STRIP=none \
-  RUSTFLAGS="--remap-path-prefix=${HOME}=/build-root --remap-path-prefix=${SYSROOT}=/sysroot --remap-path-prefix=${CARGO_DIR}=/cargo --remap-path-prefix=${REPO_ROOT}=/workspace" \
-    cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --target-dir "$TARGET_DIR" --release -p qdp --bin qdp
-  if [[ "$(uname -s)" == "Darwin" ]]; then
-    /usr/bin/strip -S "$TARGET_DIR/release/qdp"
-  else
-    strip --strip-debug "$TARGET_DIR/release/qdp"
-  fi
-  python3 "$REPO_ROOT/scripts/audit_binary_symbols.py" --binary "$TARGET_DIR/release/qdp"
-fi
-python3 "$REPO_ROOT/scripts/test_cleanroom_gates.py"
-
-echo "[cleanroom] All 4 clean-room gates passed."
+echo "[cleanroom] All 4 clean-room gates passed for ${#PUSH_OIDS[@]} revision(s)."

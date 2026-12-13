@@ -3,7 +3,7 @@
 
 Reads `.ci/denylist.sha256` (zero plaintext terms stored in the repository),
 extracts hyphenated/plain identifiers and normalized 1..3-gram lowercase word
-sequences from committed Git blobs (`--rev` / `HEAD`), staged index blobs, and
+sequences from committed Git blobs (`--rev` / `HEAD`) and
 Git-tracked UTF-8 working-tree files, and checks `SHA256(salt + ":" + token)`
 against the forbidden digest set.
 
