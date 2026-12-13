@@ -415,6 +415,12 @@ def probe_empty_secret_env_assignments() -> None:
             sample.write_bytes(b"\x00\x01QDP\x00" + (aws_var + suffix).encode("ascii") + b"\x00")
             res = run_cmd([sys.executable, script, "--strings-only", "--binary", str(sample)])
             ensure(res.returncode == 1 and "sensitive_secret_env_var" in res.stderr, res.stderr)
+        for enc in ("utf-8", "utf-16le"):
+            for idx, (u_rule, u_path) in enumerate((("linux_user_home_path", "/home/\u00e9lise/private/src/main.rs"), ("macos_user_home_path", "/Users/\u5f20\u4f1f/project/main.rs"), ("windows_user_home_path", "C:\\Users\\\u5f20\u4f1f\\desk\\key.pem"))):
+                u_bin = tmp_path / f"unicode_{enc}_{idx}.bin"
+                u_bin.write_bytes(b"\x00\x00" + u_path.encode(enc) + b"\x00\x00")
+                res_u = run_cmd([sys.executable, script, "--strings-only", "--binary", str(u_bin)])
+                ensure(res_u.returncode == 1 and u_rule in res_u.stderr, f"{enc} {u_rule}: {res_u.stderr}")
         rs_src, rs_bin = tmp_path / "empty_assign.rs", tmp_path / "empty_assign_bin"
         rs_src.write_text(f'fn main() {{ println!("{{}}|{{}}", "{aws_var}=", "{aws_var}=   \\0"); }}\n', encoding="utf-8")
         run_ok(["rustc", "-O", str(rs_src), "-o", str(rs_bin)], cwd=tmp_path)

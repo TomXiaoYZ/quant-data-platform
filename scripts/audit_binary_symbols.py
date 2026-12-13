@@ -24,8 +24,12 @@ import re
 import subprocess
 import sys
 
-ASCII_STR_RE = re.compile(rb"[\x20-\x7e]{5,}")
-UTF16LE_STR_RE = re.compile(rb"(?:[\x20-\x7e]\x00){5,}")
+UTF8_STR_RE = re.compile(
+    rb"(?:[\x20-\x7e]|\xc2[\xa0-\xbf]|[\xc3-\xdf][\x80-\xbf]"
+    rb"|(?:[\xe0][\xa0-\xbf]|[\xe1-\xec\xee-\xef][\x80-\xbf]|\xed[\x80-\x9f])[\x80-\xbf]"
+    rb"|(?:\xf0[\x90-\xbf]|[\xf1-\xf3][\x80-\xbf]|\xf4[\x80-\x8f])[\x80-\xbf]{2}){5,}"
+)
+UTF16LE_ANCHOR_RE = re.compile(rb"(?:[\x20-\x7e]\x00){3,}")
 
 NATIVE_OBJECT_MAGICS = (
     b"\x7fELF",
@@ -40,10 +44,10 @@ NATIVE_OBJECT_MAGICS = (
 PEM_PRIVATE_HEADER = r"-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?" + r"PRIVATE KEY-----"
 
 DEFAULT_FORBIDDEN_RULES: tuple[tuple[str, str], ...] = (
-    ("macos_user_home_path", r"/Users/[A-Za-z0-9._][A-Za-z0-9._ -]{0,79}/"),
-    ("linux_user_home_path", r"/home/[A-Za-z0-9._][A-Za-z0-9._ -]{0,79}/"),
+    ("macos_user_home_path", r"/Users/[\w.][\w. -]{0,79}/"),
+    ("linux_user_home_path", r"/home/[\w.][\w. -]{0,79}/"),
     ("root_home_private_path", r"/root/\.(?:cargo|rustup|ssh|aws|config|gnupg)/"),
-    ("windows_user_home_path", r"(?i)[A-Z]:\\Users\\[A-Za-z0-9._][A-Za-z0-9._ -]{0,79}\\"),
+    ("windows_user_home_path", r"(?i)[A-Z]:\\Users\\[\w.][\w. -]{0,79}\\"),
     ("worktree_private_path", r"/\.worktrees/[A-Za-z0-9._-]+"),
     (
         "embedded_secret_assignment",
@@ -91,11 +95,42 @@ def compile_rules(extra_patterns: list[str]) -> list[tuple[str, re.Pattern[str]]
     return compiled
 
 
+def _utf16le_step(raw: bytes, idx: int, limit: int, forward: bool) -> int:
+    pos = idx if forward else idx - 2
+    if (forward and pos + 2 <= limit) or (not forward and pos >= limit):
+        cp = raw[pos] | (raw[pos + 1] << 8)
+        if (0x20 <= cp <= 0x7E) or (0xA0 <= cp <= 0xD7FF) or (0xE000 <= cp <= 0xFFFD):
+            return 2
+    pair = idx if forward else idx - 4
+    if (forward and pair + 4 <= limit) or (not forward and pair >= limit):
+        hi = raw[pair] | (raw[pair + 1] << 8)
+        lo = raw[pair + 2] | (raw[pair + 3] << 8)
+        if 0xD800 <= hi <= 0xDBFF and 0xDC00 <= lo <= 0xDFFF:
+            return 4
+    return 0
+
+
 def extract_printable_strings(raw: bytes) -> list[tuple[int, str]]:
-    extracted = [(m.start(), m.group(0).decode("ascii")) for m in ASCII_STR_RE.finditer(raw)]
-    extracted.extend(
-        (m.start(), m.group(0).decode("utf-16le")) for m in UTF16LE_STR_RE.finditer(raw)
-    )
+    extracted = [(m.start(), m.group(0).decode("utf-8")) for m in UTF8_STR_RE.finditer(raw)]
+    n, last_end = len(raw), -1
+    for m in UTF16LE_ANCHOR_RE.finditer(raw):
+        s, e = m.start(), m.end()
+        if s >= last_end:
+            lim_l, lim_r = max(0, s - 512), min(n, e + 512)
+            while True:
+                step = _utf16le_step(raw, s, lim_l, False)
+                if not step:
+                    break
+                s -= step
+            while True:
+                step = _utf16le_step(raw, e, lim_r, True)
+                if not step:
+                    break
+                e += step
+            last_end = e
+            text = raw[s:e].decode("utf-16le")
+            if len(text) >= 5:
+                extracted.append((s, text))
     return extracted
 
 
