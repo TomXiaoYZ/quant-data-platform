@@ -1,0 +1,9 @@
+project_id        = "" # Your GCP project ID.
+region            = "" # Region for the subnets and regional bucket.
+zone              = "" # Zone in that region.
+name_prefix       = "" # Globally unique bucket prefix.
+research_operator = "" # user: or group: principal.
+research_cidr     = "10.40.0.0/24"
+live_cidr         = "10.41.0.0/24"
+live_address_name = "" # Optional regional reserved address name.
+# live_boot_image   = "" # Optional override. Omit this line to use Debian 12.

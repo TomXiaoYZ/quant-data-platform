@@ -1,0 +1,13 @@
+**
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates/
+!crates/**
+!apps/
+!apps/**
+!migrations/
+!migrations/**
+!deploy/
+!deploy/compose/
+!deploy/compose/qdp-container.rs
