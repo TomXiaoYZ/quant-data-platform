@@ -47,19 +47,19 @@ DEFAULT_FORBIDDEN_RULES: tuple[tuple[str, str], ...] = (
     ("worktree_private_path", r"/\.worktrees/[A-Za-z0-9._-]+"),
     (
         "embedded_secret_assignment",
-        r"(?<![A-Z0-9_])(?:AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|GH_TOKEN|DATABASE_PASSWORD)=\S+",
+        r"(?:AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|GH_TOKEN|DATABASE_PASSWORD)=\S+",
     ),
     (
         "sensitive_secret_env_var",
-        r"(?<![A-Z0-9_])(?:AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|GH_TOKEN|DATABASE_PASSWORD)(?![A-Z0-9_=])",
+        r"(?:AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|GH_TOKEN|DATABASE_PASSWORD)(?!=)",
     ),
     (
         "exchange_write_credential_var",
-        r"(?<![A-Z0-9_])(?:BINANCE_API_SECRET|OKX_PASSPHRASE|BYBIT_API_SECRET|IBKR_TWS_PASSWORD|HYPERLIQUID_PRIVATE_KEY|QDP_EXEC_PRIVATE_KEY|QDP_PRIVATE_STRATEGY_KEY)(?![A-Z0-9_])",
+        r"(?:BINANCE_API_SECRET|OKX_PASSPHRASE|BYBIT_API_SECRET|IBKR_TWS_PASSWORD|HYPERLIQUID_PRIVATE_KEY|QDP_EXEC_PRIVATE_KEY|QDP_PRIVATE_STRATEGY_KEY)",
     ),
     (
         "embedded_private_key_or_token",
-        PEM_PRIVATE_HEADER + r"|\b(?:AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36})\b",
+        PEM_PRIVATE_HEADER + r"|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}",
     ),
     (
         "forbidden_native_engine_symbol",

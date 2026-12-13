@@ -263,6 +263,16 @@ def probe_binary_audit_blocks_paths_symbols_and_redacts_secrets() -> None:
         nm_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         empty_nm = subprocess.run([sys.executable, script, "--binary", str(fake_elf)], env=stub_env, capture_output=True, text=True, check=False)
         ensure(empty_nm.returncode == 2 and "symbol table is empty" in empty_nm.stderr, empty_nm.stderr)
+
+        rng = random.Random(20261213)
+        tok = "".join(["g", "h", "p", "_"]) + "".join(rng.choice(string.ascii_letters + string.digits) for _ in range(36))
+        ex_var = "_".join(["BINANCE", "API", "SECRET"])
+        rs_src, rs_bin = tmp_path / "packed.rs", tmp_path / "packed_bin"
+        rs_src.write_text(f'fn main() {{ println!("{{}}{{}}{{}}{{}}", "INNOCENT", "{tok}", "ANOTHER", "{ex_var}"); }}\n', encoding="utf-8")
+        run_ok(["rustc", "-O", str(rs_src), "-o", str(rs_bin)], cwd=tmp_path)
+        res_packed = run_cmd([sys.executable, script, "--binary", str(rs_bin)])
+        ensure(res_packed.returncode == 1 and "embedded_private_key_or_token" in res_packed.stderr and "exchange_write_credential_var" in res_packed.stderr, res_packed.stderr)
+        ensure(tok not in res_packed.stderr and tok not in res_packed.stdout, "compiled token leaked")
     ensure(not tmp_path.exists(), "temp dir leaked")
 
 
