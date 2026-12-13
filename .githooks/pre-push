@@ -17,15 +17,42 @@ if ! command -v gitleaks >/dev/null 2>&1; then
   exit 1
 fi
 
+ZERO_OID="0000000000000000000000000000000000000000"
+PUSH_OIDS=()
+SAW_STDIN=0
+if [[ ! -t 0 ]]; then
+  while read -r _local_ref local_oid _remote_ref _remote_oid; do
+    [[ -z "${local_oid:-}" ]] && continue
+    SAW_STDIN=1
+    if [[ "$local_oid" != "$ZERO_OID" ]]; then
+      PUSH_OIDS+=("$local_oid")
+    fi
+  done
+fi
+
+if [[ "$SAW_STDIN" -eq 1 && "${#PUSH_OIDS[@]}" -eq 0 ]]; then
+  echo "[cleanroom] Ref deletion only; skipping commit content scan."
+  exit 0
+fi
+
+if [[ "${#PUSH_OIDS[@]}" -eq 0 ]]; then
+  PUSH_OIDS=("HEAD")
+fi
+
+DENYLIST_REV_ARGS=()
+for oid in "${PUSH_OIDS[@]}"; do
+  DENYLIST_REV_ARGS+=(--rev "$oid")
+done
+
 echo "[cleanroom 1/4] Layer & cargo-deny (licenses, bans, sources)..."
 python3 "$REPO_ROOT/scripts/check_layer_deps.py" --manifest-path "$REPO_ROOT/Cargo.toml"
 cargo deny --manifest-path "$REPO_ROOT/Cargo.toml" check licenses bans sources
 
-echo "[cleanroom 2/4] Irreversible salted SHA-256 denylist scan..."
-python3 "$REPO_ROOT/scripts/check_salted_denylist.py" --root "$REPO_ROOT"
+echo "[cleanroom 2/4] Irreversible salted SHA-256 denylist scan (committed revisions)..."
+python3 "$REPO_ROOT/scripts/check_salted_denylist.py" --root "$REPO_ROOT" "${DENYLIST_REV_ARGS[@]}"
 
-echo "[cleanroom 3/4] Full branch history secret scan (gitleaks)..."
-gitleaks detect --source "$REPO_ROOT" --log-opts="HEAD" --redact
+echo "[cleanroom 3/4] Full revision history secret scan (gitleaks)..."
+gitleaks detect --source "$REPO_ROOT" --log-opts="${PUSH_OIDS[*]}" --redact
 
 echo "[cleanroom 4/4] Binary symbol audit & synthetic leak probe self-test..."
 if [[ -n "${QDP_AUDIT_BINARY:-}" ]]; then

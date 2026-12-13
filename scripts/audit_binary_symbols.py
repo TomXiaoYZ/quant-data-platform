@@ -6,7 +6,10 @@ of a compiled binary (such as `qdp`) to guarantee zero leakage of:
   - build-host user home directories (`/Users/<user>/`, `/home/<user>/`, `C:\\Users\\<user>\\`, `/root/.cargo/`),
   - local worktree paths (`/.worktrees/<task>`),
   - exchange write-credential / private execution key environment names or embedded key material,
-  - forbidden bundled C++/OpenSSL engine symbols (`duckdb_*`, `OPENSSL_init_ssl`, `SSL_CTX_new`).
+  - forbidden bundled C++/OpenSSL engine symbols (`duckdb_*`, `_ZN6duckdb*`, `OPENSSL_init_*`, `SSL_CTX_*`).
+
+Diagnostics report only the violated rule and artifact offset/symbol line without
+echoing matched credential values or surrounding string contents into CI logs.
 
 Exits 0 when clean, 1 on any rule violation, and 2 (fail-closed) if the binary
 cannot be read or inspected.
@@ -56,8 +59,16 @@ DEFAULT_FORBIDDEN_RULES: tuple[tuple[str, str], ...] = (
     ),
     (
         "forbidden_native_engine_symbol",
-        r"\b(?:duckdb_open|duckdb_query|OPENSSL_init_ssl|SSL_CTX_new)\b",
+        r"(?:^|[^A-Za-z0-9_])_*(?:duckdb_[A-Za-z0-9_]+|ZN6duckdb[A-Za-z0-9_]+|OPENSSL_init_[A-Za-z0-9_]+|SSL_CTX_[A-Za-z0-9_]+|TLS_client_method)(?:$|[^A-Za-z0-9_])",
     ),
+)
+
+CREDENTIAL_RULE_NAMES = frozenset(
+    {
+        "embedded_secret_assignment",
+        "exchange_write_credential_var",
+        "embedded_private_key_or_token",
+    }
 )
 
 
@@ -75,13 +86,15 @@ def compile_rules(extra_patterns: list[str]) -> list[tuple[str, re.Pattern[str]]
     return compiled
 
 
-def extract_printable_strings(raw: bytes) -> list[str]:
-    extracted = [m.group(0).decode("ascii") for m in ASCII_STR_RE.finditer(raw)]
-    extracted.extend(m.group(0).decode("utf-16le") for m in UTF16LE_STR_RE.finditer(raw))
+def extract_printable_strings(raw: bytes) -> list[tuple[int, str]]:
+    extracted = [(m.start(), m.group(0).decode("ascii")) for m in ASCII_STR_RE.finditer(raw)]
+    extracted.extend(
+        (m.start(), m.group(0).decode("utf-16le")) for m in UTF16LE_STR_RE.finditer(raw)
+    )
     return extracted
 
 
-def extract_symbol_table(binary_path: pathlib.Path, raw: bytes) -> list[str]:
+def extract_symbol_table(binary_path: pathlib.Path, raw: bytes) -> list[tuple[int, str]]:
     if len(raw) < 4 or raw[:4] not in NATIVE_OBJECT_MAGICS:
         return []
     # Boundary: external `nm` tool exit status handling on ELF/Mach-O binaries.
@@ -89,7 +102,15 @@ def extract_symbol_table(binary_path: pathlib.Path, raw: bytes) -> list[str]:
     stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
     if proc.returncode != 0 and "no symbols" not in stderr_text.lower():
         fail_closed(f"nm failed on {binary_path} (exit {proc.returncode}): {stderr_text}")
-    return proc.stdout.decode("utf-8", errors="replace").splitlines()
+    lines = proc.stdout.decode("utf-8", errors="replace").splitlines()
+    return list(enumerate(lines, start=1))
+
+
+def format_violation(source_kind: str, loc_value: int, rule_name: str, entry_len: int) -> str:
+    loc = f"offset=0x{loc_value:x}" if source_kind == "string" else f"symbol_line={loc_value}"
+    if rule_name in CREDENTIAL_RULE_NAMES or rule_name.startswith("custom_forbid_"):
+        return f"[{source_kind}:{rule_name}] {loc} matched redacted credential pattern (entry_len={entry_len})"
+    return f"[{source_kind}:{rule_name}] {loc} matched forbidden pattern (entry_len={entry_len})"
 
 
 def audit_binary(binary_path: pathlib.Path, extra_patterns: list[str]) -> tuple[int, int, list[str]]:
@@ -105,16 +126,10 @@ def audit_binary(binary_path: pathlib.Path, extra_patterns: list[str]) -> tuple[
 
     violations: list[str] = []
     for source_kind, entries in (("string", strings), ("symbol", symbols)):
-        for entry in entries:
+        for loc_value, entry in entries:
             for rule_name, rx in rules:
-                match = rx.search(entry)
-                if match:
-                    snippet = entry.strip()
-                    if len(snippet) > 140:
-                        snippet = snippet[:140] + "..."
-                    violations.append(
-                        f"[{source_kind}:{rule_name}] matched {match.group(0)!r} in {snippet!r}"
-                    )
+                if rx.search(entry):
+                    violations.append(format_violation(source_kind, loc_value, rule_name, len(entry)))
                     if len(violations) >= 50:
                         return len(strings), len(symbols), violations
     return len(strings), len(symbols), violations
