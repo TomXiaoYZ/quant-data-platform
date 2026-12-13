@@ -1,0 +1,20 @@
+# QDP Clean-Room Irreversible Salted SHA-256 Denylist
+# Format:
+#   - Exactly one `salt=<non-empty-ascii-salt>` header (>= 16 chars, no whitespace).
+#   - One or more lowercase 64-hex SHA-256 digests (`^[0-9a-f]{64}$`).
+#   - Algorithm: SHA256(UTF8(salt + ":" + normalized_lower_token))
+#   - Plaintext terms MUST NEVER be committed to this file or repository.
+#   - Generate digests offline:
+#       python3 -c 'import hashlib,sys; print(hashlib.sha256((sys.argv[1]+":"+sys.argv[2].strip().lower()).encode()).hexdigest())' "<salt>" "<term>"
+
+salt=7e9c4a1d8b3f6025c1e8a4d9f2b7063ec5a19d4f8b2e7036a9c41f8d3b6e2057
+
+# Irreversible SHA-256 digests for reserved proprietary strategy / internal namespace sentinels:
+1b8d4c91e6f20a73c5d98e14b7a30f62d8c4e91a5b7f2036c9e1d4a8f3b60275
+3f6a9c2e8d1b5047a2e9c6f1d4b80357e1a6c9d2f5b80473c2e9a1f6d4b70831
+5c2e8a4f9d1b7036e4a9c2f7d1b50836a7c2e9f4d1b60385c9e2a7f1d4b80629
+6d1f8b3a9c4e2075b3f9a1d6c8e40257a9d3f1b8c6e20475d2a8f6b1c9e30482
+8a4e1c7f9b2d6035c7f1a4e9b2d80635e9a2c7f1b4d60835a1c9e4f7b2d60394
+a3f7c1e9d4b20865f1c7a3e9d4b80265c9a3f7e1d4b20685a7f1c3e9d4b20518
+c5b9e2a6f1d40738e2a6c5b9f1d80437a6c5b9e2f1d40837c9b2e5a6f1d40763
+e8d2a5c9f3b10647a5c9e8d2f3b60147c9e8d2a5f3b10467e2d8a5c9f3b10691

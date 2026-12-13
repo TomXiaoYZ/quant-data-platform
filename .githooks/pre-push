@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# QDP Clean-Room Local Pre-Push Gate
+# Enable once per clone/worktree:
+#   git config core.hooksPath .githooks
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+if ! command -v cargo-deny >/dev/null 2>&1; then
+  echo "cleanroom pre-push error: cargo-deny is required (cargo install --locked cargo-deny)" >&2
+  exit 1
+fi
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "cleanroom pre-push error: gitleaks is required" >&2
+  exit 1
+fi
+
+echo "[cleanroom 1/4] Layer & cargo-deny (licenses, bans, sources)..."
+python3 "$REPO_ROOT/scripts/check_layer_deps.py" --manifest-path "$REPO_ROOT/Cargo.toml"
+cargo deny --manifest-path "$REPO_ROOT/Cargo.toml" check licenses bans sources
+
+echo "[cleanroom 2/4] Irreversible salted SHA-256 denylist scan..."
+python3 "$REPO_ROOT/scripts/check_salted_denylist.py" --root "$REPO_ROOT"
+
+echo "[cleanroom 3/4] Full branch history secret scan (gitleaks)..."
+gitleaks detect --source "$REPO_ROOT" --log-opts="HEAD" --redact
+
+echo "[cleanroom 4/4] Binary symbol audit & synthetic leak probe self-test..."
+if [[ -n "${QDP_AUDIT_BINARY:-}" ]]; then
+  python3 "$REPO_ROOT/scripts/audit_binary_symbols.py" --binary "$QDP_AUDIT_BINARY"
+elif [[ "${QDP_PREPUSH_BUILD_AUDIT:-0}" == "1" ]]; then
+  SYSROOT="$(rustc --print sysroot)"
+  CARGO_DIR="${CARGO_HOME:-$HOME/.cargo}"
+  TARGET_DIR="$REPO_ROOT/target/cleanroom-release"
+  CARGO_PROFILE_RELEASE_STRIP=none \
+  RUSTFLAGS="--remap-path-prefix=${HOME}=/build-root --remap-path-prefix=${SYSROOT}=/sysroot --remap-path-prefix=${CARGO_DIR}=/cargo --remap-path-prefix=${REPO_ROOT}=/workspace" \
+    cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --target-dir "$TARGET_DIR" --release -p qdp --bin qdp
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    /usr/bin/strip -S "$TARGET_DIR/release/qdp"
+  else
+    strip --strip-debug "$TARGET_DIR/release/qdp"
+  fi
+  python3 "$REPO_ROOT/scripts/audit_binary_symbols.py" --binary "$TARGET_DIR/release/qdp"
+fi
+python3 "$REPO_ROOT/scripts/test_cleanroom_gates.py"
+
+echo "[cleanroom] All 4 clean-room gates passed."

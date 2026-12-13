@@ -96,5 +96,27 @@ jobs:
           tool: cargo-deny@0.22.2
       - name: Layer gate (crates/* must not depend on apps/*)
         run: python3 scripts/check_layer_deps.py
-      - name: License and banned-crate gate (cargo-deny)
-        run: cargo deny check licenses bans
+      - name: License, banned-crate, and source gate (cargo-deny)
+        run: cargo deny check licenses bans sources
+
+  binary-symbol-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.96.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "cleanroom-release"
+      - name: Build release qdp binary with path remapping
+        run: |
+          REPO_ROOT="$(pwd -P)"
+          SYSROOT="$(rustc --print sysroot)"
+          CARGO_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          export CARGO_PROFILE_RELEASE_STRIP=none
+          export RUSTFLAGS="--remap-path-prefix=${HOME}=/build-root --remap-path-prefix=${SYSROOT}=/sysroot --remap-path-prefix=${CARGO_DIR}=/cargo --remap-path-prefix=${REPO_ROOT}=/workspace --remap-path-prefix=$(pwd)=/workspace"
+          cargo build --release -p qdp --bin qdp
+          strip --strip-debug target/release/qdp
+      - name: Audit compiled qdp binary strings and symbols
+        run: python3 scripts/audit_binary_symbols.py --binary target/release/qdp
