@@ -4,22 +4,14 @@
 #   git config core.hooksPath .githooks
 set -euo pipefail
 
-HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 GIT_DIR_ABS="$(cd "$(git rev-parse --git-dir)" && pwd -P)"
 REPO_DIR="$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$GIT_DIR_ABS")"
 REPO_DIR="$(cd "$REPO_DIR" && pwd -P)"
-if [[ -d "$HOOK_DIR/../scripts" ]]; then
-  SCRIPT_DIR="$(cd "$HOOK_DIR/../scripts" && pwd -P)"
-elif [[ -d "$REPO_DIR/scripts" ]]; then
-  SCRIPT_DIR="$(cd "$REPO_DIR/scripts" && pwd -P)"
-else
-  SCRIPT_DIR=""
-fi
 
 while IFS= read -r git_var; do
   [[ -n "$git_var" ]] && unset "$git_var"
 done < <(git --git-dir="$GIT_DIR_ABS" rev-parse --local-env-vars)
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX QDP_AUDIT_BINARY CARGO_TARGET_DIR
 
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
@@ -65,6 +57,11 @@ fi
 
 RAW_SNAP_BASE="$(mktemp -d "${TMPDIR:-/tmp}/qdp-prepush.XXXXXXXX")"
 SNAP_BASE="$(cd "$RAW_SNAP_BASE" && pwd -P)"
+if [[ "$SNAP_BASE/" == "$REPO_DIR/"* ]]; then
+  rm -rf "$SNAP_BASE"
+  RAW_SNAP_BASE="$(mktemp -d "/tmp/qdp-prepush.XXXXXXXX")"
+  SNAP_BASE="$(cd "$RAW_SNAP_BASE" && pwd -P)"
+fi
 cleanup() {
   rm -rf "$SNAP_BASE"
 }
@@ -72,7 +69,7 @@ trap cleanup EXIT INT TERM
 
 SYSROOT="$(rustc --print sysroot)"
 CARGO_DIR="${CARGO_HOME:-$HOME/.cargo}"
-TARGET_DIR="${QDP_PREPUSH_CARGO_TARGET_DIR:-$SNAP_BASE/target}"
+TARGET_DIR="$SNAP_BASE/target"
 
 for oid in "${PUSH_OIDS[@]}"; do
   short_oid="${oid:0:12}"
@@ -80,34 +77,27 @@ for oid in "${PUSH_OIDS[@]}"; do
   mkdir -p "$SNAP_DIR"
   git --git-dir="$GIT_DIR_ABS" archive "$oid" | tar -x -C "$SNAP_DIR"
 
-  RUN_SCRIPTS="${SCRIPT_DIR:-$SNAP_DIR/scripts}"
-  for policy_file in Cargo.toml Cargo.lock deny.toml .ci/denylist.sha256; do
-    if [[ ! -f "$SNAP_DIR/$policy_file" ]]; then
-      echo "cleanroom pre-push error: snapshot $short_oid is missing required $policy_file" >&2
+  for required_path in Cargo.toml Cargo.lock deny.toml .ci/denylist.sha256 \
+    scripts/check_layer_deps.py scripts/check_salted_denylist.py scripts/audit_binary_symbols.py; do
+    if [[ ! -f "$SNAP_DIR/$required_path" ]]; then
+      echo "cleanroom pre-push error: snapshot $short_oid is missing required $required_path" >&2
       exit 1
     fi
   done
 
-  echo "[cleanroom 1/4 @ $short_oid] Layer & cargo-deny (immutable snapshot)..."
-  python3 "$RUN_SCRIPTS/check_layer_deps.py" --manifest-path "$SNAP_DIR/Cargo.toml"
-  (cd "$SNAP_DIR" && cargo deny --manifest-path "$SNAP_DIR/Cargo.toml" check licenses bans sources)
+  (
+    cd "$SNAP_DIR"
+    echo "[cleanroom 1/4 @ $short_oid] Layer & cargo-deny (immutable snapshot)..."
+    python3 "$SNAP_DIR/scripts/check_layer_deps.py" --manifest-path "$SNAP_DIR/Cargo.toml"
+    cargo deny --manifest-path "$SNAP_DIR/Cargo.toml" check licenses bans sources
 
-  echo "[cleanroom 2/4 @ $short_oid] Irreversible salted SHA-256 denylist scan..."
-  python3 "$RUN_SCRIPTS/check_salted_denylist.py" --root "$REPO_DIR" --denylist "$SNAP_DIR/.ci/denylist.sha256" --rev "$oid"
+    echo "[cleanroom 2/4 @ $short_oid] Irreversible salted SHA-256 denylist scan..."
+    python3 "$SNAP_DIR/scripts/check_salted_denylist.py" --root "$REPO_DIR" --denylist "$SNAP_DIR/.ci/denylist.sha256" --rev "$oid"
 
-  echo "[cleanroom 3/4 @ $short_oid] Full revision history secret scan (gitleaks)..."
-  gitleaks detect --source "$REPO_DIR" --gitleaks-ignore-path "$SNAP_DIR" --log-opts="$oid" --redact
+    echo "[cleanroom 3/4 @ $short_oid] Full revision history secret scan (gitleaks)..."
+    gitleaks detect --source "$REPO_DIR" --gitleaks-ignore-path "$SNAP_DIR" --log-opts="$oid" --redact
 
-  echo "[cleanroom 4/4 @ $short_oid] Remapped qdp binary build & symbol-table audit..."
-  if [[ -n "${QDP_AUDIT_BINARY:-}" ]]; then
-    BIN_SHA="$(python3 -c 'import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); print(hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else "")' "$QDP_AUDIT_BINARY")"
-    EXPECTED_PROV="${oid} ${BIN_SHA}"
-    if [[ -z "$BIN_SHA" || ! -f "${QDP_AUDIT_BINARY}.oid" || "$(tr -s '[:space:]' ' ' < "${QDP_AUDIT_BINARY}.oid" | sed 's/^ //;s/ $//')" != "$EXPECTED_PROV" ]]; then
-      echo "cleanroom pre-push error: QDP_AUDIT_BINARY missing or provenance (${QDP_AUDIT_BINARY}.oid) does not match '<oid> <sha256>' for $oid" >&2
-      exit 1
-    fi
-    BIN_TO_AUDIT="$QDP_AUDIT_BINARY"
-  else
+    echo "[cleanroom 4/4 @ $short_oid] Remapped qdp binary build & symbol-table audit..."
     CARGO_PROFILE_RELEASE_STRIP=none \
     RUSTFLAGS="--remap-path-prefix=${HOME}=/build-root --remap-path-prefix=${SYSROOT}=/sysroot --remap-path-prefix=${CARGO_DIR}=/cargo --remap-path-prefix=${SNAP_BASE}=/build-tmp --remap-path-prefix=${SNAP_DIR}=/workspace" \
       cargo build --locked --manifest-path "$SNAP_DIR/Cargo.toml" --target-dir "$TARGET_DIR" --release -p qdp --bin qdp
@@ -118,8 +108,8 @@ for oid in "${PUSH_OIDS[@]}"; do
     else
       strip --strip-debug "$BIN_TO_AUDIT"
     fi
-  fi
-  python3 "$RUN_SCRIPTS/audit_binary_symbols.py" --binary "$BIN_TO_AUDIT"
+    python3 "$SNAP_DIR/scripts/audit_binary_symbols.py" --binary "$BIN_TO_AUDIT"
+  )
 done
 
 echo "[cleanroom] All 4 clean-room gates passed for ${#PUSH_OIDS[@]} revision(s)."

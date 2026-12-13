@@ -51,7 +51,7 @@ DEFAULT_FORBIDDEN_RULES: tuple[tuple[str, str], ...] = (
     ),
     (
         "sensitive_secret_env_var",
-        r"(?:AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|GH_TOKEN|DATABASE_PASSWORD)(?!=)",
+        r"(?:AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|GH_TOKEN|DATABASE_PASSWORD)",
     ),
     (
         "exchange_write_credential_var",
@@ -152,8 +152,14 @@ def audit_binary(
     violations: list[str] = []
     for source_kind, entries in (("string", strings), ("symbol", symbols)):
         for loc_value, entry in entries:
+            assigned_starts: set[int] = set()
             for rule_name, rx in rules:
-                if rx.search(entry):
+                starts = {m.start() for m in rx.finditer(entry)}
+                if rule_name == "embedded_secret_assignment":
+                    assigned_starts = starts
+                elif rule_name == "sensitive_secret_env_var":
+                    starts -= assigned_starts
+                if starts:
                     violations.append(format_violation(source_kind, loc_value, rule_name, len(entry)))
                     if len(violations) >= 50:
                         return len(strings), len(symbols), violations

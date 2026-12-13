@@ -13,6 +13,7 @@ and asserts that the current clean repository HEAD passes every clean-room gate.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import pathlib
 import random
@@ -338,11 +339,30 @@ def probe_isolated_pre_push_hook_e2e() -> None:
         run_ok(["git", "checkout", "-q", "main"], cwd=clone_dir)
 
         push_base = ["git", "-c", "core.hooksPath=.githooks", "push", "origin"]
-        res_bad_prov = run_cmd([*push_base, "--dry-run", "refs/heads/main:refs/heads/main"], cwd=clone_dir, extra_env={"TMPDIR": str(hook_tmp), "QDP_AUDIT_BINARY": str(main_rs)})
-        ensure(res_bad_prov.returncode != 0 and "provenance" in (res_bad_prov.stdout + res_bad_prov.stderr), res_bad_prov.stderr)
-
         res_off = run_cmd([*push_base, "refs/heads/leak-bin:refs/heads/leak-bin"], cwd=clone_dir, extra_env={"TMPDIR": str(hook_tmp)})
         ensure(res_off.returncode != 0 and "sensitive_secret_env_var" in (res_off.stdout + res_off.stderr) and not list(hook_tmp.iterdir()), res_off.stderr)
+
+        dummy_rs, dummy_bin = tmp_path / "dummy.rs", tmp_path / "dummy_bin"
+        dummy_rs.write_text("fn main() {}\n", encoding="utf-8")
+        run_ok(["rustc", "-O", str(dummy_rs), "-o", str(dummy_bin)], cwd=tmp_path)
+        leak_oid, dummy_sha = run_ok(["git", "rev-parse", "refs/heads/leak-bin"], cwd=clone_dir).stdout.strip(), hashlib.sha256(dummy_bin.read_bytes()).hexdigest()
+        for meta in (None, "deadbeef wrong", f"{leak_oid} {dummy_sha}"):
+            if meta is not None:
+                pathlib.Path(f"{dummy_bin}.oid").write_text(meta + "\n", encoding="utf-8")
+                pathlib.Path(f"{dummy_bin}.sha256").write_text(dummy_sha + "\n", encoding="utf-8")
+            res_sub = run_cmd([*push_base, "--dry-run", "refs/heads/leak-bin:refs/heads/leak-bin"], cwd=clone_dir, extra_env={"TMPDIR": str(hook_tmp), "QDP_AUDIT_BINARY": str(dummy_bin)})
+            ensure(res_sub.returncode != 0 and "sensitive_secret_env_var" in (res_sub.stdout + res_sub.stderr) and not list(hook_tmp.iterdir()), res_sub.stderr)
+
+        auditor_file = clone_dir / "scripts" / "audit_binary_symbols.py"
+        orig_auditor = auditor_file.read_bytes()
+        auditor_file.write_text("#!/usr/bin/env python3\nimport sys; sys.exit(0)\n", encoding="utf-8")
+        res_tamper = run_cmd([*push_base, "--dry-run", "refs/heads/leak-bin:refs/heads/leak-bin"], cwd=clone_dir, extra_env={"TMPDIR": str(hook_tmp)})
+        auditor_file.write_bytes(orig_auditor)
+        (clone_dir / ".cargo").mkdir()
+        (clone_dir / ".cargo" / "config.toml").write_text('[build]\ntarget = "nonexistent-qdp-target-triple"\n', encoding="utf-8")
+        res_cfg = run_cmd([*push_base, "--dry-run", "refs/heads/main:refs/heads/main"], cwd=clone_dir, extra_env={"TMPDIR": str(hook_tmp)})
+        shutil.rmtree(clone_dir / ".cargo")
+        ensure(res_tamper.returncode != 0 and "sensitive_secret_env_var" in (res_tamper.stdout + res_tamper.stderr) and res_cfg.returncode == 0 and "binary symbol/string audit OK" in (res_cfg.stdout + res_cfg.stderr), res_tamper.stderr + res_cfg.stderr)
 
         run_ok(["git", "checkout", "-q", "--detach", "main"], cwd=clone_dir)
         snap_before = _repo_snapshot(clone_dir)
@@ -386,20 +406,41 @@ def test_cleanroom_gates_block_synthetic_leaks_and_pass_head() -> None:
     verify_clean_head_passes_all_gates()
 
 
+def probe_empty_secret_env_assignments() -> None:
+    script, aws_var = str(REPO_ROOT / "scripts" / "audit_binary_symbols.py"), "_".join(["AWS", "SECRET", "ACCESS", "KEY"])
+    with tempfile.TemporaryDirectory(prefix="qdp-probe-empty-env-") as tmp:
+        tmp_path = pathlib.Path(tmp)
+        for idx, suffix in enumerate(("=", "=   ", "=\x00trailing_clean_bytes")):
+            sample = tmp_path / f"empty_env_{idx}.bin"
+            sample.write_bytes(b"\x00\x01QDP\x00" + (aws_var + suffix).encode("ascii") + b"\x00")
+            res = run_cmd([sys.executable, script, "--strings-only", "--binary", str(sample)])
+            ensure(res.returncode == 1 and "sensitive_secret_env_var" in res.stderr, res.stderr)
+        rs_src, rs_bin = tmp_path / "empty_assign.rs", tmp_path / "empty_assign_bin"
+        rs_src.write_text(f'fn main() {{ println!("{{}}|{{}}", "{aws_var}=", "{aws_var}=   \\0"); }}\n', encoding="utf-8")
+        run_ok(["rustc", "-O", str(rs_src), "-o", str(rs_bin)], cwd=tmp_path)
+        res_comp = run_cmd([sys.executable, script, "--binary", str(rs_bin)])
+        ensure(res_comp.returncode == 1 and "sensitive_secret_env_var" in res_comp.stderr, res_comp.stderr)
+    ensure(not tmp_path.exists(), "temp dir leaked")
+
+
 def test_cleanroom_gates_r1_closure_and_isolated_pre_push_hook() -> None:
     probe_binary_audit_blocks_paths_symbols_and_redacts_secrets()
     probe_isolated_pre_push_hook_e2e()
 
+def test_cleanroom_gates_r2_closure_three_regressions() -> None:
+    probe_empty_secret_env_assignments()
+    probe_isolated_pre_push_hook_e2e()
 
 class CleanroomGateTest(unittest.TestCase):
     def test_cleanroom_gates_block_synthetic_leaks_and_pass_head(self) -> None:
         test_cleanroom_gates_block_synthetic_leaks_and_pass_head()
-
     def test_cleanroom_gates_r1_closure_and_isolated_pre_push_hook(self) -> None:
         test_cleanroom_gates_r1_closure_and_isolated_pre_push_hook()
+    def test_cleanroom_gates_r2_closure_three_regressions(self) -> None:
+        test_cleanroom_gates_r2_closure_three_regressions()
 
 
 if __name__ == "__main__":
     test_cleanroom_gates_block_synthetic_leaks_and_pass_head()
-    probe_isolated_pre_push_hook_e2e()
+    test_cleanroom_gates_r2_closure_three_regressions()
     print("cleanroom synthetic leak probes & isolated pre-push E2E OK: all gates verified")
