@@ -1,4 +1,4 @@
-# cargo-deny policy: `cargo deny check licenses bans` runs in CI (.github/workflows/ci-rust.yml).
+# cargo-deny policy: `cargo deny check licenses bans sources` runs in CI (.github/workflows/ci-rust.yml).
 
 [graph]
 all-features = true
@@ -33,3 +33,9 @@ deny = [
     # native-tls uses Security.framework / SChannel on macOS / Windows without openssl-sys.
     { crate = "native-tls", reason = "uses the OS TLS stack; use rustls" },
 ]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

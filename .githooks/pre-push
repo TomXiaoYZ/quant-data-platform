@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# QDP Clean-Room Local Pre-Push Gate
+# Enable once per clone/worktree:
+#   git config core.hooksPath .githooks
+set -euo pipefail
+
+GIT_DIR_ABS="$(cd "$(git rev-parse --git-dir)" && pwd -P)"
+REPO_DIR="$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$GIT_DIR_ABS")"
+REPO_DIR="$(cd "$REPO_DIR" && pwd -P)"
+
+while IFS= read -r git_var; do
+  [[ -n "$git_var" ]] && unset "$git_var"
+done < <(git --git-dir="$GIT_DIR_ABS" rev-parse --local-env-vars)
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX QDP_AUDIT_BINARY CARGO_TARGET_DIR
+
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+for required_tool in cargo rustc cargo-deny gitleaks python3 tar nm strip; do
+  if ! command -v "$required_tool" >/dev/null 2>&1; then
+    echo "cleanroom pre-push error: required tool '$required_tool' is missing" >&2
+    exit 1
+  fi
+done
+
+ZERO_OID="0000000000000000000000000000000000000000"
+PUSH_OIDS=()
+SAW_STDIN=0
+add_unique_oid() {
+  local resolved
+  resolved="$(git --git-dir="$GIT_DIR_ABS" rev-parse --verify "${1}^{commit}")"
+  local existing
+  for existing in "${PUSH_OIDS[@]+"${PUSH_OIDS[@]}"}"; do
+    [[ "$existing" == "$resolved" ]] && return 0
+  done
+  PUSH_OIDS+=("$resolved")
+}
+
+if [[ ! -t 0 ]]; then
+  while read -r _local_ref local_oid _remote_ref _remote_oid; do
+    if [[ -n "${local_oid:-}" ]]; then
+      SAW_STDIN=1
+      if [[ "$local_oid" != "$ZERO_OID" ]]; then
+        add_unique_oid "$local_oid"
+      fi
+    fi
+  done
+fi
+
+if [[ "$SAW_STDIN" -eq 1 && "${#PUSH_OIDS[@]}" -eq 0 ]]; then
+  echo "[cleanroom] Ref deletion only; skipping commit content scan."
+  exit 0
+fi
+
+if [[ "${#PUSH_OIDS[@]}" -eq 0 ]]; then
+  add_unique_oid "HEAD"
+fi
+
+RAW_SNAP_BASE="$(mktemp -d "${TMPDIR:-/tmp}/qdp-prepush.XXXXXXXX")"
+SNAP_BASE="$(cd "$RAW_SNAP_BASE" && pwd -P)"
+if [[ "$SNAP_BASE/" == "$REPO_DIR/"* ]]; then
+  rm -rf "$SNAP_BASE"
+  RAW_SNAP_BASE="$(mktemp -d "/tmp/qdp-prepush.XXXXXXXX")"
+  SNAP_BASE="$(cd "$RAW_SNAP_BASE" && pwd -P)"
+fi
+cleanup() {
+  rm -rf "$SNAP_BASE"
+}
+trap cleanup EXIT INT TERM
+
+SYSROOT="$(rustc --print sysroot)"
+CARGO_DIR="${CARGO_HOME:-$HOME/.cargo}"
+TARGET_DIR="$SNAP_BASE/target"
+
+for oid in "${PUSH_OIDS[@]}"; do
+  short_oid="${oid:0:12}"
+  SNAP_DIR="$SNAP_BASE/$oid"
+  mkdir -p "$SNAP_DIR"
+  git --git-dir="$GIT_DIR_ABS" archive "$oid" | tar -x -C "$SNAP_DIR"
+
+  for required_path in Cargo.toml Cargo.lock deny.toml .ci/denylist.sha256 \
+    scripts/check_layer_deps.py scripts/check_salted_denylist.py scripts/audit_binary_symbols.py; do
+    if [[ ! -f "$SNAP_DIR/$required_path" ]]; then
+      echo "cleanroom pre-push error: snapshot $short_oid is missing required $required_path" >&2
+      exit 1
+    fi
+  done
+
+  (
+    cd "$SNAP_DIR"
+    echo "[cleanroom 1/4 @ $short_oid] Layer & cargo-deny (immutable snapshot)..."
+    python3 "$SNAP_DIR/scripts/check_layer_deps.py" --manifest-path "$SNAP_DIR/Cargo.toml"
+    cargo deny --manifest-path "$SNAP_DIR/Cargo.toml" check licenses bans sources
+
+    echo "[cleanroom 2/4 @ $short_oid] Irreversible salted SHA-256 denylist scan..."
+    python3 "$SNAP_DIR/scripts/check_salted_denylist.py" --root "$REPO_DIR" --denylist "$SNAP_DIR/.ci/denylist.sha256" --rev "$oid"
+
+    echo "[cleanroom 3/4 @ $short_oid] Full revision history secret scan (gitleaks)..."
+    gitleaks detect --source "$REPO_DIR" --gitleaks-ignore-path "$SNAP_DIR" --log-opts="$oid" --redact
+
+    echo "[cleanroom 4/4 @ $short_oid] Remapped qdp binary build & symbol-table audit..."
+    CARGO_PROFILE_RELEASE_STRIP=none \
+    RUSTFLAGS="--remap-path-prefix=${HOME}=/build-root --remap-path-prefix=${SYSROOT}=/sysroot --remap-path-prefix=${CARGO_DIR}=/cargo --remap-path-prefix=${SNAP_BASE}=/build-tmp --remap-path-prefix=${SNAP_DIR}=/workspace" \
+      cargo build --locked --manifest-path "$SNAP_DIR/Cargo.toml" --target-dir "$TARGET_DIR" --release -p qdp --bin qdp
+    BIN_TO_AUDIT="$SNAP_DIR/qdp-audit-bin"
+    cp "$TARGET_DIR/release/qdp" "$BIN_TO_AUDIT"
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      /usr/bin/strip -S "$BIN_TO_AUDIT"
+    else
+      strip --strip-debug "$BIN_TO_AUDIT"
+    fi
+    python3 "$SNAP_DIR/scripts/audit_binary_symbols.py" --binary "$BIN_TO_AUDIT"
+  )
+done
+
+echo "[cleanroom] All 4 clean-room gates passed for ${#PUSH_OIDS[@]} revision(s)."
