@@ -1,0 +1,7 @@
+region        = "" # Your AWS region.
+zone          = "" # Availability zone in that region.
+name_prefix   = "" # Globally unique bucket prefix.
+research_cidr = "10.40.0.0/24"
+live_cidr     = "10.41.0.0/24"
+live_eip_allocation_id = "" # Optional regional Elastic IP allocation ID.
+live_ami_id            = "" # Optional ARM64 AMI with the live entry point.

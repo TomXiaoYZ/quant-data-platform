@@ -1,0 +1,96 @@
+x-catalog-url: &catalog-url "postgres://qdp:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/qdp"
+x-qdp: &qdp
+  image: qdp-local:compose
+  build:
+    context: ../..
+    dockerfile: Dockerfile
+  labels:
+    agent.task: m4-4-cloud-deploy
+
+x-runtime: &runtime
+  <<: *qdp
+  restart: unless-stopped
+  environment: &runtime-env
+    QDP_CATALOG_URL: *catalog-url
+    QDP_WAREHOUSE: file:///var/lib/qdp/warehouse
+  volumes:
+    - qdp-state:/var/lib/qdp
+  depends_on:
+    qdp-init:
+      condition: service_completed_successfully
+  healthcheck: &process-health
+    test: ["CMD", "/usr/local/bin/qdp-container", "alive"]
+    interval: 15s
+    timeout: 4s
+    retries: 4
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    mem_limit: 512m
+    oom_score_adj: -500
+    restart: unless-stopped
+    labels:
+      agent.task: m4-4-cloud-deploy
+    environment:
+      POSTGRES_USER: qdp
+      POSTGRES_DB: qdp
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U qdp -d qdp"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  qdp-init:
+    <<: *qdp
+    entrypoint: ["/usr/local/bin/qdp-container"]
+    command: ["migrate"]
+    restart: "no"
+    environment:
+      QDP_CATALOG_URL: *catalog-url
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  qdp-serve:
+    <<: *runtime
+    command: ["--roles", "serve,query"]
+    mem_limit: 1800m
+    environment:
+      <<: *runtime-env
+      QDP_HTTP_BIND: 0.0.0.0:8080
+      QDP_FLIGHT_BIND: 0.0.0.0:8815
+      QDP_SPILL_DIR: /var/lib/qdp/spill
+      QDP_SIGNING_KEY_HEX: ${QDP_SIGNING_KEY_HEX:?Set QDP_SIGNING_KEY_HEX}
+      QDP_TICKET_MAC_KEY_HEX: ${QDP_TICKET_MAC_KEY_HEX:?Set QDP_TICKET_MAC_KEY_HEX}
+      QDP_BASIC_CREDENTIALS: ${QDP_BASIC_CREDENTIALS:-}
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8815:8815"
+    healthcheck:
+      <<: *process-health
+      test: ["CMD", "/usr/local/bin/qdp-container", "ready"]
+
+  qdp-worker:
+    <<: *runtime
+    # ETL currently remains in standby.
+    command: ["--roles", "etl,maintainer"]
+    mem_limit: 1200m
+
+  qdp-runner:
+    <<: *runtime
+    # WAL compaction only on this baseline. Recording and paper trading are pending.
+    command: ["--roles", "ingest"]
+    mem_limit: 256m
+    oom_score_adj: -900
+
+volumes:
+  postgres-data:
+    labels:
+      agent.task: m4-4-cloud-deploy
+  qdp-state:
+    labels:
+      agent.task: m4-4-cloud-deploy
